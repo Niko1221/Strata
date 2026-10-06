@@ -29,6 +29,7 @@
   const THUMB_SIDE = 480, THUMB_QUALITY = 0.72, THUMB_MAX_CHARS = 200000, THUMB_WAIT_MS = 5000;
   const validThumb = (t) => typeof t === "string" && t.length <= THUMB_MAX_CHARS && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(t);
   const cleanMessages = (list) => list.map((m) => ({...m, images: (m.images || []).map((i) => (validThumb(i.thumb) ? {name: i.name, thumb: i.thumb} : {name: i.name})),
+                                                    videos: (m.videos || []).map((v) => ({name: v.name})),
                                                     files: (m.files || []).map((f) => ({name: f.name}))}));
   // The preview of a picture (long side THUMB_SIDE px, JPEG): null when the browser cannot decode or draw it, when the canvas has no
   // 2D context, when export throws or is blocked, when the result is too big, or after THUMB_WAIT_MS. It never rejects, and nothing
@@ -80,11 +81,12 @@
   }
 
   // Can a user turn be sent again as it was? A picture or file that came back from the browser's store has only its name.
-  const lostAttachments = (m) => ((m.images || []).filter((x) => !x.url).length + (m.files || []).filter((x) => typeof x.text !== "string").length);
+  const lostAttachments = (m) => ((m.images || []).filter((x) => !x.url).length + (m.videos || []).filter((x) => !x.url).length + (m.files || []).filter((x) => typeof x.text !== "string").length);
   // what goes back into the message box when a user turn is edited: its text and the attachments that still have contents
   function draftOf(m) {
     return {text: m.text || "",
             images: (m.images || []).filter((x) => x.url).map((x) => ({kind: "image", name: x.name, url: x.url})),
+            videos: (m.videos || []).filter((x) => x.url).map((x) => ({kind: "video", name: x.name, url: x.url})),
             files: (m.files || []).filter((x) => typeof x.text === "string").map((x) => ({kind: "file", name: x.name, text: x.text})),
             lost: lostAttachments(m)};
   }
