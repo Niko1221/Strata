@@ -346,6 +346,8 @@ void dense_take_back();
 #include <unordered_set>
 #include <vector>
 
+#include "strata/core/route_counts.hpp"
+
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
 // equivalence test (DF-08).  Nothing runs without the variable.
@@ -1998,6 +2000,8 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
+    if (strata::core::route_counts::on())   // ai-factory: STRATA_ROUTE_COUNTS (the answer's routing)
+        strata::core::route_counts::add(false, t->d.layers - 1, ids, k);
     // THE ROUTING TRACE.  Written AFTER the dispatch so the layer index is still this layer's: `d.layers` is
     // advanced by the adapter as it consumes the blob, and reading it after the call is the same value the
     // dispatch used.  Record = int32 layer, int32 k, k int32 ids, k float weights.
@@ -2047,6 +2051,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
     }
+    if (strata::core::route_counts::on())   // ai-factory: STRATA_ROUTE_COUNTS (the answer's routing, every stage)
+        strata::core::route_counts::add(false, layer, ids, n_tok * k);
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
     // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
@@ -20302,6 +20308,7 @@ int main(int argc, char** argv) {
         for (auto& st : stages) st->ver.set_fetch_admit_active(drive.d.fetch_admit > 0);
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
+        strata::core::route_counts::init((int) g.n_layers, (int) g.n_expert);   // ai-factory: STRATA_ROUTE_COUNTS
         std::vector<double> heat;
         if (!o.expert_profile_save.empty() && !all_experts_resident) {
             if (drive.d.usage.empty() || host_res.empty())
@@ -36416,6 +36423,7 @@ int main(int argc, char** argv) {
                 cp.cold_batches = c.cold_batches; cp.ms_cold_r = c.ms_cold_r; cp.ms_cold_cr = c.ms_cold_cr;
                 cp.ms_cold_cc = c.ms_cold_cc; cp.ms_cold_wait = c.ms_cold_wait; cp.ms_cold_hide = c.ms_cold_hide;
             }
+            strata::core::route_counts::write();   // ai-factory: STRATA_ROUTE_COUNTS, after every request
             // STRATA_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
             // (waiting for its GPU to ring a layer, the CPU pool and plan per layer, staging the window)
             if (static const bool st_timing = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_TIMING") != nullptr; st_timing)
