@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import itertools
 import codecs
 import json
 import math
@@ -5524,6 +5525,9 @@ class RawCompletionParser:
 
 
 class Service:
+    # ai-factory patch: "priority_models" - a request for one of these model names gets that class (critical,
+    # interactive, normal, background) unless its body says "priority" itself
+    priority_models: dict = {}
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
@@ -5562,7 +5566,8 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = PriorityGate()                    # ai-factory patch: the FIFO with priority classes
+        self.request_prio = threading.local()         # ai-factory patch: this request's ticket (begin_request)
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -6786,8 +6791,23 @@ class Service:
         raw = "".join(parts)
         return (raw[:limit], True) if total > limit else (raw, False)
 
+    def priority_class(self, req) -> int:
+        """ai-factory patch: the request's class - its own "priority" (critical, interactive, normal, background),
+        else the config's priority_models entry for its model name, else normal."""
+        p = req.get("priority") if isinstance(req, dict) else None
+        if p is None and isinstance(req, dict) and isinstance(req.get("model"), str):
+            p = self.priority_models.get(req["model"])
+        return PRIORITY_CLASSES.get(p, PRIORITY_CLASSES["normal"]) if isinstance(p, str) else PRIORITY_CLASSES["normal"]
+
+    def _ticket(self):
+        """ai-factory patch: this request's place in the gate (one ticket from begin_request to the end: the image
+        encoder's turn and the generation share it), or a normal one for a caller without begin_request."""
+        t = getattr(self.request_prio, "ticket", None)
+        return t if t is not None else self.fifo.ticket()
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
+        self.request_prio.ticket = self.fifo.ticket(self.priority_class(req))   # ai-factory patch
         if not self.api_monitor:
             return None
         inp, inp_truncated = self._bounded_pretty_json(req)
@@ -7181,10 +7201,11 @@ class Service:
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
         waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
+        ticket = self._ticket()   # ai-factory patch: the encode waits in the class of its request
         if cancel is None:
-            self.fifo.acquire()
+            self.fifo.acquire(ticket=ticket)
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            while not self.fifo.acquire(timeout=0.25, ticket=ticket):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -7762,6 +7783,32 @@ class Service:
         if tail:
             yield "event", Event(last_kind or "content", tail)
 
+    def _pause_for_critical(self, ticket, held, st, n):
+        """ai-factory patch (owner 2026-10-09): give the engine to the critical request that waits, then take it back
+        with the same ticket.  The engine parks this conversation (the prompt and the tokens so far) as it parks any
+        other; the caller continues from that prefix.  Pings keep the client's stream open meanwhile, and nothing the
+        client already received is sent again."""
+        saved = dict(st)
+        t0 = time.perf_counter()
+        print(f"[strata] priority: a critical request is waiting; this request pauses after {n} tokens", flush=True)
+        with self.status_lock:
+            self.status["queued"] += 1
+        held.held = False
+        self.fifo.release()
+        try:
+            while not self.fifo.acquire(timeout=10.0, ticket=ticket):
+                yield "ping", None
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
+        held.held = True
+        with self.status_lock:
+            queued = st.get("queued", 0)                # counted live by every request: not the saved value
+            st.clear()
+            st.update(saved, queued=queued)
+        self.paused_s = getattr(self, "paused_s", 0.0) + time.perf_counter() - t0
+        print(f"[strata] priority: resumed after {time.perf_counter() - t0:.1f} s", flush=True)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -8002,10 +8049,13 @@ class Service:
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
+            ticket = self._ticket()                     # ai-factory patch: the class and arrival of this request
+            held = _HeldLock(self.fifo)                 # ai-factory patch: released on exit unless paused meanwhile
             if not par:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
-                # a client that left while queued gives its place up instead of taking the turn only to cancel there
+                # a client that left while queued gives its place up instead of taking the turn only to cancel there.
+                # ai-factory patch: the wait keeps the request's ticket, so its class and arrival hold across pings
                 got = False
                 while not got:
                     if cancel.is_set():
@@ -8013,7 +8063,7 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left), ticket=ticket)   # ai-factory patch: keeps its place
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -8021,9 +8071,13 @@ class Service:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
+                        turn.enter_context(held)                 # ai-factory patch: released unless paused and gone
                     else:
                         yield "ping", None
+            # ai-factory patch: a request that may pause for a critical one (not the parallel engine; not a request
+            # with pictures, whose embeddings are read once)
+            can_pause = not par and not emb
+            pause = False
             with turn:
                 try:
                     with self.status_lock:
@@ -8196,6 +8250,12 @@ class Service:
                                             if not noted and thought >= landing[0] and ended:
                                                 note = True
                                                 break
+                                # ai-factory patch: a critical request waits - pause at a clean point (no tag held
+                                # back, no character split across tokens); gen.close() below STOPs the engine
+                                if (can_pause and self.fifo.preempt_wanted(ticket) and not parser.buf
+                                        and not parser.pending and not detok.pending()):
+                                    pause = True
+                                    break
                                 if (not raw and self.reasoning_loop_recovery and not recovery_count
                                         and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                         and n >= next_loop_check and parser.clean and not parser.pending
@@ -8283,6 +8343,11 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if pause and not cancel.is_set() and n < max_new:
+                            pause = False
+                            yield from self._pause_for_critical(ticket, held, st, n)
+                            prompt = prompt + seg       # the engine continues from the prefix it parked, as after
+                            continue                    # a thinking wrap-up
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -8561,7 +8626,8 @@ class Service:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
-                        if st.get("busy") and not timed_out:
+                        mine = par or held.held             # ai-factory patch: paused and gone: not our status
+                        if st.get("busy") and not timed_out and mine:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
@@ -8647,9 +8713,10 @@ class Service:
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
-                        st["busy"] = False
-                        st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
-                        st.pop("tool", None)
+                        if mine:
+                            st["busy"] = False
+                            st.pop("tail", None)                 # #212: the answer's end is not kept once it is done
+                            st.pop("tool", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:              # the newest request still running
@@ -8772,6 +8839,99 @@ class Service:
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
         yield "done", done
+
+
+class _HeldLock:
+    """ai-factory patch: queue keep-alive. A lock already acquired by the caller, released on exit - unless the
+    caller gave it up meanwhile (`held` False: paused for a critical request and not back yet)."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.held = True
+
+    def __enter__(self):
+        return self.lock
+
+    def __exit__(self, *exc):
+        if self.held:
+            self.lock.release()
+        return False
+
+
+# ai-factory patch (owner 2026-10-09, agreed with the home and trading leads): the request classes, in order.
+PRIORITY_CLASSES = {"critical": 0, "interactive": 1, "normal": 2, "background": 3}
+
+
+class PriorityGate:
+    """ai-factory patch: the request FIFO with priority classes, a drop-in for the threading.Lock it replaces
+    (acquire, release, `with`).  Every waiter holds a ticket (class, arrival): the free gate goes to the lowest class,
+    then the earliest arrival.  A request that pauses for a critical one keeps its ticket, so it comes back before the
+    requests of its class that arrived after it.  Only a critical waiter asks the holder to pause (preempt_wanted)."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._held = None                             # the holder's ticket
+        self._waiting: set = set()
+        self._seq = itertools.count()
+
+    def ticket(self, cls: int = PRIORITY_CLASSES["normal"]) -> tuple:
+        return (int(cls), next(self._seq))
+
+    def acquire(self, blocking: bool = True, timeout: float = -1, ticket=None) -> bool:
+        t = ticket if ticket is not None else self.ticket()
+        with self._cv:
+            if not blocking:                          # only a free gate nobody waits for (Lock semantics)
+                if self._held is None and not self._waiting:
+                    self._held = t
+                    return True
+                return False
+            self._waiting.add(t)
+            end = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+            try:
+                while self._held is not None or min(self._waiting) != t:
+                    left = None if end is None else end - time.monotonic()
+                    if left is not None and left <= 0:
+                        return False                  # the caller retries with the same ticket: it keeps its place
+                    self._cv.wait(left)
+                self._held = t
+                return True
+            finally:
+                self._waiting.discard(t)
+                self._cv.notify_all()
+
+    def release(self) -> None:
+        with self._cv:
+            if self._held is None:
+                raise RuntimeError("release of a free priority gate")
+            self._held = None
+            self._cv.notify_all()
+
+    def locked(self) -> bool:
+        with self._cv:
+            return self._held is not None
+
+    def preempt_wanted(self, ticket) -> bool:
+        """A critical request waits, and the caller (holding the gate with `ticket`) is not critical."""
+        with self._cv:
+            return ticket[0] > PRIORITY_CLASSES["critical"] and \
+                any(w[0] == PRIORITY_CLASSES["critical"] for w in self._waiting)
+
+    @contextlib.contextmanager
+    def hold(self, ticket):
+        """`with gate.hold(ticket):` - this request's turn, released on exit."""
+        self.acquire(ticket=ticket)
+        try:
+            yield self
+        finally:
+            self.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
@@ -10164,6 +10324,7 @@ def make_handler(svc: Service):
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
+                svc.request_prio.ticket = None               # ai-factory patch: the next request on this thread
                 if self.watch_done is not None:
                     self.watch_done.set()
                 if self.cancel_event is not None:
@@ -12247,6 +12408,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        prio = cfg.get("priority_models") or {}         # ai-factory: model names with a request class of their own
+        if not isinstance(prio, dict) or not all(isinstance(k, str) and k and v in PRIORITY_CLASSES
+                                                  for k, v in prio.items()):
+            raise SystemExit('[strata] config "priority_models" must map model names to one of: '
+                             + ", ".join(PRIORITY_CLASSES))
+        Service.priority_models = dict(prio)
+        if prio:
+            print("[strata] request classes: " + ", ".join(f"{k} {v}" for k, v in prio.items()), flush=True)
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None

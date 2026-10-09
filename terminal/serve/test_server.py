@@ -6654,23 +6654,18 @@ class StatusHandover(unittest.TestCase):
                         second_running.set()        # the second request has its status and two tokens noted
                     yield t
 
-        class SlowRelease:
-            """A Lock whose release waits (briefly) until the thread it let in has started generating."""
+        from serve.server import PriorityGate
+
+        class SlowRelease(PriorityGate):
+            """The request gate, whose release waits (briefly) until the thread it let in has started generating
+            (ai-factory: the queue keep-alive releases with release(), not `with`; the gate has priority classes)."""
 
             def __init__(self):
-                self.lock, self.armed = threading.Lock(), False
-
-            def acquire(self, blocking=True, timeout=-1):
-                return self.lock.acquire(blocking, timeout)
-
-            def __enter__(self):
-                self.lock.acquire()
-
-            def __exit__(self, *exc):
-                self.release()
+                super().__init__()
+                self.armed = False
 
             def release(self):
-                self.lock.release()
+                super().release()
                 if self.armed:
                     self.armed = False
                     second_running.wait(5)
@@ -8702,6 +8697,133 @@ class OpenAIChunksTerminal(unittest.TestCase):
         # at all, and no error either
         self.assertEqual(self.chunks([], cancel=gone), [])
 
+
+
+class ContinuingEngine(MockEngine):
+    """Continues from its prompt like the real engine with a parked conversation: a prompt that ends with the first k
+    tokens of the script gets the rest of it.  Every prompt it was given is kept."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.calls = getattr(self, "calls", []) + [list(ids)]
+        s = self.script
+        k = next((k for k in range(len(s) - 1, 0, -1) if list(ids[-k:]) == s[:k]), 0)
+        for t in s[k:][:max_new]:
+            if cancel.is_set():
+                return
+            if self.delay:
+                time.sleep(self.delay)
+            yield t
+
+
+class Priority(unittest.TestCase):
+    """ai-factory patch (owner 2026-10-09): request classes; a critical request pauses a running one, which then
+    continues from where it stopped, with nothing lost or sent twice."""
+
+    def test_the_gate_serves_the_lowest_class_then_the_earliest(self):
+        from serve.server import PRIORITY_CLASSES as C, PriorityGate
+        gate, order, ready = PriorityGate(), [], []
+        gate.acquire()
+        tickets = [("normal", gate.ticket(C["normal"])), ("background", gate.ticket(C["background"])),
+                   ("critical", gate.ticket(C["critical"])), ("normal-later", gate.ticket(C["normal"]))]
+
+        def wait(name, ticket):
+            while not gate.acquire(timeout=0.05, ticket=ticket):   # a timed-out waiter keeps its place
+                pass
+            order.append(name)
+            gate.release()
+
+        threads = [threading.Thread(target=wait, args=x) for x in tickets]
+        for th in threads:
+            th.start()
+        time.sleep(0.3)
+        self.assertTrue(gate.preempt_wanted(gate.ticket(C["normal"])))
+        self.assertFalse(gate.preempt_wanted(gate.ticket(C["critical"])))
+        self.assertFalse(gate.acquire(blocking=False))
+        gate.release()
+        for th in threads:
+            th.join(5)
+        self.assertEqual(order, ["critical", "normal", "normal-later", "background"])
+        self.assertFalse(gate.locked())
+        self.assertTrue(gate.acquire(blocking=False))
+        gate.release()
+
+    def test_the_class_comes_from_the_body_then_the_model_name(self):
+        svc = Service(MockEngine(ByteTokenizer(), "ok", max_context=CTX), ByteTokenizer(),
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with mock.patch.object(Service, "priority_models", {"m-critical": "critical"}):
+            self.assertEqual(svc.priority_class({"model": "m-critical"}), 0)
+            self.assertEqual(svc.priority_class({"model": "m-critical", "priority": "background"}), 3)
+            self.assertEqual(svc.priority_class({"priority": "interactive"}), 1)
+            self.assertEqual(svc.priority_class({"model": "other"}), 2)
+            self.assertEqual(svc.priority_class({"priority": "urgent!"}), 2)
+
+    def test_a_critical_request_pauses_a_running_one_which_then_continues(self):
+        tok = ByteTokenizer()
+        script = "0123456789" * 12
+        engine = ContinuingEngine(tok, script, max_context=CTX, delay_s=0.005)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        texts, done_at, started = {}, {}, threading.Event()
+
+        def request(name, prompt, cls):
+            svc.request_prio.ticket = svc.fifo.ticket(cls)
+            out = []
+            for kind, x in svc.run(tok.encode(prompt), False, None, 500, {}, threading.Event()):
+                if kind == "event" and x.kind == "content":
+                    out.append(x.text)
+                    if name == "normal" and len("".join(out)) >= 20:
+                        started.set()
+                elif kind == "done":
+                    done_at[name] = time.monotonic()
+            texts[name] = "".join(out)
+
+        a = threading.Thread(target=request, args=("normal", "hi there", 2))
+        a.start()
+        self.assertTrue(started.wait(10))
+        b = threading.Thread(target=request, args=("critical", "alarm", 0))
+        b.start()
+        a.join(30)
+        b.join(30)
+        self.assertEqual(texts["critical"], script)
+        self.assertEqual(texts["normal"], script)                 # nothing lost, nothing sent twice
+        self.assertLess(done_at["critical"], done_at["normal"])
+        # the paused request came back with its prompt plus everything it had generated before the pause
+        resumed = [c for c in engine.calls if c[:len(tok.encode("hi there"))] == tok.encode("hi there")]
+        self.assertEqual(len(resumed), 2)
+        k = len(resumed[1]) - len(resumed[0])
+        self.assertGreaterEqual(k, 20)
+        self.assertEqual(tok.decode(resumed[1][len(resumed[0]):]), script[:k])
+        self.assertFalse(svc.fifo.locked())
+        self.assertEqual(svc.status.get("queued"), 0)
+        self.assertFalse(svc.status.get("busy"))
+        self.assertEqual(len(svc.history), 2)
+
+    def test_a_critical_request_does_not_pause_another_critical_one(self):
+        tok = ByteTokenizer()
+        script = "abcdefghij" * 6
+        engine = ContinuingEngine(tok, script, max_context=CTX, delay_s=0.005)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        started, order = threading.Event(), []
+
+        def request(name, prompt):
+            svc.request_prio.ticket = svc.fifo.ticket(0)
+            n = 0
+            for kind, x in svc.run(tok.encode(prompt), False, None, 500, {}, threading.Event()):
+                if kind == "event" and x.kind == "content":
+                    n += len(x.text)
+                    if n >= 10:
+                        started.set()
+                elif kind == "done":
+                    order.append(name)
+
+        a = threading.Thread(target=request, args=("first", "one"))
+        a.start()
+        self.assertTrue(started.wait(10))
+        b = threading.Thread(target=request, args=("second", "two"))
+        b.start()
+        a.join(30)
+        b.join(30)
+        self.assertEqual(order, ["first", "second"])
+        self.assertEqual(len(engine.calls), 2)
 
 
 if __name__ == "__main__":
