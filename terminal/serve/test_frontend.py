@@ -7,7 +7,10 @@ from unittest import mock
 
 from jinja2.defaults import DEFAULT_FILTERS
 
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
+import json
+
+from serve import frontend
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, parse_tool_call, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
@@ -676,3 +679,81 @@ class PromptClosedThinking(unittest.TestCase):
     def test_trailing_whitespace_is_independent_of_token_count(self):
         svc = self.service("<think></think>" + " " * 32)
         self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
+
+
+class ToolCallTextComesBack(unittest.TestCase):
+    """ai-factory: a call the engine generated renders, when the client sends it back, as the text the model wrote,
+    so the next request continues the reply instead of reading it again."""
+
+    SCHEMA = {"name": "mcp_call", "parameters": {"type": "object", "properties": {
+        "server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}}}
+
+    def setUp(self):
+        self.template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
+        frontend.RAW_VALUES.clear()
+        frontend.RAW_DEFAULTS.clear()
+
+    def body(self, value):
+        return ("<function=mcp_call>\n<parameter=server>\ntrading\n</parameter>\n<parameter=arguments>\n"
+                f"{value}\n</parameter>\n</function>")
+
+    def history(self, call, anthropic=False, call_id=None):
+        call_id = call_id or ("t1" if anthropic else "c1")
+        if anthropic:
+            req = {"messages": [{"role": "user", "content": "q"},
+                                {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": call.name,
+                                                                   "input": call.arguments}]},
+                                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
+                                                              "content": "ok"}]}]}
+            messages, tools, kwargs = anthropic_to_messages(req)
+        else:
+            req = {"messages": [{"role": "user", "content": "q"},
+                                {"role": "assistant", "content": "", "reasoning_content": "think",
+                                 "tool_calls": [{"id": call_id, "type": "function", "function": {
+                                     "name": call.name, "arguments": json.dumps(call.arguments, ensure_ascii=False)}}]},
+                                {"role": "tool", "tool_call_id": call_id, "content": "ok"}]}
+            messages, tools, kwargs = openai_to_messages(req)
+        return self.template.render(messages, tools=tools, **kwargs)
+
+    def test_the_model_text_of_an_object_argument_comes_back_unchanged(self):
+        for value in ('{"decision":"hold","target":0.75}', '{\n  "decision": "hold",\n  "target": 0.75\n}',
+                      '{"decision": "hold", "target": 0.750}', '{"decision": "hold", "target": 0.75}',
+                      '[1,2]', '"quoted"'):
+            for anthropic in (False, True):
+                with self.subTest(value=value, anthropic=anthropic):
+                    body = self.body(value)
+                    call = parse_tool_call(body, self.SCHEMA if value[0] == "{" else None)
+                    self.assertIn(body, self.history(call, anthropic))
+
+    def test_arguments_the_engine_never_wrote_render_as_before(self):
+        call = parse_tool_call(self.body('{"a":1}'), self.SCHEMA)
+        call.arguments["arguments"] = {"a": 2}
+        self.assertIn('<parameter=arguments>\n{"a": 2}\n</parameter>', self.history(call))
+        self.assertEqual(len(frontend.RAW_VALUES), 1)
+
+    def test_the_latest_call_wins_for_the_same_value(self):
+        parse_tool_call(self.body('{"t": 0.750}'), self.SCHEMA)
+        call = parse_tool_call(self.body('{"t": 0.75}'), self.SCHEMA)
+        self.assertIn(self.body('{"t": 0.75}'), self.history(call))
+
+    def test_a_value_already_in_the_default_form_is_not_kept(self):
+        parse_tool_call(self.body('{"a": 1}'), self.SCHEMA)
+        self.assertEqual(len(frontend.RAW_VALUES), 0)
+
+    def test_the_kept_texts_are_bounded(self):
+        saved = frontend.RAW_VALUES_MAX
+        frontend.RAW_VALUES_MAX = 3
+        try:
+            for i in range(5):
+                parse_tool_call(self.body('{"i":%d}' % i), self.SCHEMA)
+            self.assertEqual([json.loads(k[2])["i"] for k in frontend.RAW_VALUES], [2, 3, 4])
+        finally:
+            frontend.RAW_VALUES_MAX = saved
+
+    def test_two_conversations_keep_their_own_spelling(self):
+        # ai-factory (2026-12-12): the same decoded value in two spellings, each call under its own id: B's default-form
+        # parse no longer pops the text A kept, and each history renders its own call's spelling.
+        call_a = parse_tool_call(self.body('{"t":0.750}'), self.SCHEMA)
+        call_b = parse_tool_call(self.body('{"t": 0.75}'), self.SCHEMA)
+        self.assertIn(self.body('{"t":0.750}'), self.history(call_a, call_id=call_a.id))
+        self.assertIn(self.body('{"t": 0.75}'), self.history(call_b, call_id=call_b.id))

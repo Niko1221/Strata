@@ -888,6 +888,93 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
+# ai-factory (2026-10-10): the text the model wrote for a parameter value that parse_tool_call JSON-decoded, by
+# (function, parameter, canonical JSON of the value, the call's id). A client sends the call back as data and the
+# template writes such a value again with json.dumps: any other spacing, indentation or number form ({"a":1}, an
+# indented object, 0.750) changes the prompt inside the reply the engine has just generated, and a hybrid model
+# resumes only at a checkpoint, so the next request read the whole reply again (a DSH probe: 21,831 tokens of
+# thinking and call read again, 63 s, because of the call's object argument). The history now carries the model's
+# own text for that value.  The id in the key (2026-12-12): two conversations generating the same decoded value in
+# two spellings share (function, parameter, canonical value), so the default-form parse of one popped the kept text
+# of the other and its next request re-read the reply; each call's text is kept under the id the call goes out with -
+# the engine-issued tool call id, which the client sends back as _call_id.
+RAW_VALUES: OrderedDict[tuple, str] = OrderedDict()
+RAW_DEFAULTS: OrderedDict[tuple, str] = OrderedDict()   # a value whose latest call wrote the default form: nothing to put back for it
+RAW_VALUES_MAX = 4096
+_RAW_LOCK = threading.Lock()
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def remember_raw_value(function: str, parameter: str, raw: str, value, call_id: str | None = None) -> None:
+    """Keep the model's text of a decoded value under the call it came from; the latest call wins, and a text the
+    template writes again by itself drops what an earlier call kept for the same value - a lookup whose call id kept
+    nothing reads, as before the id, the text the latest call kept for the value, and the default form when the
+    latest call of the value wrote it."""
+    written = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    key3 = (function, parameter, _canonical(value))
+    with _RAW_LOCK:
+        if raw == written:
+            RAW_VALUES.pop(key3 + (call_id,), None)
+            RAW_DEFAULTS[key3] = call_id or ""
+            RAW_DEFAULTS.move_to_end(key3)
+            while len(RAW_DEFAULTS) > RAW_VALUES_MAX:
+                RAW_DEFAULTS.popitem(last=False)
+            return
+        RAW_VALUES[key3 + (call_id,)] = raw
+        RAW_VALUES.move_to_end(key3 + (call_id,))
+        RAW_DEFAULTS.pop(key3, None)
+        while len(RAW_VALUES) > RAW_VALUES_MAX:
+            RAW_VALUES.popitem(last=False)
+
+
+def _latest_raw_value(key3: tuple) -> str | None:
+    """The text kept most recently for the value, whatever call kept it (a lookup whose call id kept nothing)."""
+    raw = None
+    for (function, parameter, canonical, _id), kept in RAW_VALUES.items():
+        if (function, parameter, canonical) == key3:
+            raw = kept
+    return raw
+
+
+def _rekey_raw_values(old_id: str | None, new_id: str | None) -> None:
+    """The engine replaced the id a call's kept texts were stored under - a streamed call goes out with the id
+    announced at its tool_start - so the entries move to the id the client will send back, in the same order."""
+    if old_id is None or old_id == new_id:
+        return
+    with _RAW_LOCK:
+        moved = [(key[:3], raw) for key, raw in RAW_VALUES.items() if key[3] == old_id]
+        for key, _raw in moved:
+            del RAW_VALUES[key + (old_id,)]
+        for key, raw in moved:
+            RAW_VALUES[key + (new_id,)] = raw
+            RAW_VALUES.move_to_end(key + (new_id,))
+
+
+def with_raw_values(function, args: dict, call_id: str | None = None) -> dict:
+    """A call's arguments from a client's history, each value the model itself wrote as JSON put back as its text
+    (the template writes a text value as it is).  The text kept under the call's own id wins; a call whose id kept
+    nothing renders as before the id: the latest text kept for the value, and the default form when the latest call
+    of the value wrote it.  Arguments the engine never generated are returned unchanged."""
+    if (not RAW_VALUES and not RAW_DEFAULTS) or not isinstance(args, dict):
+        return args
+    out = None
+    with _RAW_LOCK:
+        for parameter, value in args.items():
+            key3 = (function, parameter, _canonical(value))
+            raw = RAW_VALUES.get(key3 + (call_id,))
+            if raw is None and key3 in RAW_DEFAULTS:
+                continue
+            if raw is None:
+                raw = _latest_raw_value(key3)
+            if raw is not None:
+                out = out if out is not None else dict(args)
+                out[parameter] = raw
+    return out if out is not None else args
+
+
 def declared_parameters(tools, name):
     """The parameter names a request declares for the tool `name` (the OpenAI, Anthropic and Responses tool shapes, a
     Responses namespace included): a set, empty when the tool declares none; None when the request does not declare it."""
@@ -1032,7 +1119,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 calls.append({"function": {"name": fn.get("name"),
-                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
+                                           "arguments": with_raw_values(fn.get("name"), tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name"))), c.get("id"))},
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
@@ -1267,7 +1354,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"),
-                                           "arguments": tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name")))},
+                                           "arguments": with_raw_values(block.get("name"), tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name"))), block.get("id"))},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
@@ -1326,6 +1413,14 @@ class ToolCall:
     # A parameter whose value the model spelled otherwise than the template writes it back (`True` for true, `1.50`,
     # `{"a":1}`, ...): its text as written.  See WrittenCalls.
     written: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def __setattr__(self, key, value):
+        # ai-factory (2026-12-12): a streamed call goes out with the id announced at its tool_start (the parser
+        # replaces the parse's own generated id with it); the raw texts kept under the generated id move to the id
+        # the client will send back.
+        if key == "id":
+            _rekey_raw_values(self.__dict__.get("id"), value)
+        object.__setattr__(self, key, value)
 
 
 class WrittenCalls:
@@ -2494,6 +2589,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
     written = {}
+    raw_texts: dict = {}   # ai-factory: the model's text of each decoded value, kept under the call's id
     if recover and rest.lstrip().startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
         got = json_args(rest.lstrip(), props, notes)
         if got is None:
@@ -2550,6 +2646,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
                 written[pname] = value
             else:
                 written.pop(pname, None)
+            raw_texts[pname] = (value, v)   # ai-factory: the model's own text of the value, kept under the call's id
     if recover and openers and dropped == openers and not args:
         # #6032 R5: every parameter the model began was unreadable (an opener cut before its `>`, a stub): the call is
         # not run with no arguments at all - it goes back as the text it is
@@ -2560,7 +2657,10 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     if repaired != args:
         written = {k: t for k, t in written.items() if k in repaired and repaired[k] == args.get(k)}
         args = repaired
-    return ToolCall(name=name, arguments=args, written={k: t for k, t in written.items() if k in args})
+    call = ToolCall(name=name, arguments=args, written={k: t for k, t in written.items() if k in args})
+    for pname, (raw, v) in raw_texts.items():
+        remember_raw_value(name, pname, raw, v, call.id)   # ai-factory: the model's own text of the value
+    return call
 
 
 def _template_json(value) -> str | None:
