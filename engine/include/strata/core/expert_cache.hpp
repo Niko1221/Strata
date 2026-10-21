@@ -349,7 +349,7 @@ private:
     int64_t live_slabs_ = 0;               ///< BankedSlabs: leading live slabs [0, live_slabs_)
     uint64_t layout_epoch_ = 0;            ///< incremented whenever BankedSlabs changes device pointers
 #endif
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
     std::size_t blocking_staging_bytes_ = 0;
