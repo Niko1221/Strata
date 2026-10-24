@@ -26733,11 +26733,15 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 // The carves a save/restore addresses: the main session, then every later stage's own
-                // session in park's order (the shape park's per-stage capture and restore use).  The draft
-                // layer's placement is park's own rule (park_current_body's draft0/draft_of): stage 0's
-                // group when there is no split or the drafter sits on the first card, else the last stage's.
+                // session in park's order (the shape park's per-stage capture and restore use), and each carve's
+                // own device (main is 0, the batch-slot restore's convention).  The draft layer follows park's own
+                // rule (park_current_body's draft0/draft_of): an engine without --mtp has no draft group, and with
+                // one it sits in stage 0's group when there is no split or the drafter sits on the first card,
+                // else in the last stage's.
                 std::vector<strata::core::SessionState*> sessions{&ss};
                 for (const auto& st : stages) sessions.push_back(&st->ss);
+                std::vector<int> devices{0};
+                for (const auto& st : stages) devices.push_back(st->dev);
                 std::vector<bool> draft_of(sessions.size(), false);
                 if (session_draft) draft_of[mtp_first || stages.empty() ? 0 : sessions.size() - 1] = true;
                 std::vector<const strata::core::SessionState*> carves(sessions.begin(), sessions.end());
@@ -26821,7 +26825,7 @@ int main(int argc, char** argv) {
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
                         if (!strata::core::conversation_snapshot_sources_split(meta, sources, view, carves, draft_of,
-                                                                               session_draft, g, err)) {
+                                                                               devices, session_draft, g, err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -26933,7 +26937,7 @@ int main(int argc, char** argv) {
                     sample_main_kv_stream(false);
                     const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
                         [&] { sample_main_kv_stream(false); });
-                    if (strata::core::conversation_snapshot_restore_split(image, sessions, draft_of,
+                    if (strata::core::conversation_snapshot_restore_split(image, sessions, draft_of, devices,
                                                                           session_draft, g, err) !=
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
