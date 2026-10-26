@@ -2773,6 +2773,9 @@ class OutputParser:
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.raw_tail = ""
+        self.raw_chars = self.raw_tool_markers = 0
+        self.had_reasoning = self.had_answer = self.had_call = False
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
         # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
         self.deferred = deferred
@@ -2829,6 +2832,9 @@ class OutputParser:
         # Qwen sometimes shortens Codex's declared shell tool to `exec`.
         if "exec_command" in self.schemas:
             aliases.setdefault("exec", {"exec_command"})
+        # Factory: the diagnostics of a rejected call list these candidates (the bare `read` of `mcp__code__read` is
+        # upstream #5281 above).
+        self.alias_candidates = aliases
         self.aliases = _AliasMap({alias: next(iter(names)) for alias, names in aliases.items()
                                   if len(names) == 1 and alias not in self.schemas},
                                  declared=self.schemas)
@@ -2838,6 +2844,8 @@ class OutputParser:
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
         # nothing until the call is complete, which for a large file write can be many minutes.
+        # ai-factory (0.2.16 port, lead 2026-11-19): tool_start / tool_args stream as upstream streams them; the
+        # tool error loop below applies only to a call that fails once it is whole.
         self.stream_tools = stream_tools
         # #804/#1058: calls found inside the reasoning wait here as [raw text, ToolCall | None] until the turn shows
         # they were acts: only whitespace (or more calls) after them, then the end of the turn or `</think>`.  The
@@ -3686,6 +3694,23 @@ class OutputParser:
         return found[0] if len(found) == 1 else None
 
     def feed(self, delta: str) -> list[Event]:
+        # Bounded parser-input evidence, not decoded/rewritten output. Values
+        # never cross the diagnostic boundary (including an unlabelled secret).
+        marker = "<tool_call>"
+        joined = self.raw_tail[-len(marker)+1:] + delta
+        self.raw_tool_markers += joined.count(marker)
+        self.raw_tail = (self.raw_tail + delta)[-8192:]
+        self.raw_chars += len(delta)
+        events = self._feed_text(delta)
+        self._observe(events)
+        return events
+
+    def _observe(self, events):
+        self.had_reasoning |= any(e.kind == "reasoning" and e.text.strip() for e in events)
+        self.had_answer |= any(e.kind == "content" and e.text.strip() for e in events)
+        self.had_call |= any(e.kind == "tool_call" for e in events)
+
+    def _feed_text(self, delta: str) -> list[Event]:
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
@@ -3929,7 +3954,7 @@ class OutputParser:
                     self.lead = True
                     self.stray_think += 1
                     continue
-                b, decided = self._bare_opener() if self.recover and self.schemas else (-1, False)
+                b, decided = self._bare_opener() if self.schemas else (-1, False)
                 if b >= 0 and (i < 0 or b < i):
                     # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
                     # Until the name has arrived it is held.
@@ -3975,7 +4000,7 @@ class OutputParser:
                     # after its calls) can drop it at finish() instead of having already sent it
                     tags += _CLOSING_HOLD
                     j = len(self.buf) - self._hold(self.buf, tags)
-                    if self.recover and self.schemas:            # a line that may be becoming a bare <function=
+                    if self.schemas:                             # a line that may be becoming a bare <function=NAME>
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
                         opener = tail.lstrip(" \t")         # indented like _opener_ok allows: whole parsing takes it
@@ -4094,8 +4119,14 @@ class OutputParser:
                         is_call = None     # only declared names gain whitespace normalization
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
-                    out.append(Event("content", self._track(self.buf[:body_start])))
+                    if not self._ok_at(i):  # a tag named mid-sentence is prose, not an attempted action
+                        out.append(Event("content", self._track(self.buf[:body_start])))
+                        self.buf = self.buf[body_start:]
+                        continue
+                    if i:
+                        out.append(Event("content", self._track(self.buf[:i])))
                     self.buf = self.buf[body_start:]
+                    self.state = "badcall"
                     continue
                 if not is_call:
                     j = i
@@ -4118,6 +4149,8 @@ class OutputParser:
                             self.buf = self.buf[j:]
                         return out
                     if gt >= 0 and (nl < 0 or gt < nl) and not self._callable(after[len(FUNC_START):gt].strip()):
+                        # upstream (#5904 / #4622): an undeclared name stays text with its marker; the config's
+                        # "undeclared_tool_calls": "call" hands it to the client as a call instead
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
@@ -4129,20 +4162,28 @@ class OutputParser:
                 self._call_open = self.buf[i:body_start]
                 self.buf = self.buf[body_start:]
                 self.state = "call"
+            elif self.state == "badcall":
+                i = self.buf.find(CALL_END)
+                if i < 0:
+                    return out
+                raw = self.buf[:i]
+                self.buf = self.buf[i + len(CALL_END):]
+                self.state = "content"
+                out += self._tool_error("Malformed tool call; use <function=NAME> with closed parameters", raw=raw)
             elif self.state == "json":
                 # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
                 # arrived and it names a declared tool; anything else is the text it is
                 i = self.buf.find(CALL_END)
                 if i < 0:
                     return out
-                call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                call = json_tool_call(self.buf[:i].strip(), {**self.schemas, **self.alias_candidates})
                 lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
                 opener, self._call_open = self._call_open, CALL_START
                 if call is None:
                     self.unread += 1
                     out.append(Event("content", self._track(lead_nl + opener + self.buf[:i + len(CALL_END)])))
                 else:
-                    out.append(self._emit_call(call))
+                    out += self._resolved_call(call, self.buf[:i].strip())
                 self.buf = self.buf[i + len(CALL_END):]
                 self.state, self.lead = "content", call is not None
             elif self.state == "invoke":
@@ -4225,7 +4266,18 @@ class OutputParser:
                     self.state, self.lead = "call", False
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
+        events = self._finish(reason)
+        self._observe(events)
+        if reason in (None, "stop") and self.schemas and self.had_reasoning and not (self.had_answer or self.had_call):
+            diagnostic = self._diagnostic("No tool call or final answer followed the reasoning", code="reasoning_only",
+                                          raw=self.raw_tail, raw_chars=self.raw_chars)
+            # Capture only: preserve native stop/forced-tool recovery semantics.
+            # Reasoning already travels through every wire format into the journal.
+            events.append(Event("reasoning", "\n[Strata parser diagnostic] " + json.dumps(diagnostic)))
+        return events
+
+    def _finish(self, reason: str | None = None) -> list[Event]:
+        """End of generation: flush text or report an incomplete action as a diagnostic tool error; one that was
         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
@@ -4290,6 +4342,15 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
+        # (0.2.16 port: a cut <function=...> call is upstream's #211 - its streamed JSON stays open, the finish is not a
+        # tool call, and the server reports the cut as unread_tool_markup - so only the wrapper shapes upstream returns
+        # as text, the JSON form and a malformed body, become the diagnostic here)
+        attempted = self._ok_at(0) and self.state in ("json", "badcall")
+        if self.buf and attempted and reason in (None, "stop"):
+            raw = self.buf
+            self.buf = ""
+            self.state = "content"
+            return out + self._tool_error("Malformed tool call: incomplete XML", code="incomplete_xml", raw=raw)
         if self.state == "content" and reason in (None, "stop") and _closing_tag_stub(self.buf):
             # a reply that ends on the first characters of a closing tag it never wrote out ("\n</" after its calls, seen
             # with Qwen4-35B-A3B through OpenCode): held as a possible tag, it would come out here as the answer's last
@@ -4343,35 +4404,184 @@ class OutputParser:
             call.arguments = self.display_filter.convert_obj(call.arguments)
         return Event("tool_call", call=call)
 
-    def _finish_call(self, body: str) -> list[Event]:
-        """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
-        parse is the text it is instead of an error that ends the request."""
-        raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
-        name = raw_name.strip()
-        name = self.aliases.get(name, name)
-        bare, self.bare = self.bare, False
-        opener, self._call_open = self._call_open, CALL_START
-        try:
-            if raw_name != raw_name.strip() and name not in self.schemas:
-                raise ValueError("whitespace tool name is not declared")
-            call = parse_tool_call(body, self.schemas.get(name), self.notes, recover=self.recover)
-            call.name = name
-        except ValueError:
-            if not self.recover:
-                raise
-            self._reset_scan()
-            self.state = "content"
-            return [Event("content", self._track(body if bare else opener + body + CALL_END))]
-        if self.scall is not None:
-            call.id = self.scall.id
-        req_fields = ((self.schemas.get(call.name) or {}).get("parameters") or {}).get("required") or []
-        if req_fields and isinstance(call.arguments, dict):
-            missing = [r for r in req_fields if r not in call.arguments]
-            if missing:
-                self.missing_required.append({"name": call.name, "missing": missing})
+    def _diagnostic(self, message: str, *, code="malformed_xml", tool=None, missing=(), invalid=(), raw="", raw_chars=None) -> dict:
+        # Intentionally unregistered. The client cannot run an unavailable/malformed target. agent-tune's
+        # pre-execute handler renders the message as an ordinary visible tool error; older clients refuse
+        # the diagnostic name as unknown, which also keeps the normal tool loop alive.
+        if tool is None:
+            opener = re.search(r"<function=\s*([A-Za-z0-9_.-]{1,80})\s*>", raw)
+            tool = self.aliases.get(opener[1], opener[1]) if opener else None
+        if tool is not None and tool not in self.schemas and (
+                not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", tool)
+                or re.match(r"(?i)(?:sk[-_]|gh[pousr]_|xox[baprs]-|eyJ)", tool)):
+            message = message.replace(tool, "[redacted tool name]")
+            tool = "[redacted]"
+        if code == "incomplete_xml" and not invalid:
+            opened = re.findall(r"<parameter=([^<>\s]{1,80})>", raw)
+            if opened and raw.rfind("<parameter=") > raw.rfind("</parameter>"):
+                invalid = [opened[-1]]
+        # Preserve only parser syntax and schema identifiers. Parameter values,
+        # prose, unknown tags and incomplete tags are all masked, before the
+        # size bound. Regex credential detection alone cannot protect raw tails.
+        allowed = set(self.schemas)
+        for schema in self.schemas.values():
+            parameters = schema.get("parameters") or {}
+            allowed.update((parameters.get("properties") or {}).keys())
+            allowed.update(parameters.get("required") or [])
+        def mask(match):
+            token, identifier = match[0], match[1]
+            if identifier is not None and identifier not in allowed:
+                return token[:token.index("=")+1] + "[redacted]>"
+            return token
+        tags = re.compile(r"</?(?:think|tool_call|function|parameter)>|<(?:function|parameter)=([A-Za-z0-9_.-]{1,80})>")
+        parts, pos = [], 0
+        # Never slice raw input before masking: a cut could start inside a value.
+        for match in tags.finditer(raw):
+            if match.start() > pos:
+                parts.append("[redacted]" if raw[pos:match.start()].strip() else raw[pos:match.start()])
+            parts.append(mask(match))
+            pos = match.end()
+        if pos < len(raw):
+            parts.append("[redacted]" if raw[pos:].strip() else raw[pos:])
+        fragment = "".join(parts)
+        total = len(raw) if raw_chars is None else raw_chars
+        from difflib import SequenceMatcher
+        def similarity(name):
+            leaf = re.split(r"__|\.", name)[-1]
+            return (-max(SequenceMatcher(None, tool or "", part).ratio() for part in (name, leaf)), name)
+        catalog = sorted((n for n in self.schemas if isinstance(n, str)), key=similarity)[:20]
+        diagnostic = {"code": code, "tool": tool, "missing_parameters": list(missing),
+                      "invalid_parameters": [key if key in allowed else "[undeclared]" for key in invalid], "raw_fragment": fragment[:2048],
+                      "raw_chars": total, "raw_truncated": total > 8192 or len(fragment) > 2048,
+                      "fragment_redaction": "syntax_only_values_masked", "raw_tool_markers": self.raw_tool_markers,
+                      "available_tools": catalog, "available_tools_total": len(self.schemas),
+                      "message": message + (". Capture only: no call was dispatched and no final answer was produced."
+                                 if code == "reasoning_only" else
+                                 ". Stop: this call failed. Fix the call or the tool and retry it as a tool. "
+                                 "Do not ignore this error or continue past it. If it repeats, treat it as self-improvement friction: find the cause, fix the tool or your call pattern, then save a lesson.")}
+        return diagnostic
+
+    def _tool_error(self, message: str, **details) -> list[Event]:
+        diagnostic = self._diagnostic(message, **details)
+        self.bare = False
         self._reset_scan()
         self.state, self.lead = "content", True
-        return [self._emit_call(call)]
+        return [Event("tool_call", call=ToolCall("__strata_tool_error", diagnostic))]
+
+    @staticmethod
+    def _field_aliases(fields, props):
+        # A small spelling vocabulary shared by every tool, never a tool-name
+        # special case. Semantic guesses, arithmetic and dropped fields are excluded.
+        spellings = ({"path", "file_path", "filePath"},)
+        remap = {}
+        for key in fields:
+            if key in props:
+                continue
+            matches = {p for group in spellings if key in group for p in group if p in props}
+            if len(matches) == 1:
+                remap[key] = matches.pop()
+        return remap
+
+    def _resolved_call(self, call, raw, *, nested=False):
+        requested = call.name
+        name = self.aliases.get(requested, requested)
+        if requested not in self.schemas and len(self.alias_candidates.get(requested, ())) > 1:
+            return self._tool_error("Tool alias is ambiguous; use one exact visible tool name",
+                                    code="ambiguous_tool", tool=requested, raw=raw)
+        if not self._callable(name):
+            # upstream's rule (#5904 / #4622): a call of an undeclared name is the text it is; the config's
+            # "undeclared_tool_calls": "call" makes it callable, and then it is handed to the client as a call
+            self.unread += 1
+            if len(self.unread_names) < 5:
+                self.unread_names.append(str(name)[:80])
+            self._reset_scan()
+            self.state, self.lead = "content", False
+            return [Event("content", self._track(CALL_START + raw + CALL_END))]
+        parameters = self.schemas.get(name, {}).get("parameters") or {}
+        props = parameters.get("properties") or {}
+        remap = self._field_aliases(call.arguments, props)
+        mapped = [remap.get(key, key) for key in call.arguments]
+        changed = requested != name or bool(remap)
+        if changed and (nested or len(set(mapped)) != len(mapped) or any(key not in props for key in mapped)):
+            return self._tool_error("Tool alias arguments conflict or do not map to the declared schema",
+                                    code="unmappable_alias", tool=name, invalid=list(call.arguments), raw=raw)
+        missing = [key for key in parameters.get("required", []) if key not in mapped]
+        if missing:
+            return self._tool_error(f"Malformed tool call for {name}: missing required parameter(s): {', '.join(missing)}",
+                                    code="missing_required_parameter", tool=name, missing=missing, raw=raw)
+        call.name = name
+        call.arguments = {target: value for target, value in zip(mapped, call.arguments.values())}
+        if self.scall is not None:
+            call.id = self.scall.id
+        events = [self._emit_call(call)]
+        if changed:
+            receipt = {"requested": requested[:160], "resolved": name[:160], "parameters": remap,
+                       "truncated": len(requested) > 160 or len(name) > 160}
+            # The existing reasoning wire reaches each client's durable journal.
+            # Identifier-only receipt: no argument values or raw input duplicated.
+            events.insert(0, Event("reasoning", "\n[Strata tool alias] " + json.dumps(receipt)))
+        return events
+
+    def _finish_call(self, body: str) -> list[Event]:
+        """Recover complete actions and return malformed/undeclared actions through the normal tool-error loop."""
+        raw = body.strip()
+        opener = re.match(r"<function=([^>]*)>", raw)
+        if not opener:
+            return self._tool_error("Malformed tool call: invalid function name", code="invalid_tool_name", raw=raw)
+        requested = opener[1].strip()
+        name = self.aliases.get(requested, requested)
+        if requested not in self.schemas and len(self.alias_candidates.get(requested, ())) > 1:
+            return self._tool_error("Tool alias is ambiguous; use one exact visible tool name",
+                                    code="ambiguous_tool", tool=requested, raw=raw)
+        rest = raw[opener.end():].lstrip()
+        seen, fields, occurrences = set(), [], []
+        while rest.startswith(PARAM_START):
+            param = re.match(r"<parameter=([^<>\s]+)>", rest)
+            if not param:
+                return self._tool_error("Malformed tool call: invalid parameter", tool=name, raw=raw)
+            # upstream #5493: a parameter written again is a rewrite of it, and the later value counts
+            if param[1] not in seen:
+                seen.add(param[1])
+                fields.append(param[1])
+            occurrences.append(param[1])
+            rest = rest[param.end():]
+            end = param_end(rest, final=True)
+            if end < 0:
+                return self._tool_error("Malformed tool call: missing </parameter>", tool=name, invalid=[param[1]], raw=raw)
+            rest = rest[end + len(PARAM_END):].lstrip()
+        # JSON-style calls carry one <arguments>{...}</arguments> block that parse_tool_call below decodes (and the
+        # scanner only hands _finish_call a body already closed at </function>); only the <parameter=NAME> form must
+        # end exactly at </function> here.
+        if rest != FUNC_END and not rest.startswith("<arguments>"):
+            return self._tool_error("Malformed tool call: missing </function> or unexpected text", tool=name, raw=raw)
+        props = (self.schemas.get(name, {}).get("parameters") or {}).get("properties") or {}
+        # Decode each supplied value using the canonical field's declared type.
+        # Nothing is renamed inside payload text, including literal XML tags.
+        parse_props = dict(props)
+        for key, target in self._field_aliases(fields, props).items():
+            parse_props[key] = props[target]
+        parse_schema = {"parameters": {"properties": parse_props}}
+        try:
+            call = parse_tool_call(raw, parse_schema, self.notes, recover=self.recover)
+        except ValueError:
+            # 0.2.10 repairs damaged arguments (its own notes); what is left damaged ends as a diagnostic too,
+            # never as an exception that drops the request.
+            return self._tool_error(f"Malformed tool call for {name}: damaged arguments", code="damaged_arguments",
+                                    tool=name, raw=raw)
+        call.name = name
+        nested = False
+        tail = raw[opener.end():].lstrip()
+        for key in occurrences:
+            param = re.match(r"<parameter=([^<>\s]+)>", tail)
+            value = tail[param.end():]
+            end = param_end(value, final=True)
+            nested |= end >= 0 and ("<parameter=" in value[:end] or "<function=" in value[:end])
+            tail = value[end + len(PARAM_END):].lstrip() if end >= 0 else ""
+        events = self._resolved_call(call, raw, nested=nested)
+        self.bare = False
+        self._reset_scan()
+        self.state, self.lead = "content", True
+        return events
 
 
 class JsonOutputParser(OutputParser):

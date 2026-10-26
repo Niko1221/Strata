@@ -1804,13 +1804,24 @@ class ToolCallRecovery(unittest.TestCase):
                 with self.subTest(stream_tools=stream_tools, step=step):
                     self.assertEqual(self.parse("</think>\n\n" + text, stream_tools, step), (calls, content))
 
+    def check_diagnostic(self, text, code, tool=None):
+        for stream in (False, True):
+            for chunk in (1, 7, 10_000):
+                calls, content = self.parse("</think>\n\n" + text, stream, chunk)
+                self.assertEqual((len(calls), content), (1, ""))
+                name, diagnostic = calls[0]
+                self.assertEqual(name, "__strata_tool_error")
+                self.assertEqual((diagnostic["code"], diagnostic["tool"]), (code, tool))
+                self.assertIn("Do not ignore", diagnostic["message"])
+                self.assertLessEqual(len(diagnostic["raw_fragment"]), 2048)
+
     def test_parameter_as_the_opener(self):
         # corpus 300dfba2 (x11): the tool's name written as a parameter tag
         self.check(f"<tool_call>\n<parameter=write>\n{self.PARAMS}\n</tool_call>", [("write", self.CALL)], "")
 
-    def test_parameter_opener_that_is_not_a_tool_is_content(self):
+    def test_parameter_opener_that_is_not_a_tool_is_diagnostic(self):
         text = "<tool_call>\n<parameter=path>\na.md\n</parameter>\n</function>\n</tool_call>"
-        self.check(text, [], text)
+        self.check_diagnostic(text, "malformed_xml")
 
     def test_json_in_the_wrapper(self):
         # corpus 5e847539 (x6): the JSON form inside the XML wrapper
@@ -1829,9 +1840,9 @@ class ToolCallRecovery(unittest.TestCase):
         text = '<tool_call>\n{"name": "write", "arguments": {"path": \n</tool_call>'
         self.check(text, [], text)
 
-    def test_json_never_closed_is_content(self):
+    def test_json_never_closed_is_diagnostic(self):
         text = '<tool_call>\n{"name": "write", "arguments": {"path": "a.md"}}'
-        self.check(text, [], text)
+        self.check_diagnostic(text, "incomplete_xml")
 
     def test_bare_function_without_the_wrapper(self):
         # corpus 395efd4c / 6e71eed4 (x5 each): <function=...> with no <tool_call> around it
@@ -1873,7 +1884,7 @@ class ToolCallRecovery(unittest.TestCase):
 
 
 class ToolCallRecoveryOff(unittest.TestCase):
-    """Without the switch the parser returns what it always did for the same shapes (the default stays as it is)."""
+    """Factory safety: atomic diagnostics replace malformed XML; valid bare XML does not need recovery."""
 
     def parse(self, text):
         from serve.frontend import OutputParser
@@ -1882,26 +1893,28 @@ class ToolCallRecoveryOff(unittest.TestCase):
         return ([e.call.name for e in evs if e.kind == "tool_call"],
                 "".join(e.text for e in evs if e.kind == "content").strip())
 
-    def test_drifted_forms_stay_text(self):
+    def test_drifted_forms_are_diagnostic_except_valid_bare_xml(self):
         P = ToolCallRecovery.PARAMS
-        for text in (f"<tool_call>\n<parameter=write>\n{P}\n</tool_call>",
-                     '<tool_call>\n{"name": "write", "arguments": {"path": "a.md", "content": "hi"}}\n</tool_call>',
-                     f"<function=write>\n{P}"):
-            with self.subTest(text=text[:30]):
-                self.assertEqual(self.parse(text), ([], text))
+        malformed = f"<tool_call>\n<parameter=write>\n{P}\n</tool_call>"
+        self.assertEqual(self.parse(malformed), (["__strata_tool_error"], ""))
+        raw_json = '<tool_call>\n{"name": "write", "arguments": {"path": "a.md", "content": "hi"}}\n</tool_call>'
+        self.assertEqual(self.parse(raw_json), (["__strata_tool_error"], ""))
+        self.assertEqual(self.parse(f"<function=write>\n{P}"), (["write"], ""))
 
-    def test_a_batch_is_one_call(self):
+    def test_a_batch_without_recovery_cannot_dispatch_merged_arguments(self):
         P = ToolCallRecovery.PARAMS
-        calls, _ = self.parse(f"<tool_call>\n<function=write>\n{P}\n<function=write>\n{P}\n</tool_call>")
-        self.assertEqual(calls, ["write"])
+        calls, content = self.parse(f"<tool_call>\n<function=write>\n{P}\n<function=write>\n{P}\n</tool_call>")
+        self.assertEqual((calls, content), (["__strata_tool_error"], ""))
 
 
 class ToolCallRecoverySwitch(unittest.TestCase):
     """The config's "tool_call_recovery" reaches the parser of every reply."""
 
-    def run_reply(self, on):
+    DRIFTED = "</think>\n\n<tool_call>\n<parameter=write>\n" + ToolCallRecovery.PARAMS + "\n</tool_call>"
+
+    def run_reply(self, on, script=None):
         tok = ByteTokenizer()
-        script = "</think>\n\n<function=write>\n" + ToolCallRecovery.PARAMS
+        script = script or "</think>\n\n<function=write>\n" + ToolCallRecovery.PARAMS
         svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         svc.tool_call_recovery = on
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1910,7 +1923,11 @@ class ToolCallRecoverySwitch(unittest.TestCase):
         return [e.call.arguments for e in evs if e.kind == "tool_call"]
 
     def test_switch(self):
-        self.assertEqual(self.run_reply(False), [])
+        """Factory: the switch repairs a drifted spelling or leaves it as the diagnostic; a complete valid call
+        of a declared tool dispatches either way."""
+        self.assertEqual([a.get("code") for a in self.run_reply(False, self.DRIFTED)], ["malformed_xml"])
+        self.assertEqual(self.run_reply(True, self.DRIFTED), [ToolCallRecovery.CALL])
+        self.assertEqual(self.run_reply(False), [ToolCallRecovery.CALL])
         self.assertEqual(self.run_reply(True), [ToolCallRecovery.CALL])
 
     def test_on_by_default_and_the_config_turns_it_off(self):

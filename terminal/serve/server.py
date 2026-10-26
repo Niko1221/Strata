@@ -8050,7 +8050,7 @@ class Service:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             ticket = self._ticket()                     # ai-factory patch: the class and arrival of this request
-            held = _HeldLock(self.fifo)                 # ai-factory patch: released on exit unless paused meanwhile
+            heldlock = _HeldLock(self.fifo)                 # ai-factory patch: released on exit unless paused meanwhile
             if not par:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
@@ -8071,7 +8071,7 @@ class Service:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.enter_context(held)                 # ai-factory patch: released unless paused and gone
+                        turn.enter_context(heldlock)                 # ai-factory patch: released unless paused and gone
                     else:
                         yield "ping", None
             # ai-factory patch: a request that may pause for a critical one (not the parallel engine; not a request
@@ -8345,7 +8345,7 @@ class Service:
                             break
                         if pause and not cancel.is_set() and n < max_new:
                             pause = False
-                            yield from self._pause_for_critical(ticket, held, st, n)
+                            yield from self._pause_for_critical(ticket, heldlock, st, n)
                             prompt = prompt + seg       # the engine continues from the prefix it parked, as after
                             continue                    # a thinking wrap-up
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
@@ -8626,7 +8626,7 @@ class Service:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
-                        mine = par or held.held             # ai-factory patch: paused and gone: not our status
+                        mine = par or heldlock.held             # ai-factory patch: paused and gone: not our status
                         if st.get("busy") and not timed_out and mine:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())

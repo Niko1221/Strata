@@ -366,21 +366,25 @@ class FencedJsonCallInWrapper(unittest.TestCase):
                     with self.subTest(fence=fence, chunk=chunk, stream_tools=st):
                         self.assertEqual(self.run_parser(raw, chunk, st), ([{"content": "hello `world`"}], ""))
 
-    def test_other_fences_and_prose_stay_text(self):
+    def test_malformed_wrapper_is_diagnostic_and_unwrapped_prose_stays_text(self):
         raw = "<tool_call>\n```python\nx = 1\n```\n</tool_call>"
         for chunk in (len(raw), 1):
-            self.assertEqual(self.run_parser(raw, chunk, False), ([], raw))
+            calls, text = self.run_parser(raw, chunk, False)
+            self.assertEqual((len(calls), text), (1, ""))
+            self.assertEqual(calls[0]["code"], "malformed_xml")
+            self.assertIn("Do not ignore", calls[0]["message"])
         raw = f"Here:\n```json\n{self.PAYLOAD}\n```\n"                 # no wrapper: just text
         self.assertEqual(self.run_parser(raw, len(raw), False), ([], raw))
 
-    def test_off_without_recovery_or_for_an_undeclared_tool(self):
+    def test_unrecovered_json_is_diagnostic_and_undeclared_json_is_not_executed(self):
         raw = f"<tool_call>\n```json\n{self.PAYLOAD}\n```\n</tool_call>"
         calls, text = self.run_parser(raw, len(raw), False, recover=False)
-        self.assertEqual((calls, text), ([], raw))
+        self.assertEqual((len(calls), text), (1, ""))
+        self.assertEqual(calls[0]["code"], "malformed_xml")
+        self.assertIn("Do not ignore", calls[0]["message"])
         other = [{"name": "other", "parameters": {}}]
         calls, text = self.run_parser(raw, len(raw), False, tools=other)
         self.assertEqual((calls, text), ([], raw))
-
 
 class EmptyConversation(unittest.TestCase):
     def test_no_message_is_an_error_a_message_is_not(self):
