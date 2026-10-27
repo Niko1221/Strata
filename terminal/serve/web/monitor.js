@@ -17,7 +17,7 @@ window.addEventListener("storage", event => {
 applyTheme();
 
 let records = [], selected = null, detail = null, pane = "input";
-let operating = false, actionError = "", timer, polling, reading, copyTimer;
+let operating = false, actionError = "", controlLabel = "", timer, polling, reading, copyTimer;
 let unavailable = false, listStatus = "Connecting…";
 const denied = error => error.status === 401 || error.status === 403;
 const seconds = n => Number.isFinite(n) && n >= 0 ? n.toFixed(2) + " s" : "—";
@@ -239,7 +239,7 @@ async function refresh() {
     const loaded = history.loaded ?? status.loaded;
     const inflight = Math.max(status.activity?.in_flight || 0, records.filter(active).length);
     const loading = records.some(r => r.state === "loading");
-    text("loaded", loading ? "Loading…" : inflight ? "In use" : loaded ? "Loaded" : "Unloaded");
+    text("loaded", controlLabel || (loading ? "Loading…" : inflight ? "In use" : loaded ? "Loaded" : "Unloaded"));
     $("model-state").className = "value " + (inflight ? "busy" : loaded ? "loaded" : "");
     text("model", status.model || "—"); text("count", records.length);
     text("active", inflight ? inflight + " active or queued" : !loaded && (history.auto_load ?? status.auto_load) ? "Auto-load on request" : "No active requests");
@@ -261,10 +261,10 @@ async function control(load) {
   stopPoll(); operating = true; actionError = ""; notice("");
   $("load").disabled = $("unload").disabled = $("key").disabled = true;
   auth(false);
-  text("loaded",load ? "Loading…" : "Unloading…");
+  controlLabel = load ? "Loading…" : "Unloading…"; text("loaded",controlLabel);
   let locked = false;
   try {
-    const value = await api(load ? "/load" : "/unload", new AbortController(), true);
+    const value = await api(load ? "/load" : "/unload?wait=1", new AbortController(), true);
     if (value.status === "busy") actionError = "Model is in use. Try again when requests finish.";
     else if (value.status === "unsupported") actionError = "This server doesn’t support that action.";
     else if (value.error) actionError = value.error.message || "The server could not complete this action.";
@@ -272,6 +272,7 @@ async function control(load) {
     locked = denied(error);
     actionError = error.name === "AbortError" ? "Action timed out. Check model status before retrying." : error.message;
   } finally {
+    controlLabel = "";
     operating = $("key").disabled = false;
     if (locked) disconnected(true); else refresh();
   }
