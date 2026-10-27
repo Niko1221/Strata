@@ -240,7 +240,7 @@ async function refresh() {
     const inflight = Math.max(status.activity?.in_flight || 0, records.filter(active).length);
     const loading = records.some(r => r.state === "loading");
     text("loaded", controlLabel || (loading ? "Loading…" : inflight ? "In use" : loaded ? "Loaded" : "Unloaded"));
-    $("model-state").className = "value " + (inflight ? "busy" : loaded ? "loaded" : "");
+    $("model-state").className = `value ${controlLabel || inflight || loading ? "busy" : status.loaded ? "loaded" : ""}`;
     text("model", status.model || "—"); text("count", records.length);
     text("active", inflight ? inflight + " active or queued" : !loaded && (history.auto_load ?? status.auto_load) ? "Auto-load on request" : "No active requests");
     const finished = records.filter(r => !active(r));
@@ -264,7 +264,7 @@ async function control(load) {
   controlLabel = load ? "Loading…" : "Unloading…"; text("loaded",controlLabel);
   let locked = false;
   try {
-    const value = await api(load ? "/load" : "/unload?wait=1", new AbortController(), true);
+    const value = await api(load ? "/load" : "/unload?wait=240", new AbortController(), true);
     if (value.status === "busy") actionError = "Model is in use. Try again when requests finish.";
     else if (value.status === "unsupported") actionError = "This server doesn’t support that action.";
     else if (value.error) actionError = value.error.message || "The server could not complete this action.";
