@@ -165,6 +165,9 @@ struct SessionWriteOptions {
     // tests: replaces the free-space query of the preflight (false: the query failed)
     std::function<bool(const std::string& path, uint64_t& available)> free_space;
 #endif
+    // tests only: one call per FULL block written to the OS by the write path; `byte_end` is the file bytes
+    // written so far and (begin_ns, end_ns) are steady_clock nanoseconds bracketing the block's write_all.
+    std::function<void(uint64_t byte_end, uint64_t begin_ns, uint64_t end_ns)> block_span;
 };
 
 #if defined(STRATA_Q4_LITE)
