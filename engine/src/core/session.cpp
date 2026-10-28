@@ -381,6 +381,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             for (int64_t r = 0; r < j; ++r) qsa_kv_host_release(s.qsa_states[s.qsa_ord0 + r]);
             return 0;
         }
+        // back-link for the core restore backstops (M8/M9): a path that rewrites this state's pools must
+        // dirty the OWNING session's watermark, not some copy's.
+        s.qsa_states[s.qsa_ord0 + j].owner = &s;
     }
     s.shared_kv = binding;
     if (scr_owner != nullptr) {
