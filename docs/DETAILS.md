@@ -1494,6 +1494,21 @@ every request unless it says otherwise: Chat settings has a switch, and the API 
 (config default: `"sampling": {"experimental_speed_projection": false}`). Switching drops the conversation cache once. Switched
 off, the output is token for token the stock model's.
 
+`--cvec-keep-conversation` (opt-in) keeps the conversation instead, as ds4's `/steer` does: a request that switches the vector
+and continues the conversation already read (its prompt starts with all of it, live or parked whole) reads only its new tokens.
+A client usually sends the next turn without everything the engine read for the last answer (reasoning dropped, text tokenized
+again, drafts accepted past the answer's end): the switch then continues from the last request's turn checkpoint (taken at the
+`<|im_start|>` of its answer), and only when the new prompt holds that whole checkpoint followed by that answer's turn, ending
+with the answer's own tokens - the same conversation, continued. That checkpoint is dropped once used. The tokens read before
+keep the state they were read with, so "switched off = stock output" then holds for a new conversation only.
+
+Limits: an answer whose text the client sends back in another tokenization (a reformatted tool call, say) is read again, as
+without the option. Two conversations whose messages and answers are the same token for token cannot be told apart. A `pin=`
+inside an answer, `--prompt-cache-tail` or a periodic checkpoint inside a long answer give checkpoints a branch of the same
+conversation (one that keeps part of that answer) can continue from. Checkpoints are still dropped at a switch, so a new
+conversation that only shares a prefix (the same system prompt) never reuses cells read in the other state. The engine log says
+`control vector off, keeping the N tokens already read`.
+
 ---
 
 ## RTX 30 series (sm_86) and Tesla P100 (sm_60): bitwise decode switches on by default
