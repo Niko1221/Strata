@@ -4468,6 +4468,12 @@ class OutputParser:
         self.state, self.lead = "content", True
         return [Event("tool_call", call=ToolCall("__strata_tool_error", diagnostic))]
 
+    # A shared label vocabulary, never a tool-name special case: required labels a
+    # client can derive from the action itself are not enforced by the parser
+    # (31.10 journals 0839cac3 seq 61, 58deea41 seq 173: a bash call without its
+    # `description` died here before the pre-execute hook could derive one).
+    OPTIONAL_LABELS = frozenset({"description"})
+
     @staticmethod
     def _field_aliases(fields, props):
         # A small spelling vocabulary shared by every tool, never a tool-name
@@ -4506,9 +4512,14 @@ class OutputParser:
             return self._tool_error("Tool alias arguments conflict or do not map to the declared schema",
                                     code="unmappable_alias", tool=name, invalid=list(call.arguments), raw=raw)
         missing = [key for key in parameters.get("required", []) if key not in mapped]
-        if missing:
-            return self._tool_error(f"Malformed tool call for {name}: missing required parameter(s): {', '.join(missing)}",
-                                    code="missing_required_parameter", tool=name, missing=missing, raw=raw)
+        # `description` is the human-facing label of the call, not an input to the
+        # action: the client labels it before execution (agent-tune's pre-execute
+        # hook). A call that omits only label parameters dispatches without them
+        # instead of dying as a parser diagnostic; action parameters stay required.
+        action_missing = [key for key in missing if key not in self.OPTIONAL_LABELS]
+        if action_missing:
+            return self._tool_error(f"Malformed tool call for {name}: missing required parameter(s): {', '.join(action_missing)}",
+                                    code="missing_required_parameter", tool=name, missing=action_missing, raw=raw)
         call.name = name
         call.arguments = {target: value for target, value in zip(mapped, call.arguments.values())}
         if self.scall is not None:
