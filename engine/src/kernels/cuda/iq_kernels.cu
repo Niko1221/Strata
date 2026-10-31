@@ -7885,7 +7885,8 @@ __global__ void __launch_bounds__(256, 3) native_gu_iq3s_r97_kernel(
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT>
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT,
+         bool STAGE_WEIGHTS = false>
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -7914,7 +7915,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
 #endif
     __shared__ uint32_t sgrid[kGridN];
     __shared__ float res[LNT][64];
-    extern __shared__ int sx_raw[];
+    extern __shared__ __align__(16) unsigned char gu_smem[];
+    int* sx_raw = (int*) gu_smem;
     const int n_total = *n_groups;
     if ((int) blockIdx.y >= n_total) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -7964,7 +7966,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         }
         iq_sync_lds_w32();
         const int kitems = nb * F::ipb;
-        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && TG == 40 && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
+        // The staged path needs the four contiguous 16-row passes below.
+        if (!STAGE_WEIGHTS && NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && TG == 40 && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
@@ -8025,8 +8028,20 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         } else {
             for (int p = 0; p < kPasses; ++p) {
                 const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
-                const uint8_t* w0 = wrow(i0);
-                const uint8_t* w1 = wrow(i1);
+                const uint8_t *w0, *w1;
+                if constexpr (STAGE_WEIGHTS) {
+                    static_assert(NT == 256 && LNT == LDS_NT);
+                    // Copy once per chunk, after the shared q8_1 activations.
+                    uint8_t* sw = gu_smem + (size_t) LNT * xb * sizeof(block_q8_1);
+                    const int4* wsrc = (const int4*) wrow(p * 16);
+                    for (size_t i = tid; i < 16 * L.gu_row / sizeof(int4); i += NT) ((int4*) sw)[i] = wsrc[i];
+                    __syncthreads();
+                    w0 = sw + (size_t) warp * L.gu_row;
+                    w1 = sw + (size_t) (warp + kWarps) * L.gu_row;
+                } else {
+                    w0 = wrow(i0);
+                    w1 = wrow(i1);
+                }
                 auto pass = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     float s0[NTC], s1[NTC];
@@ -8083,9 +8098,10 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         default: pass(std::integral_constant<int, 4>{}); break;
                     }
                 }
+                if constexpr (STAGE_WEIGHTS) __syncthreads();
             }
         }
-        iq_sync_lds_w32();
+        if constexpr (!STAGE_WEIGHTS) iq_sync_lds_w32();
         if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
             const float gg = res[warp][lane] * s_gate, uu = res[warp][32 + lane] * s_up;
             float xi;
@@ -8169,6 +8185,19 @@ int exp_mode() {
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
 #if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+static bool sm121_weight_tiles() {
+    static thread_local int per_dev[64];   // 0 unknown, 1 no, 2 sm_121
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        per_dev[dev] = strata::is_sm121(major, minor) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
 // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
 int sm75_down_em(int em0, int64_t cap_groups) {
@@ -9183,6 +9212,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
+#if !defined(__HIPCC__)
+        // Leave room under the 48 KiB limit for the largest grid and the shared results.
+        const size_t tile_sh = sh + 16 * L.gu_row;
+        constexpr size_t static_sh = 2048 * sizeof(uint32_t) + LDS_NT * 64 * sizeof(float);
+#define STRATA_GU_FUSED_IQ(T) \
+        if (tile_sh + static_sh <= 48 * 1024 && sm121_weight_tiles()) \
+            launch_pdl(native_gu_fused_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), tile_sh, s, \
+                       grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr); \
+        else STRATA_GU_FUSED_PDL(T)
+#else
+#define STRATA_GU_FUSED_IQ(T) STRATA_GU_FUSED_PDL(T)
+#endif
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
 #ifdef STRATA_Q6K_EXPERTS
@@ -9303,13 +9344,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: STRATA_GU_FUSED_PDL(14); break;
 #endif
-            case 16: STRATA_GU_FUSED_PDL(16); break;
+            case 16: STRATA_GU_FUSED_IQ(16); break;
             case 17: STRATA_GU_FUSED_PDL(17); break;
-            case 18: STRATA_GU_FUSED_PDL(18); break;
+            case 18: STRATA_GU_FUSED_IQ(18); break;
             case 19: STRATA_GU_FUSED_PDL(19); break;
             case 20: STRATA_GU_FUSED_PDL(20); break;
-            case 21: STRATA_GU_FUSED_PDL(21); break;
-            case 23: STRATA_GU_FUSED_PDL(23); break;
+            case 21: STRATA_GU_FUSED_IQ(21); break;
+            case 23: STRATA_GU_FUSED_IQ(23); break;
             case 29: STRATA_GU_FUSED_PDL(29); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
@@ -9322,8 +9363,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 42: STRATA_GU_FUSED_PDL(42); break;
-            default: STRATA_GU_FUSED_PDL(22); break;
+            default: STRATA_GU_FUSED_IQ(22); break;
         }
+#undef STRATA_GU_FUSED_IQ
 #undef STRATA_GU_FUSED_PDL_512
 #undef STRATA_GU_FUSED_PDL
         check("native_expert_grouped/gu fused");
