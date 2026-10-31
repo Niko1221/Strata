@@ -3635,5 +3635,6 @@
   "portReservedTitle": "A porta {0} está reservada pelo sistema",
   "portReservedBody": "Nenhum programa usa a porta {0}, mas o sistema a mantém reservada; no Windows isso costuma ser o WSL (rede espelhada), o Hyper-V ou o Docker. O Strata iniciou na porta {1} e vai usá-la de novo da próxima vez, para que as suas conversas e definições fiquem num só lugar. Para escolher uma porta, abra as Definições e defina a porta da aplicação. As conversas e definições guardadas na porta {0} não são mostradas aqui.",
   "s9160": "Não é mais oferecido",
-  "s9161": "Atualização disponível"
+  "s9161": "Atualização disponível",
+  "s9162": "Carregado para a GPU: {0} MB/s{1}"
 }

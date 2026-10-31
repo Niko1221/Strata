@@ -3635,5 +3635,6 @@
   "portReservedTitle": "Le port {0} est réservé par le système",
   "portReservedBody": "Aucun programme n’utilise le port {0}, mais le système le garde en réserve ; sous Windows, c’est souvent WSL (réseau en miroir), Hyper-V ou Docker. Strata a démarré sur le port {1} et le réutilisera la prochaine fois, afin que vos conversations et réglages restent au même endroit. Pour choisir vous-même un port, ouvrez les Réglages et définissez le port de l’application. Les conversations et réglages enregistrés sur le port {0} ne sont pas affichés ici.",
   "s9160": "N’est plus proposé",
-  "s9161": "Mise à jour disponible"
+  "s9161": "Mise à jour disponible",
+  "s9162": "Chargé vers le GPU {0} Mo/s{1}"
 }
