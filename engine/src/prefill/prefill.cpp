@@ -1145,6 +1145,17 @@ inline bool pf_dm16() {
     return false;
 #endif
 }
+// (opt-in STRATA_F16_NOWIDEN=1, HIP FP16 prompt path): the hyper-connection up projection's FP16 output is left
+// unwidened and gr_mix_r reads it as FP16 (the same values, so the same bits); a product the GEMM slices widens as before
+inline bool f16_nowiden() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_F16_NOWIDEN");
+        const bool on = e != nullptr && e[0] == '1';
+        if (on) std::fprintf(stderr, "strata prefill: STRATA_F16_NOWIDEN=1: the hyper-connection up projection stays FP16 and the mix reads it as FP16 (no widening pass)\n");
+        return on;
+    }();
+    return v;
+}
 inline bool hc_upmix() {
     static const int env = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
     if (env >= 0) return env == 1;
@@ -4502,6 +4513,27 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     return true;
 }
 
+// STRATA_F16_NOWIDEN_CHECK=N: on the first N mixes that read FP16, the up projection again the default way (widened)
+// and the default mix, `mixed` compared bit for bit (the values written are the same, so nothing else changes)
+inline bool f16_nowiden_check(Gemm& gm, const core::WeightRef* wu, const uint16_t* lo16, float* gated, const float* R,
+                              const float* grs, const float* wn, float* mixed, uint16_t* mixed_bf, uint16_t* mixed_h,
+                              uint16_t* mixed_bf_lo, int64_t T, const std::string& su, std::string& err, void* cs) {
+    static int left = [] { const char* e = std::getenv("STRATA_F16_NOWIDEN_CHECK"); return e ? std::atoi(e) : 0; }();
+    if (left <= 0) return true;
+    --left;
+    const size_t n = (size_t) T * 2560;
+    std::vector<float> got(n), ref(n);
+    cudaMemcpyAsync(got.data(), mixed, n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+    if (!bf16_proj(gm, wu, lo16, gated, T, su, err, 0, nullptr, 0, cs)) return false;
+    gr_mix_r(R, grs, wn, gated, mixed, mixed_bf, T, cs, mixed_h, mixed_bf_lo, false);
+    cudaMemcpyAsync(ref.data(), mixed, n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) cs);
+    cudaStreamSynchronize((cudaStream_t) cs);
+    size_t diff = 0;
+    for (size_t i = 0; i < n; ++i) diff += std::memcmp(&got[i], &ref[i], 4) != 0;
+    std::fprintf(stderr, "strata: STRATA_F16_NOWIDEN_CHECK T %lld: %zu of %zu mixed values differ from the widened path%s\n",
+                 (long long) T, diff, n, diff ? " (MISMATCH)" : " (bitwise equal)");
+    return true;
+}
 }  // namespace
 
 namespace {
@@ -6115,7 +6147,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
+                if (!upmixed && f16_nowiden() && !gr_unfused() && !m.lo16_lo) m.gemm.keep_f16_once(wu->ne1 > 0 ? wu->ne1 : 1);
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                const bool gated16 = m.gemm.take_kept_f16();   // before the inject product, which shares the Gemm
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -6155,7 +6189,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
 #endif
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
-                             m.mixed_bf_lo);
+                             m.mixed_bf_lo, gated16);
+                    if (gated16 && !f16_nowiden_check(m.gemm, wu, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data, mixed_out,
+                                                      m.mixed_bf, m.mixed_h, m.mixed_bf_lo, T, su, err, m.cs)) return false;
                 }
 
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
@@ -6207,6 +6243,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
 #endif
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    int qkv16_rows = 0;   // STRATA_F16_NOWIDEN: attn_qkv kept FP16 (set at the projection below)
                     static const bool kva_gdn_norm = [] {
                         const char* v = std::getenv("STRATA_KVA_GDN_NORM");
                         return v != nullptr && std::atoi(v) != 0;
@@ -6244,7 +6281,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!qkvz_cat_done) {
+                        bool qkv16_req = !qkv_is_bf16 && f16_nowiden() && gdn_conv_f16_ok() && !kva_state_only;
+#ifdef STRATA_WITH_LOOP
+                        qkv16_req = qkv16_req && !loop_on;
+#endif
+                        if (qkv16_req) m.gemm.keep_f16_slices_once(wqkv->ne1);
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        qkv16_rows = qkv16_req ? (int) m.gemm.take_kept_rows() : 0;
+                        if (qkv16_rows > 0) {
+                            static bool said = false;
+                            if (!said) { said = true; std::fprintf(stderr, "strata prefill: STRATA_F16_NOWIDEN=1: attn_qkv stays FP16 too (slices of %d columns) and the GDN conv reads it as FP16\n", qkv16_rows); }
+                        }
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
@@ -6290,13 +6337,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
-                    if (!kva_state_only)
+                    if (!kva_state_only && qkv16_rows == 0)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
                                                               qkvz_cat_done ? (m.qkv + C) : m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
                                                               qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    static int qkv_check_left = [] { const char* e = std::getenv("STRATA_F16_NOWIDEN_QKV_CHECK"); return e ? std::atoi(e) : 0; }();
+                    if (!fused_gdn && qkv16_rows > 0 && qkv_check_left > 0) {   // the conv output against the widened path, bit for bit
+                        --qkv_check_left;
+                        const size_t QC = (size_t) wqkv->ne1;   // 10240 (this function's C is the chunk length)
+                        const size_t nh = (size_t) T * QC, nc = QC * 3;
+                        std::vector<float> hist0(nc), got(nh), ref(nh);
+                        cudaMemcpyAsync(hist0.data(), conv, nc * 4, cudaMemcpyDeviceToHost, (cudaStream_t) m.cs);
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, qkv16_rows);
+                        cudaMemcpyAsync(got.data(), m.hbuf, nh * 4, cudaMemcpyDeviceToHost, (cudaStream_t) m.cs);
+                        cudaStreamSynchronize((cudaStream_t) m.cs);
+                        cudaMemcpyAsync(conv, hist0.data(), nc * 4, cudaMemcpyHostToDevice, (cudaStream_t) m.cs);
+                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, 0);
+                        cudaMemcpyAsync(ref.data(), m.hbuf, nh * 4, cudaMemcpyDeviceToHost, (cudaStream_t) m.cs);
+                        cudaStreamSynchronize((cudaStream_t) m.cs);
+                        size_t diff = 0;
+                        for (size_t i = 0; i < nh; ++i) diff += std::memcmp(&got[i], &ref[i], 4) != 0;
+                        std::fprintf(stderr, "strata: STRATA_F16_NOWIDEN_QKV_CHECK T %lld (slices of %d): %zu of %zu conv outputs differ from the widened path%s\n",
+                                     (long long) T, qkv16_rows, diff, nh, diff ? " (MISMATCH)" : " (bitwise equal)");
+                    } else if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, qkv16_rows);
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
@@ -11444,11 +11510,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif  // STRATA_RTX30_CUDA
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    if (f16_nowiden() && !gr_unfused() && !m.lo16_lo) m.gemm.keep_f16_once(wu->ne1 > 0 ? wu->ne1 : 1);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    const bool gated16 = m.gemm.take_kept_f16();   // before the inject product, which shares the Gemm
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
-                                  m.mixed_bf_lo);
+                                  m.mixed_bf_lo, gated16);
+                    if (gated16 && !f16_nowiden_check(m.gemm, wu, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data, m.mixed,
+                                                      m.mixed_bf, m.mixed_h, m.mixed_bf_lo, T, su, err, cs)) return false;
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -11477,7 +11547,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        const bool qkv16_req = f16_nowiden() && gdn_conv_f16_ok();
+                        if (qkv16_req) m.gemm.keep_f16_slices_once(wqkv->ne1);
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        const int qkv16_rows = qkv16_req ? (int) m.gemm.take_kept_rows() : 0;
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
@@ -11486,10 +11559,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         bool fused_gdn = false;
                         bool gdn_y_bf16 = false;
 #if defined(STRATA_USE_HIP)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
+                        if (qkv16_rows == 0)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs, qkv16_rows);
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
