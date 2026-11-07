@@ -1753,6 +1753,15 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
 #endif
+    // STRATA_MMVQ_NW1=1 (opt-in, not bitwise: one warp a row reduces in another order, rel. diff < 1e-5):
+    // the decode window's K <= 4096 shapes (qkv / gate / q / shared expert, K = 2560) one warp and one row a block -
+    // gfx1030, cold weights: 1.06-1.73x over the 4-warp 2-row default at T = 2..4, the default stays for K = 6144
+    static const bool nw1 = [] { const char* v = std::getenv("STRATA_MMVQ_NW1"); return v != nullptr && v[0] == '1'; }();
+    if (nw1 && n_in <= 4096 && n_in / F::DIV >= 1) {
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 1, 1, false, false>, dim3(unsigned(n_out)), dim3(WARP, 1), 0, s, w, x, y,
+                   n_in, n_out, (const typename F::Block*) nullptr, (float*) nullptr);
+        return;
+    }
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
