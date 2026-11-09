@@ -176,6 +176,13 @@ public:
     // the same no-copy wrap, left out of allocated(): for a mapping whose pages commit only as they are written, so
     // the budget sees what is resident (the footprint), not the whole reservation
     Buffer wrap_map(void* page_aligned, size_t bytes);
+    // a buffer the kernels reach through an address table, not a binding: its GPU address, and whether every encoder
+    // marks it used (useResource) so its pages are resident while a command buffer runs
+    uint64_t gpu_address(const Buffer& b) const;
+    void keep_resident(const Buffer& b, bool on);
+    // an alloc() buffer macOS may empty under pressure (volatile) or not; true when it was emptied
+    bool set_volatile(const Buffer& b, bool v);
+    bool emptied(const Buffer& b);
     // only the given [begin, end) byte ranges (page-aligned, ascending, each up to maxBufferLength), bound by their
     // offsets from the start of p: what lies between them is never wrapped, so it stays out of the GPU's working set
     Buffer wrap_ranges(void* page_aligned, const std::vector<std::pair<size_t, size_t>>& ranges);

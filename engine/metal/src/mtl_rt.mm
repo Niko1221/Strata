@@ -448,6 +448,27 @@ Buffer Context::alloc(size_t bytes) {
     return r;
 }
 
+// buffers the kernels reach only through an address table: every encoder marks them used, or their pages are not
+// resident for the GPU (a queue residency set instead halved decode at a 30 GB arena)
+static inline void mark_arena(NSMutableArray* arena, id<MTLComputeCommandEncoder> enc) {
+    for (id<MTLBuffer> x in arena) [enc useResource:x usage:MTLResourceUsageRead];
+}
+
+uint64_t Context::gpu_address(const Buffer& b) const { return B(b).gpuAddress + b.bias; }
+void Context::keep_resident(const Buffer& b, bool on) {
+    if (on) [impl_->arena addObject:B(b)];
+    else [impl_->arena removeObject:B(b)];
+}
+
+bool Context::set_volatile(const Buffer& b, bool v) {
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>) b.handle;
+    return [buf setPurgeableState:v ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty;
+}
+
+bool Context::emptied(const Buffer& b) {
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>) b.handle;
+    return [buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty;
+}
 Buffer Context::wrap_map(void* p, size_t bytes) {
     Buffer r;
     @autoreleasepool {   // (see alloc: the engine's host threads have no pool of their own)
