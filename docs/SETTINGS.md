@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (726)
+## Switches you can turn on (728)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -739,11 +739,13 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |
 | `STRATA_VHEAD_BITPLANE` | on / off | NVIDIA and AMD | - |
 | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
+| `STRATA_VRAM_CALIB` | on / off | NVIDIA and AMD | - |
+| `STRATA_VRAM_CALIB_MARGIN_MIB` | text | NVIDIA and AMD | - |
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (281)
+## Switches that go back to earlier behaviour (282)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -875,6 +877,7 @@ version made it the default.
 | `STRATA_KQP_B70` | on / off | Intel Arc | v0.2.34 | - |
 | `STRATA_KQP_CUDA` | text | NVIDIA and AMD | v0.2.34 | - |
 | `STRATA_KQP_PARALLEL` | text | NVIDIA and AMD | v0.2.34 | - |
+| `STRATA_KV_AUTO_RESIDENT` | on / off | AMD | - | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | v0.2.25 | - |
