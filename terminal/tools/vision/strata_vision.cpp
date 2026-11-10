@@ -4,7 +4,7 @@
 // the model's mmproj file (vision encoder + projector).  The engine does the rest: it places the rows at the image's pad tokens and gives them their 2-D
 // M-RoPE positions (see --serve GENI in generate.cpp).  Since 0.2.16 the program holds no llama.cpp, mtmd or ggml code (own-stack step 6).
 //
-//   strata-vision --mmproj <mmproj.gguf> [--model <text model .gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]
+//   strata-vision --mmproj <mmproj.gguf> [--model <text model .gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--no-warmup]
 // --model, --tower and --flash-attn are still accepted (the server and older run configs pass them); our tower needs no text model and has no such switch.
 //
 // Resident: prints "READY <n_embd> own", then per stdin line
@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
         if (a == "--mmproj") o.mmproj = next();
         else if (a == "--model") next();             // the text model: llama.cpp's reader needed its tokenizer, ours never tokenizes
         else if (a == "--gpu") o.gpu = true;
+        else if (a == "--no-warmup") o.no_warmup = true;   // the server's on-demand ("elastic_no_warmup") GPU start
         else if (a == "--tower") {
             const std::string t = next();
             if (t != "mtmd" && t != "own" && t != "auto") { std::fprintf(stderr, "--tower takes own or auto\n"); return 2; }
@@ -91,7 +92,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (o.mmproj.empty()) {
-        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]\n");
+        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--no-warmup]\n");
         return 2;
     }
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,

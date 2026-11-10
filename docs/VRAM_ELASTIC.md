@@ -136,6 +136,9 @@ With `"vram_elastic": true` as well (opt-in) the expert cache gives the room ins
   would leave it a segment or more smaller).
 - **A CPU reader that took over** needs no VRAM: the cache grows back at once.
 - **A CPU reader by choice** (no `"gpu"` in the vision section) needs none either: it just starts, without the `VRAM` command.
+- **`"elastic_no_warmup": true`** (opt-in, GPU reader): the on-demand start skips the reader's warm-up encode of the largest
+  picture. It still prepares that picture, so the token-limit check runs, and the work buffers are still claimed when the reader
+  loads, so its GPU memory is the same; only the first real picture comes back sooner.
 - **`POST /v1/vram` while the encoder runs** keeps the asked reserve on top of the encoder's share; the encoder's stop
   then goes back to the asked reserve.
 - An unload of the model stops the encoder too. A picture that was encoded before (a conversation sends its pictures with every turn)

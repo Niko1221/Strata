@@ -110,7 +110,12 @@ int own_reader_run(const OwnReaderOptions& o) {
         int nx = 0, ny = 0;
         err.clear();
         if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
-        if (err.empty() && prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err) && encode(wp, rows, nx, ny, err))
+        // --no-warmup (the server's on-demand "elastic" start): the buffers were claimed by the load above; the encode is skipped so the
+        // first real picture comes sooner.  The picture is still prepared, so a token limit the tower does not honour is still caught here.
+        if (err.empty() && o.no_warmup && prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err))
+            std::fprintf(stderr, "strata-vision: warm-up picture prepared (%d x %d pixels), not encoded (--no-warmup), %.0f MiB of GPU memory\n",
+                         wp.w, wp.h, (double) gpu->device_bytes() / 1048576.0);
+        else if (err.empty() && !o.no_warmup && prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err) && encode(wp, rows, nx, ny, err))
             std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory\n", nx * ny,
                          std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
         else
