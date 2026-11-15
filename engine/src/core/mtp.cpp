@@ -1365,7 +1365,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             for (int t = 0; t < T; ++t) {
                 float* kc = kcur_ + t * NKV * HD;
                 if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
-                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
+                else {
+                    if (st_.cos_tab == nullptr || st_.sin_tab == nullptr)
+                        throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native MTP rope path");
+                    rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
+                }
             }
         }
         if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
@@ -1406,7 +1410,11 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     const QsaShapes s = shapes_of(*g_);
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
-    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    else {
+        if (st_.cos_tab == nullptr || st_.sin_tab == nullptr)
+            throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native MTP rope path");
+        rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    }
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -2561,9 +2569,12 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 float* kc = kcur_ + (size_t) t * NKV * HD;
                 if (native_rope_enabled())
                     native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos_d + t * NH, cs);
-                else
+                else {
+                    if (states[t]->cos_tab == nullptr || states[t]->sin_tab == nullptr)
+                        throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native MTP batch rope path");
                     rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, states[t]->cos_tab, states[t]->sin_tab,
                                     pos_d + t * NH, cs);
+                }
             }
         }
         if (st_.kv_rot) {
@@ -2619,9 +2630,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             if (native_rope_enabled()) {
                 native_rope_apply(qcur_, qcur_, (int) (T * NH), (int) HD, (int) s.n_rot, rope_scaling(), pos_d, cs);
             } else {
-                for (int t = 0; t < T; ++t)
+                for (int t = 0; t < T; ++t) {
+                    if (states[t]->cos_tab == nullptr || states[t]->sin_tab == nullptr)
+                        throw std::runtime_error("RoPE table omitted (STRATA_ROPE_TABLE_SKIP=1) on non-native MTP batch rope path");
                     rope_neox_apply(qcur_ + (size_t) t * NH * HD, qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD,
                                     (int) s.n_rot, states[t]->cos_tab, states[t]->sin_tab, pos_d + t * NH, cs);
+                }
             }
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
