@@ -736,6 +736,11 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME kv_lazy_test COMMAND kv_lazy_test)
   endif()
 
+  # STRATA_ROPE_TABLE_SKIP=1: opt-in QSA RoPE table omission decision matrix (header-only, no GPU)
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
