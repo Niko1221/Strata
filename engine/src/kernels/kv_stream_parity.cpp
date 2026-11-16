@@ -8,8 +8,10 @@
 //   2. the residency map is consistent after every call (slot_block and page_table invert each other);
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool.
+//   5. a host copy registered in pieces (STRATA_KV_HOST_LAZY=1) stages and ring-restores across a piece's end.
 // INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
 // copy written through kv_hybrid_k_half / kv_hybrid_v_half.
+#include "strata/core/host_ranges.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -25,6 +27,11 @@
 #include <random>
 #include <set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace k = strata::kernels;
 
@@ -48,27 +55,84 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
     return (T*) d;
 }
 
+#if defined(__linux__)
+struct LazyMapping {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+    std::vector<uint8_t*> pieces;
+};
+
+template <typename T> T* lalloc(size_t n, std::vector<LazyMapping>& owned) {
+    const long ps = sysconf(_SC_PAGESIZE);
+    const size_t pg = ps > 0 ? static_cast<size_t>(ps) : 4096u;
+    const size_t bytes = (n * sizeof(T) + 64 + pg - 1) & ~(pg - 1);
+    const size_t piece = ((bytes / 8) + pg - 1) & ~(pg - 1);
+    void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { std::fprintf(stderr, "lazy copy: mmap failed\n"); std::exit(2); }
+    uint8_t* h = static_cast<uint8_t*>(m);
+    for (size_t i = 0; i < bytes; ++i) h[i] = static_cast<uint8_t>(i * 131 + i / 4096);
+    LazyMapping lm{h, bytes, {}};
+    for (size_t at = 0; at < bytes; at += piece) {
+        const size_t len = std::min(piece, bytes - at);
+        ck(cudaHostRegister(h + at, len, cudaHostRegisterPortable | cudaHostRegisterMapped), "register");
+        strata::core::note_registered_range(h + at, len);
+        lm.pieces.push_back(h + at);
+    }
+    void* d = nullptr;
+    ck(cudaHostGetDevicePointer(&d, h, 0), "devptr");
+    if (d != static_cast<void*>(h)) {
+        std::fprintf(stderr, "lazy copy: the mapped copy is not at its host address\n");
+        std::exit(2);
+    }
+    owned.push_back(std::move(lm));
+    return reinterpret_cast<T*>(h);
+}
+#endif
+
 struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
+    bool lazy = false;
+    std::vector<std::pair<const uint8_t*, size_t>> arrays;
+#if defined(__linux__)
+    std::vector<LazyMapping> lazy_owned;
+    ~Pools() {
+        for (const auto& lm : lazy_owned) {
+            for (uint8_t* pc : lm.pieces) {
+                (void) cudaHostUnregister(pc);
+                strata::core::forget_registered_range(pc);
+            }
+            (void) munmap(lm.ptr, lm.bytes);
+        }
+    }
+#endif
+    template <typename T> T* take(size_t n, bool host) {
+#if defined(__linux__)
+        T* q = !host ? dalloc<T>(n) : lazy ? lalloc<T>(n, lazy_owned) : halloc<T>(n);
+#else
+        T* q = host ? halloc<T>(n) : dalloc<T>(n);
+#endif
+        arrays.push_back({reinterpret_cast<const uint8_t*>(q), n * sizeof(T)});
+        return q;
+    }
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
         if (fmt == k::kKvHybrid) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
-            p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
-            p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
+            p.k_q = take<int8_t>(rows * s.head_dim, host);
+            p.k_scale = take<uint16_t>(rows * 4, host);
+            p.v_q4 = take<uint8_t>(b, host);
         } else if (fmt == k::kKvQ4) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
-            p.k_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
-            p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
+            p.k_q4 = take<uint8_t>(b, host);
+            p.v_q4 = take<uint8_t>(b, host);
         } else if (fmt == k::kKvInt8) {
-            p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.v_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
-            p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
-            p.v_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
+            p.k_q = take<int8_t>(rows * s.head_dim, host);
+            p.v_q = take<int8_t>(rows * s.head_dim, host);
+            p.k_scale = take<uint16_t>(rows * 4, host);
+            p.v_scale = take<uint16_t>(rows * 4, host);
         } else {
-            p.k_pool = host ? halloc<uint16_t>(rows * s.head_dim) : dalloc<uint16_t>(rows * s.head_dim);
-            p.v_pool = host ? halloc<uint16_t>(rows * s.head_dim) : dalloc<uint16_t>(rows * s.head_dim);
+            p.k_pool = take<uint16_t>(rows * s.head_dim, host);
+            p.v_pool = take<uint16_t>(rows * s.head_dim, host);
         }
     }
     k::QsaAttnPools attn(const int32_t* table) const {
@@ -233,6 +297,40 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
+#if defined(__linux__)
+    // 5. STRATA_KV_HOST_LAZY's layout: a host copy registered in 8 ranges stages whole and ring-restores blocks
+    //    spanning a registration boundary byte for byte (HIP refuses one copy across two ranges).
+    {
+        const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;
+        Pools lazy, stage, ring;
+        lazy.lazy = true;
+        lazy.alloc(n_blocks, s, fmt, true);
+        stage.alloc(n_blocks, s, fmt, false);
+        ring.alloc(R, s, fmt, false);
+        int32_t* rt = dalloc<int32_t>(n_blocks);
+        k::kv_ring_table(rt, n_blocks, R, nullptr);
+        k::kv_stage_from_host(stage.attn(ident), lazy.p, fmt, n_blocks, s, nullptr);
+        k::kv_ring_restore(ring.attn(rt), lazy.p, fmt, b0, b1, R, s, nullptr);
+        ck(cudaDeviceSynchronize(), "lazy");
+        int wrong = 0;
+        for (size_t i = 0; i < lazy.arrays.size(); ++i) {
+            const size_t bytes = lazy.arrays[i].second, len = bytes / static_cast<size_t>(n_blocks);
+            const uint8_t* h = lazy.arrays[i].first;
+            std::vector<uint8_t> st(bytes), rg(ring.arrays[i].second);
+            ck(cudaMemcpy(st.data(), stage.arrays[i].first, bytes, cudaMemcpyDeviceToHost), "stage");
+            ck(cudaMemcpy(rg.data(), ring.arrays[i].first, rg.size(), cudaMemcpyDeviceToHost), "ring");
+            wrong += std::memcmp(st.data(), h, bytes) != 0;
+            for (int64_t b = b0; b < b1; ++b)
+                if (std::memcmp(rg.data() + static_cast<size_t>(b % R) * len, h + static_cast<size_t>(b) * len, len) != 0) {
+                    ++wrong;
+                    break;
+                }
+        }
+        std::printf("  %s lazy host copy in 8 registered ranges: stage + ring restore %s\n", name,
+                    wrong ? "DIFFER" : "identical");
+        if (wrong) ++bad;
+    }
+#endif
     return bad == 0;
 }
 }  // namespace

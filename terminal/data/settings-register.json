@@ -37413,6 +37413,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_HOST_LAZY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 655,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux): reserves streamed KV host copy via mmap and pins pages in steps as context grows (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_HOST_REGISTER",
    "backends": [
     "cuda-hip"
@@ -37445,6 +37473,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Documented override of pinning order (WSL2 auto-detected). [phaseA-tests/split145/v1/docs/DETAILS.md:86]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_HOST_SHRINK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 891,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux, requires STRATA_KV_HOST_LAZY=1): unregisters and remaps host KV pages past a shorter conversation via MAP_FIXED anonymous mmap so ROCm KFD and CUDA release RAM (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79724,5 +79780,6 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ]
+ ],
+ "count": 1962
 }

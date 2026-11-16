@@ -314,6 +314,19 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
+bool qsa_kv_host_ensure(int64_t cells);
+/// True when at least one streamed state's host copy is pinned lazily.
+bool qsa_kv_host_lazy();
+/// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.
+int64_t qsa_kv_host_pinned_cells();
+/// STRATA_KV_HOST_SHRINK=1 (opt-in, Linux, requires STRATA_KV_HOST_LAZY=1): reclaim steps past a shorter conversation.
+bool qsa_kv_host_shrink_on();
+/// Pinned host bytes that shrinking lazy host copies to `cells` would reclaim (0 if below the two-step hysteresis).
+uint64_t qsa_kv_host_shrinkable(int64_t cells);
+/// Unregisters and remaps host KV pages past `cells` on all lazy states. Every device reading them must be quiet.
+/// Returns reclaimed bytes (>= 0), or -1 if re-pinning a split head failed (caller must abort cleanly).
+int64_t qsa_kv_host_shrink(int64_t cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
