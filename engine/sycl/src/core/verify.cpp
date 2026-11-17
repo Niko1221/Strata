@@ -596,59 +596,74 @@ void Verifier::diag(std::FILE* f) const {
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
-Verifier::~Verifier() try {
-    // SYCL port: at process exit the Level Zero context can already be gone (serve mode's end), and a destructor
-    // that throws aborts the process (exit 139); the waits and frees below are best-effort then.
-    const Verifier* self = this;
-    g_diag_verifier.compare_exchange_strong(self, nullptr);
-    ep_free();
-    for (auto& slot : g_live) {
-        Verifier* me = this;
-        slot.compare_exchange_strong(me, nullptr);
+Verifier::~Verifier() {
+    // "Best-effort" has to be a body catch, not a function-try-block: if the handler of a destructor's
+    // function-try-block completes normally the destructor rethrows the exception it was handed, `~Verifier` is
+    // implicitly noexcept, and the rethrow therefore calls `std::terminate`.  Measured (2026-11-17) in a batch run
+    // whose expert tier ran out of device memory: the engine reported the failure, returned from the request, and
+    // then died *here*: `terminate called after throwing an instance of 'sycl::_V1::exception'`, exit -6
+    // and a core dump; the frame was `strata::core::Verifier::~Verifier()` under a debugger on the same run.
+    // The shared CUDA/HIP
+    // Verifier needs no handler here (`engine/src/core/verify.cpp`): its teardown calls return errors rather
+    // than throwing them.
+    try {
+        // SYCL port: at process exit the Level Zero context can already be gone (serve mode's end), and a
+        // destructor that lets an error escape aborts the process; the waits and frees below are best-effort then.
+        const Verifier* self = this;
+        g_diag_verifier.compare_exchange_strong(self, nullptr);
+        ep_free();
+        for (auto& slot : g_live) {
+            Verifier* me = this;
+            slot.compare_exchange_strong(me, nullptr);
+        }
+        if (cs_) cs_->wait();
+        if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
+        if (sh_cs_) sh_cs_->wait();
+        for (auto& e : exec_)
+            if (e) delete (e);
+        for (auto& e : exec_nr_)
+            if (e) delete (e);
+        for (auto& v : seg_)
+            for (auto* e : v)
+                if (e) delete e;
+        if (commit_exec_) delete (commit_exec_);
+        #ifdef STRATA_SYCL_WORKLOAD_TRACE
+        routing_audits.erase(this);
+        #endif
+        if (expert_usage_counts_d_) sycl::free(expert_usage_counts_d_, *cs_);
+        for (auto& kv : exec_bm_)
+            if (kv.second) delete (kv.second);
+        for (auto& kv : commit_bm_)
+            if (kv.second) delete (kv.second);
+        if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
+        if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
+        if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
+        // (a verifier whose init stopped before it made its own queues still holds the process's default queue in all three (cs_, sh_cs_, copy_): that one is never ours to destroy -
+        // destroying it took the next verifier's wait down with a SIGSEGV in urQueueFinish when a start was refused for lack of VRAM)
+        if (cs_ && cs_ != ext_stream_ && cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(
+            cs_); // set_stream: the stage's stream, shared, not ours
+        if (sh_cs_ && sh_cs_ != cs_ && sh_cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(sh_cs_);
+        if (copy_) { copy_->wait(); if (copy_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(copy_); }   // (the default one when init never made the copy stream)
+        if (commit_done_) dpct::destroy_event(commit_done_);
+        if (ev_done_) dpct::destroy_event(ev_done_);
+        if (ev_commit_) dpct::destroy_event(ev_commit_);
+        if (prof_pin_) sycl::free(prof_pin_, dpct::get_in_order_queue());
+        if (ev_fork_) dpct::destroy_event(ev_fork_);
+        if (ev_join_) dpct::destroy_event(ev_join_);
+        if (tap_dev_) sycl::free(tap_dev_, dpct::get_in_order_queue());
+        if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
+        void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+                         h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_};
+        for (void* h : hosts)
+            if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata verify: teardown took a device error: %s (the engine was already ending; the error either surfaced from an earlier failure or is this teardown call's own)\n", e.what());
+        std::fflush(stderr);
+    } catch (...) {
+        std::fprintf(stderr, "strata verify: teardown took an unknown device error (the engine was already ending)\n");
+        std::fflush(stderr);
     }
-    if (cs_) cs_->wait();
-    if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
-    if (sh_cs_) sh_cs_->wait();
-    for (auto& e : exec_)
-        if (e) delete (e);
-    for (auto& e : exec_nr_)
-        if (e) delete (e);
-    for (auto& v : seg_)
-        for (auto* e : v)
-            if (e) delete e;
-    if (commit_exec_) delete (commit_exec_);
-#ifdef STRATA_SYCL_WORKLOAD_TRACE
-    routing_audits.erase(this);
-#endif
-    if (expert_usage_counts_d_) sycl::free(expert_usage_counts_d_, *cs_);
-    for (auto& kv : exec_bm_)
-        if (kv.second) delete (kv.second);
-    for (auto& kv : commit_bm_)
-        if (kv.second) delete (kv.second);
-    if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
-    if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
-    if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
-    // (a verifier whose init stopped before it made its own queues still holds the process's default queue in all three (cs_, sh_cs_, copy_): that one is never ours to destroy -
-    // destroying it took the next verifier's wait down with a SIGSEGV in urQueueFinish when a start was refused for lack of VRAM)
-    if (cs_ && cs_ != ext_stream_ && cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(
-        cs_); // set_stream: the stage's stream, shared, not ours
-    if (sh_cs_ && sh_cs_ != cs_ && sh_cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(sh_cs_);
-    if (copy_) { copy_->wait(); if (copy_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(copy_); }   // (the default one when init never made the copy stream)
-    if (commit_done_) dpct::destroy_event(commit_done_);
-    if (ev_done_) dpct::destroy_event(ev_done_);
-    if (ev_commit_) dpct::destroy_event(ev_commit_);
-    if (prof_pin_) sycl::free(prof_pin_, dpct::get_in_order_queue());
-    if (ev_fork_) dpct::destroy_event(ev_fork_);
-    if (ev_join_) dpct::destroy_event(ev_join_);
-    if (tap_dev_) sycl::free(tap_dev_, dpct::get_in_order_queue());
-    if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_};
-    for (void* h : hosts)
-        if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
-} catch (...) {
 }
-
 
 bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                     SessionState &ss, const VerifyHits &hits,
