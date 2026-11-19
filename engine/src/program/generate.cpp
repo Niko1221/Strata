@@ -9023,6 +9023,7 @@ int main(int argc, char** argv) {
         const strata::kernels::cpu::CpuTopology ht = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
         // the pool's own order, not a fresh detection's: STRATA_NUMA_SPLIT interleaves the sockets
         const std::vector<int>& wc = pool.worker_cores();
+#if !defined(__APPLE__)
         std::string on;
         for (int i = 0; i < pool.workers() && i < (int) wc.size(); ++i)
             on += (i > 0 ? "," : "") + std::to_string(wc[(size_t) i]);
@@ -9032,6 +9033,7 @@ int main(int argc, char** argv) {
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last      ? "last"
                      : strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Sibling ? "sibling"
                                                                                                              : "first");
+#endif
         // the same facts in plain words, and whether each worker has a physical core of its own
         std::fprintf(stderr, "strata generate: %s\n", pool.placement_line().c_str());
         // --aux-cpus: the plan, now the workers' CPUs are known; the threads that exist already (the CUDA driver's) move
