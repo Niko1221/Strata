@@ -4536,6 +4536,12 @@ class OutputParser:
         name = raw_name.strip()
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
+        end = function_end(body.strip())
+        if end >= 0 and body.strip()[end:].strip():
+            # ai-factory: a second call (or any text) after the first </function> inside one <tool_call> would be
+            # merged into one call by upstream's parser and the first one lost; it goes back as a tool error.
+            return self._tool_error("Malformed tool call: unexpected text after </function>", code="trailing_text",
+                                    tool=name, raw=body.strip())
         props = (self.schemas.get(name, {}).get("parameters") or {}).get("properties") or {}
         fields = list(dict.fromkeys(re.findall(r"<parameter=([^<>\s]+)>", body)))
         schema = self.schemas.get(name)
