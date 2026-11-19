@@ -4268,12 +4268,6 @@ class OutputParser:
     def finish(self, reason: str | None = None) -> list[Event]:
         events = self._finish(reason)
         self._observe(events)
-        if reason in (None, "stop") and self.schemas and self.had_reasoning and not (self.had_answer or self.had_call):
-            diagnostic = self._diagnostic("No tool call or final answer followed the reasoning", code="reasoning_only",
-                                          raw=self.raw_tail, raw_chars=self.raw_chars)
-            # Capture only: preserve native stop/forced-tool recovery semantics.
-            # Reasoning already travels through every wire format into the journal.
-            events.append(Event("reasoning", "\n[Strata parser diagnostic] " + json.dumps(diagnostic)))
         return events
 
     def _finish(self, reason: str | None = None) -> list[Event]:
@@ -4534,66 +4528,39 @@ class OutputParser:
         return events
 
     def _finish_call(self, body: str) -> list[Event]:
-        """Recover complete actions and return malformed/undeclared actions through the normal tool-error loop."""
-        raw = body.strip()
-        opener = re.match(r"<function=([^>]*)>", raw)
-        if not opener:
-            return self._tool_error("Malformed tool call: invalid function name", code="invalid_tool_name", raw=raw)
-        requested = opener[1].strip()
-        name = self.aliases.get(requested, requested)
-        if requested not in self.schemas and len(self.alias_candidates.get(requested, ())) > 1:
-            return self._tool_error("Tool alias is ambiguous; use one exact visible tool name",
-                                    code="ambiguous_tool", tool=requested, raw=raw)
-        rest = raw[opener.end():].lstrip()
-        seen, fields, occurrences = set(), [], []
-        while rest.startswith(PARAM_START):
-            param = re.match(r"<parameter=([^<>\s]+)>", rest)
-            if not param:
-                return self._tool_error("Malformed tool call: invalid parameter", tool=name, raw=raw)
-            # upstream #5493: a parameter written again is a rewrite of it, and the later value counts
-            if param[1] not in seen:
-                seen.add(param[1])
-                fields.append(param[1])
-            occurrences.append(param[1])
-            rest = rest[param.end():]
-            end = param_end(rest, final=True)
-            if end < 0:
-                return self._tool_error("Malformed tool call: missing </parameter>", tool=name, invalid=[param[1]], raw=raw)
-            rest = rest[end + len(PARAM_END):].lstrip()
-        # JSON-style calls carry one <arguments>{...}</arguments> block that parse_tool_call below decodes (and the
-        # scanner only hands _finish_call a body already closed at </function>); only the <parameter=NAME> form must
-        # end exactly at </function> here.
-        if rest != FUNC_END and not rest.startswith("<arguments>"):
-            return self._tool_error("Malformed tool call: missing </function> or unexpected text", tool=name, raw=raw)
+        """A whole call body in the template's form -> its tool_call event, read by upstream's parser (its recovery
+        included); ai-factory: the call then goes through _resolved_call (the factory's unambiguous aliases, the
+        spelling aliases of a parameter, a missing required parameter as a tool error), and arguments upstream cannot
+        read without its recovery switch are a tool error instead of an exception that ends the request."""
+        raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
+        name = raw_name.strip()
+        name = self.aliases.get(name, name)
+        bare, self.bare = self.bare, False
         props = (self.schemas.get(name, {}).get("parameters") or {}).get("properties") or {}
-        # Decode each supplied value using the canonical field's declared type.
-        # Nothing is renamed inside payload text, including literal XML tags.
-        parse_props = dict(props)
-        for key, target in self._field_aliases(fields, props).items():
-            parse_props[key] = props[target]
-        parse_schema = {"parameters": {"properties": parse_props}}
+        fields = list(dict.fromkeys(re.findall(r"<parameter=([^<>\s]+)>", body)))
+        schema = self.schemas.get(name)
+        remap = self._field_aliases(fields, props)
+        if remap:   # a spelling alias of a declared parameter is decoded with that parameter's declared type
+            schema = {**schema, "parameters": {**(schema.get("parameters") or {}),
+                                               "properties": {**props, **{k: props[t] for k, t in remap.items()}}}}
         try:
-            call = parse_tool_call(raw, parse_schema, self.notes, recover=self.recover)
+            if raw_name != raw_name.strip() and name not in self.schemas:
+                raise ValueError("whitespace tool name is not declared")
+            call = parse_tool_call(body, schema, self.notes, recover=self.recover)
+            call.name = name
         except ValueError:
-            # 0.2.10 repairs damaged arguments (its own notes); what is left damaged ends as a diagnostic too,
-            # never as an exception that drops the request.
-            return self._tool_error(f"Malformed tool call for {name}: damaged arguments", code="damaged_arguments",
-                                    tool=name, raw=raw)
-        call.name = name
-        nested = False
-        tail = raw[opener.end():].lstrip()
-        for key in occurrences:
-            param = re.match(r"<parameter=([^<>\s]+)>", tail)
-            value = tail[param.end():]
-            end = param_end(value, final=True)
-            nested |= end >= 0 and ("<parameter=" in value[:end] or "<function=" in value[:end])
-            tail = value[end + len(PARAM_END):].lstrip() if end >= 0 else ""
-        events = self._resolved_call(call, raw, nested=nested)
-        self.bare = False
+            if not self.recover:
+                return self._tool_error(f"Malformed tool call for {name}: damaged arguments", code="damaged_arguments",
+                                        tool=name, raw=body.strip())
+            self._reset_scan()
+            self.state = "content"
+            return [Event("content", self._track(body if bare else CALL_START + body + CALL_END))]
+        nested = any(isinstance(v, str) and ("<parameter=" in v or "<function=" in v) for v in call.arguments.values())
+        events = self._resolved_call(call, body.strip(), nested=nested)
         self._reset_scan()
-        self.state, self.lead = "content", True
+        if events and events[-1].kind == "tool_call":
+            self.state, self.lead = "content", True
         return events
-
 
 class JsonOutputParser(OutputParser):
     """The parser for a model whose chat template tells it to write each call as JSON inside the wrapper:
