@@ -8,6 +8,7 @@
 #pragma once
 
 #include "arena_budget.h"
+#include "strata/platform/mac_memory.hpp"
 
 #include <mach/mach.h>
 #include <mach/mach_host.h>
@@ -50,15 +51,15 @@ inline double sys_filecache_min() {
     return (double) pages * (double) vm_page_size;
 }
 
-/// What macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
+/// What macOS gives now without paging anything out (mac_available_pages: free, purgeable, the clean file cache; not other
 /// programs' inactive memory, which it frees only by compressing or swapping it).  `fallback` when the call fails.
 inline double sys_avail(double fallback) {
     vm_statistics64_data_t vs;
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
         const double pg = (double) vm_page_size;
-        return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
-                           vs.speculative_count * pg, vs.external_page_count * pg);
+        return strata::platform::mac_available_pages(vs.free_count, vs.purgeable_count, vs.inactive_count,
+                                                     vs.speculative_count, vs.external_page_count) * pg;
     }
     return fallback;
 }
