@@ -1446,6 +1446,11 @@ void usage() {
                  "                       deviation from `cpu_s2` is attributed.\n"
                  "  --pool-tasks N       Batched CPU expert tasks per GU/Down phase (0..4096). Default 0 =\n"
                  "                       3 per participating thread; positive counts are capped by row count.\n"
+#if defined(__APPLE__)
+                 "  --host-core WHERE    macOS places the host thread.\n"
+                 "  --pool-cores LIST    Use the list length as the worker count unless --pool-workers is set.\n"
+                 "                       macOS places the workers. STRATA_POOL_CORES also sets the list.\n"
+#else
                  "  --host-core WHERE    The host thread's core: first (the default: the first physical core, as always) or\n"
                  "                       last (the last physical core, the workers on the others).  Windows sends a GPU's\n"
                  "                       interrupts to one logical processor, usually the first, and every copy that lands\n"
@@ -1460,6 +1465,7 @@ void usage() {
                  "                       process may not use are left out.  The worker count is the list's length unless\n"
                  "                       --pool-workers says otherwise.  Moves threads only, never a result.\n"
                  "                       STRATA_POOL_CORES sets it too.\n"
+#endif
                  "  --aux-cpus SET       Where the threads that are neither pool workers nor the host thread run (the\n"
                  "                       adaptive tier's job thread, the prefill helpers, the CUDA driver's threads, ...):\n"
                  "                       off (the default: wherever they were created), auto (the SMT siblings of the host's\n"
