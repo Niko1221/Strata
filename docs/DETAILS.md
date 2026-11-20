@@ -1421,7 +1421,10 @@ on, at most 32). An explicit `--pool-workers N` is spread alternately across the
 
 ### Which logical processors (`--pool-cores`, experimental)
 
-The engine starts one worker per physical core and keeps the first core for the main thread (the one that waits for the GPU).
+On macOS, the list sets the default worker count. macOS chooses where the workers and the main thread run. Listing a
+processor neither pins a thread to it nor reserves it for Strata.
+
+On Windows and Linux, the engine starts one worker per selected physical core and keeps the first core for the main thread (the one that waits for the GPU).
 The start-up log says where everything sits:
 
 ```
@@ -1436,7 +1439,7 @@ showing only the first logical processors busy does not mean the pool is misplac
 that the OS places.
 
 `--pool-cores LIST` (or `STRATA_POOL_CORES=LIST`, `"pool_cores": "2,4,6,8"` in the config, or `strata launch --pool-cores 2,4,6,8`)
-pins the workers to exactly these logical processors, in this order. Use it to leave cores for other programs, use one chiplet
+pins the workers to these logical processors, in this order, on Windows and Linux. Use it there to leave cores for other programs, use one chiplet
 or test a layout. The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
 The worker count is the length of the list; `--pool-workers N` takes the first N entries. Nothing is refused. The engine warns
 when two entries are the hardware threads of one core, when an entry is the host thread's processor, and when one is not a
