@@ -214,7 +214,8 @@ public:
     /// True when the workers sit where `--pool-cores` said (the list, minus what could not be used).
     bool explicit_cores() const { return explicit_cores_; }
     /// The start-up line about where the workers and the host run ("CPU workers on logical processors 2,4,...,30 (15
-    /// workers, one per physical core; host on 0)"); "" without workers.
+    /// workers, one per physical core; host on 0)"; on macOS "15 pool workers. macOS places the workers and the host
+    /// thread"); "" without workers.
     std::string placement_line() const;
     int plan_cores() const { return plan_cores_; }
     int plan_logical() const { return plan_logical_; }
