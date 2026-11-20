@@ -185,7 +185,6 @@ if(STRATA_HYBRID)
   if(STRATA_ENABLE_HIP)
     message(FATAL_ERROR "STRATA_HYBRID keeps STRATA_ENABLE_HIP off and adds the HIP devices itself")
   endif()
-  include(cmake/hybrid.cmake)
 endif()
 if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
@@ -1569,4 +1568,17 @@ endif()
 option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA/HIP + AVX2/AVX-512 engine" OFF)
 if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
   add_subdirectory(src/dsv41 dsv41)
+endif()
+
+# The hybrid patching is target surgery on targets the whole file creates: hybrid.cmake
+# adds definitions, sources, link options and the wrapped HIP archive to strata_core,
+# strata_kernels, strata_engine, strata_prefill, strata_qwen35 and strata_spec (GPU
+# runtime via strata_gpu_engine(), CPU kernels via strata_cpu_kernels()) and to the
+# strata/strata-device binaries.  In the 0.2.42-era single file the chain included it beside
+# hip_backend.cmake - a setup-only file - which worked because those targets were defined
+# at top level earlier in the file.  Include it last: every guarded target lookup then
+# sees the finished graph (0.2.16's target split; carried forward across cleanup 5.4's
+# cmake/backends/ split on this replay).
+if(STRATA_HYBRID)
+  include(cmake/hybrid.cmake)
 endif()
