@@ -135,6 +135,8 @@ __dpct_inline__ uint16_t q4_group(float x, int lane, uint8_t &byte) {
 // read of a 16-byte table is the access pattern `__constant__` is worst at anyway (s_gemv.cu measured 2.12x).
 static constexpr int8_t kQ4lMapDev[16] = {-87, -66, -52, -40, -30, -21, -12, -4,
                                             4,  12,  21,  30,  40,  52,  66, 87};
+static constexpr int8_t kQ4l8MapDev[16] = {-69, -43, -24, -8, 8, 24, 43, 69,
+                                             69,  69,  69, 69, 69, 69, 69, 69};
 
 // The nearest of the 16 levels: the ladder of the 15 decision boundaries (the midpoints between them).
 __dpct_inline__ int q4l_level(float y) {
@@ -310,8 +312,15 @@ __dpct_inline__ void kv_gather_q4_kernel(
     const uint8_t v_byte = v_blk->qs[j];
     const int kn = (t < 16) ? (k_byte & 0x0F) : (k_byte >> 4);
     const int vn = (t < 16) ? (v_byte & 0x0F) : (v_byte >> 4);
-    const int kq = mode != 0 ? (int) kQ4lMapDev[kn] : (kn - 8);   // q4lm32's levels, or q4_0's uniform grid
-    const int vq = mode != 0 ? (int) kQ4lMapDev[vn] : (vn - 8);
+    // Only the level-table modes carry level nibbles. q4u32 (kUniformLs) writes the uniform code-8 grid,
+    // and q4u32z (kShear) has no 20-byte block reader here - its writer emits the same 18-byte block,
+    // so both must read code - 8.  This is the same dispatch as the CUDA gather (kv_q4.cu).
+    const Q4Mode q4_mode = static_cast<Q4Mode>(mode);
+    const bool levels = q4_lloyd(q4_mode);
+    const int8_t* k_map = levels ? (q4_l8_k(q4_mode) ? kQ4l8MapDev : kQ4lMapDev) : nullptr;
+    const int8_t* v_map = levels ? (q4_l8_v(q4_mode) ? kQ4l8MapDev : kQ4lMapDev) : nullptr;
+    const int kq = k_map ? (int) k_map[kn] : (kn - 8);
+    const int vq = v_map ? (int) v_map[vn] : (vn - 8);
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
     k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
