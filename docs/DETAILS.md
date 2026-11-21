@@ -273,7 +273,7 @@ format itself (int8 above 8K, fp16 up to 8K), so those starts stay byte-identica
 everywhere (that is the state without the prompt path, where the 4-bit pool is 2,5x slower). A format the
 person names is always written. **An update never switches the variant of Strata that is installed** — the
 manifest carries it (`"flavor"`), and the updater keeps a `q4u32` engine when the feed has an upstream one.
-Measurements: `bench/results/2026-11-14-q4u32-fastpath/README.md` (A.21–A.23, A.28).
+Measurements: [the q4u32 paper](paper/KV-q4u32-matrix-core.tex) (A.21–A.23). The 106K figures (A.28) come from the run record, which is kept outside this source PR.
 
 ### Low-RAM modes (chosen by setup)
 
@@ -676,7 +676,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `STRATA_NAN_INJECT=<n>[,<n>...]` flags the n-th checked window to test the path. The one-shot command line and the
   Intel (SYCL) port do not check.
   The Apple Metal port has no device kernel for it; after each head window it scans the window's logits rows in
-  unified memory from the host (`metal_scan_rows` in `engine/engine/src/core/verify.cpp`) and records the same fact. On an M1 Max
+  unified memory from the host (`metal_scan_rows` in `engine/src/core/verify.cpp`) and records the same fact. On an M1 Max
   the scan costs about 60 microseconds a decode window, 0.2% of the window.
   The origin of a real poisoning was found in the Metal port: the Mixture-of-Experts activations (`XS`, the gathered
   input, and `HS`, the gated intermediate) are fp16, and a value outside fp16's range became `inf`. The expert
@@ -1250,7 +1250,7 @@ sm_86 and sm_61, bit-exact. `STRATA_DEQUANT_WIDE=0` turns it off.
 `STRATA_SELECT_TWO_PASS=1` (opt-in; sm_80+, the prompt path's tensor-core block scorer): every block is scored once in
 single-pass TF32 with a per-block error bound, and again in the usual 3xTF32 only where the bound reaches the query's
 top-k cut-off (a query the bound cannot settle has its 16-query tile scored again in full), so the selected cells, their
-order and the ties are exactly the 3xTF32 scorer's (the bound and the rule: `engine/engine/include/strata/kernels/qsa_two_pass.hpp`).
+order and the ties are exactly the 3xTF32 scorer's (the bound and the rule: `engine/include/strata/kernels/qsa_two_pass.hpp`).
 On an RTX 3090 (sm_86, PCIe 3.0, 250 W; the v0.2.6 release defaults, 2 pairs of 2 runs) a 256K prompt read 5.2% faster
 (1,887 to 1,984 tokens/s), a 128K prompt 2.2% faster and a 32K prompt the same within 1%; decode and the answers did not
 change. Calls whose last query has `STRATA_SELECT_TWO_PASS_MIN` blocks or more take it (default 4096, 16K cells).
@@ -1417,7 +1417,7 @@ off, the output is token for token the stock model's.
 
 ## RTX 30 series (sm_86) and Tesla P100 (sm_60): bitwise decode switches on by default
 
-Switches that are bit-exact on every card are on by default per architecture (`engine/engine/include/strata/core/nv_defaults.hpp`, set before
+Switches that are bit-exact on every card are on by default per architecture (`engine/include/strata/core/nv_defaults.hpp`, set before
 the engine reads its switches; a switch you set yourself, to anything, is kept). The table is used when every visible card has
 that one compute capability. The identity gate (10 prompts plus exact_pp 4K/20K, fixed flags) is identical with the sets on.
 
@@ -1612,7 +1612,7 @@ Strata itself: [MIT](../LICENSE). The model files are not part of it; their lice
   [ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF) by UkisAI.
   Their licenses apply to the weights.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the i-quant formats, the GPU dot products and dequantizers
-  transcribed in `engine/engine/src/kernels/cuda/iq_kernels.cu`, the CPU backend linked for the i-quant experts, and `gguf-py` used by the tools. See `engine/third_party/ggml/LICENSE`.
+  transcribed in `engine/src/kernels/cuda/iq_kernels.cu`, the CPU backend linked for the i-quant experts, and `gguf-py` used by the tools. See `engine/third_party/ggml/LICENSE`.
 - Ideas from [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and
   [HyperQwen](https://github.com/syv-ai/HyperQwen); references in the paper.
 - The DFlash2 drafter's Q4_0 selector (174 MiB less graphics memory, same drafts and same text) is nazeshinjite's idea:

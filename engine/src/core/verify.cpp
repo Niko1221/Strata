@@ -3801,7 +3801,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // A diagnostic (“instrumented”) cudaGraphLaunch may block until device work completes, and this graph
         // waits for the host's doorbells (flag / flagA / flagB).  Launched from the serving thread, that is a
         // deadlock: the host waits for the launch to return while the GPU waits for the doorbell the host would
-        // publish next.  Measured on the Windows HIP build (bench/results/2026-11-14-q4u32-fastpath, A.14): the
+        // publish next.  Measured on the Windows HIP build (the q4u32 fast-path run record, A.14, kept
+        // outside this source PR): the
         // launch call sat 62.9 s with the GPU on "rang 1" and A/B still 0.
         // Default: the helper thread on the Windows HIP build (where that blocking submit was measured), the
         // in-line launch everywhere else (unchanged).  STRATA_VERIFY_ASYNC_LAUNCH=0 keeps the in-line launch as

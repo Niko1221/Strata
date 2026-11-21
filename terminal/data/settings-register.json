@@ -16722,7 +16722,6 @@
     "docs/DETAILS.md:254",
     "docs/DETAILS.md:1511",
     "docs/DETAILS.md:1535",
-    "docs/bench-results/2026-10-24-needle-window/README.md:19",
     "docs/bench-results/2026-10-25-s0-kl-support/README.md:44",
     "docs/bench-results/2026-10-25-s1-selstats/README.md:11",
     "docs/bench-results/2026-10-25-s1-selstats/README.md:23",
@@ -16754,11 +16753,7 @@
     "docs/bench-results/2026-11-03-tag-arm/README.md:229",
     "docs/bench-results/2026-11-03-tag-arm/README.md:451",
     "docs/bench-results/2026-11-03-tag-arm/README.md:457",
-    "docs/bench-results/2026-11-03-tag-arm/README.md:466",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:75",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:110",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:272",
-    "docs/bench-results/2026-11-14-q4u32-fastpath/README.md:139"
+    "docs/bench-results/2026-11-03-tag-arm/README.md:466"
    ],
    "first_commit": "f45149b4b4",
    "first_date": "2026-11-20",
@@ -16802,13 +16797,11 @@
    "doc_mentions": [
     "docs/DETAILS.md:1508",
     "docs/DETAILS.md:1539",
-    "docs/bench-results/2026-10-24-needle-window/README.md:22",
     "docs/bench-results/2026-10-28-ring-geometry/README.md:72",
     "docs/bench-results/2026-11-01-decode-4k/README.md:52",
     "docs/bench-results/2026-11-01-decode-4k/README.md:158",
     "docs/bench-results/2026-11-03-tag-arm/README.md:215",
-    "docs/bench-results/2026-11-03-tag-arm/README.md:452",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:273"
+    "docs/bench-results/2026-11-03-tag-arm/README.md:452"
    ],
    "first_commit": "f45149b4b4",
    "first_date": "2026-11-20",
@@ -16851,7 +16844,6 @@
    ],
    "doc_mentions": [
     "docs/DETAILS.md:1535",
-    "docs/bench-results/2026-10-24-needle-window/README.md:19",
     "docs/bench-results/2026-10-25-s0-kl-support/README.md:44",
     "docs/bench-results/2026-10-25-tag-quality/README.md:48",
     "docs/bench-results/2026-10-25-tag-quality/README.md:49",
@@ -16866,8 +16858,6 @@
     "docs/bench-results/2026-11-03-tag-arm/README.md:452",
     "docs/bench-results/2026-11-03-tag-arm/README.md:457",
     "docs/bench-results/2026-11-03-tag-arm/README.md:466",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:272",
-    "docs/bench-results/2026-11-14-q4u32-fastpath/README.md:139",
     "docs/research/BEYOND_KL_QUANT_FIDELITY_INVENTORY.md:286"
    ],
    "first_commit": "f45149b4b4",
@@ -16911,7 +16901,6 @@
    ],
    "doc_mentions": [
     "docs/DETAILS.md:1535",
-    "docs/bench-results/2026-10-24-needle-window/README.md:19",
     "docs/bench-results/2026-10-25-s0-kl-support/README.md:44",
     "docs/bench-results/2026-10-25-tag-quality/README.md:48",
     "docs/bench-results/2026-10-25-tag-quality/README.md:49",
@@ -16928,9 +16917,6 @@
     "docs/bench-results/2026-11-03-tag-arm/README.md:451",
     "docs/bench-results/2026-11-03-tag-arm/README.md:457",
     "docs/bench-results/2026-11-03-tag-arm/README.md:466",
-    "docs/bench-results/2026-11-10-centering/README.md:191",
-    "docs/bench-results/2026-11-10-merge-reeval/README.md:272",
-    "docs/bench-results/2026-11-14-q4u32-fastpath/README.md:139",
     "docs/research/BEYOND_KL_QUANT_FIDELITY_INVENTORY.md:285"
    ],
    "first_commit": "f45149b4b4",
