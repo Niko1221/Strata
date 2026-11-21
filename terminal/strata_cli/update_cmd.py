@@ -232,7 +232,7 @@ def _print_check(report: dict) -> None:
         print("           not used for this PC:")
     for reason in eng.get("reasons") or []:
         print(f"           - {reason}")
-    if eng.get("note") and eng["status"] not in ("failed-before", "skipped", "current"):
+    if eng.get("note") and eng["status"] not in ("failed-before", "skipped", "current", "kept-variant"):
         print(f"           {eng['note']}")
     if ctl["status"] == "not-in-feed":
         print("  Control  not part of this feed")

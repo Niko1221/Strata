@@ -796,6 +796,11 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
             reasons.append(f"your {kept_flavor} build is kept: the feed also has an engine of another variant, and an update "
                            f"never switches the variant of Strata that is installed")
             best = max(same, key=_rank)
+            # The flavor pick must not undo the CUDA build rule above: re-apply it to the same-flavor set.
+            if best.backend == "cuda" and kept and best.variant != kept:
+                cuda_same = [p for p in same if p.backend == "cuda" and p.variant == kept]
+                if cuda_same:
+                    best = max(cuda_same, key=_rank)
         else:
             other = _flavor(best) or "an upstream build without a variant"
             reasons.append(f"your {kept_flavor} build is kept: an update never switches the variant of Strata that is "
