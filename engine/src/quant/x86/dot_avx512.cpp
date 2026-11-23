@@ -166,6 +166,12 @@ void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     *s = hsum_float_8(acc) + _mm_cvtss_f32(acc_m);
 }
 
+// The 0.2.19 body of this kernel. The 4414c2988 rewrite (bsums-based mins term, new utmp unpack,
+// test/mask high bits, dpwssd accumulate, table shuffles) fails the golden reference on all 7 q5_K
+// groups (avx2 dot q5_K 512..2048) and disagrees with the linked ggml-cpu on ~176 live q5_K rows;
+// the same commit's q4_K and q6_K rewrites pass. Reverting only the high-bit path or only the
+// dpwssd accumulate, separately or together, still fails 7/7; this body passes 403/403 golden groups
+// (#6935).
 void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     assert(n % QK_K == 0);
 
@@ -179,25 +185,13 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     uint32_t utmp[4];
 
     const __m512i m4 = _mm512_set1_epi8(0x0F);
-    const __m512i m16 = _mm512_set1_epi8(16);
     const __m128i mzero = _mm_setzero_si128();
-    const __m512i shuf0 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm +   0));
-    const __m512i shuf1 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm +  64));
-    const __m512i shuf2 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm + 128));
-    const __m512i shuf3 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm + 192));
-    const __m512i hm0 = q5k_hbit_mask_zmm(0);
-    const __m512i hm1 = q5k_hbit_mask_zmm(1);
-    const __m512i hm2 = q5k_hbit_mask_zmm(2);
-    const __m512i hm3 = q5k_hbit_mask_zmm(3);
+    const __m256i m16 = _mm256_set1_epi8(16);
 
     __m256 acc = _mm256_setzero_ps();
     float summs = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
-        }
         const uint8_t* STRATA_RESTRICT q5 = x[i].qs;
         const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
 
@@ -216,32 +210,33 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
         const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
         const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
-        summs = _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(summs),
-                              _mm_mul_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), _mm_extract_epi32(hsum, 0)))));
+        summs += dmin * _mm_extract_epi32(hsum, 0);
 
         const __m512i scales512 = _mm512_broadcast_i32x4(_mm256_castsi256_si128(mins_and_scales));
-        const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].qh));
-        __m512i sumi0 = _mm512_setzero_si512();
-        __m512i sumi1 = _mm512_setzero_si512();
+        const __m256i hbits = _mm256_loadu_si256((const __m256i*) x[i].qh);
+        __m512i sumi512 = _mm512_setzero_si512();
 
-#define Q5K_ZMM_STEP(J, SHUF, HMASK, ACC) do { \
-            const __m512i scale_lh = _mm512_shuffle_epi8(scales512, (SHUF)); \
-            const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (q5 + 32 * (J))); \
-            const __m512i q5_lo = _mm512_and_si512( \
-                _mm512_inserti64x4(_mm512_castsi256_si512(q5bits), _mm256_srli_epi16(q5bits, 4), 1), m4); \
-            const __mmask64 hb = _mm512_test_epi8_mask(hbits512, (HMASK)); \
-            const __m512i q5_lh = _mm512_mask_add_epi8(q5_lo, hb, q5_lo, m16); \
-            const __m512i q8_lh = _mm512_loadu_si512((const __m512i*) (q8 + 64 * (J))); \
-            const __m512i p16 = _mm512_maddubs_epi16(q5_lh, q8_lh); \
-            (ACC) = _mm512_dpwssd_epi32((ACC), scale_lh, p16); \
-        } while (0)
-        Q5K_ZMM_STEP(0, shuf0, hm0, sumi0);
-        Q5K_ZMM_STEP(1, shuf1, hm1, sumi1);
-        Q5K_ZMM_STEP(2, shuf2, hm2, sumi0);
-        Q5K_ZMM_STEP(3, shuf3, hm3, sumi1);
-#undef Q5K_ZMM_STEP
+        for (int j = 0; j < QK_K / 64; ++j) {
+            const __m512i shuf = _mm512_inserti64x4(_mm512_castsi256_si512(get_scale_shuffle_k4(2 * j + 0)),
+                                                    get_scale_shuffle_k4(2 * j + 1), 1);
+            const __m512i scale_lh = _mm512_shuffle_epi8(scales512, shuf);
 
-        const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i*) q5);
+            q5 += 32;
+            const __m512i q5_lo = _mm512_and_si512(
+                _mm512_inserti64x4(_mm512_castsi256_si512(q5bits), _mm256_srli_epi16(q5bits, 4), 1), m4);
+
+            const __m256i hb0 = _mm256_and_si256(_mm256_slli_epi16(_mm256_srli_epi16(hbits, 2 * j + 0), 4), m16);
+            const __m256i hb1 = _mm256_and_si256(_mm256_slli_epi16(_mm256_srli_epi16(hbits, 2 * j + 1), 4), m16);
+            const __m512i q5_lh = _mm512_or_si512(q5_lo, _mm512_inserti64x4(_mm512_castsi256_si512(hb0), hb1, 1));
+
+            const __m512i q8_lh = _mm512_loadu_si512((const __m512i*) q8);
+            q8 += 64;
+
+            const __m512i p16 = _mm512_maddubs_epi16(q5_lh, q8_lh);
+            sumi512 = _mm512_add_epi32(sumi512, _mm512_madd_epi16(scale_lh, p16));
+        }
+
         const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
