@@ -639,7 +639,8 @@ public:
             exp_slot_bytes = ((g.max_expert_bytes + 4095) / 4096) * 4096;
             const size_t work_set = cx.recommended_working_set();
             const size_t used_now = cx.allocated();
-            size_t budget = (work_set > used_now + (size_t) 4 * 1024 * 1024 * 1024ULL) ? (work_set - used_now - (size_t) 4 * 1024 * 1024 * 1024ULL) : ((size_t) 2 * 1024 * 1024 * 1024ULL);
+            // 8 GB left outside the cache for macOS and other apps' working memory: with 4 GB a 64 GB Mac swapped ~10 GB under load
+            size_t budget = (work_set > used_now + (size_t) 8 * 1024 * 1024 * 1024ULL) ? (work_set - used_now - (size_t) 8 * 1024 * 1024 * 1024ULL) : ((size_t) 2 * 1024 * 1024 * 1024ULL);
             const char* env_gb = getenv("STRATA_METAL_EXP_CACHE_GB");
             if (env_gb && *env_gb) budget = (size_t) (atof(env_gb) * 1e9);
             // later allocations (further conversation-slot KV sets) must still fit the working set
