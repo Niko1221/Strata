@@ -1,10 +1,11 @@
 // metal/src/engine/stubs_i8.cpp - the entry points of the CUDA / HIP int8 prompt-expert kernel (src/kernels/cuda/i8_expert.cuh) that the shared
 // prompt path (Prefill::run_impl, src/prefill/prefill.cpp) calls.  Prefill::run_impl does not run on Metal (the prompt chunks are
 // metal/src/engine/window.cpp, see stubs_df2.cpp); these exist so the shared host files link.
-//   native_expert_i8_supported / _prompt / _by_default     false: this build has no such kernel
-//   native_expert_i8_few_rows_limit                        0: no few-rows route without the kernels
-//   native_expert_i8_floor_gated                           false: no P100 class rule without the kernels
-//   native_expert_i8_scratch_bytes                         the size formula of iq_kernels.cu (keep in step)
+//   native_expert_i8_supported / _supported_ex / _prompt / _by_default   false: this build has no such kernel
+//   native_expert_i8_fold_h                              false: no trellis fold epilogue without the kernels
+//   native_expert_i8_few_rows_limit                      0: no few-rows route without the kernels
+//   native_expert_i8_floor_gated                         false: no P100 class rule without the kernels
+//   native_expert_i8_scratch_bytes                       the size formula of iq_kernels.cu (keep in step)
 //   native_expert_i8                                       stops the engine with its name, like stubs.cpp, if it is ever reached
 
 #include <cstddef>
@@ -16,15 +17,19 @@ namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels {
 bool native_expert_i8_supported(const NativeExpertLayout&) noexcept { return false; }
+bool native_expert_i8_supported_ex(const NativeExpertLayout&, bool) noexcept { return false; }   // STRATA_TQ_I8: the trellis formats are not covered without the kernels
+bool native_expert_i8_fold_h(const NativeExpertLayout&) noexcept { return false; }              // STRATA_TQ_I8: no FP32-h epilogue, so the fold never runs inside a call
 bool native_expert_i8_prompt(const NativeExpertLayout&, int64_t) noexcept { return false; }
 bool native_expert_i8_by_default() noexcept { return false; }
 void native_expert_i8_set_mmq_free() noexcept {}
 int native_expert_i8_few_rows_limit() noexcept { return 0; }
 bool native_expert_i8_floor_gated() noexcept { return false; }
-size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) {
+size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff, bool fold_h) {
+    const size_t hbb = fold_h ? ((size_t) cap_entries * (size_t) n_ff * sizeof(float) + 255) & ~(size_t) 255 : 0;   // the FP32 h rows of a folded trellis layer (native_expert_i8_fold_h)
     const size_t hqb = ((size_t) cap_entries * (size_t) (n_ff / 32) * 36 + 255) & ~(size_t) 255;   // 36 bytes: sizeof(block_q8_1)
-    return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
+    return hbb + hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
+size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) { return native_expert_i8_scratch_bytes(cap_entries, cap_groups, n_ff, false); }
 void native_expert_i8_quantize(const float*, int64_t, int64_t, void*, void*) {
     strata::metal_engine::missing("strata::kernels::native_expert_i8_quantize");
 }

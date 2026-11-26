@@ -127,3 +127,10 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+.devcontainer
+.opencode
+/build/
+/verify-log/
+/Testing/
+/strata-engine-*
