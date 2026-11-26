@@ -373,7 +373,12 @@ public:
     std::vector<uint64_t> exp_lru;  // [exp_n_slots] -> last-used tick
     uint64_t exp_tick = 0;
     uint64_t exp_cache_hits = 0, exp_cache_misses = 0;
-    double t_cold_io = 0;
+    uint64_t exp_bytes = 0;      // expert body bytes read from the SSD
+    uint64_t exp_reads = 0;      // preads issued
+    std::atomic<uint64_t> exp_bad{0};   // preads that returned short: the slot is dropped, never served
+    double t_cold_io = 0;        // time inside ensure_cold_experts (slot choice + pread)
+    double t_cold_read = 0;      // the pread part alone
+    double t_cold_alloc = 0;     // the slot-choice part alone
     std::vector<Buffer> kcache, ivg, pooled;  // the ACTIVE conversation slot's KV set (serve swaps these with the parked slots)
     size_t kv_set_bytes = 0;
     int plan_slots = 1;              // serve: --conversation-slots, --conversation-cache-mib, SSD tier on: the cold-expert cache leaves room for the KV sets they allocate after init
@@ -899,6 +904,22 @@ public:
         add("idx_select", T, 1, 256, {B(score), I((int) ldS), I(p0), I(n_top), I(index_topk), B(keys), B(nkeys)});
     }
 
+    // Read one expert body into its slot. A short read is a real failure (the file shrank, or the read was
+    // interrupted): the old code ignored the return value and left the slot marked resident with stale bytes, so a
+    // later token would silently use another expert's weights. Drop the slot instead.
+    uint64_t exp_read_one(int gid, int s) {
+        uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) s * exp_slot_bytes;
+        const size_t want = g.expert_bytes[gid];
+        const ssize_t got = pread(g.fd_model, dst, want, (off_t) g.expert_file_off[gid]);
+        if (got != (ssize_t) want) {
+            exp_bad.fetch_add(1, std::memory_order_relaxed);
+            exp_slot_of[gid] = -1;
+            exp_owner[s] = -1;
+            return 0;
+        }
+        return want;
+    }
+
     // 32 GB Mac tier: ensure all experts selected in moe_idx[0..P-1] for layer `il` (il >= 1) are loaded in exp_cache
     void ensure_cold_experts(int il, int P) {
         const double t0 = now_s();
@@ -921,6 +942,7 @@ public:
             }
         }
         if (misses.empty()) return;
+        const double ta0 = now_s();
         // Allocate free or LRU slots (never evicting any expert needed by this layer!)
         std::vector<std::pair<int, int>> loads;  // (gid, slot)
         loads.reserve(misses.size());
@@ -940,28 +962,35 @@ public:
             ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) best * exp_slot_bytes;
             loads.push_back({gid, best});
         }
-        // Parallel pread into shared Metal exp_cache buffer
+        t_cold_alloc += now_s() - ta0;
+        const double tr0 = now_s();
+        // Parallel pread into shared Metal exp_cache buffer. The byte/read counters are accumulated per thread and
+        // added once: the worker threads would otherwise race on them.
         const int nth = std::min((int) loads.size(), 8);
         if (nth <= 1) {
             for (auto& kv : loads) {
                 uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
-                (void) pread(g.fd_model, dst, g.expert_bytes[kv.first], (off_t) g.expert_file_off[kv.first]);
+                exp_read_one(kv.first, kv.second);
             }
         } else {
             std::atomic<size_t> next{0};
+            std::vector<uint64_t> nb(nth, 0), nr(nth, 0);
             std::vector<std::thread> th;
             for (int t = 0; t < nth; ++t)
-                th.emplace_back([&]() {
+                th.emplace_back([&, t]() {
                     for (;;) {
                         size_t i = next.fetch_add(1);
                         if (i >= loads.size()) break;
                         auto kv = loads[i];
                         uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
-                        (void) pread(g.fd_model, dst, g.expert_bytes[kv.first], (off_t) g.expert_file_off[kv.first]);
+                        nb[t] += exp_read_one(kv.first, kv.second);
+                        ++nr[t];
                     }
                 });
             for (auto& x : th) x.join();
+            for (int t = 0; t < nth; ++t) { exp_bytes += nb[t]; exp_reads += nr[t]; }
         }
+        t_cold_read += now_s() - tr0;
         t_cold_io += now_s() - t0;
     }
 

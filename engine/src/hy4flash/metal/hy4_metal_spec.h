@@ -967,10 +967,35 @@ public:
                 S.n_plainstep ? S.g_plain / S.n_plainstep * 1e3 : 0.0, S.n_plainstep ? S.t_plain / S.n_plainstep : 0.0,
                 S.n_plainstep ? S.b_plain / S.n_plainstep * 1e3 : 0.0, S.n_plainstep ? S.e_plain / S.n_plainstep * 1e3 : 0.0,
                 S.spec_iters ? S.g_verify / S.spec_iters * 1e3 : 0.0, S.spec_iters ? S.e_verify / S.spec_iters * 1e3 : 0.0);
+        // Splits the host build into the cold-expert read and the rest (Metal submit + host encode). On a cold-expert
+        // Mac the read is the part that can be overlapped; the rest is what a shorter step would have to remove.
+        // t_cold_io counts every forward pass (plain and verify), so it is divided by the same step count.
+        if (r.g.cold_experts) {
+            const long fwd = S.n_plainstep + S.spec_iters;
+            const double io = fwd ? r.t_cold_io / fwd * 1e3 : 0.0;
+            const double al = fwd ? r.t_cold_alloc / fwd * 1e3 : 0.0;
+            const double rd = fwd ? r.t_cold_read / fwd * 1e3 : 0.0;
+            const double hb = S.n_plainstep ? S.b_plain / S.n_plainstep * 1e3 : 0.0;
+            fprintf(f, "[spec] of that host build, cold-expert read %.1f ms/forward (alloc %.1f, pread %.1f), other host %.1f ms/plain step\n",
+                    io, al, rd, hb - io);
+        }
         fprintf(f, "[spec] accepted histogram (0..8):");
         for (int i = 0; i < 9; ++i) fprintf(f, " %ld", S.hist[i]);
         fprintf(f, "\n[spec] backoff state: backoffs %ld, probes %ld, plain-mode iterations %ld, plain after draft (K'=0) %ld, P now %d (last %d)\n",
                 S.backoffs, S.probes, S.plain_mode_iters, S.plain_after_draft, P, S.P_final);
+        // Cold-expert cache: turns the read stall into a measurement. misses is what the LRU could not serve;
+        // t_cold_io is the whole ensure, split into the slot choice (alloc) and the pread (read). MB/step is the
+        // expert bytes the SSD delivered per step: with a known SSD bandwidth that is the floor no overlap can beat.
+        if (r.g.cold_experts) {
+            const long fwd = S.n_plainstep + S.spec_iters;
+            const double sp = fwd ? 1.0 / fwd : 0.0;
+            fprintf(f, "[cold] %llu hit / %llu miss (%.1f misses/forward), %.0f MB read/forward, io %.1f ms/forward (alloc %.1f, read %.1f), %llu reads\n",
+                    (unsigned long long) r.exp_cache_hits, (unsigned long long) r.exp_cache_misses,
+                    r.exp_cache_misses * sp, r.exp_bytes * sp / 1e6,
+                    r.t_cold_io * sp * 1e3, r.t_cold_alloc * sp * 1e3, r.t_cold_read * sp * 1e3,
+                    (unsigned long long) r.exp_reads);
+            if (r.exp_bad.load()) fprintf(f, "[cold] %llu short reads (slots dropped)\n", (unsigned long long) r.exp_bad.load());
+        }
         fprintf(f, "[spec] verify ms by m:");
         for (int m = 2; m <= 8; ++m) fprintf(f, " m%d=%.1f", m, tv[m]);
         fprintf(f, "\n");
