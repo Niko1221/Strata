@@ -23,6 +23,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/q36_prompt_route.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
@@ -1720,6 +1721,8 @@ struct Engine {
     ~Engine() {   // 0216-accel D1: the prefetch readers must not outlive the buffers they fill
         for (int b = 0; b < 2; ++b)
             if (mread[b].joinable()) mread[b].join();
+        if (route_ev0) cudaEventDestroy(route_ev0);
+        if (route_ev1) cudaEventDestroy(route_ev1);
     }
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
@@ -1749,6 +1752,13 @@ struct Engine {
     void *i8xq = nullptr, *i8scr = nullptr;   // 0216-accel P1: int8 expert path (activations, scratch)
     void *fxa = nullptr, *fha = nullptr, *fscr = nullptr;   // 0216-accel P4: fused kernels' activations, H, group tables
     int32_t *fslot = nullptr, *fsrc = nullptr;
+    enum class RouteMode { Default, Fused, Int8, Grouped };
+    RouteMode route_mode = RouteMode::Default;
+    int i8_few = 0;
+    bool route_trace = false;
+    cudaEvent_t route_ev0 = nullptr, route_ev1 = nullptr;
+    uint64_t route_calls[4] = {};
+    double route_ms[4] = {};
     int32_t *ids, *grp_start, *n_groups, *ent_dst, *ent_tok, *tok, *pos0, *pick;
     int32_t* hpin = nullptr;   // pinned staging: [0] decode token, [1] position, [2..9] picks, [10] max rows, [16..] tokens
     unsigned long long* grp_ptr;
@@ -1974,6 +1984,16 @@ struct Engine {
             rebalance(rebalance_swaps());
         }
     }
+    void route_stats_reset() {
+        for (int i = 0; i < 4; ++i) { route_calls[i] = 0; route_ms[i] = 0.0; }
+    }
+    void route_stats_print() const {
+        if (!route_trace) return;
+        std::fprintf(stderr, "strata-q36: route stats: fused=%llu/%.3fms int8=%llu/%.3fms grouped=%llu/%.3fms "
+                             "hybrid=%llu/%.3fms\n",
+                     (unsigned long long) route_calls[0], route_ms[0], (unsigned long long) route_calls[1], route_ms[1],
+                     (unsigned long long) route_calls[2], route_ms[2], (unsigned long long) route_calls[3], route_ms[3]);
+    }
 
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
@@ -2145,6 +2165,46 @@ struct Engine {
         use_mmq = n_mmq > 0 || (m->has_mtp && mmq_layer[m->layers.size()] != 0);
         // 0216-accel: no MMQ to give way to, so the int8 prompt kernels are the default (i8_expert_rule.hpp; the env still wins)
         if (!use_mmq) K::native_expert_i8_set_mmq_free();
+        const char* route_env = std::getenv("STRATA_Q36_ROUTE_SELECTOR");
+        RouteMode requested_mode = RouteMode::Default;
+        if (route_env) {
+            if (std::strcmp(route_env, "fused") == 0) requested_mode = RouteMode::Fused;
+            else if (std::strcmp(route_env, "int8") == 0) requested_mode = RouteMode::Int8;
+            else if (std::strcmp(route_env, "grouped") == 0) requested_mode = RouteMode::Grouped;
+            else if (std::strcmp(route_env, "default") != 0)
+                std::fprintf(stderr, "strata-q36: route selector %s is not a Stage 1 mode; default kept\n", route_env);
+        }
+        const char* trace_env = std::getenv("STRATA_Q36_ROUTE_TRACE");
+        route_trace = trace_env && trace_env[0] == '1';
+        if (route_trace) {
+            CK(cudaEventCreate(&route_ev0));
+            CK(cudaEventCreate(&route_ev1));
+        }
+        if (requested_mode != RouteMode::Default) {
+            bool supported = !use_mmq;
+            const size_t n_state = m->layers.size() + (m->has_mtp ? 1 : 0);
+            const bool fused_shape = g.n_embd == strata::prefill::fused_q36::kQ36Embd &&
+                                     g.n_ff == strata::prefill::fused_q36::kQ36FF;
+            for (size_t i = 0; supported && i < n_state; ++i) {
+                const Layer& Li = layer_at((int) i);
+                if (requested_mode == RouteMode::Fused)
+                    supported = fused_shape && strata::prefill::fused_q36::native_layer_ext(Li.L.gu_type, Li.L.d_type);
+                else if (requested_mode == RouteMode::Int8)
+                    supported = K::native_expert_i8_supported(Li.L);
+                else
+                    supported = K::native_expert_supported(Li.L.gu_type, Li.L.d_type, (int) g.n_embd, (int) g.n_ff);
+            }
+            if (supported) route_mode = requested_mode;
+            else
+                std::fprintf(stderr, "strata-q36: route selector fallback: one or more states do not support the requested mode; default kept\n");
+        }
+        i8_few = K::native_expert_i8_few_rows_limit();
+        if (route_env || route_trace) {
+            const char* mode = route_mode == RouteMode::Fused ? "fused" : route_mode == RouteMode::Int8 ? "int8"
+                               : route_mode == RouteMode::Grouped ? "grouped" : "default";
+            std::fprintf(stderr, "strata-q36: prompt route selector: mode=%s trace=%d states=%zu\n", mode, route_trace ? 1 : 0,
+                         m->layers.size() + (m->has_mtp ? 1 : 0));
+        }
         if (mmq_built && first_bad >= 0) {
             const Layer& L = m->layers[(size_t) first_bad];
             std::fprintf(stderr, "strata-q36: layer %d takes the native grouped kernels: MMQ does not cover gate/up "
@@ -3025,14 +3085,19 @@ struct Engine {
         const bool layer_mmq = use_mmq && mmq_layer[li] != 0;
         // 0216-accel P0: a build without MMQ streams the prompt layer (stage[b]) and runs its experts on the GPU
         // grouped kernels; decode keeps the slots + the CPU pool (hy_rows).
-        const bool grp_prompt = !use_mmq && T > kGemmT && K::native_expert_supported(L.L.gu_type, L.L.d_type, N, FF);
+        const bool grp_prompt = !use_mmq && T > kGemmT &&
+                                (route_mode != RouteMode::Default || K::native_expert_supported(L.L.gu_type, L.L.d_type, N, FF));
         const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid || (!layer_mmq && !grp_prompt));
         const bool mmq_rows = !hy_rows && T > kGemmT && layer_mmq;
         if (!(!(mmq_rows || grp_prompt) && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
+        const bool route_measure = route_trace && !use_mmq && T > kGemmT;
+        int route_id = -1;
+        if (route_measure) CK(cudaEventRecord(route_ev0, st));
         if (hy_rows) {
+            route_id = 3;
             moe_hybrid_gpu(L, li, T);
         } else if (T > kGemmT && layer_mmq) {
             // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
@@ -3084,10 +3149,17 @@ struct Engine {
             group_entries(L, nullptr, T, wbase);
             if (!xq_post) quant(h, N, T, xq);
             static const bool p4_on = [] { const char* v = std::getenv("STRATA_Q36_P4"); return v != nullptr && v[0] == '1'; }();
-            const bool fused_ok = p4_on && fxa && strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type);   // 0216-accel P4: opt-in
-            const bool i8_l = i8xq && K::native_expert_i8_supported(L.L) &&
-                              K::native_expert_i8_prompt(L.L, n_ent / std::max<int64_t>(1, ((int64_t) g.n_expert + 15) / 16));   // entries per 16-expert group
+            const bool fused_ok = route_mode == RouteMode::Fused
+                ? (fxa && strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type))
+                : (route_mode == RouteMode::Default && p4_on && fxa &&
+                   strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type));
+            const bool i8_l = route_mode == RouteMode::Int8
+                ? (i8xq && K::native_expert_i8_supported(L.L) &&
+                   K::q36_i8_chunk_takes(n_ent, (int) g.n_expert, i8_few))
+                : (route_mode == RouteMode::Default && i8xq && K::native_expert_i8_supported(L.L) &&
+                   K::native_expert_i8_prompt(L.L, n_ent / std::max<int64_t>(1, ((int64_t) g.n_expert + 15) / 16)));
             if (fused_ok) {   // 0216-accel P4: the fused int8 prompt kernels come first (2.4x int8 on 8K)
+                route_id = 0;
                 static bool said_fused = false;
                 if (!said_fused) { said_fused = true; std::fprintf(stderr, "strata-q36: prompt experts on the fused int8 kernels (0216-accel)\n"); }
                 strata::prefill::fused_q36::quantize_act_native(h, T, N, fxa, st);
@@ -3106,19 +3178,30 @@ struct Engine {
                 }
                 prow = fslot;   // dm is written by group row: place_kernel's slot[entry] is that row, src[p] is the token
             } else if (i8_l) {   // 0216-accel P1: our int8 dot-product kernels (DP4A on sm_86)
+                route_id = 1;
                 K::native_expert_i8_quantize(h, T, N, i8xq, st);
                 K::native_expert_i8(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                     std::min<int64_t>(n_ent, g.n_expert) + 1, n_ent, i8xq, i8scr, eparts, st);
             } else {
+                route_id = 2;
                 K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                          std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
             }
             if (!stream_base && lhy(li)) stream_done();
         } else {
+            route_id = 2;
             group_entries(L, nullptr, T);
             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
             K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                      std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+        }
+        if (route_measure && route_id >= 0) {
+            CK(cudaEventRecord(route_ev1, st));
+            CK(cudaEventSynchronize(route_ev1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, route_ev0, route_ev1));
+            route_ms[route_id] += (double) ms;
+            ++route_calls[route_id];
         }
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
@@ -4868,6 +4951,7 @@ struct Serve {
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        E.route_stats_reset();
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
@@ -4882,6 +4966,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        E.route_stats_print();
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
