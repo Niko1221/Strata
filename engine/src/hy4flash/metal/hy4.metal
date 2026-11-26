@@ -466,6 +466,23 @@ kernel void add_rms_post(device const float* a [[buffer(0)]], device const float
     }
 }
 
+// refusal-direction ablation: per hyper-connection stream, h -= sum_j (h.d_j) d_j over k unit directions.
+// dirs points at [stream 0][direction 0] of one point; row strides x as [NHC][HID].
+kernel void ablate_proj(device float* x [[buffer(0)]], device const float* dirs [[buffer(1)]], constant int& k [[buffer(2)]],
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[32];
+    for (int s = 0; s < NHC; ++s) {
+        device float* h = x + ((size_t) row * NHC + s) * HID;
+        for (int j = 0; j < k; ++j) {
+            device const float* d = dirs + (size_t) (s * k + j) * HID;
+            float dot = 0;
+            for (int i = 0; i < HID / 256; ++i) { int c = tid + i * 256; dot += h[c] * d[c]; }
+            dot = tg_sum(dot, sh, tid, 256);
+            for (int i = 0; i < HID / 256; ++i) { int c = tid + i * 256; h[c] -= dot * d[c]; }
+        }
+    }
+}
+
 kernel void f2h(device const float* in [[buffer(0)]], device half* out [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n) out[i] = half(in[i]);
 }

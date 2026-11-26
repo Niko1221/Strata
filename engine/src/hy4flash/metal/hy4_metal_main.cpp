@@ -359,6 +359,9 @@ public:
     // buffers
     Buffer d_ids, x, pre, post, cur_h, cur_f, F1, F2, F3, F4, sub, H1, qr_h, qa_h, ctx_h, o_h, z_f, z_h, zout_f, moe_idx, moe_w, moe_h2, moe_y, moe_cnt, moe_off, moe_pairs, hfin, logits, d_argmax, er_h, kv_f;
     Buffer d_experts, wk_scr, wv_scr, ivg_dummy; // wk_scr [64][512][192] + wv_scr [64][256][512] = 29.4 MB single-layer prefill scratch (-1.03 GB wired RAM!)
+    Buffer ablate_buf;                            // [point][stream][k][HID] refusal directions (STRATA_HY4_ABLATE)
+    int ablate_np = 0, ablate_k = 0;
+    bool ablate_on = false;
     Buffer m2_uexp, m2_ucnt, m2_upair, m2_meta;
     bool moe2 = true;  // distinct-expert decode / verify MoE (hy4_moe2.metal) for T <= 8 (--no-moe2)
     // 32 GB Mac tier: bounded LRU GPU expert cache (only allocated when g.cold_experts is true)
@@ -1289,6 +1292,41 @@ public:
         run_all();
     }
 
+    // Runtime refusal-direction ablation (alesha-pro Hy4-flash directions, STRATA_HY4_ABLATE=<.bin>): the file holds
+    // int32 [NP, HC, k, E] then float32 out[NP][HC][k][E]; point l is the residual streams entering layer l (0-based),
+    // point NP-1 = before the output head, point 0 (the embedding output) unused. Per stream the unit directions are
+    // orthonormal and harmless-mean removed, so the ablation is h -= sum_j (h.d_j) d_j, alpha 1.
+    bool load_ablate(std::string& err) {
+        const char* p = getenv("STRATA_HY4_ABLATE");
+        if (!p || !*p) return true;
+        FILE* f = fopen(p, "rb");
+        if (!f) { err = std::string("STRATA_HY4_ABLATE: cannot open ") + p; return false; }
+        int32_t hd[4] = {};
+        if (fread(hd, 4, 4, f) != 4) { fclose(f); err = std::string("STRATA_HY4_ABLATE: short header in ") + p; return false; }
+        const int np = hd[0], hc = hd[1], k = hd[2], e = hd[3];
+        if (hc != 4 || e != HID_ || k < 1 || np < 2) {
+            fclose(f);
+            err = "STRATA_HY4_ABLATE: unexpected shape " + std::to_string(np) + "x" + std::to_string(hc) + "x" + std::to_string(k) + "x" + std::to_string(e);
+            return false;
+        }
+        std::vector<float> d((size_t) np * hc * k * e);
+        const size_t got = fread(d.data(), 4, d.size(), f);
+        fclose(f);
+        if (got != d.size()) { err = std::string("STRATA_HY4_ABLATE: short data in ") + p; return false; }
+        ablate_buf = cx.alloc(d.size() * 4);
+        std::memcpy(ablate_buf.ptr, d.data(), d.size() * 4);
+        ablate_np = np;
+        ablate_k = k;
+        ablate_on = true;
+        fprintf(stderr, "[ablate] %s: points=%d streams=%d k=%d dim=%d\n", p, np, hc, k, e);
+        return true;
+    }
+
+    void ablate(int pt, int T) {
+        if (pt <= 0 || pt >= ablate_np) return;
+        add("ablate_proj", (uint32_t) T, 1, 256, {B(x), B(ablate_buf, (size_t) pt * 4 * ablate_k * HID_ * 4), I(ablate_k)});
+    }
+
     // tokens [p0, p0+T) (T <= Tc) of the sequence tok_all (host, positions 0..p0+T-1); optional Tree-8 verify when tree != nullptr
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, int next_p0 = -1, int next_T = 0, const TreeSpec* tree = nullptr) {
         const bool is_tree = tree != nullptr && tree->M > 0;
@@ -1299,6 +1337,7 @@ public:
         add("embed_hc", T, 1, 256, {g.tw("model.embed_tokens.weight"), B(d_ids), B(x), I(T)});
         if (!is_tree && vis) vis->embed(ds, x, p0, T);  // HY4-VISION hook: image rows replace the embeddings of the image-pad tokens
         for (int il = 0; il < n_run; ++il) {
+            if (ablate_on) ablate(il, T);  // the streams entering layer il (point 0 = the embedding output stays untouched)
             int mo = -1;
             for (int j = 0; j < 4; ++j)
                 if (emeta.layers[j] == il) mo = j;
@@ -1327,6 +1366,7 @@ public:
             // Batch prefill command buffers (every 7 layers -> 6 CBs instead of 88 synchronous flushes!)
             if (T > 8 && !seg_mode && !g.cold_experts && ((il + 1) % 7 == 0)) run_all();
         }
+        if (ablate_on) ablate(ablate_np - 1, T);  // point 42: the streams before the output head (the drafter reads hfin, computed from this x)
         return true;
     }
 
@@ -1714,6 +1754,10 @@ int main(int argc, char** argv) {
     const int eff_chunk = chunk > 0 ? chunk : (g.cold_experts ? 2048 : 4096);
     const int alloc_chunk = std::max(1, std::min(eff_chunk, std::max(T0, 16)));
     Runner r(g, cx, max_ctx, alloc_chunk);
+    {
+        std::string err;
+        if (!r.load_ablate(err)) { fprintf(stderr, "ablate: %s\n", err.c_str()); return 1; }
+    }
     {
         char rp[4096];
         if (realpath(kernels.c_str(), rp)) kernels = rp;

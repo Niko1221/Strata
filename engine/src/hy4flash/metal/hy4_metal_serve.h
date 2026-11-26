@@ -220,6 +220,10 @@ static int hy4_serve_main(Model& g, mtl::Context& cx, const ServeOpts& o, const 
     const int max_ctx = o.max_ctx;
     const double t_load0 = now_s();
     Runner r(g, cx, max_ctx, std::max(o.chunk, 1));
+    {
+        std::string aerr;
+        if (!r.load_ablate(aerr)) { fprintf(stderr, "ablate: %s\n", aerr.c_str()); return 1; }
+    }
     r.kernel_path = kernel_path;
     r.index_topk = o.index_topk;
     r.index_on = o.no_index ? 0 : 1;
