@@ -1,5 +1,8 @@
 # The all-cards split engine (starts by itself on the cards it has been run on; `--split-engine off` turns it off)
 
+The experimental [SM75 CUDA peer source build](SPLIT_CUDA_PEER.md) is explicit-on only and keeps the memory checks and
+automatic selection below. Its transport, memory and compute contributions are reviewed separately under #7224.
+
 `strata-split` gives every card a share of **every** layer instead of some of the layers, and the cards exchange the layer sums through
 page-locked host memory. It is built from [sFNX](https://github.com/johnfink8/sfnx) by John Fink (MIT; the licence and credit travel with the
 code in `engine/third_party/sfnx`). Strata starts it by itself when the rule below says yes, and starts the normal layer split, with no message, when it does not.
