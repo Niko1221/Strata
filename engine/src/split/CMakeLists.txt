@@ -73,7 +73,20 @@ elseif(NOT STRATA_SPLIT_ARCH)
   endif()
 endif()
 
+option(STRATA_SPLIT_CUDA_PEER "Build the experimental SM75 CUDA split peer transport" OFF)
+if(STRATA_SPLIT_CUDA_PEER)
+  if(_fnx_hip OR NOT STRATA_SPLIT_ARCH STREQUAL "75" OR NOT STRATA_SPLIT_CARDS STREQUAL "2")
+    message(FATAL_ERROR "STRATA_SPLIT_CUDA_PEER requires Linux CUDA SM75 and exactly two cards")
+  endif()
+endif()
+
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
+if(STRATA_SPLIT_CUDA_PEER)
+  # Only these translation units include the optional transport. Keep the
+  # quantized compute objects and the other backends' compile commands intact.
+  set_source_files_properties(${_sp}/src/engine.cu ${_sp}/src/prefill.cu
+    PROPERTIES COMPILE_DEFINITIONS FNX_CUDA_PEER=1)
+endif()
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
@@ -100,6 +113,20 @@ foreach(_p RANGE 0 8)
   endif()
   list(APPEND _sp_kparts ${_f})
 endforeach()
+
+if(STRATA_BUILD_TESTS AND STRATA_SPLIT_CUDA_PEER)
+  add_executable(split_cuda_peer_test ${_sp}/tools/cuda_peer_test.cu
+    ${CMAKE_CURRENT_BINARY_DIR}/kernels_p0.cu ${CMAKE_CURRENT_BINARY_DIR}/kernels_p5.cu)
+  target_include_directories(split_cuda_peer_test PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+  target_compile_definitions(split_cuda_peer_test PRIVATE FNX_CUDA_PEER=1 FNX_NCARD=2 FNX_ARCH=75 FNX_27B=0 FNX_HOSTRING=1)
+  target_compile_options(split_cuda_peer_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_cuda_peer_test PROPERTIES CUDA_ARCHITECTURES "75-real" CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17 CUDA_RUNTIME_LIBRARY Shared)
+  target_link_libraries(split_cuda_peer_test PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS})
+  add_test(NAME split_cuda_peer_test COMMAND split_cuda_peer_test)
+  set_tests_properties(split_cuda_peer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 
 # DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with
 # the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
@@ -136,6 +163,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     continue()
   endif()
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+  if(STRATA_SPLIT_CUDA_PEER)
+    target_link_libraries(${_t} PRIVATE ${CMAKE_DL_LIBS})
+  endif()
   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
@@ -224,6 +254,9 @@ if(STRATA_BUILD_TESTS)
     add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts})
     set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
     target_include_directories(split_fnx_run PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+    if(STRATA_SPLIT_CUDA_PEER)
+      target_link_libraries(split_fnx_run PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}")
     target_compile_options(split_fnx_run PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
     set_target_properties(split_fnx_run PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
