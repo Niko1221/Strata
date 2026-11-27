@@ -40,6 +40,12 @@ There is no link dependency. Startup creates the communicators and checks an exa
 library or failed self-test selects host exchange for prompts. With NCCL unrequested, `FNX_PF_PEER` controls the
 existing kernel-based prompt peer route. The sampler and weight precision are unchanged.
 
+NCCL 2.14 or later is required for nonblocking initialization and cancellation. Startup polls initialization,
+submission and self-test completion with a 30-second deadline, and cancels the communicators before releasing
+self-test buffers on failure. `FNX_PF_RING_SM=1` selects the host SM prompt ring, including short chunks; it takes
+precedence over prompt peer and NCCL requests. Decode can still use the peer path.
+An `NCCL_COMM_BLOCKING=1` override selects host exchange because it defeats the nonblocking deadline.
+
 ## Checks
 
 With the peer build enabled, `ctest --test-dir build-peer -R '^split_cuda_peer_test$' --output-on-failure` exercises the

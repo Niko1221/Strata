@@ -24,6 +24,15 @@
 
 namespace fnx {
 
+#if FNX_CUDA_PEER && !FNX_HIP
+// The SM prompt ring uses its own host buffers, never the decode mailboxes.
+inline void cuda_prompt_host_ring(Ring& r) {
+    r.peer = r.onehop = false;
+    r.pk = nullptr;
+    for (int d = 0; d < NCARD; ++d) r.peer_pk[d] = r.peer_in[d] = nullptr;
+}
+#endif
+
 inline void ckc(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("prefill: ") + what + ": " + cudaGetErrorString(e));
 }

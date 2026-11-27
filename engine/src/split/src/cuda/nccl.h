@@ -1,6 +1,6 @@
-// CUDA/NCCL port of ../hip/rccl.h. Load NCCL dynamically, create one communicator
-// per participating device, and check an exact FP16 all-reduce before use.
-// Shared RCCL/NCCL ABI types and policy stay in ../hip/rccl_dl.hpp.
+// CUDA/NCCL port of ../hip/rccl.h. Load NCCL dynamically, create one
+// communicator per participating device, and check an exact FP16 all-reduce
+// before use. Shared RCCL/NCCL ABI types and policy stay in ../hip/rccl_dl.hpp.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -8,21 +8,96 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../hip/rccl_dl.hpp"
 
 namespace fnx {
 
+// The versioned 2.14 configuration ABI contains only `blocking`. Newer NCCL
+// libraries accept this size/version prefix; no NCCL SDK is needed at build
+// time.
+struct NcclConfig214 {
+    size_t size = sizeof(NcclConfig214);
+    unsigned magic = 0xcafebeef, version = 21400;
+    int blocking = 0;
+};
+struct NcclUniqueId {
+    char bytes[128];
+};
+constexpr int NCCL_IN_PROGRESS = 7;
+
 struct RcclState {
     RcclApi api;
-    std::vector<void *> comm; // [card]
-    ~RcclState() {
-        for (void *c : comm)
-            if (c && api.CommDestroy)
-                api.CommDestroy(c);
-        // (the library stays loaded: RCCL's helper threads may still be winding down)
+    int (*GetUniqueId)(NcclUniqueId *) = nullptr;
+    int (*InitRank)(void **, int, NcclUniqueId, int, NcclConfig214 *) = nullptr;
+    int (*AsyncError)(void *, int *) = nullptr;
+    int (*Abort)(void *) = nullptr;
+    std::vector<void *> comm;
+    using Clock = std::chrono::steady_clock;
+    void abort() {
+        for (void *&c : comm) {
+            if (c && Abort)
+                Abort(c);
+            c = nullptr;
+        }
+    }
+    ~RcclState() { abort(); } // cancel pending work before any buffer cleanup
+    bool wait(Clock::time_point deadline, std::string &why) {
+        for (;;) {
+            bool pending = false;
+            for (void *c : comm) {
+                int state = RCCL_SUCCESS;
+                const int r = c ? AsyncError(c, &state) : 3;
+                if (r != RCCL_SUCCESS || (state != RCCL_SUCCESS && state != NCCL_IN_PROGRESS)) {
+                    why = std::string("NCCL asynchronous error: ") + api.ErrorString(r ? r : state);
+                    return false;
+                }
+                pending |= state == NCCL_IN_PROGRESS;
+            }
+            if (!pending)
+                return true;
+            if (Clock::now() >= deadline) {
+                why = "NCCL operation did not finish before the timeout";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+// Always close the thread-local group, including when a rank's submission
+// throws. Nonblocking communicators make GroupEnd return while submission is
+// pending.
+struct NcclGroup {
+    RcclState &state;
+    bool active = false;
+    explicit NcclGroup(RcclState &s) : state(s) {
+        const int r = state.api.GroupStart();
+        if (r != RCCL_SUCCESS)
+            throw std::runtime_error(state.api.ErrorString(r));
+        active = true;
+    }
+    NcclGroup(const NcclGroup &) = delete;
+    NcclGroup &operator=(const NcclGroup &) = delete;
+    void finish(RcclState::Clock::time_point deadline) {
+        active = false;
+        const int r = state.api.GroupEnd();
+        std::string why;
+        if ((r != RCCL_SUCCESS && r != NCCL_IN_PROGRESS) || !state.wait(deadline, why)) {
+            state.abort();
+            throw std::runtime_error(why.empty() ? state.api.ErrorString(r) : why);
+        }
+    }
+    ~NcclGroup() {
+        if (active) {
+            state.api.GroupEnd();
+            state.abort();
+        }
     }
 };
 
@@ -40,27 +115,27 @@ static __global__ void k_check16(const __half *p, int n, float scale, unsigned *
 }
 } // namespace rccl_detail
 
-// devs: the cards' device ordinals. On success st holds the communicators; why is the library path (or the reason for
-// the failure).
-inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &st, std::string &why) {
+// devs: the cards' device ordinals. On success st holds the communicators; why
+// is the library path (or the reason for the failure).
+inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &st, std::string &why,
+                      std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
     auto s = std::make_shared<RcclState>();
     if (!rccl_load(s->api, "libnccl.so.2", why))
         return false;
     const std::string lib = why;
-    const int n = (int)devs.size();
-    s->comm.assign((size_t)n, nullptr);
-    auto fail = [&](const char *what, int r) {
-        why = std::string(what) +
-              (s->api.ErrorString ? std::string(": ") + s->api.ErrorString(r) : std::string(" failed"));
+    auto sym = [&](const char *name, auto &fn) {
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(s->api.handle, name));
+        if (fn)
+            return true;
+        why = lib + " has no " + name + " (nonblocking NCCL 2.14 or later is required)";
         return false;
     };
-    int r = s->api.CommInitAll(s->comm.data(), n, devs.data());
-    if (r != RCCL_SUCCESS) {
-        s->comm.assign((size_t)n, nullptr);
-        return fail("ncclCommInitAll", r);
-    }
-    // the self-test: every card holds (e % 16) * (card + 1) as fp16, the sum must be (e % 16) * n (n + 1) / 2 on every
-    // card, in full
+    if (!sym("ncclGetUniqueId", s->GetUniqueId) || !sym("ncclCommInitRankConfig", s->InitRank) ||
+        !sym("ncclCommGetAsyncError", s->AsyncError) || !sym("ncclCommAbort", s->Abort))
+        return false;
+    const int n = (int)devs.size();
+    s->comm.assign((size_t)n, nullptr);
+    const auto deadline = RcclState::Clock::now() + timeout;
     const int cnt = 1 << 18;
     const float scale_sum = (float)(n * (n + 1) / 2);
     std::vector<__half *> buf((size_t)n, nullptr);
@@ -77,70 +152,89 @@ inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &
                 cudaStreamDestroy(str[(size_t)i]);
         }
     };
-    for (int i = 0; i < n; ++i) {
-        cudaSetDevice(devs[(size_t)i]);
-        if (cudaMalloc((void **)&buf[(size_t)i], (size_t)cnt * 2) != cudaSuccess ||
-            cudaMalloc((void **)&bad[(size_t)i], 4) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&str[(size_t)i], cudaStreamNonBlocking) != cudaSuccess) {
-            cudaGetLastError();
-            cleanup();
-            why = "the self-test buffers could not be allocated";
-            return false;
-        }
-        cudaMemset(bad[(size_t)i], 0, 4);
-        rccl_detail::k_fill16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, (float)(i + 1));
-    }
-    r = s->api.GroupStart();
-    for (int i = 0; i < n && r == RCCL_SUCCESS; ++i) {
-        cudaSetDevice(devs[(size_t)i]);
-        r = s->api.AllReduce(buf[(size_t)i], buf[(size_t)i], (size_t)cnt, RCCL_FLOAT16, RCCL_SUM, s->comm[(size_t)i],
-                             (void *)str[(size_t)i]);
-    }
-    const int r2 = s->api.GroupEnd();
-    if (r == RCCL_SUCCESS)
-        r = r2;
-    if (r != RCCL_SUCCESS) {
-        cleanup();
-        return fail("ncclAllReduce", r);
-    }
-    for (int i = 0; i < n; ++i) {
-        cudaSetDevice(devs[(size_t)i]);
-        rccl_detail::k_check16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, scale_sum, bad[(size_t)i]);
-    }
-    // a bounded wait (30 s): a collective that never completes must not hang the start
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < n; ++i) {
-        cudaSetDevice(devs[(size_t)i]);
-        cudaError_t status;
-        while ((status = cudaStreamQuery(str[(size_t)i])) == cudaErrorNotReady)
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
-                why = "the self-test all-reduce did not finish in 30 s";
-                return false; // (buffers stay: the kernels may still be running)
+    auto nc = [&](int r) {
+        if (r != RCCL_SUCCESS && r != NCCL_IN_PROGRESS)
+            throw std::runtime_error(s->api.ErrorString(r));
+    };
+    auto cu = [&](cudaError_t r) {
+        if (r != cudaSuccess)
+            throw std::runtime_error(cudaGetErrorString(r));
+    };
+    try {
+        NcclUniqueId id{};
+        nc(s->GetUniqueId(&id));
+        // GetUniqueId also loads NCCL's configuration files. A blocking override
+        // would defeat the deadline even though the per-comm config says zero.
+        const char* blocking = std::getenv("NCCL_COMM_BLOCKING");
+        if (blocking && std::strtol(blocking, nullptr, 0) == 1)
+            throw std::runtime_error("NCCL_COMM_BLOCKING=1 prevents bounded startup; using host exchange");
+        {
+            NcclGroup group(*s);
+            for (int i = 0; i < n; ++i) {
+                cu(cudaSetDevice(devs[(size_t)i]));
+                NcclConfig214 config;
+                nc(s->InitRank(&s->comm[(size_t)i], n, id, i, &config));
             }
-        if (status != cudaSuccess) {
-            why = std::string("CUDA error during the NCCL self-test: ") + cudaGetErrorString(status);
-            return false;
+            group.finish(deadline);
         }
-    }
-    unsigned total = 0;
-    for (int i = 0; i < n; ++i) {
-        cudaSetDevice(devs[(size_t)i]);
-        unsigned b = 0;
-        if (cudaMemcpy(&b, bad[(size_t)i], 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            why = "CUDA error reading the NCCL self-test result";
-            return false;
+        for (int i = 0; i < n; ++i) {
+            cu(cudaSetDevice(devs[(size_t)i]));
+            cu(cudaMalloc((void **)&buf[(size_t)i], (size_t)cnt * 2));
+            cu(cudaMalloc((void **)&bad[(size_t)i], 4));
+            cu(cudaStreamCreateWithFlags(&str[(size_t)i], cudaStreamNonBlocking));
+            cu(cudaMemsetAsync(bad[(size_t)i], 0, 4, str[(size_t)i]));
+            rccl_detail::k_fill16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, (float)(i + 1));
+            cu(cudaGetLastError());
         }
-        total += b;
+        {
+            NcclGroup group(*s);
+            for (int i = 0; i < n; ++i) {
+                cu(cudaSetDevice(devs[(size_t)i]));
+                nc(s->api.AllReduce(buf[(size_t)i], buf[(size_t)i], (size_t)cnt, RCCL_FLOAT16, RCCL_SUM,
+                                    s->comm[(size_t)i], (void *)str[(size_t)i]));
+            }
+            group.finish(deadline);
+        }
+        for (int i = 0; i < n; ++i) {
+            cu(cudaSetDevice(devs[(size_t)i]));
+            rccl_detail::k_check16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, scale_sum, bad[(size_t)i]);
+            cu(cudaGetLastError());
+        }
+        for (;;) {
+            if (!s->wait(deadline, why))
+                throw std::runtime_error(why);
+            bool pending = false;
+            for (int i = 0; i < n; ++i) {
+                cu(cudaSetDevice(devs[(size_t)i]));
+                const auto r = cudaStreamQuery(str[(size_t)i]);
+                if (r == cudaErrorNotReady)
+                    pending = true;
+                else
+                    cu(r);
+            }
+            if (!pending)
+                break;
+            if (RcclState::Clock::now() >= deadline)
+                throw std::runtime_error("NCCL self-test timed out");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        unsigned total = 0;
+        for (int i = 0; i < n; ++i) {
+            cu(cudaSetDevice(devs[(size_t)i]));
+            unsigned b = 0;
+            cu(cudaMemcpy(&b, bad[(size_t)i], 4, cudaMemcpyDeviceToHost));
+            total += b;
+        }
+        if (total)
+            throw std::runtime_error("NCCL self-test sum was wrong in " + std::to_string(total) + " values");
+    } catch (const std::exception &e) {
+        why = e.what();
+        s->abort(); // abort every rank before cudaFree can wait for unfinished work
+        cleanup();
+        cudaGetLastError();
+        return false;
     }
     cleanup();
-    if (cudaGetLastError() != cudaSuccess) {
-        why = "a CUDA error during the self-test";
-        return false;
-    }
-    if (total) {
-        why = "the self-test sum was wrong in " + std::to_string(total) + " values";
-        return false;
-    }
     st = s;
     why = lib;
     return true;

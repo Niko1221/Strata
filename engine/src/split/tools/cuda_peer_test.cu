@@ -28,6 +28,7 @@ struct Card {
     unsigned *tag = nullptr;
     void *host_in = nullptr;
     void *host_ag = nullptr;
+    void *peer_box = nullptr;
     explicit Card(int device) : dev(device) {
         check(cudaSetDevice(dev));
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -36,7 +37,8 @@ struct Card {
         ring.card = dev;
         ring.in = host_in;
         ring.ag = host_ag;
-        check(cudaMalloc(&ring.pk, (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2) * 8));
+        check(cudaMalloc(&peer_box, (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2) * 8));
+        ring.pk = peer_box;
         check(cudaMalloc(&values, (size_t)fnx::MAXT * fnx::N * sizeof(float)));
         check(cudaMalloc(&tag, sizeof(unsigned)));
         check(cudaMalloc(&ring.err, sizeof(unsigned)));
@@ -52,7 +54,7 @@ struct Card {
         cudaFree(ring.err);
         cudaFree(tag);
         cudaFree(values);
-        cudaFree(ring.pk);
+        cudaFree(peer_box);
         cudaFreeHost(host_ag);
         cudaFreeHost(host_in);
         if (stream)
@@ -74,7 +76,7 @@ struct Card {
     }
 };
 
-void sums(bool peer, bool f32, int rows, bool capture) {
+void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false) {
     const int call = rows % 2 ? 7 : 8; // exercise both tagged mailbox sets
     std::array<Card, 2> cards{Card(0), Card(1)};
     for (auto &c : cards) {
@@ -88,6 +90,7 @@ void sums(bool peer, bool f32, int rows, bool capture) {
             c.ring.peer_in[d] = cards[d].ring.in;
             c.ring.peer_pk[d] = cards[d].ring.pk;
         }
+        if (prompt_host) fnx::cuda_prompt_host_ring(c.ring);
         if (capture) {
             check(cudaSetDevice(c.dev));
             check(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeThreadLocal));
@@ -125,6 +128,13 @@ void sums(bool peer, bool f32, int rows, bool capture) {
             check(cudaMemcpy(&error, c.ring.err, sizeof(error), cudaMemcpyDeviceToHost));
             if (error)
                 throw std::runtime_error("exchange raised an error flag");
+            if (prompt_host) {
+                const size_t words = (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2);
+                std::vector<unsigned long long> mailbox(words);
+                check(cudaMemcpy(mailbox.data(), c.peer_box, words * 8, cudaMemcpyDeviceToHost));
+                if (std::any_of(mailbox.begin(), mailbox.end(), [](auto x) { return x != 0; }))
+                    throw std::runtime_error("SM prompt host ring wrote a decode peer mailbox");
+            }
             check(cudaMemcpy(output.data(), c.values, count * 4, cudaMemcpyDeviceToHost));
             for (size_t i = 0; i < count; ++i)
                 if (output[i] != input[0][i] + input[1][i])
@@ -444,17 +454,23 @@ int main(int argc, char **argv) {
         std::printf("PASS directed store/read/flag probes: %s\n", why.c_str());
         // Re-enabling deliberately returns the handled CUDA error 704. Check
         // this in CTest, separately from the sanitizer's zero-API-error run.
-        const bool sanitizer = argc > 1 && std::strcmp(argv[1], "--sanitizer") == 0;
+        const bool sanitizer = argc > 1 && std::strstr(argv[1], "sanitizer") != nullptr;
         if (!sanitizer) {
             if (!fnx::peer_enable_and_probe({0, 1}, why) || cudaGetLastError() != cudaSuccess)
                 throw std::runtime_error("repeated peer probe left an error: " + why);
             std::puts("PASS repeated probe with peer access already enabled");
         }
-        if (argc > 1 && std::strcmp(argv[1], "--nccl") == 0) {
+        if (argc > 1 && std::strncmp(argv[1], "--nccl", 6) == 0) {
             std::shared_ptr<fnx::RcclState> state;
-            if (!fnx::rccl_open({0, 1}, state, why))
-                throw std::runtime_error("NCCL self-test: " + why);
-            std::puts("PASS runtime-loaded NCCL exact self-test");
+            const bool fallback = std::strstr(argv[1], "fallback") != nullptr;
+            const bool ok = fnx::rccl_open({0, 1}, state, why, fallback ? std::chrono::seconds(sanitizer ? 10 : 2) : std::chrono::seconds(30));
+            if (ok == fallback) throw std::runtime_error("unexpected NCCL result: " + why);
+            if (fallback) {
+                std::printf("PASS bounded NCCL rejection: %s\n", why.c_str());
+                sums(false, false, 3, false);
+                sums(false, false, 16, false);
+                std::puts("PASS host exchanges after NCCL failure");
+            } else std::puts("PASS runtime-loaded NCCL exact self-test");
         } else {
             for (bool peer : {false, true})
                 for (bool f32 : {false, true})
@@ -466,6 +482,9 @@ int main(int argc, char **argv) {
                 for (int rows : {1, 3, 4, 7, 16})
                     for (bool graph : {false, true})
                         attention(peer, rows, graph);
+            for (int rows : {1, 3, 16})
+                for (bool graph : {false, true}) sums(true, false, rows, graph, true);
+            std::puts("PASS SM prompt host ring after inheriting decode peer state");
             std::puts("PASS 20 attention-merge cases, both cards, three changed-input/tag replays per case");
             for (int mode : {0, 1, 2}) // host/kernel, host/DMA, peer/kernel
                 for (bool direct : {false, true})

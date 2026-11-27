@@ -731,13 +731,23 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
         const size_t n = (size_t) C * N;
         if (p.rc_f32) {   // FNX_PF_RCCL_F32=1: the f32 rows summed in place (twice the bytes of the f16 sum, no rounding of the cards' parts)
             const int r = api.AllReduce(x, x, n, RCCL_FLOAT32, RCCL_SUM, p.rc_comm, (void*) s);
+
+#if FNX_CUDA_PEER && !FNX_HIP
+            if (r != RCCL_SUCCESS && r != NCCL_IN_PROGRESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
+#else
             if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
+#endif
             return;
         }
         __half* buf = p.ring_ce.dag[seq & 1u];
         k_pfr_pack<<<grid_for(n / 2), 256, 0, s>>>((const float2*) x, (int) (n / 2), (__half2*) buf, err);
         const int r = api.AllReduce(buf, buf, n, RCCL_FLOAT16, RCCL_SUM, p.rc_comm, (void*) s);
+
+#if FNX_CUDA_PEER && !FNX_HIP
+        if (r != RCCL_SUCCESS && r != NCCL_IN_PROGRESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
+#else
         if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
+#endif
         p.post.push_back([&p, buf, x, n, err, s] { k_pfr_out_chk<<<grid_for(n / 2), 256, 0, s>>>((const __half2*) buf, (float2*) x, (int) (n / 2), err); });
         ckc(cudaGetLastError(), "ring");
         return;
@@ -969,6 +979,9 @@ void Engine::prefill_alloc() {
         p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // strata-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
         p->ring = b.ring;
         if (p->ring_sm) {   // ~140 MB a card at 1,024 rows a chunk
+#if FNX_CUDA_PEER && !FNX_HIP
+            cuda_prompt_host_ring(p->ring);
+#endif
             p->ring.f32 = false;   // HOSTRING: the prompt path's sums are fp16 on every count; FNX_RING_F32 is the decode ring's
             p->ring.rows = pf_c_;
             p->ring.in = hpalloc<unsigned long long>(ring_in_words(pf_c_));
@@ -1418,7 +1431,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
     auto each = [&](auto&& f) {
-#if FNX_HIP || FNX_CUDA_PEER
+#if FNX_CUDA_PEER && !FNX_HIP
+        RcclState* rc = rccl_on_ ? static_cast<RcclState*>(rccl_.get()) : nullptr;
+        std::optional<NcclGroup> group;
+        if (rc) group.emplace(*rc);
+#elif FNX_HIP
         const RcclApi* rc = rccl_on_ ? &static_cast<RcclState*>(rccl_.get())->api : nullptr;
         if (rc) rc->GroupStart();
 #endif
@@ -1426,7 +1443,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
         }
-#if FNX_HIP || FNX_CUDA_PEER
+#if FNX_CUDA_PEER && !FNX_HIP
+        if (rc) {
+            group->finish(RcclState::Clock::now() + std::chrono::seconds(30));
+            for (int c = 0; c < NCARD; ++c) {
+                ckc(cudaSetDevice(cb_[c]->dev), "set");
+                for (auto& fn : pf_[c]->post) fn();
+                pf_[c]->post.clear();
+            }
+        }
+#elif FNX_HIP
         if (rc) {   // the group's collectives launch now; what follows each sum on its stream is enqueued after them
             const int r = rc->GroupEnd();
             if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclGroupEnd: ") + rc->ErrorString(r));

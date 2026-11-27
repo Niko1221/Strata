@@ -126,6 +126,13 @@ if(STRATA_BUILD_TESTS AND STRATA_SPLIT_CUDA_PEER)
   target_link_libraries(split_cuda_peer_test PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS})
   add_test(NAME split_cuda_peer_test COMMAND split_cuda_peer_test)
   set_tests_properties(split_cuda_peer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_library(split_cuda_nccl_fault SHARED ${_sp}/tools/cuda_nccl_fault.cpp)
+  target_compile_features(split_cuda_nccl_fault PRIVATE cxx_std_17)
+  target_link_libraries(split_cuda_nccl_fault PRIVATE ${CMAKE_DL_LIBS})
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME split_cuda_nccl_failure_test COMMAND ${Python3_EXECUTABLE} ${_sp}/tools/cuda_nccl_test.py
+    $<TARGET_FILE:split_cuda_peer_test> $<TARGET_FILE:split_cuda_nccl_fault>)
+  set_tests_properties(split_cuda_nccl_failure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with

@@ -152,6 +152,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                                               false,
 #endif
                                               [&](std::string& why) {
+#if FNX_CUDA_PEER && !FNX_HIP
+                if (env_int("FNX_PF_RING_SM", 0)) {
+                    why = "FNX_PF_RING_SM selects the host prompt ring";
+                    return false;
+                }
+#endif
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
                 rccl_ = st;
@@ -174,7 +180,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if FNX_CUDA_PEER && !FNX_HIP
         // A requested NCCL path that failed uses host exchange for prompts.
         // Unrequested NCCL permits the separately controlled kernel peer path.
-        if (env_int("FNX_PF_RCCL", 0)) pf_peer_ = false;
+        if (env_int("FNX_PF_RCCL", 0) || env_int("FNX_PF_RING_SM", 0)) pf_peer_ = false;
 #endif
 #if FNX_HIP
         if (pf_peer_) std::fprintf(stderr, "fnx: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
