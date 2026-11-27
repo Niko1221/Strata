@@ -889,6 +889,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_PERSIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23181,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, exact (the same work on another thread): =1 runs the serve loop's blocking adaptive-tier round on one persistent worker (a JobThread made on first use) instead of a new std::thread per window; every path that joined the thread waits for the job; pinned like that thread on Linux (aux CPUs) unless STRATA_ADAPT_JOB_CPU is set; MOD_PLAN.md section 3 item 75 (the fork's default, unset = on there: no T-id, no A/B); not with --adapt-async 1 (its own tier) and not in --pipeline-windows or strata generate",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_PICK_INLINE",
    "backends": [
     "cuda-hip"
@@ -14553,6 +14586,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIPBLASLT_DESC_CACHE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 242,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "pancake, exact (the same solution with the same descriptor contents): =1 / on keeps the hipBLASLt launch descriptors (op + A/B/C layouts) of up to 256 call shapes instead of creating and destroying them on every prompt GEMM; =N (N >= 2) at most N shapes (LRU); unset / 0 / off: the per-call descriptors, as upstream; STRATA_HIPBLASLT_VERBOSE=1 adds hits / misses / evictions to the summary line; fork ca2f1eecc, MOD_PLAN.md section 3 item 80 (default on in the fork, no T-id, no measured gain recorded)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIPBLASLT_MIN_M",
    "backends": [
     "hip"
@@ -26875,6 +26941,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOOKAHEAD_GPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13544,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, exact (same picks; prefetch input only): =1 runs the routing-aware prefetch's next-layer router in the verify window on the GPU (layer l + 1's router on layer l's MoE input, before layer l's router) and hands the top-10 to the lookahead thread through a mapped table, so the CPU thread no longer runs its router GEMVs and predicts the next layer only (depth 1 in effect); one stage only, needs the lookahead running (STRATA_LOOKAHEAD); TEST_LEDGER.md T-189 (exact), T-192 (+10% decode, RTX 3060, mmap tier; the fork's default, unset = on there: ledger rows without the switch mean =1 here); not measured on v0.2.23 or the 7900 XT",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LOOKAHEAD_K",
    "backends": [
     "cuda-hip",
@@ -34872,6 +34971,45 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Stays opt-in (RubenTorney opt-ins). [review-144.md:354]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_OFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15142,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, exact: =1 with an explicit --pcie-frac 0 leaves the PCIe share's path out of the host-planned verify window graph (no flag-B wait, no staging copy / rebase, no empty PCIe grouped launch per layer) and makes the pool refuse any PCIe group (GpuPlanSink::no_pcie); refused with the reason unless: --pcie-frac exactly 0, no PcieAuto, no STRATA_PCIE_BALANCE, one GPU, and upstream's plain-window rule (no layer split, peer or helper GPUs, --spec-split, --adapt-async, --pipeline-windows, --batch, STRATA_ADAPT_OVERLAP, an expert cache with a residency table); a request's pcie_frac is held at 0 meanwhile; fork 89da64b93 (from Strata-rdna3, Junjie Li), on by default in the fork with --pcie-frac 0 (STRATA_PCIE_OFF=0 turned it off there: ledger rows of kept presets mean =1 here); no T-id of its own (T-197 / T-268 presets); not measured on v0.2.23",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57073,7 +57211,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "core",
-   "note": "pancake, LOSSY: =n (0..k-1) caps the CPU experts each draft row of a decode verify window may add (rows 1..T-1, never row 0; core/verify_ecap.hpp); the rest are skipped like a tail expert (zero row, no renormalisation); TEST_LEDGER.md T-588 (ECAP=0 from 9-row windows: edit +41.7%), T-589 (token forcing PASS), T-591 (tool-call gate PASS, run with the grammar guard exempting tool calls: that guard is not ported yet), T-270, T-310; after jmnargi/Strata-V100 24894e676b / 7c5041c358 / 376355453f (upstream PR 3545); not with --remote-expert-opt or STRATA_ROUTE_TAIL_RENORM; never in a prompt read, merged first window, batch or pipelined window",
+   "note": "pancake, LOSSY: =n (0..k-1) caps the CPU experts each draft row of a decode verify window may add (rows 1..T-1, never row 0; core/verify_ecap.hpp); the rest are skipped like a tail expert (zero row, no renormalisation); TEST_LEDGER.md T-588 (ECAP=0 from 9-row windows: edit +41.7%), T-589 (token forcing PASS), T-591 (tool-call gate PASS, run with the grammar guard exempting tool calls: with --grammar on the serve loop exempts them the same way, Guard::enforcing), T-270, T-310; after jmnargi/Strata-V100 24894e676b / 7c5041c358 / 376355453f (upstream PR 3545); not with --remote-expert-opt or STRATA_ROUTE_TAIL_RENORM; never in a prompt read, merged first window, batch or pipelined window",
    "retire_after": "",
    "retired_in": ""
   },

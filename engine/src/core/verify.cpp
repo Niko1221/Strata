@@ -808,6 +808,7 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (row_bias_device_) cudaFree(row_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -1237,6 +1238,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        if (la_out_ != nullptr) { la_logits_ = b.take<float>(T * (uint64_t) g.n_expert); la_w_ = b.take<float>(T * K); }   // pancake STRATA_LOOKAHEAD_GPU
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -2729,6 +2731,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         const bool rpub = rpub_shape && !dev_hits;
 #endif
+        // pancake STRATA_LOOKAHEAD_GPU=1 (opt-in; TEST_LEDGER.md T-189 / T-192): layer l + 1's routing predicted from this
+        // layer's MoE input, its top-10 written to the mapped table the pool's lookahead reads at this layer's doorbell.  It
+        // runs BEFORE this layer's router so it lands ahead of every doorbell publish, the fused STRATA_ROUTE_PUBLISH launch
+        // included (the fork ran it after the router, which raced that publish); the doorbell waits for it either way.  Own
+        // scratch: nothing of the window reads la_*, the output does not change.  Not in the all-resident (zero-doorbell)
+        // graph, whose windows ring no doorbell.
+        if (la_out_ != nullptr && l + 1 < le_ && NE == 512 && K == 10 && !ar_on()) {
+            const WeightRef* w_next = LayerView(wt, l + 1).get("ffn_gate_inp.weight");
+            if (w_next != nullptr) {
+                try {
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_next->data, la_logits_ + tb * NE, NE,
+                                              N, NE, n, cs);
+                    native_router_top10_multi(la_logits_ + tb * NE, la_out_ + l * la_stride_ + tb * K, la_w_ + tb * K, n, cs);
+                } catch (const std::exception& e) { err = "verify lookahead router: " + std::string(e.what()); return false; }
+            }
+        }
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
@@ -2986,6 +3004,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+            // pancake STRATA_PCIE_OFF (set_pcie_off, opt-in): the pool plans no PCIe group for this verifier (GpuPlanSink::no_pcie,
+            // counts[2] == 0 on every plan), so the flag-B wait, the staging copy and the empty grouped launch are left out.
+            // Flag B is still raised by the host (fetch_dma with nothing to copy); nothing waits for it.
+            if (!pcie_off_) {
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
@@ -2997,10 +3019,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
             }
+            }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            if (!pcie_off_) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -5997,6 +6020,49 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
+#endif
+}
+
+// pancake --grammar on (TEST_LEDGER.md T-315; basalt c7813a6c3): row t of the window just run, drawn again under the
+// grammar's mask (the request's logit_bias with every token the grammar refuses at -inf).  The logits are the window's own
+// (a lazy bitplane head or a split head writes them first, as window_logprobs does), and so are the sampling parameters,
+// the penalty row and the draw: Philox(seed, pos0 + t), the counter run() gives row t.  The pick lands in out row t, so the
+// mapped out buffer agrees with the caller's corrected row.
+bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) t; (void) pos0; (void) bias; (void) token;
+    err = "resample_row: the grammar's masked redraw is not on Metal";
+    return false;
+#else
+    if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
+    const OnDevice on_device(device_);
+    if (head_logits_ == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0 || bias.size() != (size_t) n_vocab_) {
+        err = "resample_row: no such row or a bad bias";
+        return false;
+    }
+    // STRATA_VHEAD_BITPLANE=1: head_bitplane_used_ is set when a window size's graph is CAPTURED, so after one
+    // materialization it reads false for the later replays of that graph, whose argmax still skipped head_logits_; with
+    // a bit-plane head loaded the window's logits are therefore always recomputed from head_mixed_ here.
+    if (head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr && last_t_ <= 16 &&
+        !(head_->is_split() && last_t_ <= head_->max_split_t()))   // (the capture's branch order: a split head goes first)
+        head_bitplane_used_ = true;
+    if (head_bitplane_used_) ensure_head_logits(last_t_);
+    ensure_full_logits(last_t_, false);
+    const size_t bytes = bias.size() * sizeof(float);
+    if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
+        cudaMemcpy(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "resample_row: the bias upload failed";
+        return false;
+    }
+    strata::kernels::SamplerParams sp = sampling_;
+    sp.logit_bias = row_bias_device_;
+    sp.counter = (uint64_t) pos0 + (uint64_t) t;
+    strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                   hist_d_ != nullptr ? hist_d_ + (size_t) t * (size_t) hist_len_ : nullptr,
+                                   hist_d_ != nullptr ? hist_len_ : 0, sp, m_out_ + t, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
+    token = ((volatile int32_t*) h_out_)[t];
+    return true;
 #endif
 }
 

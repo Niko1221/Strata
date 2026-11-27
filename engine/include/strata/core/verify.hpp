@@ -154,6 +154,12 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// pancake --grammar on (TEST_LEDGER.md T-315; basalt c7813a6c3): draws row `t` of the window just run again, with
+    /// `bias` (one float per vocabulary entry, -inf bans) in place of the request's logit_bias; the penalties, the filters
+    /// and the position's draw (Philox(seed, pos0 + t)) are the window's own.  `pos0` is the window's first position.  The
+    /// token is in `token`; the window's other rows are untouched.  The grammar's masked redraw of the first kept pick it
+    /// refuses; the caller then keeps rows 0..t only.  Not on Metal (false with `err`).
+    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -198,12 +204,18 @@ public:
 
     /// pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp): the NEXT run's rows 1..T-1 are drafts,
     /// so the expert pool may skip the CPU experts that only those rows name past the cap.  The decode loop says so per
-    /// window: not for a merged first window (its rows are prompt tokens), nor (grammar wave, not ported yet) while a grammar
-    /// guard enforces.  A borrow for that run only: run clears it on every path, so a window whose caller says nothing (a
+    /// window: not for a merged first window (its rows are prompt tokens), nor while a request's grammar guard enforces
+    /// (--grammar on, a tool call or JSON reply in progress: T-591).  A borrow for that run only: run clears it on every path, so a window whose caller says nothing (a
     /// prompt read, a batch or pipelined window) is never capped.
     void set_ecap_window(bool drafts) { ecap_next_ = drafts; if (next_) next_->set_ecap_window(drafts); }
     /// STRATA_VERIFY_ECAP as init took it: the cap per draft row, -1 off.
     int ecap() const { return ecap_; }
+    /// pancake STRATA_LOOKAHEAD_GPU=1 (opt-in; TEST_LEDGER.md T-189 / T-192), the router lookahead on the GPU: in every
+    /// window that publishes a doorbell, layer l + 1's router runs on layer l's MoE input (own scratch) BEFORE layer l's
+    /// routing and writes each token's top-10 to `out + l * stride` (device pointer of mapped pinned memory,
+    /// RouterLookahead's gpu table), so the CPU pool's lookahead reads it instead of computing it.  Nothing on the
+    /// window's own path reads these buffers: the output does not change.  Before `init` (it sizes the scratch).
+    void set_lookahead_out(int32_t* out, int64_t stride) { la_out_ = out; la_stride_ = stride; }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -445,6 +457,13 @@ public:
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
+    /// pancake STRATA_PCIE_OFF=1 (opt-in; fork 89da64b93, Strata-rdna3): the host-planned window graph leaves the PCIe share's
+    /// path out (no flag-B wait, no staging copy / rebase, no empty PCIe grouped launch), and the plan sink tells the pool
+    /// never to plan a PCIe group (GpuPlanSink::no_pcie), so nothing the path would have computed is lost.  The engine sets
+    /// it only with an explicit --pcie-frac 0 on one GPU (no PcieAuto, no PCIe balance, no layer split, peer or helper
+    /// GPUs).  Before the first window (the graphs are captured with it).
+    void set_pcie_off(bool off) { pcie_off_ = off; sink_.no_pcie = off; }
+    bool pcie_off() const { return pcie_off_; }
     bool device_hits_active() const {
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
@@ -598,12 +617,16 @@ private:
     // captured graphs do not change, so it costs no new capture
     int ecap_ = -1;                        ///< init: the cap per draft row, -1 off
     bool ecap_next_ = false;               ///< set_ecap_window: the next run's draft rows may be capped
+    int32_t* la_out_ = nullptr;            ///< pancake set_lookahead_out (null: off, nothing below is allocated)
+    int64_t la_stride_ = 0;
+    float *la_logits_ = nullptr, *la_w_ = nullptr;   ///< the lookahead router's scratch (carved by init only with la_out_)
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
-    int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
+    float* row_bias_device_ = nullptr;   ///< pancake resample_row's bias (--grammar on); null until the first redraw
+    int device_ = -1;                   ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
@@ -619,6 +642,7 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
+    bool pcie_off_ = false;               ///< pancake set_pcie_off: the window graphs have no PCIe share path
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)

@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/program/grammar/guard.hpp"   // pancake --grammar on (TEST_LEDGER.md T-315)
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -1079,6 +1080,10 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// pancake --grammar on|off (--serve; TEST_LEDGER.md T-315, basalt 011e13d72): a request's "grammar" key is enforced on
+    /// the sampled tokens (the vocabulary is read from the pack's tokenizer files at start).  Off (the default): the key is
+    /// ignored with a log line and nothing grammar-related runs.
+    bool grammar = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
@@ -1311,6 +1316,9 @@ void usage() {
                  "                       if that branch is revisited)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
+                 "  --grammar on|off     --serve (pancake, opt-in, default off): a request's grammar=<JSON> key (a tool\n"
+                 "                       call or a JSON reply) is held to its grammar on every decode window; reads the\n"
+                 "                       pack's tokenizer/vocab.json and token_type.json at start\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
@@ -4067,6 +4075,14 @@ int main(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
+        else if (a == "--grammar") {   // pancake T-315
+            const std::string v = next("--grammar");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "--grammar: on or off\n"); return 2; }
+            o.grammar = v == "on";
+#if defined(STRATA_GPU_METAL)
+            if (o.grammar) { std::fprintf(stderr, "--grammar on: not on Metal (no masked redraw of a window row)\n"); return 2; }
+#endif
+        }
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
@@ -8388,6 +8404,28 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    // pancake --grammar on (TEST_LEDGER.md T-315, basalt 011e13d72): the token texts the grammar walks, read from the pack's
+    // tokenizer files.  Off (the default): nothing is read and grammar_vocab stays empty.
+    std::optional<strata::program::grammar::PackVocab> grammar_vocab;
+    if (o.serve && o.grammar) {
+        auto slurp = [&](const char* name, std::string& s) {
+            std::ifstream f(std::filesystem::path(o.pack) / "tokenizer" / name, std::ios::binary);
+            s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            return f.good() || f.eof();
+        };
+        std::string vj, tj, gerr;
+        std::vector<int32_t> ends;
+        for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
+        strata::program::grammar::PackVocab pv;
+        if (!slurp("vocab.json", vj) || vj.empty() || !slurp("token_type.json", tj) || tj.empty() ||
+            !strata::program::grammar::vocab_from_pack(vj, tj, (size_t) n_vocab, ends, pv, gerr)) {
+            std::fprintf(stderr, "strata generate: --grammar on: the pack's tokenizer files cannot be read%s%s\n",
+                         gerr.empty() ? "" : ": ", gerr.c_str());
+            return 1;
+        }
+        grammar_vocab = std::move(pv);
+        std::fprintf(stderr, "strata generate: --grammar on: requests with a grammar are held to it on every window\n");
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -13223,6 +13261,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
+        // pancake STRATA_LOOKAHEAD_GPU: the router lookahead's table when it runs on the GPU (declared before `ver`, its
+        // writer, so it is freed after it)
+        struct MappedHost { void* p = nullptr; ~MappedHost() { if (p != nullptr) cudaFreeHost(p); } } la_gpu_table;
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -13492,6 +13533,31 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2) ver.set_batch_taps(true);
+#endif
+#if !defined(STRATA_GPU_METAL)
+        // pancake STRATA_LOOKAHEAD_GPU=1 (opt-in, exact: the same picks, prefetch input only; TEST_LEDGER.md T-189, T-192 -
+        // +10% decode on an RTX 3060 with mmap'd experts, the fork's default there; not measured on v0.2.23 or the 7900 XT):
+        // the lookahead's next-layer router runs in the verify window on the GPU and its picks reach the pool through mapped
+        // memory; the CPU thread no longer computes them (and predicts the next layer only).  One stage only (a layer split's
+        // other cards would need tables of their own).  Unset or 0: upstream's CPU thread, nothing allocated.
+        if (la_started && n_stages == 1 &&
+            [] { const char* v = std::getenv("STRATA_LOOKAHEAD_GPU"); return v != nullptr && std::atoi(v) != 0; }()) {
+            const int64_t stride = (int64_t) batch_max_t() * 10;
+            const size_t bytes = (size_t) (g.n_layers * stride) * sizeof(int32_t);
+            void* dptr = nullptr;
+            if (cudaHostAlloc(&la_gpu_table.p, bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dptr, la_gpu_table.p, 0) == cudaSuccess) {
+                std::memset(la_gpu_table.p, 0xff, bytes);   // -1: no pick yet
+                lookahead.set_gpu_table((const int32_t*) la_gpu_table.p, stride, 10);
+                ver.set_lookahead_out((int32_t*) dptr, stride);
+                std::fprintf(stderr, "strata generate: router lookahead on the GPU (STRATA_LOOKAHEAD_GPU=1): the verify window "
+                                     "routes layer l + 1 on layer l's input, the CPU thread only reads the picks\n");
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_LOOKAHEAD_GPU: the mapped table could not be allocated, the "
+                                     "lookahead stays on the CPU\n");
+            }
+        }
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
@@ -15064,6 +15130,32 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; fork 89da64b93 from Strata-rdna3, in every kept preset with --pcie-frac 0):
+        // the verify windows leave the PCIe share's path out (no flag-B wait, no staging copy, no empty PCIe launch per layer).
+        // Safe only while the pool can never plan a PCIe group (expert_pool_dispatch_multi: kind 1 needs m > 0, m needs
+        // pcie_num > 0 or the PCIe balance model on).  So it is taken only with an EXPLICIT --pcie-frac 0 (pcie_num 0 now),
+        // no PcieAuto (the only later writer of pcie_num but a request's own share, which is held at 0 below), no
+        // STRATA_PCIE_BALANCE, one GPU and the plain serial windows upstream's own device-hit rule asks for (fetch_off:
+        // no layer split, peer or helper GPUs, --spec-split, --adapt-async, --pipeline-windows, --batch, ADAPT_OVERLAP);
+        // and the plan sink makes the pool refuse any PCIe group (GpuPlanSink::no_pcie) whatever happens later.
+        // Refused otherwise, with the reason.  Before the first window: the graphs are captured with it.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto || pcie_auto.on ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : n_stages != 1 || !o.layer_split.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's "
+                                     "path (a request's pcie_frac is held at 0)\n");
+            } else {
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
+        }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
@@ -16394,7 +16486,8 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+                    grammar_vocab ? " grammar" : "");   // pancake T-315: "grammar" = --grammar on, a request's grammar=<JSON> is enforced (absent: upstream's line)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -18832,6 +18925,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            std::string req_grammar_text;   // pancake grammar=<compact ASCII JSON, each space written as the JSON escape backslash-u0020> (--grammar on, T-315)
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -18919,6 +19013,7 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_freq") req_penalty_freq = fv;
                     else if (key == "penalty_present") req_penalty_present = fv;
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                    else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);   // pancake T-315
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
@@ -18979,6 +19074,24 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            // pancake grammar=<compact JSON> (--grammar on, TEST_LEDGER.md T-315, basalt 011e13d72): the request's grammar,
+            // checked on every serial decode window's kept picks.  No key, or --grammar off: gguard stays null and nothing
+            // below changes.  --batch slots are refused (their windows are not checked); --pipeline-windows decodes such a
+            // request serially (pl_serial below).
+            std::unique_ptr<strata::program::grammar::Guard> gguard;
+            if (!req_grammar_text.empty() && grammar_vocab) {
+                std::string gerr;
+                if (o.batch != 0) gerr = "continuous batching is not supported";
+                else {
+                    gguard = std::make_unique<strata::program::grammar::Guard>(*grammar_vocab);
+                    if (!gguard->begin(req_grammar_text, ids.data(), ids.size(), gerr) || !gguard->on()) gguard.reset();
+                }
+                if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); continue; }
+            } else if (!req_grammar_text.empty()) {
+                std::fprintf(stderr, "strata grammar: the request has a grammar but this engine runs with --grammar off; ignored\n");
+            }
+            std::vector<float> grammar_bias;
+            int64_t grammar_resamples = 0;
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -21439,7 +21552,17 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            // (pancake STRATA_PCIE_OFF: the windows have no PCIe path, so a request's own share is held at 0; the plan sink refuses
+            // a PCIe group anyway)
+            if (ver.pcie_off() && req_pcie_frac != 0.0) {
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: a request's pcie_frac=%.2f is not applied (no PCIe path in "
+                                         "the verify windows)\n", req_pcie_frac);
+                }
+            }
+            drive.d.pcie_num = ver.device_hits_active() || ver.pcie_off() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -21811,7 +21934,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : gguard != nullptr ? "a grammar (pancake --grammar on)" : nullptr;   // only the serial windows are checked
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -22987,10 +23111,12 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 // pancake STRATA_VERIFY_ECAP (opt-in, changes the output): rows 1..T-1 are drafts unless this is a merged first
-                // window (its rows are prompt tokens).  GRAMMAR HOOK (TEST_LEDGER.md T-315 / T-591, the grammar wave, not ported
-                // yet): the grammar port sets ecap_grammar_hold from its guard (gguard && gguard->enforcing()), so a tool call or
-                // JSON reply in progress is never capped, as in the fork's T-591 tool-call gate.  Until then nothing is exempted.
-                const bool ecap_grammar_hold = false;
+                // window (its rows are prompt tokens).  No cap while the request's grammar is enforcing (TEST_LEDGER.md T-315 /
+                // T-591): a tool call or a JSON reply in progress (Guard::enforcing: on, no thinking block open, the lazy
+                // tool-call trigger fired; the guard's state is the one after the last committed token), as in the fork's T-591
+                // tool-call gate.  One window of granularity: the window that opens the call may still be capped, and the
+                // guard still masks a refused row.
+                const bool ecap_grammar_hold = gguard != nullptr && gguard->enforcing();
                 if (ver.ecap() >= 0) ver.set_ecap_window(!merged && T >= 2 && !ecap_grammar_hold);
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
@@ -23034,6 +23160,27 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (gguard != nullptr && gguard->on()) {
+                    // pancake --grammar on (T-315): the first kept pick the grammar refuses is drawn again under its mask, and the
+                    // window ends at that row - the same commit as a draft rejected at row + 1 (rows 0..row have the accepted
+                    // tokens as inputs).  A merged window's rows before T - 1 answer prompt tokens: only its last row is an output.
+                    const int g0 = merged ? T - 1 : 0;
+                    const int miss = gguard->scan(outv.data() + g0, a + 1 - g0);
+                    if (miss >= 0) {
+                        const int row = g0 + miss;
+                        gguard->mask_bias(req_bias, grammar_bias);
+                        int32_t gtok = 0;
+                        if (!ver.resample_row(row, p, grammar_bias, gtok, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        outv[(size_t) row] = gtok;
+                        a = row;
+                        if (!gguard->take(gtok))
+                            std::fprintf(stderr, "strata grammar: the masked draw at row %d of %d was token %d\n", row, T, (int) gtok);
+                        ++grammar_resamples;
+                    }
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -23062,21 +23209,40 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
+                // pancake STRATA_ADAPT_PERSIST=1 (opt-in, exact: the same work on another thread; MOD_PLAN.md section 3 item 75): one
+                // persistent worker (a JobThread, made on first use and kept for the life of the server) runs the adaptive tier beside
+                // the commit and the draft instead of a new std::thread per window; every path that joined the thread waits for the job
+                // (adapt_join).  On Linux it is pinned as the thread was (the aux CPUs) unless STRATA_ADAPT_JOB_CPU names a CPU.
+                // Unset or 0: the std::thread per window, as upstream.
+                static const bool adapt_persist = [] { const char* e = std::getenv("STRATA_ADAPT_PERSIST"); return e != nullptr && std::atoi(e) != 0; }();
+                static JobThread* adapt_worker = nullptr;   // (never freed: it lives as long as the server)
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                bool adapt_posted = false;   // (STRATA_ADAPT_PERSIST: the job went to adapt_worker)
+                auto adapt_pending = [&] { return adapt_posted || adapt_thr.joinable(); };
+                auto adapt_join = [&] {
+                    if (adapt_posted) { adapt_worker->wait(); adapt_posted = false; }
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                };
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    if (adapt_persist) {
+                        if (adapt_worker == nullptr) adapt_worker = new JobThread();
+                        adapt_worker->post([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                        adapt_posted = true;
+                    } else {
+                        adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    }
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
@@ -23086,7 +23252,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -23099,10 +23265,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -23141,7 +23307,7 @@ int main(int argc, char** argv) {
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -23155,9 +23321,9 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
-                if (adapt_thr.joinable()) {
+                if (adapt_pending()) {
                     const Clock::time_point taj0 = Clock::now();
-                    adapt_thr.join();
+                    adapt_join();
                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
@@ -23579,6 +23745,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (gguard != nullptr)   // pancake --grammar on (T-315): stderr only, the DONE line is upstream's
+                std::fprintf(stderr, "strata grammar: %lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)\n",
+                             (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
+                             gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
@@ -24585,6 +24755,25 @@ int main(int argc, char** argv) {
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+        }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; the serve loop's rule above): an explicit --pcie-frac 0 on one GPU, no PCIe
+        // balance, the plain windows upstream's device-hit rule asks for (fetch_off); pcie_num stays 0 in this loop, and the plan
+        // sink refuses any PCIe group (GpuPlanSink::no_pcie).  Before the first window.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : !o.layer_split.empty() || !stages.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's path\n");
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
