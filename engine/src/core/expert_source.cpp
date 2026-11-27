@@ -3591,7 +3591,10 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         // (worker runs from work_x_ / work_res_) so the freshest L+1/L+2 prediction is never skipped!
         if (pending_) skipped_.fetch_add(1, std::memory_order_relaxed);  // superseded unstarted older layer
         n_tok_ = std::min<int64_t>(n_tok, 8);
-        std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
+        if (gpu_table_ != nullptr)   // pancake STRATA_LOOKAHEAD_GPU: layer + 1's picks, written by the window before this doorbell
+            gids_.assign(gpu_table_ + layer * gpu_stride_, gpu_table_ + layer * gpu_stride_ + n_tok_ * gpu_k_);
+        else
+            std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
         has_res_ = host_res != nullptr;
         if (has_res_) {   // the rows of layer + 1 .. + depth, as they are now: the table changes while this runs
@@ -3717,7 +3720,8 @@ void RouterLookahead::run() {
             busy_ = true;
             layer = layer_;
             nt = n_tok_;
-            work_x_.assign(x_.data(), x_.data() + (size_t) (nt * n_embd_));
+            if (gpu_table_ != nullptr) work_gids_ = gids_;   // pancake STRATA_LOOKAHEAD_GPU (x_ is not written then)
+            else work_x_.assign(x_.data(), x_.data() + (size_t) (nt * n_embd_));
             if (has_res_) {
                 work_res_ = res_;
                 host_res = work_res_.data();
@@ -3739,6 +3743,19 @@ void RouterLookahead::run() {
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
+        if (gpu_table_ != nullptr) {
+            // pancake STRATA_LOOKAHEAD_GPU (T-192): the GPU's picks as logits - rank j of a token scores gpu_k_ - j, every
+            // other expert -1 below them all (and skipped below: a pick of -1 is "none yet", never a guess).  Only the next
+            // layer is published: a deeper layer has nothing to rank, so the depth is 1 in effect.
+            if (dj > 0) break;
+            std::fill(logits.begin(), logits.begin() + (size_t) (nt * n_expert_), -1.0f);
+            for (int64_t t = 0; t < nt; ++t)
+                for (int j = 0; j < gpu_k_; ++j) {
+                    const size_t gi = (size_t) (t * gpu_k_ + j);
+                    const int32_t e = gi < work_gids_.size() ? work_gids_[gi] : -1;
+                    if (e >= 0 && e < n_expert_) logits[(size_t) (t * n_expert_ + e)] = (float) (gpu_k_ - j);
+                }
+        } else
 #if defined(__aarch64__) && !defined(STRATA_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
         strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                   work_x_.data(), (int) nt, logits.data());
@@ -3769,8 +3786,9 @@ void RouterLookahead::run() {
             }
         }
 #endif
-        const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
-        const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
+        int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
+        if (gpu_table_ != nullptr) kmax = std::min(kmax, gpu_k_);   // pancake STRATA_LOOKAHEAD_GPU: the GPU publishes its top-gpu_k_ only
+        const int ks[3] = {std::min(k_, kmax), (int) std::min<int64_t>(k_ + 4, kmax), kmax};
         std::vector<uint64_t> sm;
         if (stats_on_) sm.assign((size_t) (3 * words_), 0);
         for (int64_t t = 0; t < nt; ++t) {
@@ -3780,6 +3798,7 @@ void RouterLookahead::run() {
                               [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
             for (int j = 0; j < kmax; ++j) {
                 const int64_t e = order[(size_t) j];
+                if (gpu_table_ != nullptr && lt[(size_t) e] < 0.0f) break;   // (no GPU pick left for this token)
                 if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;   // on the GPU
                 if (j < k_) {
                     const auto it = std::find(want.begin(), want.end(), e);
@@ -3804,6 +3823,7 @@ void RouterLookahead::run() {
                                   [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
                 for (int j = 0; j < k_; ++j) {
                     const int32_t e = order[(size_t) j];
+                    if (gpu_table_ != nullptr && lt[(size_t) e] < 0.0f) break;   // (pancake STRATA_LOOKAHEAD_GPU: no pick left)
                     if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;
                     auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
                     if (it == votes.end()) votes.emplace_back(64 - j, e);
