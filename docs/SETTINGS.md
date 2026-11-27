@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (798)
+## Switches you can turn on (801)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -231,6 +231,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_ATTN_PROBE_NEEDLE` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_B70_KERNELS` | text | Intel Arc | - |
 | `STRATA_INK_B70_TURBO` | text | NVIDIA and AMD, Intel Arc | - |
+| `STRATA_INK_DEC_SPLITS` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_DF2_RING_PLAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -246,6 +247,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_INTELARC_BMG_FAST` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_FP8_KV` | text | Intel Arc | - |
+| `STRATA_INK_KEEP_CHUNK` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_KV_FLOOR_MIB` | number | AMD | - |
 | `STRATA_INK_KV_K8V4` | on / off | NVIDIA and AMD | - |
@@ -257,6 +259,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_M5MAX_EXACT` | on / off | Mac | - |
 | `STRATA_INK_MAX_PREFILL_CHUNK` | number | AMD | - |
 | `STRATA_INK_NUMA` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_PIN_CORE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_PREFILL_CAP` | number | NVIDIA and AMD | - |
 | `STRATA_INK_R9700` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_R9700_ASYNC_CKPT` | text | AMD | - |
@@ -815,7 +818,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (308)
+## Switches that go back to earlier behaviour (311)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -898,6 +901,7 @@ version made it the default.
 | `STRATA_IL_PAD` | number | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | v0.2.24 | - |
 | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | v0.2.24 | - |
+| `STRATA_INK_ATTN_TILED` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_B70_OFF` | text | Intel Arc | v0.2.25 | - |
 | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_DF2_NO_Q4_SCREEN` | on / off | Intel Arc | v0.2.25 | - |
@@ -942,6 +946,8 @@ version made it the default.
 | `STRATA_INK_PROMOTE_ASYNC` | text | AMD | v0.2.21 | - |
 | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_ROCBLAS` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_INK_ROCBLAS_DENSE` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_RTX5060TI` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5090` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
