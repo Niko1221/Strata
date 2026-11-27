@@ -12482,6 +12482,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_TC_ANY_SMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 1746,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "[checked] opt-in (CUDA): allows the split GDN TC scan to run on <48-SM sm_80+ GPUs (e.g. RTX 3060/4060/5060) across waves; non-bitwise reduction order, zero effect on >=48-SM GPUs (src/prefill/kernels.cu; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC_FUSE",
    "backends": [
     "cuda-hip"
@@ -78333,5 +78361,5 @@
    }
   }
  ],
- "count": 1963
+ "count": 1964
 }
