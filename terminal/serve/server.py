@@ -34,6 +34,7 @@ if sys.platform == "win32":
 import argparse
 import contextlib
 import collections
+import copy
 import base64
 import hashlib
 import hmac
@@ -320,7 +321,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, EFFORT, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
@@ -331,6 +332,7 @@ from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
+from serve import status_page  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
@@ -354,6 +356,10 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import agent_loop  # noqa: E402
+from serve import loop_guard  # noqa: E402  (ported from Project Maya, MIT)
+from serve.server_parts.loop_guard_api import LOOP_STOP_NOTE, LoopGuardService, loop_guard_setting  # noqa: E402,F401
+from serve.server_parts.loop_guard_api import THINK_GRACE, budget_grace, budget_grace_setting, think_boundary  # noqa: E402,F401
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -2167,6 +2173,9 @@ class StrataEngine:
                 return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
             return keys0
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+        rf = (sampling or {}).get("_reply_from")        # the server's own continuation (the loop guard's penalty): where its reply began
+        if isinstance(rf, int) and not isinstance(rf, bool) and 0 < rf < orig_len:
+            orig_len = rf
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
@@ -2758,8 +2767,11 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}"
+        rf = (sampling or {}).get("_reply_from")         # the loop guard's penalty in a continued pass: the window counts
+        pen = self.pen_from_key(rf, len(ids)) \
+            if isinstance(rf, int) and not isinstance(rf, bool) and 0 < rf < len(ids) else ""   # from the reply's start
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}{pen} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}{pen}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4335,7 +4347,7 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
-class Service:
+class Service(LoopGuardService):
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
@@ -4412,6 +4424,10 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.turn_log = None                             # item 73: path of the per-turn JSONL log (None: off)
+        self.turn_log_lock = threading.Lock()
+        self.agent_loop = agent_loop.Settings()          # A38 (STRATA_AGENT_COUNTERS=1): counters in the turn log
+        self.agent_loop_counts = {"counted": 0}
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -4450,7 +4466,9 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.reasoning_budget_grace = 0                  # Maya #613 (opt-in): the budget closes at a sentence's or line's end, this many tokens at most later
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
+        self.init_loop_guard(THINK_END)                  # serve/loop_guard.py (server_parts/loop_guard_api.py)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
@@ -5335,6 +5353,54 @@ class Service:
         finds none here gets inkling_dialect.DEFAULT_EFFORT (low, or STRATA_INKLING_EFFORT)."""
         return self.shared.get("reasoning_effort") or self.config_effort
 
+    def request_effort(self, req) -> str | None:
+        """The thinking level a request asks for, in the template's words (low, medium, xhigh, ...; None: thinking off
+        or a level this family does not know), else the server's default level (effort_default)."""
+        req = req if isinstance(req, dict) else {}
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        output = req.get("output_config") if isinstance(req.get("output_config"), dict) else {}
+        for given in (req.get("reasoning_effort"), reasoning.get("effort"), ctk.get("reasoning_effort"),
+                      output.get("effort"), self.effort_default()):
+            if given is not None and given != "":
+                return EFFORT.get(str(given).strip().lower())
+        return None
+
+    def _agent_counters(self, messages) -> dict | None:
+        """A38 (serve/agent_loop.py, STRATA_AGENT_COUNTERS=1): the request's behaviour counters from the client's own
+        messages.  Nothing here may fail the request: an error is said in the server window and nothing is counted."""
+        try:
+            agent = agent_loop.counters(messages, self.loop_guard_behaviour.tools)
+        except Exception as e:
+            print(f"[strata] agent-loop counters skipped ({type(e).__name__}: {e})", flush=True)
+            return None
+        if agent is not None:
+            with self.status_lock:
+                self.agent_loop_counts["counted"] += 1
+        return agent
+
+    def _write_turn_log(self, rec: dict, max_new, effort: str | None = None, agent: dict | None = None) -> None:
+        """Item 73: append one JSON line for a finished request to the "turn_log" file - the history record (numbers
+        only: no prompt, answer or tool text; the thinking tokens are its "reasoning_tokens") plus the reply cap, the
+        request's thinking level, `effort` (low, medium, ...; None: thinking off or a level the family does not know),
+        and the model.  A write error is said once and turns the log off; it never fails the request."""
+        path = self.turn_log
+        if not path:
+            return
+        line = dict(rec)
+        line["max_new"] = max_new
+        line["effort"] = effort
+        line["model"] = getattr(self, "model", None)
+        if agent:                                        # A38 (STRATA_AGENT_COUNTERS=1): the request's behaviour counters
+            line["agent"] = agent
+        try:
+            text = json.dumps(line, separators=(",", ":"), default=str)
+            with self.turn_log_lock, open(path, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[strata] per-turn log off: {path}: {e}", flush=True)
+            self.turn_log = None
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
@@ -5502,17 +5568,26 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+        with self.status_lock:
+            guard = self.loop_guard_view()               # (what the loop guard did since start)
+            agent_view = dict(self.agent_loop_counts, **self.agent_loop._asdict()) if self.agent_loop.active else None
+        out = {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+               "conversation_cache": conversation_cache_view(engine, hist, totals, parked), "loop_guard": guard,
+               "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+               "hardware_static":
+               tel["static"], "history": tel["history"], "time": now}
+        if agent_view is not None:                       # A38: only when STRATA_AGENT_COUNTERS is on
+            out["agent_loop"] = agent_view
+        return out
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
         with self.status_lock:
             s, t = dict(self.status), dict(self.totals)
+            guard = dict(self.loop_guard_counts)
+            behaviour = dict(self.loop_guard_behaviour_counts)
+            counted = self.agent_loop_counts["counted"] if self.agent_loop.active else None
             running = len(self.live_reqs) or int(bool(s.get("busy")))
             prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
             prompt_s, decode_s = t["prompt_ms"] / 1000, t["decode_ms"] / 1000
@@ -5546,7 +5621,11 @@ class Service:
             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
              t.get("tool_args_repaired", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
+            *self.loop_guard_rows(guard, behaviour),
         ]
+        if counted is not None:
+            rows.append(("strata:agent_loop_counted_total", "counter",
+                         "Requests with agent-loop counters (STRATA_AGENT_COUNTERS)", counted))
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
         cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         rows += [
@@ -5735,8 +5814,30 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
+        # A38: counted from the client's own messages, before the loop guard adds to them
+        agent = self._agent_counters(messages) if self.agent_loop.active else None
+        guarded = self._loop_guard_on(req)
+        if guarded:                                      # the loop guard across turns (Maya's prepare)
+            messages, blocked, looping, asked = self._guarded_messages(messages)
+            messages, behaviour = self._behaviour(asked, messages)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        if isinstance(req, dict):                        # (the request is also the sampling dict _run reads)
+            for key in ("_loop_blocked", "_loop_keep", "_loop_behaviour", "_agent_counters"):
+                req.pop(key, None)
+            if agent is not None:
+                req["_agent_counters"] = agent
+            if guarded and behaviour:                    # (item 33: the answer's done["loop_guard"] lines)
+                req["_loop_behaviour"] = behaviour
+            if guarded and tools and not force:
+                # a call made again after the guard's notes is answered by the server in this answer (_run), and in a
+                # conversation that repeats itself the answer may not end the turn with nothing new
+                if blocked:
+                    req["_loop_blocked"] = self._block_suffixes(blocked, tools, kwargs)
+                if looping:
+                    keep = self._keep_suffix(tools, kwargs)
+                    if keep is not None:
+                        req["_loop_keep"] = keep + [sorted(loop_guard.said_before(asked))]
         if force and (kwargs.get("enable_thinking", True) is False or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6090,6 +6191,7 @@ class Service:
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        asked_temperature = (sampling or {}).get("temperature")   # (the turn log: what the request itself sent, or None)
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
@@ -6319,13 +6421,203 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
+                    # the loop guard (serve/loop_guard.py, Project Maya): every id the engine writes goes through it;
+                    # the parser reads only what lies before the short tail it holds back (`guard_held`, at most
+                    # HOLD_MAX tokens).  Without it (off) each id is read at once, as before.
+                    guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
+                                                     piece=self._guard_piece()) \
+                        if self._loop_guard_on(sampling) else None
+                    guard_held: list[int] = []          # written, held back by the guard (always this pass's tail)
+                    # across turns (prepare put them in the request): the calls this answer may not make again -
+                    # while there are any, the answer's calls are held back (`pending_evs`) until it ends, and one
+                    # that ends it alone with a blocked call never goes out: the server answers it in the prompt and
+                    # the model goes on - and, in a conversation that repeats itself, an answer that would end the
+                    # turn with nothing new goes on (KEEP_NOTE), at most loop_guard.KEEP_MAX times
+                    blocked = {(b[0], b[1]): b for b in ((sampling or {}).get("_loop_blocked") or [])} \
+                        if guard is not None else {}
+                    keep = (sampling or {}).get("_loop_keep") if guard is not None else None
+                    seen_before = set(keep[2]) if keep else set()
+                    said, pending_evs, tries = [], [], {}
+                    kept_n, called, sent_call = 0, False, False
+                    server_next = None                  # (ids, thinks): the server's own words that follow this pass
+                    server_words = 0                    # the server's own tokens in the prompt (not counted in n)
+                    # Maya #613 (opt-in): past the budget the thinking closes at its first sentence or line end
+                    # (think_tail: the reasoning's last characters), at most `grace` tokens later
+                    grace = budget_grace(self.reasoning_budget_grace, budget, max_new)
+                    think_tail = ""
+
+                    def server_turn():
+                        """At the model's end of turn: the server's own continuation, or None (the turn ends).  A
+                        blocked call alone in what was held back is answered by the server (block_result, block_note,
+                        the next thinking steered away from it); an answer with nothing new in a looping conversation
+                        is told to keep going.  Sets the sampling for the next pass (loop_guard.block_sampling)."""
+                        nonlocal kept_n, called, sampling
+                        key = None
+                        try:                            # what the parser still holds (a call waits for its turn's end)
+                            peek = copy.deepcopy(parser).finish("stop")
+                        except Exception:
+                            peek = []
+                        whole = pending_evs + peek
+                        if blocked:
+                            calls = [e for e in whole if e.kind == "tool_call"]
+                            if not sent_call and len(calls) == 1 and calls[0].call is not None and not any(
+                                    e.kind == "content" and (e.text or "").strip() for e in whole):
+                                key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
+                                key = key if key in blocked else None
+                        text = "".join(said) + "".join(e.text or "" for e in peek if e.kind == "content")
+                        made_call = called or any(e.kind == "tool_call" for e in peek)
+                        if key is None and keep and not made_call and kept_n < loop_guard.KEEP_MAX and \
+                                (not answered or loop_guard.stops_short(text, seen_before)):
+                            kept_n += 1
+                            print(f"[strata] loop guard: the model would end its turn with nothing "
+                                  f"({' '.join(text.split())[:80]!r}): kept going ({kept_n}. time in this answer)",
+                                  flush=True)
+                            with self.status_lock:
+                                self.loop_guard_counts["kept_going"] += 1
+                            ids_k, thinks = list(keep[0]), bool(keep[1])
+                            if answered and thinks and self.think_end_id is not None:
+                                ids_k, thinks = ids_k + [self.think_end_id], False
+                            steer = self.tok.encode(loop_guard.keep_steer(kept_n)) if thinks else []
+                            sampling = loop_guard.block_sampling(sampling, kept_n)
+                            return ids_k + steer, thinks
+                        if key is None:
+                            return None
+                        _, args, times, suffix, thinks = blocked[key]
+                        rep = loop_guard.ToolRepeat(key[0], times)
+                        pending_evs.clear()             # the call never goes out
+                        called = False
+                        # v0.2.23's markup hold saw the call announced (tool_start): forget it, or the reply would say a
+                        # call of it was cut off (strata_unread_tool_markup) though the server answered it itself
+                        gone = {e.call.id for e in whole if e.kind in ("tool_start", "tool_call") and e.call is not None}
+                        hold.started -= gone
+                        hold.finished -= gone
+                        hold.calls = bool(hold.started or hold.finished)
+                        tries[key] = tries.get(key, 0) + 1
+                        print(f"[strata] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes "
+                              f"({rep.times} runs, the same result): blocked ({tries[key]}. time in this answer), not "
+                              "run - a note, the thinking steered away and on", flush=True)
+                        with self.status_lock:
+                            self.loop_guard_counts["tool_blocked"] += 1
+                        steer = self.tok.encode(loop_guard.block_steer(rep, args, tries[key])) if thinks else []
+                        sampling = loop_guard.block_sampling(sampling, tries[key])
+                        return list(suffix) + steer, bool(thinks)
+
+                    def flush_pending():
+                        nonlocal sent_call, answered
+                        for ev in pending_evs:
+                            sent_call = sent_call or ev.kind == "tool_call"
+                            answered = answered or ev.kind != "reasoning"
+                            yield "event", ev
+                        pending_evs.clear()
+
+                    def discard(toks):
+                        """Tokens the engine wrote that are not kept (a pass ended before they were read): out of
+                        this pass's ids, the output and the count, as if never written."""
+                        nonlocal n
+                        if toks:
+                            del seg[-len(toks):]
+                            del raw_ids[-len(toks):]
+                            n -= len(toks)
+
+                    def release(toks):
+                        """Reads `toks` (written ids, in order) into the reply: the parser, the events, the checks
+                        that end a pass.  -> None, or the index after the token that ended this pass (the caller
+                        discards the rest)."""
+                        nonlocal thinking_n, run_len, run_tok, repeated, tail, answered, reasoning_text, last_out
+                        nonlocal last_print, finish, looped, next_loop_check, repeat_coverage, recover_prompt
+                        nonlocal thought, wrap, force, opens, called, think_tail
+                        for i, t in enumerate(toks):
+                            thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                            run_len = run_len + 1 if t == run_tok else 1
+                            run_tok = t
+                            if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                repeated = True     # #606: a degenerate output, not an answer: end it here
+                                return i + 1
+                            piece = detok.push(t)
+                            tail = (tail + piece)[-2:]
+                            if inkling_special_ids is not None:
+                                evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
+                            else:
+                                evs = cut(parser.feed(piece))
+                            self._note(n, evs, st, rate)
+                            last_print = self._progress(last_print, st=st)
+                            for ev in evs:
+                                if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    reasoning_text += ev.text or ""
+                                if ev.kind == "reasoning" and grace:
+                                    think_tail = (think_tail + (ev.text or ""))[-16:]
+                                if ev.kind == "content":
+                                    said.append(ev.text or "")
+                                elif ev.kind == "tool_call":
+                                    called = True
+                                if blocked and (pending_evs or ev.kind.startswith("tool")):
+                                    pending_evs.append(ev)      # (a call: held back until the answer ends)
+                                    continue
+                                if ev.kind in ("content", "tool_start", "tool_call"):
+                                    answered = True
+                                yield "event", ev
+                            if evs:
+                                last_out = time.perf_counter()
+                            elif time.perf_counter() - last_out >= KEEPALIVE_S:
+                                last_out = time.perf_counter()
+                                yield "ping", None
+                            if stops is not None and stops.hit is not None:
+                                finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                return i + 1
+                            if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                    and n >= next_loop_check and not parser.buf and not parser.pending
+                                    and not detok.pending()):
+                                next_loop_check = n + LOOP_CHECK_EVERY
+                                repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                if repeat_coverage >= LOOP_COVERAGE:
+                                    if self.reasoning_loop_recovery == "stop":
+                                        looped = True        # #728: end the reply here, as for a repeated token
+                                        return i + 1
+                                    if not emb:              # "recover": not for a request with pictures
+                                        unread = len(toks) - i - 1 + len(guard_held)   # (written after it: not kept)
+                                        recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids[:len(raw_ids) - unread])
+                                        if recover_prompt is not None:
+                                            return i + 1
+                            if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                thought += 1
+                                # at a clean point: no tag held back, no character split across tokens
+                                if thought >= budget and parser.clean and not detok.pending() and (
+                                        not grace or thought >= budget + grace or think_boundary(think_tail)):
+                                    wrap = True             # (with grace: at a sentence's or line's end, Maya #613)
+                                    return i + 1
+                            if force:
+                                if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
+                                    force = None    # the model is writing a call of its own
+                                elif parser.state == "content" and parser.clean and not detok.pending():
+                                    opens = True
+                                    return i + 1
+                        return None
+
+                    def guard_defers(act) -> bool:
+                        """One event is handled once (see server_parts/loop_guard_api.py): a run of one id is #606's
+                        while that is on, a loop in the thinking #728's while that is configured.  Then the guard
+                        forgets it (its counts and events as if unseen)."""
+                        thinking_loop = act.where == "thinking" or (guard.think_end is None and act.where == "answer"
+                                                                    and parser.state in ("reasoning", "rcall"))
+                        mine = not (thinking_loop and self.reasoning_loop_recovery)
+                        if mine and self.repeat_stop_tokens:
+                            block = raw_ids[-act.period:]
+                            mine = len(set(block)) > 1
+                        if mine:
+                            return False
+                        guard.events.pop()
+                        if act.where in guard.hits:
+                            guard.hits[act.where] -= 1
+                        return True
+
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            # (with grace the engine holds at the end of the grace, so the boundary can be waited for)
+                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + grace - thought), int(hold_end))
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
@@ -6338,8 +6630,16 @@ class Service:
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        left = max_new - n
+                        if server_words:                # the prompt holds the server's own words too: the context caps it
+                            left = max(1, min(left, self.engine.max_context - CTX_SLACK - len(prompt)))
+                        smp_call, n_call = guard.sampling(pass_sampling, n, left) if guard is not None \
+                            else (pass_sampling, left)
+                        if smp_call is not pass_sampling:   # the guard's short penalty: its window counts from the reply's start
+                            smp_call = {**smp_call, "_reply_from": len(ids)}
+                        gen = self.engine.generate(prompt, n_call, smp_call, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, n_call, smp_call, cancel)
+                        pass_start, act = n, None       # the count before this pass; the guard's action in it
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -6368,67 +6668,47 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
+                                    if guard_held:      # what the guard still held back is read first
+                                        rel, guard_held[:] = list(guard_held), []
+                                        k = yield from release(rel)
+                                        if k is not None:
+                                            discard(rel[k:])
+                                            n -= 1          # (the stop token: never kept)
+                                            break
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
+                                    if (blocked or keep) and not cancel.is_set():
+                                        server_next = server_turn()
+                                        if server_next is not None:
+                                            n -= 1      # (the stop token: the server's words take its place)
+                                            break
                                     finish = "stop"
                                     raw_ids.append(t)
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                run_len = run_len + 1 if t == run_tok else 1
-                                run_tok = t
-                                if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
-                                    repeated = True     # #606: a degenerate output, not an answer: end it here
-                                    break
-                                piece = detok.push(t)
-                                tail = (tail + piece)[-2:]
-                                if inkling_special_ids is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
+                                if guard is None:
+                                    rel = (t,)
                                 else:
-                                    evs = cut(parser.feed(piece))
-                                self._note(n, evs, st, rate)
-                                last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
-                                        answered = True
-                                    yield "event", ev
-                                if evs:
-                                    last_out = time.perf_counter()
-                                elif time.perf_counter() - last_out >= KEEPALIVE_S:
-                                    last_out = time.perf_counter()
-                                    yield "ping", None
-                                if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    guard_held.append(t)
+                                    act = guard.push(t, n)
+                                    if act is not None and guard_defers(act):
+                                        act = None
+                                    if act is not None:
+                                        break           # (gen.close(): STOP + drain; handled below)
+                                    k = len(guard_held) - guard.hold
+                                    rel = guard_held[:k] if k > 0 else ()
+                                    if k > 0:
+                                        del guard_held[:k]
+                                    elif time.perf_counter() - last_out >= KEEPALIVE_S:
+                                        last_out = time.perf_counter()
+                                        yield "ping", None
+                                k = yield from release(rel)
+                                if k is not None:
+                                    discard(list(rel[k:]) + guard_held)
+                                    guard_held.clear()
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
-                                        and not detok.pending()):
-                                    next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
-                                            break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
-                                                break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and parser.clean and not detok.pending():
-                                        wrap = True
-                                        break
-                                if force:
-                                    if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
-                                        force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
-                                        opens = True
-                                        break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -6459,6 +6739,68 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if server_next is not None and not cancel.is_set():
+                            # the server's own words (a blocked call answered, or keep going) and on from there: a new
+                            # turn of the model's, read by a fresh parser
+                            suffix, thinks = server_next
+                            server_next = None
+                            room = self.engine.max_context - CTX_SLACK - len(prompt) - len(seg) - len(suffix)
+                            if room > 1 and n < max_new:
+                                prompt = prompt + seg + suffix
+                                server_words += len(suffix)
+                                parser = self.parser_cls(thinking=bool(thinking and thinks),
+                                                         tools=with_history_tools(tools, sampling), stream_tools=True,
+                                                         recover=self.tool_call_recovery, declared_only=declared_only,
+                                                         deferred=deferred or self.undeclared_tool_calls == "call")
+                                detok = Detokenizer(self.tok)
+                                said.clear()
+                                guard.restart(raw_ids, bool(thinking and thinks))
+                                continue
+                            finish = "stop"
+                        server_next = None
+                        if guard_held and act is None:
+                            rel, guard_held[:] = list(guard_held), []
+                            if cancel.is_set():
+                                discard(rel)
+                            else:               # the pass ended (max tokens, non-finite logits): the held tail is read now
+                                k = yield from release(rel)
+                                if k is not None:
+                                    discard(rel[k:])
+                        if act is not None:
+                            # the loop guard saw a loop: its repeats not read yet are dropped (what went out stays),
+                            # after a third loop in the thinking the thinking is closed with the model's own
+                            # end-of-thinking token; then on from what is kept with a short repetition penalty
+                            # (guard.sampling) - or, a loop that came back in the answer, the answer ends there
+                            drop = min(act.drop, len(guard_held))
+                            if drop:
+                                del guard_held[-drop:]
+                                discard(seg[-drop:])
+                            rel, guard_held[:] = list(guard_held), []
+                            if act.kind == loop_guard.CLOSE_THINKING and guard.think_end is not None:
+                                rel.append(guard.think_end)
+                                seg.append(guard.think_end)
+                                raw_ids.append(guard.think_end)
+                                n += 1
+                            guard.resume(raw_ids, act)
+                            self._loop_noted(act, n)
+                            k = None if cancel.is_set() else (yield from release(rel))
+                            if k is not None:
+                                discard(rel[k:])
+                            elif not cancel.is_set():
+                                if act.kind == loop_guard.STOP:
+                                    finish = "stop"
+                                    if not answered:    # (never a silent end after the thinking)
+                                        yield "event", Event("content", LOOP_STOP_NOTE)
+                                    break
+                                if n < max_new:
+                                    prompt = prompt + seg
+                                    continue
+                        if (guard is not None and act is None and n_call < left and n - pass_start >= n_call
+                                and finish != "stop" and not (wrap or opens or nonfinite or repeated or looped)
+                                and recover_prompt is None and not cancel.is_set()):
+                            # the guard's short penalty ended that call: on with the request's own sampling
+                            prompt = prompt + seg
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -6492,6 +6834,8 @@ class Service:
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                             prompt = recover_prompt
+                            if guard is not None:
+                                guard.det.reset(raw_ids)
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
                             if trace is not None:
@@ -6522,6 +6866,8 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if guard is not None:
+                                    guard.thinking_closed(raw_ids)
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -6544,6 +6890,8 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if guard is not None:
+                                    guard.thinking_closed(raw_ids)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -6591,6 +6939,8 @@ class Service:
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
+                                    if guard is not None:
+                                        guard.restart(raw_ids, False)
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
                                             yield "event", ev
@@ -6607,6 +6957,7 @@ class Service:
                         if wrap:
                             wraps += 1
                             reached, opener = thought, ""
+                            past = max(0, thought - (budget or thought)) if grace else 0
                             if self.inkling and INKLING_REWRAP_BUDGET > 0 and budget:
                                 # #7084: the model may open a second thinking turn after the wrap-up; with the budget cleared nothing capped it (32,000 hidden
                                 # tokens, an empty reply).  Keep it armed for such a turn, shorter; the second wrap-up also opens the text turn so the model answers.
@@ -6628,7 +6979,9 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+                            print(f"[strata] thinking budget reached ({reached} tokens"
+                                  + (f", {past} past it to a sentence or line end" if past else "")
+                                  + "): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
                         for t in extra:
@@ -6643,6 +6996,13 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        if guard is not None:
+                            if wrap:
+                                guard.thinking_closed(raw_ids)
+                            else:
+                                guard.det.reset(raw_ids)
+                    if pending_evs and not cancel.is_set():
+                        yield from flush_pending()      # (the answer ended: its held-back calls go out)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -6692,6 +7052,8 @@ class Service:
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "reasoning_tokens": thinking_n,         # (the status page and the turn log read it)
+                                "temperature": asked_temperature,       # A21: None when the request sends none
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
@@ -6706,6 +7068,10 @@ class Service:
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
+                            self._write_turn_log(self.history[-1], max_new,
+                                                 self.request_effort(sampling) if thinking else None,
+                                                 (sampling or {}).get("_agent_counters")
+                                                 if self.agent_loop.counters else None)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -6833,6 +7199,10 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if guard is not None and guard.events:          # what the loop guard did in this answer
+            done["loop_guard"] = guard.summary()
+        if (sampling or {}).get("_loop_behaviour"):      # item 33: the behaviour counters at their thresholds
+            done["loop_guard"] = done.get("loop_guard", []) + list(sampling["_loop_behaviour"])
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -7259,6 +7629,7 @@ def make_handler(svc: Service):
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
+        watch_lock = None                                   # 5.10: set with watch_done (_watch_client)
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
@@ -7432,6 +7803,10 @@ def make_handler(svc: Service):
             was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
+            # LEADS.md "bugs 5.5-5.10", 5.10 (aktalascloud/strata-legacy-gpu 3da17a80fe): one lock serializes the
+            # watcher's EOF decision with _json retiring a finished response, so a client that closes right after
+            # the last body byte is not logged (and cancelled) as "disconnected"
+            self.watch_lock = threading.Lock()
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
@@ -7449,9 +7824,12 @@ def make_handler(svc: Service):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
-                    if gone and not done.is_set():
-                        self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                    if gone:
+                        with self.watch_lock:                # 5.10: decided against a retiring _json
+                            if done.is_set():
+                                return
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
@@ -7508,6 +7886,11 @@ def make_handler(svc: Service):
                         if key in obj:
                             self.record[key] = obj[key]
             body = json.dumps(obj, ensure_ascii=False).encode()
+            # 5.10: the response is complete; a client may close right after its last Content-Length byte, so the
+            # watcher retires first (a failed send still reaches do_POST's own disconnect handling)
+            if self.watch_done is not None:
+                with self.watch_lock:
+                    self.watch_done.set()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             for k, v in (headers or {}).items():
@@ -7876,8 +8259,32 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif path == "/status":
+            elif path in ("/status", "/pancake", "/status.json"):
+                # the project status page (serve/status_page.py): a browser asking for /status (Accept: text/html, or
+                # ?html=1) and /pancake get the page, drawn on the server so it reads with JavaScript off; with an API
+                # key set, the values only for a request that carries it.  /status.json is its data.  Plain /status stays
+                # the API's JSON.  All of it behind the Host check (parse_request); the page's own routes also refuse a
+                # request that names another web page's Origin when there is no key, as /v1 does.
+                html_page = path == "/pancake" or (path == "/status" and status_page.wants_html(
+                    self.headers.get("Accept", ""), urlsplit(self.path).query))
+                if (html_page or path == "/status.json") and self._foreign_page(body=False):
+                    return
+                if html_page:
+                    auth = self.headers.get("Authorization", "")
+                    given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+                    body = status_page.page(svc, not svc.api_key or matched_key(given, svc.api_key) is not None)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", PAGE_CSP)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if not self._authorized():                  # #212: it shows the end of the last answer
+                    return
+                if path == "/status.json":
+                    self._json(200, status_page.build(svc))
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
@@ -9927,6 +10334,28 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
+    tl = os.environ.get("STRATA_TURN_LOG") or cfg.get("turn_log")   # item 73: one JSON line per request, no text
+    if tl:
+        if not isinstance(tl, str):
+            raise SystemExit(f"[strata] config \"turn_log\" must be a file path, not {tl!r}")
+        svc.turn_log = os.path.abspath(os.path.expanduser(tl))
+        print(f"[strata] per-turn log: {svc.turn_log} (numbers only, no prompt or answer text)", flush=True)
+    svc.agent_loop = agent_loop.settings()               # A38: STRATA_AGENT_COUNTERS=1 (default off)
+    if svc.agent_loop.active:
+        print("[strata] agent-loop counters in the turn log (STRATA_AGENT_COUNTERS)", flush=True)
+    svc.reasoning_budget_grace = budget_grace_setting(cfg)   # Maya #613 (opt-in; Maya uses 512)
+    if svc.reasoning_budget_grace:
+        print(f"[strata] thinking budget: closed at a sentence or line end, at most {svc.reasoning_budget_grace} tokens "
+              "past it (reasoning_budget_grace)", flush=True)
+    svc.loop_guard = loop_guard_setting(cfg)            # (STRATA_LOOP_GUARD=0 or "loop_guard": false: off)
+    if not svc.loop_guard:
+        print("[strata] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+    try:                                                # item 33: the behaviour counters (default: log only)
+        svc.loop_guard_behaviour = loop_guard.behaviour_settings(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config: {e}") from None
+    if svc.loop_guard_behaviour.mode != "log":
+        print(f"[strata] loop guard behaviour counters: {svc.loop_guard_behaviour.mode}", flush=True)
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True

@@ -38,3 +38,6 @@ engine/third_party/strata-llama/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# the frozen benchmark prompt sources (tools/pancake/abtest.py): the prompts are cut from them byte for byte
+bench/corpus/** -text
