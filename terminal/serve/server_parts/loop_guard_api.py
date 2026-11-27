@@ -56,15 +56,18 @@ def budget_grace(most: int, budget: int | None, max_new: int | None) -> int:
 
 
 def loop_guard_setting(cfg: dict | None, env=None) -> bool:
-    """The loop guard (serve/loop_guard.py), on unless STRATA_LOOP_GUARD (or Maya's MAYA_LOOP_GUARD) says 0 / off /
-    false / no or the run config has "loop_guard": false; the environment, when set, wins over the config."""
+    """The loop guard (serve/loop_guard.py): OFF unless asked for (AGENTS.md: the unset path stays plain upstream):
+    STRATA_LOOP_GUARD (or Maya's MAYA_LOOP_GUARD) set to anything but 0 / off / false / no, or "loop_guard": true in the
+    run config; the environment, when set, wins over the config."""
     off = ("0", "off", "false", "no", "none")
     env = os.environ if env is None else env
     v = env.get("STRATA_LOOP_GUARD", env.get("MAYA_LOOP_GUARD"))
     if v is not None and str(v).strip():
         return str(v).strip().lower() not in off
     v = (cfg or {}).get("loop_guard")
-    return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
+    if isinstance(v, str):
+        return str(v).strip().lower() not in off and bool(v.strip())
+    return v is not None and v is not False and v != 0
 
 
 class LoopGuardService:
