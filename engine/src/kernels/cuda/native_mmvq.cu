@@ -2574,6 +2574,98 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 }
 #define STRATA_WAVE_MMVQ(...) \
     if (!g_wave_off) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
+#elif defined(__HIPCC__)
+// ---- RDNA (wave32) STRATA_RDNA_MMVQ_WAVE=3 (opt-in, pancake; measured on gfx1100 only: TEST_LEDGER.md T-009, T-378, T-1014):
+// one wave per output row that plays the generic layout's four warps in its registers.  Lane x runs the blocks of the threads
+// x, 32 + x, 64 + x and 96 + x of the exact layout (native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS> and the single-column
+// kernels: kbx = tid / T, stride BPI, the same F::load / F::apply per (row, block, column)), keeps each emulated warp's sum
+// apart (tmp[j][g]), adds them in the order warp 0 adds the LDS partials (g = 1, 2, 3), then the same warp_sum: every output
+// is meant to be BITWISE the generic exact layout's (rdna_wave_parity checks it), without the LDS exchange and the block
+// barrier.  The same kernel serves every column count 1..MAX_NCOLS, so a column's result does not depend on how many verify
+// tokens ride along.  Who wins: each format function asks the packed layouts (STRATA_Q8_PACKED / STRATA_Q6_PACKED registry
+// hits) and upstream's RDNA decode kernels (rdna_mmvq.cu, on with STRATA_RDNA_Q6K=1 or the gfx11 default STRATA_HIP_FAST_DEC=1:
+// Q6_K and IQ4_XS at 1..16 columns, Q4_K / Q5_K at 4..16, Q8_0 WMMA at 8..16) FIRST; this kernel serves only the calls they
+// leave (Q4_K / Q5_K at 1..3 columns, Q3_K, Q2_0, and the 32-value formats inside small_mmvq's shape screen; all of them when
+// the RDNA kernels are off).  IQ2_XS and the other i-quants never reach it (iq_mmvq; the em0 = 8 expert gate/up is
+// iq_kernels.cu).  Only the fork's exact mode 3; its modes 1 / 2 (another rounding, T-072) are not ported, any other value
+// is off.  Read at first use, so a value set at start (tuned flags, presets) is seen; native_mmvq_set_rdna_wave overrides it.
+int g_rdna_wave = -1;   // -1: not read yet, 0: off, 3: on
+bool rdna_wave_on() {
+    if (g_rdna_wave < 0) {
+        const char* v = std::getenv("STRATA_RDNA_MMVQ_WAVE");
+        g_rdna_wave = v != nullptr && std::strcmp(v, "3") == 0 ? 3 : 0;
+        if (g_rdna_wave == 3)
+            std::fprintf(stderr, "strata: STRATA_RDNA_MMVQ_WAVE=3: one wave per row for the decode GEMVs the RDNA kernels do not take "
+                                 "(bitwise the four-warp layout)\n");
+    }
+    return g_rdna_wave == 3;
+}
+template<typename F, int NCOLS>
+__launch_bounds__(256)
+__global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & 31;
+    const int row = int(blockIdx.x) * 8 + int(threadIdx.x) / 32;
+    if (row >= n_out) return;   // a whole wave: no barrier follows
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float tmp[NCOLS][WARPS] = {};
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {   // the exact layout's warp g, lane `lane`
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+                tmp[j][g] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * F::KBY, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
+        v = warp_sum(v);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+template<typename F, int NCOLS>
+void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);   // eight waves (rows) a 256-thread block
+    native_mmvq_wave_exact_kernel<F, NCOLS><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+}
+template<typename F>
+void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: wave_launch_n<F, 1>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 2: wave_launch_n<F, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 3: wave_launch_n<F, 3>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 4: wave_launch_n<F, 4>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 5: wave_launch_n<F, 5>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 6: wave_launch_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 7: wave_launch_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 8: wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
+#if STRATA_VERIFY_MAX_T > 8
+        case 9: wave_launch_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 10: wave_launch_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 11: wave_launch_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 12: wave_launch_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
+#if STRATA_VERIFY_MAX_T > 12
+        case 13: wave_launch_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 14: wave_launch_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 15: wave_launch_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 16: wave_launch_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); break;
+#endif
+#endif
+        default: throw std::invalid_argument("native MMVQ (RDNA wave) requires 1 <= ncols <= MAX_NCOLS");
+    }
+}
+#define STRATA_WAVE_MMVQ(...) \
+    if (rdna_wave_on()) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
 #else
 #define STRATA_WAVE_MMVQ(...)
 #endif
@@ -2587,7 +2679,16 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // STRATA_RDNA_MMVQ_WAVE=3, the 32-value formats: the fork's gfx1100 shape screen (Strata-rdna3).  Short output matrices lose
+    // occupancy with one wave a row, and the 6144-wide inputs tied, so those keep the layout below.  The choice depends on the
+    // shape only, never on the number of verify tokens (every column count of a shape takes the same kernel).
+    if (n_in <= 1024 || (n_in <= 2560 && n_out >= 1024)) {
+        STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+    }
+#else
     STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+#endif
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -3273,6 +3374,13 @@ void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
 int native_mmvq_b6_rows() { return b6_rows_mode(); }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+void native_mmvq_set_rdna_wave(int mode) { g_rdna_wave = mode == 3 ? 3 : 0; }
+int native_mmvq_rdna_wave() { return rdna_wave_on() ? 3 : 0; }
+#else
+void native_mmvq_set_rdna_wave(int) {}   // the RDNA wave32 kernel is built in wave32 HIP builds only
+int native_mmvq_rdna_wave() { return 0; }
+#endif
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
