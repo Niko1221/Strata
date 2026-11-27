@@ -174,7 +174,10 @@ target_compile_definitions(strata_metal_kernels PRIVATE
   STRATA_METAL_DATA_DEFAULT="${STRATA_ROOT}/../terminal/data")
 target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
 
-add_executable(strata ${S}/program/generate.cpp)
+# (pancake: the grammar guard's CPU sources, which generate.cpp links; `--grammar on` is refused on Metal, which has no
+# masked redraw of a window row, so they only have to compile here)
+add_executable(strata ${S}/program/generate.cpp ${S}/program/grammar/grammar.cpp ${S}/program/grammar/schema.cpp
+               ${S}/program/grammar/guard.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
 # the decode window on its own (probe/window_probe.cpp): the engine's process state without the engine, for looking at a Metal fault
 add_executable(window_probe probe/window_probe.cpp)
