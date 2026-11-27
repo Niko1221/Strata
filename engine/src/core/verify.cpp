@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/pending_cuda_error.hpp"
+#include "strata/core/verify_ecap.hpp"   // pancake STRATA_VERIFY_ECAP
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -1038,6 +1039,33 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
+    {   // pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp; TEST_LEDGER.md T-588, T-589, T-591):
+        // host side only.  Not with --remote-expert-opt (its rows are claimed outside the window's plan) nor upstream's
+        // STRATA_ROUTE_TAIL_RENORM (it renormalises the tail-skipped entries only; ECAP was measured without renormalisation
+        // and the mix was never tested).
+        const char* v = std::getenv("STRATA_VERIFY_ECAP");   // a count (strtol in verify_ecap_parse)
+        const int c = strata::core::verify_ecap_parse(v);
+        ecap_ = -1;
+        if (c == -2)
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%s is not a count in 0..63: off\n", v);
+        else if (c >= (int) ss.k)   // a row names k experts: a cap of k or more never drops one
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%d: a token routes %d experts, so nothing is ever "
+                                 "capped: off\n", c, (int) ss.k);
+        else if (c >= 0 && remote_opt_ != nullptr)
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%d is not taken with --remote-expert-opt (its rows are claimed "
+                                 "outside the window's plan): off\n", c);
+        else if (c >= 0 && route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM")))
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%d is not taken with STRATA_ROUTE_TAIL_RENORM (not tested "
+                                 "together): off\n", c);
+        else
+            ecap_ = c;
+        if (ecap_ >= 0)
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_ECAP=%d (changes the output): in a decode window each draft row "
+                                 "(rows 1..T-1, never row 0) reads at most %d CPU expert(s) that row 0 and the rows before it do "
+                                 "not read anyway, by routing rank; the rest add zero.  Not in a prompt read, a merged first "
+                                 "window, or a batch or pipelined window\n", ecap_, ecap_);
+    }
+
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
@@ -1534,6 +1562,45 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     constexpr bool tail_renorm_env = false;
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
+#endif
+    // pancake STRATA_COMBINE_CPU=1 (opt-in; TEST_LEDGER.md T-009, T-378; nicejunjie/Strata-rdna3 2745ea818): in a window with
+    // CPU experts the combine reads the CPU rows from the mapped buffer and the GPU's own rows from hit_out (no
+    // copy_rows_from_mapped / moe_hit_add launches) and applies the shared gate, which rides in the router GEMV - bitwise
+    // the launches it replaces.  The host-plan path only (upstream's STRATA_LFUSE takes the all-resident one): not with a
+    // device plan, --remote-expert-opt, and (untested, refused with a log line) STRATA_VERIFY_DEVICE_HITS or
+    // STRATA_PCIE_BALANCE (its CPU-wait stamp is not taken).  Unset: false everywhere, the v0.2.23 launches.
+    // pancake STRATA_WAIT_FUSE=1 (opt-in; TEST_LEDGER.md T-009, T-077; nicejunjie/Strata-rdna3 297243a5e): the host plan's wait
+    // and copy in one launch (wait_flag_copy_i32: every wave takes the system acquire), and with STRATA_COMBINE_CPU the CPU
+    // share's wait inside the fused combine.  Not with STRATA_PCIE_BALANCE (its stamped plan wait stays).  Nothing to fold
+    // under STRATA_VERIFY_DEVICE_HITS (no plan wait, no fused combine there).
+#if defined(STRATA_GPU_METAL)
+    constexpr bool g_wait_fuse = false;
+    auto cfuse_on = [](int) { return false; };
+#else
+    static const bool g_wait_fuse = [] { const char* v = std::getenv("STRATA_WAIT_FUSE"); return v != nullptr && v[0] == '1'; }();
+    if (g_wait_fuse && !batch_rec_ && !ar_on() && (dev_hits || m_bal_ != nullptr)) {
+        static bool said_wf = false;
+        if (!said_wf) {
+            said_wf = true;
+            std::fprintf(stderr, "strata verify: STRATA_WAIT_FUSE is not taken with %s: the waits stay as they are\n",
+                         dev_hits ? "STRATA_VERIFY_DEVICE_HITS" : "STRATA_PCIE_BALANCE");
+        }
+    }
+    static const bool g_cfuse = [] { const char* v = std::getenv("STRATA_COMBINE_CPU"); return v != nullptr && v[0] == '1'; }();
+    if (g_cfuse && !batch_rec_ && !ar_on() && (dev_hits || m_bal_ != nullptr)) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata verify: STRATA_COMBINE_CPU is not taken with %s (not tested together): the CPU rows "
+                                 "are copied and added as before\n",
+                         dev_hits ? "STRATA_VERIFY_DEVICE_HITS" : "STRATA_PCIE_BALANCE");
+        }
+    }
+    auto cfuse_on = [&](int n) {
+        return g_cfuse && !ar_on() && !device_plan_ && !dev_hits && remote_opt_ == nullptr && m_bal_ == nullptr && K == 10 &&
+               native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 && shared_expert_native_bf16_enabled() &&
+               strata::kernels::cpu::expert_layout().native && (N & 3) == 0;
+    };
 #endif
     struct PdlScope {
         bool prev;
@@ -2631,8 +2698,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        // (pancake STRATA_COMBINE_CPU: the same gate row rides along where the fused CPU-row combine applies the gate)
+        const WeightRef* w_sgi = (lfuse_on(n) || cfuse_on(n)) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
+        // pancake STRATA_ROUTE_PUBLISH=1 (opt-in; TEST_LEDGER.md T-009, T-317; nicejunjie/Strata-rdna3 50ec2ade3): the top-10
+        // and the doorbell publish in one launch (native_router_top10_publish_res: route_multi's rows, then the publish
+        // doorbell_publish_res makes below, which is then skipped).  Only where that publish is the one taken and nothing
+        // between the two rewrites the ids: not with STRATA_ROUTE_PRIOR, a STRATA_ROUTE_RESIDENT margin, a device plan,
+        // --remote-expert-opt or the pipelined windows' always-publish, STRATA_DOORBELL_STORE, nor (untested, refused with a
+        // log line) STRATA_VERIFY_DEVICE_HITS.  STRATA_ROUTE_TAIL_RENORM rewrites only the weights, which this publish
+        // does not carry.  Unset: the two launches as before.
+#if defined(STRATA_GPU_METAL)
+        constexpr bool rpub = false;   // (the Metal window records no CUDA router)
+#else
+        static const bool g_rpub = [] { const char* v = std::getenv("STRATA_ROUTE_PUBLISH"); return v != nullptr && v[0] == '1'; }();
+        const bool rpub_shape = g_rpub && dec_batch && n > 1 && n <= 8 && w_router != nullptr && native_router_enabled() &&
+                                NE == 512 && K == 10 && !ar_on() && !device_plan_ && remote_opt_ == nullptr && !always_publish_ &&
+                                std::getenv("STRATA_ROUTE_PRIOR") == nullptr && route_resident_cfg().margin <= 0.0f
+#if defined(STRATA_USE_HIP)
+                                && !g_doorbell_store
+#endif
+            ;
+        if (rpub_shape && dev_hits) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "strata verify: STRATA_ROUTE_PUBLISH is not taken with STRATA_VERIFY_DEVICE_HITS "
+                                     "(not tested together): the router and the publish stay two launches\n");
+            }
+        }
+        const bool rpub = rpub_shape && !dev_hits;
+#endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
@@ -2642,6 +2738,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+#if !defined(STRATA_GPU_METAL)
+                if (rpub)
+                    native_router_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
+                                                    hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
+                                                    (int) g.n_expert, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
+                                                    m_seq_, cs);
+                else
+#endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
@@ -2708,7 +2812,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
+            else if (!rpub) {   // (STRATA_ROUTE_PUBLISH: the router's launch published already)
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
@@ -2864,6 +2968,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+#if !defined(STRATA_GPU_METAL)
+            } else if (g_wait_fuse && m_bal_ == nullptr) {   // pancake STRATA_WAIT_FUSE: the plan's wait and copy in one launch
+                wait_flag_copy_i32(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+#endif
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
@@ -2909,6 +3017,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
+            } else if (cfuse_on(n)) {   // pancake STRATA_COMBINE_CPU: the combine below reads the mapped CPU rows itself
+                if (!g_wait_fuse) wait_flag_ge(m_flag_, ring, cs);   // the CPU's share is in the mapped rows (WAIT_FUSE: the combine waits)
+                stamp(l, 23, grp);
             } else {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
@@ -2929,12 +3040,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer);
+            // pancake STRATA_COMBINE_CPU: the fused CPU-row combine below reads the hit rows itself
+            hits_in_combine = !cfuse_on(n) && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (!hits_in_combine && !cfuse_on(n)) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -2942,6 +3054,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+#if !defined(STRATA_GPU_METAL)
+        if (!ar_on() && cfuse_on(n)) {   // pancake STRATA_COMBINE_CPU (the shared gate here when it rode in the router launch)
+            try {
+                native_moe_combine_multi_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                             shared_ + tb * N, sg_gated_[grp] ? sh_g_ + tb : nullptr, bo_ + tb * N, N, n, cs,
+                                             g_wait_fuse ? m_flag_ : nullptr, ring);   // (STRATA_WAIT_FUSE: the CPU-share wait inside)
+            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+        } else
+#endif
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -3775,6 +3896,17 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    // pancake STRATA_VERIFY_ECAP: set_ecap_window is this run's borrow, cleared here on every path.  Never a prompt read (head
+    // sampling off: every row is committed) or a one-token window.  STRATA_VERIFY_ECAP_MIN_ROWS=N (default 2: every window of
+    // two rows or more): the cap acts only in windows of N rows or more; the long lookup windows carry most of the CPU expert
+    // work for draft rows, so a gate at 9 keeps the short windows exact (TEST_LEDGER.md T-588).
+    static const int ecap_min_rows = [] {
+        const char* v = std::getenv("STRATA_VERIFY_ECAP_MIN_ROWS");
+        const int n = v != nullptr ? std::atoi(v) : 2;
+        return n < 2 ? 2 : n;
+    }();
+    const bool ecap_win = ecap_next_ && ecap_ >= 0 && T >= ecap_min_rows && head_sampling_;
+    ecap_next_ = false;
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -3786,7 +3918,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     spec_nq_ < 0 || spec_nq_ > T || (spec_nq_ > 0 && spec_q_ == nullptr))) {
         err = "verify: proposal row count/pointer is invalid"; return false;
     }
-    if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {
+    if (measure && (!head_sampling_ || sampling_.greedy || strata::kernels::sampler_temperature_greedy(sampling_.temperature))) {   // T-573: NaN / tiny = greedy
         err = "verify: proposal requires sampled head"; return false;
     }
 #if defined(STRATA_GPU_METAL)
@@ -3794,7 +3926,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     (void) pool;
     (void) user;
     {   // a sampled, penalised or biased request: the head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
-        const bool sampled_m = !sampling_.greedy && sampling_.temperature > 0.0f;
+        const bool sampled_m = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);
         if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
             strata::kernels::SamplerParams sp_m = sampling_;
             sp_m.counter = (uint64_t) pos0;
@@ -4077,9 +4209,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
+        // pancake STRATA_VERIFY_ECAP: this group's draft rows (the window's row 0 leads the group at tb 0); the pool call is
+        // synchronous, so the sink carries the cap for this call only and every other pool call sees -1
+        sink_.ecap = ecap_win ? ecap_ : -1;
+        sink_.ecap_first = tb == 0 ? 1 : 0;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        sink_.ecap = -1;
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
@@ -4189,7 +4326,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool sampled = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);   // T-573: the kernels' greedy rule
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
@@ -5474,6 +5611,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
+        sink_.ecap = -1;   // (pancake STRATA_VERIFY_ECAP: a batch window's rows are every slot's committed row)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
@@ -5594,7 +5732,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     const bool bias = sp.logit_bias != nullptr;
     hist = nullptr;
     hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
+    if ((sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature)) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -5696,6 +5834,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
+        sink_.ecap = -1;   // (pancake STRATA_VERIFY_ECAP: never in a batch window)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
@@ -6070,6 +6209,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        sink_.ecap = -1;   // (pancake STRATA_VERIFY_ECAP: no decode loop opts a pipelined window in)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -6127,7 +6267,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool sampled = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);   // T-573: the kernels' greedy rule
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;

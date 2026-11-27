@@ -10641,7 +10641,7 @@ int main(int argc, char** argv) {
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
-        if (sp.greedy || sp.temperature <= 0.0f)
+        if (sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature))
             std::fprintf(stderr, "strata generate: sampling greedy\n");
         else
             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
@@ -18951,7 +18951,7 @@ int main(int argc, char** argv) {
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
-                s.greedy = req_temperature <= 0.0f;
+                s.greedy = strata::kernels::sampler_temperature_greedy(req_temperature);   // T-573: a NaN or tiny temperature is greedy, as in the sampler kernels
                 s.temperature = req_temperature;
                 s.top_p = req_top_p;
                 s.top_k = req_top_k;
@@ -22986,6 +22986,12 @@ int main(int argc, char** argv) {
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                // pancake STRATA_VERIFY_ECAP (opt-in, changes the output): rows 1..T-1 are drafts unless this is a merged first
+                // window (its rows are prompt tokens).  GRAMMAR HOOK (TEST_LEDGER.md T-315 / T-591, the grammar wave, not ported
+                // yet): the grammar port sets ecap_grammar_hold from its guard (gguard && gguard->enforcing()), so a tool call or
+                // JSON reply in progress is never capped, as in the fork's T-591 tool-call gate.  Until then nothing is exempted.
+                const bool ecap_grammar_hold = false;
+                if (ver.ecap() >= 0) ver.set_ecap_window(!merged && T >= 2 && !ecap_grammar_hold);
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -23788,6 +23794,9 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (drive.d.ecap_experts > 0)   // pancake STRATA_VERIFY_ECAP, cumulative
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_ECAP: %lld draft-only CPU experts skipped (%lld entries) "
+                                     "since the start\n", (long long) drive.d.ecap_experts, (long long) drive.d.ecap_entries);
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -25127,6 +25136,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            if (ver.ecap() >= 0) ver.set_ecap_window(!first_window && T >= 2);   // pancake STRATA_VERIFY_ECAP (opt-in; no grammar here)
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.

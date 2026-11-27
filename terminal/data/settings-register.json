@@ -3886,6 +3886,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COMBINE_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 395,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1589,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: in a verify window with CPU experts (host-plan path, 2..8 rows, top-10) the combine reads the CPU rows from the mapped buffer and the GPU's hit rows itself (native_moe_combine_multi_cpu: no copy_rows_from_mapped / moe_hit_add launches) and applies the shared-expert gate, which rides in the router GEMV (upstream's rows kernel under STRATA_MMVF_ROWS=1, else the multi kernel's aux block); TEST_LEDGER.md T-009, T-378 (Strata-rdna3 2745ea818, nicejunjie); bitwise the launches it replaces by construction (no parity ctest); not with a device plan, --remote-expert-opt; refused with STRATA_VERIFY_DEVICE_HITS and STRATA_PCIE_BALANCE (untested)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COMMIT_BATCH",
    "backends": [
     "cuda-hip"
@@ -30035,6 +30074,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVF_EXACT78",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 404,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "pancake: the BF16 multi-row GEMV takes exact 7- and 8-row instantiations instead of the default <N, 8, false> case (bitwise by construction: each output's arithmetic does not depend on the instantiation); TEST_LEDGER.md T-557 (fork micro-bench 0.033 -> 0.014 ms for the 512-row router, code default there, no engine A/B); inert under STRATA_MMVF_ROWS=1 (a gfx11 default) for matrices of 64+ rows, which take the rows kernels; A/B with STRATA_MMVF_ROWS=0",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVF_ROWS",
    "backends": [
     "cuda-hip",
@@ -47615,6 +47687,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROUTE_PUBLISH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2714,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: router top-10 and the doorbell publish in one launch (verify window decode, 2..8 rows, 512 experts x top-10, the host-plan path); TEST_LEDGER.md T-009 (Strata-rdna3 50ec2ade3: 21.60 to 21.51 ms/window, identical output), T-317 (unsafe with expert deferral, absent here); not with STRATA_ROUTE_PRIOR, a ROUTE_RESIDENT margin, a device plan, --remote-expert-opt, STRATA_DOORBELL_STORE; refused with STRATA_VERIFY_DEVICE_HITS (untested); exact",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTE_RESIDENT",
    "backends": [
     "cuda-hip"
@@ -56874,6 +56979,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_ECAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1046,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY: =n (0..k-1) caps the CPU experts each draft row of a decode verify window may add (rows 1..T-1, never row 0; core/verify_ecap.hpp); the rest are skipped like a tail expert (zero row, no renormalisation); TEST_LEDGER.md T-588 (ECAP=0 from 9-row windows: edit +41.7%), T-589 (token forcing PASS), T-591 (tool-call gate PASS, run with the grammar guard exempting tool calls: that guard is not ported yet), T-270, T-310; after jmnargi/Strata-V100 24894e676b / 7c5041c358 / 376355453f (upstream PR 3545); not with --remote-expert-opt or STRATA_ROUTE_TAIL_RENORM; never in a prompt read, merged first window, batch or pipelined window",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_ECAP_MIN_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3904,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY (with STRATA_VERIFY_ECAP): the cap acts only in windows of N rows or more (default 2); the preset's 9 keeps short windows exact (TEST_LEDGER.md T-588); with --lookup-max-t unset a --spec 4 window never reaches 9 rows, so it acts only where windows of 9+ rows run (inventory C headline 5, read from code)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_FIND",
    "backends": [
     "sycl"
@@ -57623,6 +57794,39 @@
    "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": "0.2.16"
+  },
+  {
+   "name": "STRATA_WAIT_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1580,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: the verify window's host-plan wait and copy in one launch (wait_flag_copy_i32: every wave takes the system-scope acquire, unlike upstream's STRATA_FUSE_WAIT kernel) and, with STRATA_COMBINE_CPU, the CPU share's wait inside the fused combine; TEST_LEDGER.md T-009, T-077 (the off arm lost), T-378 (Strata-rdna3 297243a5e, nicejunjie: 21.85 to 21.60 ms/window, byte-identical); sync only, exact; not with STRATA_PCIE_BALANCE; nothing to fold under STRATA_VERIFY_DEVICE_HITS",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_WARM_GRAPHS",
