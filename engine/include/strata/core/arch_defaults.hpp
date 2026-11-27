@@ -13,6 +13,7 @@
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,6 +96,17 @@ inline bool prompt_f16_resolve(const char* env, const char* gcn_arch, bool integ
 inline bool arena_skip_thp_request(const char* no_arena_thp, bool thp_always, bool igpu_rule) {
     if (no_arena_thp != nullptr) return no_arena_thp[0] != '0' || thp_always;   // the user's own value: 0 = ask for them, else skip
     return thp_always || igpu_rule;
+}
+/// The slack arena_thp_blocks_short() wants beyond the arena: 2 GiB of free 2 MiB blocks.
+inline constexpr uint64_t kArenaThpSlackBytes = 2ull << 30;
+/// #2126's free-block check (src/core/pinned.cu): true = too few free 2 MiB blocks (`free_huge_bytes`, /proc/buddyinfo order >= 9) for
+/// MADV_HUGEPAGE on an arena of `arena_bytes`, so the request is not made (STRATA_ARENA_THP=1 still makes it).  The free blocks must
+/// hold the whole arena plus kArenaThpSlackBytes.  The threshold was half the arena: with 28-29 GiB of free blocks for a 33 GiB
+/// arena the request went out, the last GiBs of faults compacted under the lock (~5,000 compaction stalls), user memory pressure
+/// passed systemd-oomd's 50% and the engine was killed while loading, start after start (RX 7900 XT box, 60 GB RAM, pancake fork
+/// a595222ca).  Inline: pinned.cu (strata_core) uses it without linking arch_defaults.cpp.
+inline bool arena_thp_blocks_short(uint64_t free_block_bytes, uint64_t arena_bytes) {
+    return arena_bytes > UINT64_MAX - kArenaThpSlackBytes || free_block_bytes < arena_bytes + kArenaThpSlackBytes;
 }
 
 /// ROCm 10.2.0 Known Issue (#10097): WSL2 is unsupported on integrated Ryzen APUs (gfx1103 / gfx1150..gfx1153) because
