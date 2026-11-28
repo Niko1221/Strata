@@ -214,24 +214,15 @@ __device__ __forceinline__ float sf4_e2m1_f32(uint32_t nib) {
 
 // ---- Exact F8_E4M3FN & UE8M0 decoders (for SF4 block scales, MX8 weights/scales, and FP8 KV cache) ----
 __device__ __forceinline__ float e4m3fn_to_f32(uint8_t b) {
-    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
-    const uint32_t exp  = (b >> 3) & 0x0Fu;
+    // Branch-free (the cases are selects, so a wave does not split per byte): the same value as the case-by-case decode for
+    // every byte. Normal: exponent + (127 - 7), mantissa on top; subnormal: mant * 2^-9; 0x7F / 0xFF (NaN): 0.
+    const uint32_t mag = b & 0x7Fu;
     const uint32_t mant = b & 0x07u;
-    uint32_t f;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            // Subnormal: mant * 2^-9
-            const float val = static_cast<float>(mant) * (1.0f / 512.0f);
-            return (b & 0x80u) ? -val : val;
-        }
-    } else if (exp == 15 && mant == 7) {
-        return 0.0f;  // NaN maps to 0.0f safely
-    } else {
-        f = sign | ((exp + (127u - 7u)) << 23) | (mant << 20);
-    }
-    return __builtin_bit_cast(float, f);
+    const float normal = __builtin_bit_cast(float, (mag << 20) + (120u << 23));
+    const float sub = static_cast<float>(mant) * (1.0f / 512.0f);
+    float r = (mag < 8u) ? sub : normal;
+    r = (mag == 0x7Fu) ? 0.0f : r;
+    return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, r) | ((static_cast<uint32_t>(b) & 0x80u) << 24 & ((mag == 0x7Fu) ? 0u : ~0u)));
 }
 
 __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x) {

@@ -2225,6 +2225,36 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
 }
 
 // =================================================================================================
+// FP8 K / V of positions [p_lo, p_hi] of one slot to FP16 in a dense buffer indexed by the pool position (p, or p % ring
+// for a windowed layer), with the same conversion as the FP8 prompt-attention kernel's loads (half(e4m3 * scale)). With an
+// identity page table the FP16 prompt kernel then reads it: one conversion per layer visit instead of one per 16 queries.
+// Grid (p_hi - p_lo + 1), Block 256.
+__global__ void __launch_bounds__(256) k_kv_fp8_to_f16_dense(
+    const uint8_t* __restrict__ k_pool, const uint8_t* __restrict__ v_pool,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table, int max_pages_per_slot, int slot, int p_lo, int swa_ring, int elems,
+    half_t* __restrict__ k_out, half_t* __restrict__ v_out) {
+    const int p = p_lo + blockIdx.x;
+    const int ring_p = (swa_ring > 0) ? (p % swa_ring) : p;
+    const int phys = page_table[slot * max_pages_per_slot + (ring_p >> 6)];
+    const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
+    const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+    const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+    const uint8_t* kr = k_pool + tok_base * elems;
+    const uint8_t* vr = v_pool + tok_base * elems;
+    half_t* kd = k_out + static_cast<size_t>(ring_p) * elems;
+    half_t* vd = v_out + static_cast<size_t>(ring_p) * elems;
+    for (int e = threadIdx.x * 4; e < elems; e += 1024) {
+        const uint32_t kw = *reinterpret_cast<const uint32_t*>(kr + e);
+        const uint32_t vw = *reinterpret_cast<const uint32_t*>(vr + e);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            kd[e + i] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw >> (8 * i)) & 0xFFu)) * ks);
+            vd[e + i] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw >> (8 * i)) & 0xFFu)) * vs);
+        }
+    }
+}
+
 // INK_PREFILL_WIDE: wider K / V tile loads in k3_flash_swa_gqa_prefill_wmma's FP16 path (same values, same arithmetic)
 #ifndef INK_PREFILL_WIDE
 #define INK_PREFILL_WIDE 1

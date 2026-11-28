@@ -226,6 +226,30 @@ is larger, because the BF16 expansion is what the step reads otherwise: Unsloth 
 11.1-11.3 to 14.2-14.3 tok/s with the file's own Q8_0 blocks (13.0-13.1 with re-quantized copies; measured on 0.2.22, 3
 interleaved rounds, mean KL against the BF16 path 0.0031; that file is no longer on this machine).
 
+**FP8 KV** (`--kv fp8`, opt-in) halves the memory of the KV cache. Two things made it slow here:
+
+- **Reading prompts.** The prompt attention converted every FP8 key and value of the context to FP16 again for each block
+  of 16 queries. Now one pass per layer visit converts the positions the batch reads into an FP16 copy
+  (`k_kv_fp8_to_f16_dense`, the kernel's own conversion), and the FP16 prompt kernel with the 3 query heads of a KV head per
+  block reads it through an identity page table. On with the 780M prompt kernels (`STRATA_INK_FP8_PREFILL_DENSE=0` keeps
+  the old way). The copy takes 4 KB per position (about 1 GB at 256K).
+- **Decode.** The FP8-to-float decode branched per byte, so a wave split. It is branch-free now, with the same value for
+  all 256 bytes.
+
+Both keep the values: the logits of a 3,000-token text were byte-identical to before with FP8 KV, in 512-token batches
+and one token at a time (FP16 KV byte-identical too). FP8 KV against FP16 KV, one token at a time: mean KL 0.0040, top-1
+97.6%, perplexity +0.21%.
+
+`strata-inkling --bench`, 2,048-token prompt batches, 128 tokens out (64 at 128K), tok/s (prompt / decode):
+
+| prompt | FP16 KV | FP8 KV before | FP8 KV now |
+| ---: | ---: | ---: | ---: |
+| 32K | 334 / 9.5 | 261 / 9.4, 264 / 9.4 | 333 / 9.7, 335 / 9.7 |
+| 128K | 219 / 4.6 | 136 / 5.9 | 227 / 6.1 |
+
+So with FP8 KV a long prompt now reads as fast as with FP16, and decode after a 128K prompt is a third faster than with
+FP16 (it reads half the bytes), for half the KV memory.
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).

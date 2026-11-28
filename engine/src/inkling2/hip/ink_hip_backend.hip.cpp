@@ -6565,7 +6565,15 @@ private:
             if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
-                if (prompt780_ && !is_fp8) {
+                if (prompt780_ && is_fp8 && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {
+                    // FP8: the positions this batch reads converted to FP16 once (k_kv_fp8_to_f16_dense, the kernel's own
+                    // conversion), then the FP16 3-head kernel over them through an identity page table
+                    k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
+                        q, gatea, rbias, sinks, 0, batch.pos[0],
+                        reinterpret_cast<const int32_t*>(fp8_id_pt_.dev_ptr), fp8_id_pages_,
+                        fp8_scr_k_.dev_ptr, fp8_scr_v_.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else if (prompt780_ && !is_fp8) {
                     // the 3 query heads of a KV head in one block: each K / V tile loaded once (same work per wave)
                     k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
                         q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
@@ -10045,6 +10053,7 @@ private:
         for (auto& b : trunk_qkvrg_) free_gpu_buffer(b);
         trunk_qkvrg_.clear();
         free_gpu_buffer(unembed_q8_);
+        free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); free_gpu_buffer(fp8_id_pt_);
         for (auto& b : trunk_qkvrg_q8_) free_gpu_buffer(b);
         for (auto& b : trunk_wo_q8_) free_gpu_buffer(b);
         trunk_qkvrg_q8_.clear(); trunk_wo_q8_.clear(); trunk_i8_ = false; q8_map_.clear();
@@ -10184,6 +10193,44 @@ private:
     bool unembed_one_row_lds_ = false;
     bool attn_gqa3_ = false;
     bool prompt780_ = false;   // the 780M prompt kernels (STRATA_INK_PROMPT_780M)
+    // FP8 prompt attention through FP16 (fp8_prefill_dense): dense FP16 copies of the positions a prompt batch reads
+    GpuBuffer fp8_scr_k_, fp8_scr_v_, fp8_id_pt_;
+    size_t fp8_scr_pos_ = 0;   // positions the scratch holds
+    int fp8_id_pages_ = 0;     // pages in the identity page table (one row)
+    bool fp8_prefill_dense(VisitKvPool& kvp, int slot, int pos0, int B, int swa_w, int swa_r, std::string& err) {
+        if (std::getenv("STRATA_INK_FP8_PREFILL_DENSE") && std::getenv("STRATA_INK_FP8_PREFILL_DENSE")[0] == '0') return false;
+        const int elems = c_.n_kv * c_.head_dim;
+        const int q_min = pos0;
+        const int k_begin = (swa_w > 0 && q_min >= swa_w) ? (q_min - swa_w + 1) : 0;
+        const int p_lo = (k_begin / 64) * 64;
+        const int p_hi = pos0 + B - 1;
+        const size_t need = static_cast<size_t>((swa_r > 0) ? swa_r : (p_hi + 1));
+        if (need > fp8_scr_pos_) {
+            size_t cap = std::max(need, fp8_scr_pos_ * 2);
+            cap = std::min(cap, static_cast<size_t>(std::max(max_ctx_, swa_ring_)) + 64);
+            cap = std::max(cap, need);
+            cap = (cap + 63) / 64 * 64;
+            free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); free_gpu_buffer(fp8_id_pt_);
+            const size_t bytes = cap * elems * sizeof(half_t);
+            if (alloc_gpu_buffer(fp8_scr_k_, bytes, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(fp8_scr_v_, bytes, mem_info_.is_uma) != hipSuccess) {
+                free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); fp8_scr_pos_ = 0;
+                return false;   // no room: the FP8 kernel as before
+            }
+            fp8_id_pages_ = static_cast<int>(cap / 64);
+            std::vector<int32_t> id(fp8_id_pages_);
+            for (int i = 0; i < fp8_id_pages_; ++i) id[i] = i;
+            if (!hip_ok(alloc_gpu_buffer(fp8_id_pt_, id.size() * sizeof(int32_t), mem_info_.is_uma), "fp8 id pt", err)) return false;
+            (void)hipMemcpy(fp8_id_pt_.dev_ptr, id.data(), id.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            fp8_scr_pos_ = cap;
+        }
+        k_kv_fp8_to_f16_dense<<<p_hi - p_lo + 1, 256, 0, stream_>>>(
+            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot, slot, p_lo, swa_r, elems,
+            reinterpret_cast<half_t*>(fp8_scr_k_.dev_ptr), reinterpret_cast<half_t*>(fp8_scr_v_.dev_ptr));
+        return true;
+    }
     bool trunk_i8_ = false;
     std::vector<GpuBuffer> trunk_qkvrg_q8_, trunk_wo_q8_;
     struct Q8MapEntry { const uint8_t* bf16; size_t bytes; int K; const GpuBuffer* q8; };

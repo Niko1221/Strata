@@ -15467,25 +15467,25 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7858,
+     "line": 7866,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7858,
+     "line": 7866,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8795,
+     "line": 8803,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8795,
+     "line": 8803,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17491,7 +17491,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10243,
+     "line": 10290,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17807,7 +17807,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10244,
+     "line": 10291,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18125,6 +18125,42 @@
    "status": "rollback",
    "owner": "backends/hip",
    "note": "Inkling HIP engine. Unset (default): while a DSpark verify window runs, every linear layer, the attention, the router and the MoE use the kernels whose row m is the value the one-token step gives, so the drafter cannot change greedy output. =0: the old batch-size dependent kernels (speed A/B only). #6671.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_FP8_PREFILL_DENSE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 10201,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 10201,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:234"
+   ],
+   "status": "rollback",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine, FP8 KV (--kv fp8). Unset: on with the 780M prompt kernels (STRATA_INK_PROMPT_780M). The prompt attention reads FP8 K / V through one FP16 copy per layer visit (k_kv_fp8_to_f16_dense, the kernel's own conversion; 4 KB per position) instead of converting per 16-query block. Byte-identical logits. 780M, SQ-20 v2, 2048-token batches: 32K 261 -> 333, 128K 136 -> 227 tok/s. =0 keeps the per-block conversion. See docs/RADEON_780M.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20322,7 +20358,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9978,
+     "line": 9986,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22418,7 +22454,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9968,
+     "line": 9976,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -23796,7 +23832,7 @@
     "docs/DETAILS.md:318",
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
-    "docs/RADEON_780M.md:235",
+    "docs/RADEON_780M.md:259",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"
