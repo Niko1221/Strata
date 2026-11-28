@@ -1,0 +1,69 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Port-preset switches and engine arguments not covered by specs 300-304, part B. --mtp-draft-vocab is left to a run on an MTP base. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state (pack load < 0.8 GiB/s or cold 64K prompt below the limit) is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-prefill-ring192": {
+   "env": {
+    "STRATA_PREFILL_RING": "192"
+   }
+  },
+  "plus-qsa-rows": {
+   "env": {
+    "STRATA_QSA_ROWS": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-gr-fused": {
+   "env": {
+    "STRATA_GR_FUSED": "1"
+   }
+  },
+  "plus-expdec-down": {
+   "env": {
+    "STRATA_EXPDEC_DOWN": "1"
+   }
+  },
+  "base-m2": {},
+  "plus-lookahead-gpu": {
+   "env": {
+    "STRATA_LOOKAHEAD_GPU": "1"
+   }
+  },
+  "plus-adapt-swaps32": {
+   "args": {
+    "--adapt-swaps": "32"
+   }
+  },
+  "base-m3": {},
+  "plus-pool-affinity": {
+   "args": {
+    "--pool-affinity": "measure"
+   }
+  },
+  "plus-grammar-on": {
+   "args": {
+    "--grammar": "on"
+   }
+  },
+  "base-m4": {},
+  "plus-convcache": {
+   "args": {
+    "--conversation-cache-mib": "2048",
+    "--conversation-cache-min-tokens": "8192"
+   }
+  }
+ }
+}

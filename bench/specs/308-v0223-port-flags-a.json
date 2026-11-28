@@ -1,0 +1,68 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Port-preset switches not covered by specs 300-304, part A. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state (pack load < 0.8 GiB/s or cold 64K prompt below the limit) is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-exchange-rotate": {
+   "env": {
+    "STRATA_EXCHANGE_ROTATE": "1"
+   }
+  },
+  "plus-pf-group-scratch": {
+   "env": {
+    "STRATA_PF_GROUP_SCRATCH": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-pf-hc-region": {
+   "env": {
+    "STRATA_PF_HC_REGION": "1"
+   }
+  },
+  "plus-verify-qdedup": {
+   "env": {
+    "STRATA_VERIFY_QDEDUP": "1"
+   }
+  },
+  "base-m2": {},
+  "plus-stager-ring64": {
+   "env": {
+    "STRATA_STAGER_RING": "64"
+   }
+  },
+  "plus-hwq6": {
+   "env": {
+    "GPU_MAX_HW_QUEUES": "6"
+   }
+  },
+  "base-m3": {},
+  "plus-gdn-chunked": {
+   "env": {
+    "STRATA_GDN_CHUNKED": "1"
+   }
+  },
+  "plus-pf-hcdown": {
+   "env": {
+    "STRATA_PF_HCDOWN": "1"
+   }
+  },
+  "base-m4": {},
+  "plus-fuse-convab": {
+   "env": {
+    "STRATA_FUSE_CONVAB": "1"
+   }
+  }
+ }
+}
