@@ -1282,22 +1282,26 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
     const int row = blockIdx.x * 8 + wave;
     const int ng = K >> 5;
     const int k16 = K >> 4;
-    const bool use_lds_x = (MT == 1 && K <= 4096);
-    __shared__ alignas(16) int8_t sXq[4096];
-    __shared__ float sXd[128];
-    if constexpr (MT == 1) {
+    constexpr int kLdsCap = (MT == 1) ? 4096 : ((MT <= 8) ? (MT * 2560) : 16);
+    constexpr int kScCap  = (MT == 1) ? 128  : ((MT <= 8) ? (MT * 80)   : 1);
+    const bool use_lds_x = (MT == 1 && K <= 4096) || (MT <= 8 && K <= 2560);
+    __shared__ alignas(16) int8_t sXq[kLdsCap];
+    __shared__ float sXd[kScCap];
+    if constexpr (MT <= 8) {
         if (use_lds_x) {
+            const int tot16 = M * k16;
+            const int tot_g = M * ng;
             const int4* x4 = reinterpret_cast<const int4*>(X_q8);
             int4* sx4 = reinterpret_cast<int4*>(sXq);
-            for (int i = tid; i < k16; i += 256) sx4[i] = x4[i];
-            if (tid < ng) sXd[tid] = X_d[tid];
-            __syncthreads();
+            for (int i = tid; i < tot16; i += 256) sx4[i] = x4[i];
+            for (int i = tid; i < tot_g; i += 256) sXd[i] = X_d[i];
+            sync_lds_halo_pf();
         }
     }
     if (row >= N) return;
 
-    const int8_t* xb = (MT == 1 && use_lds_x) ? sXq : X_q8;
-    const float*  db = (MT == 1 && use_lds_x) ? sXd : X_d;
+    const int8_t* xb = (MT <= 8 && use_lds_x) ? sXq : X_q8;
+    const float*  db = (MT <= 8 && use_lds_x) ? sXd : X_d;
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
     const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
     float acc[MT];
@@ -1360,7 +1364,7 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv1_wo_sconv_halo(
     int4* sx4 = reinterpret_cast<int4*>(sXq);
     for (int i = tid; i < k16; i += 256) sx4[i] = x4[i];
     if (tid < ng) sXd[tid] = X_d[tid];
-    __syncthreads();
+    sync_lds_halo_pf();
 
     if (row >= D) return;
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
@@ -1836,19 +1840,21 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     const int tot_n = o_v + kv_dim;
     const int ng = K >> 5;
     const int k16 = K >> 4;
-    const bool use_lds_x = (MT == 1 && K <= 2304);
     constexpr int kNB = THREE_IN ? 3 : 1;
-    __shared__ alignas(16) int8_t sXq[kNB * 2304];
-    __shared__ float sXd[kNB * 72];
-    if constexpr (MT == 1) {
+    constexpr int kMaxLdsM = THREE_IN ? 4 : 8;
+    constexpr int kLdsM = (MT <= kMaxLdsM) ? MT : 1;
+    const bool use_lds_x = (MT <= kMaxLdsM && K <= 2304);
+    __shared__ alignas(16) int8_t sXq[kNB * kLdsM * 2304];
+    __shared__ float sXd[kNB * kLdsM * 72];
+    if constexpr (MT <= kMaxLdsM) {
         if (use_lds_x) {
-            const int tot16 = kNB * k16;
-            const int tot_g = kNB * ng;
+            const int tot16 = kNB * M * k16;
+            const int tot_g = kNB * M * ng;
             const int4* x4 = reinterpret_cast<const int4*>(X_q8);
             int4* sx4 = reinterpret_cast<int4*>(sXq);
             for (int i = tid; i < tot16; i += 256) sx4[i] = x4[i];
-            if (tid < tot_g) sXd[tid] = X_d[tid];
-            __syncthreads();
+            for (int i = tid; i < tot_g; i += 256) sXd[i] = X_d[i];
+            sync_lds_halo_pf();
         }
     }
     if (row >= tot_n + n_sink) return;
@@ -1885,8 +1891,8 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     if constexpr (THREE_IN) {
         br = (row < o_k) ? 0 : ((row < o_v) ? 1 : 2);
     }
-    const int8_t* xb = (MT == 1 && use_lds_x) ? (sXq + br * K) : (X_q8 + static_cast<size_t>(br) * M * K);
-    const float*  db = (MT == 1 && use_lds_x) ? (sXd + br * ng) : (X_d + static_cast<size_t>(br) * M * ng);
+    const int8_t* xb = (MT <= kMaxLdsM && use_lds_x) ? (sXq + static_cast<size_t>(br) * M * K) : (X_q8 + static_cast<size_t>(br) * M * K);
+    const float*  db = (MT <= kMaxLdsM && use_lds_x) ? (sXd + static_cast<size_t>(br) * M * ng) : (X_d + static_cast<size_t>(br) * M * ng);
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
     const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
 
@@ -2868,7 +2874,7 @@ __global__ void __launch_bounds__(256) k_halo_unembed_q8row_i8_softcap(
     const int d16 = D >> 4;
     if (tid < d16) reinterpret_cast<int4*>(sHq)[tid] = reinterpret_cast<const int4*>(H_q8)[tid];
     if (tid < nblk64) sHd[tid] = H_d64[tid];
-    __syncthreads();
+    sync_lds_halo_pf();
     if (v >= V) return;
 
     const float* row_sc = reinterpret_cast<const float*>(unemb_raw);
@@ -2891,6 +2897,126 @@ __global__ void __launch_bounds__(256) k_halo_unembed_q8row_i8_softcap(
     const float val = wave32_sum(acc) * row_sc[v];
     if (lane == 0) {
         logits_out[v] = (softcap > 0.0f) ? (softcap * tanhf(val / softcap)) : val;
+    }
+}
+
+// Batched single-pass sdot4_i32 F_Q8ROW (fmt==100) tree unembed Top-1/blk for greedy & sampled verify!
+// Streams 330 MB Q8ROW unembed strictly ONCE across all M <= 12 tree nodes (29.4 KB max LDS -> 2 WG/CU!).
+// Grid: (256,), Block: 256
+template <int MT>
+__global__ void __launch_bounds__(256) k6_tree_unembed_q8row_batch_halo(
+    const uint8_t* __restrict__ unemb_raw,
+    int vocab_rows,
+    const float* __restrict__ h_norm,       // [M, 2304]
+    float* __restrict__ blk_val,            // [M, gridDim.x]
+    int32_t* __restrict__ blk_id,           // [M, gridDim.x]
+    int M, int V, float softcap) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    union Q8BatchLds {
+        struct {
+            alignas(16) int8_t hq[MT * 2304];
+            float hd[MT * 36];
+        } q;
+        struct {
+            float   wv[MT * 8];
+            int32_t wi[MT * 8];
+        } red;
+    };
+    __shared__ alignas(16) Q8BatchLds u;
+
+    const int sub8 = tid & 7;
+    const int tot_g = M * 36;
+    for (int g = (tid >> 3); g < tot_g; g += 32) {
+        const float4 v0 = *reinterpret_cast<const float4*>(h_norm + g * 64 + sub8 * 8 + 0);
+        const float4 v1 = *reinterpret_cast<const float4*>(h_norm + g * 64 + sub8 * 8 + 4);
+        float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+        am = fmaxf(am, __shfl_xor(am, 1, 32));
+        am = fmaxf(am, __shfl_xor(am, 2, 32));
+        am = fmaxf(am, __shfl_xor(am, 4, 32));
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        *reinterpret_cast<int2*>(u.q.hq + g * 64 + sub8 * 8) = make_int2(
+            pack4_i8(clamp_i8(v0.x * inv), clamp_i8(v0.y * inv), clamp_i8(v0.z * inv), clamp_i8(v0.w * inv)),
+            pack4_i8(clamp_i8(v1.x * inv), clamp_i8(v1.y * inv), clamp_i8(v1.z * inv), clamp_i8(v1.w * inv)));
+        if (sub8 == 0) u.q.hd[g] = am * (1.0f / 127.0f);
+    }
+    sync_lds_halo_pf();
+
+    float best_v[MT];
+    int32_t best_i[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) { best_v[m] = -1e30f; best_i[m] = V; }
+
+    const float* row_sc = reinterpret_cast<const float*>(unemb_raw);
+    const int8_t* W_q8 = reinterpret_cast<const int8_t*>(unemb_raw + static_cast<size_t>(vocab_rows) * 4);
+    const int j0 = lane * 8;
+    const int sub = j0 >> 6;
+    const int stride = gridDim.x * 8;
+
+    for (int v = blockIdx.x * 8 + wave; v < V; v += stride) {
+        float acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        const int8_t* wr = W_q8 + static_cast<size_t>(v) * 2304;
+        for (int s = 0; s < 9; ++s) {
+            const int off = (s << 8) + j0;
+            const int2 wv = *reinterpret_cast<const int2*>(wr + off);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const int2 hv = *reinterpret_cast<const int2*>(u.q.hq + m * 2304 + off);
+                    int d = sdot4_i32(wv.x, hv.x, 0);
+                    d = sdot4_i32(wv.y, hv.y, d);
+                    acc[m] = fmaf(static_cast<float>(d), u.q.hd[m * 36 + (s << 2) + sub], acc[m]);
+                }
+            }
+        }
+        const float rsc = row_sc[v];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const float z = wave32_sum(acc[m]) * rsc;
+                if (lane == 0 && (z > best_v[m] || (z == best_v[m] && v < best_i[m]))) {
+                    best_v[m] = z; best_i[m] = v;
+                }
+            }
+        }
+    }
+
+    if (softcap > 0.0f && lane == 0) {
+        const float inv_cap = 1.0f / softcap;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M && best_i[m] < V) best_v[m] = softcap * tanhf(best_v[m] * inv_cap);
+        }
+    }
+    sync_lds_halo_pf();
+    if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                u.red.wv[m * 8 + wave] = best_v[m];
+                u.red.wi[m * 8 + wave] = best_i[m];
+            }
+        }
+    }
+    sync_lds_halo_pf();
+    if (tid < M) {
+        const int m = tid;
+        float bv = -1e30f; int32_t bi = V;
+        for (int w = 0; w < 8; ++w) {
+            const float vv = u.red.wv[m * 8 + w];
+            const int32_t ii = u.red.wi[m * 8 + w];
+            if (vv > bv || (vv == bv && ii < bi)) { bv = vv; bi = ii; }
+        }
+        blk_val[m * gridDim.x + blockIdx.x] = bv;
+        blk_id[m * gridDim.x + blockIdx.x]  = bi;
     }
 }
 
@@ -3121,6 +3247,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w13_situ_gguf_i8(
 
     __shared__ alignas(16) int8_t sXq[2304];
     __shared__ float sXd[144];
+    __shared__ uint32_t sGrid[(GT == 21u) ? 512 : 1];
     if (tid < d16) {
         *reinterpret_cast<int4*>(sXq + tid * 16) =
             *reinterpret_cast<const int4*>(X_q8 + static_cast<size_t>(tok) * D + tid * 16);
@@ -3128,7 +3255,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w13_situ_gguf_i8(
     if (tid < nblk_g) {
         sXd[tid] = X_d[static_cast<size_t>(tok) * nblk_g + tid];
     }
-    __syncthreads();
+    if constexpr (GT == 21u) {
+        sGrid[tid]       = strata::ink::kInkIq3SGrid[tid];
+        sGrid[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+    }
+    sync_lds_halo_pf();
     if (j >= inter) return;
 
     const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
@@ -3142,6 +3273,45 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w13_situ_gguf_i8(
     const float u_ext = hdr->up_scale;
 
     float acc_g = 0.0f, acc_u = 0.0f;
+    if constexpr (GT == 21u) {
+        if ((D & 255) == 0) {
+            const int ib = lane >> 2;
+            const int l = lane & 3;
+            const int nsb = D >> 8;
+            for (int b = 0; b < nsb; ++b) {
+                const int2 xq = *reinterpret_cast<const int2*>(sXq + (b << 8) + (lane << 3));
+                const float xd = sXd[(b << 3) + ib];
+
+                const uint8_t* bg = wg + static_cast<size_t>(b) * 110u;
+                const uint32_t g_sc4 = ld_u32_unaligned(bg + 106);
+                const float wsg = ld_fp16_as_f32(bg) * static_cast<float>(1 + 2 * ((g_sc4 >> (ib * 4)) & 15u)) * g_ext;
+                const uint32_t g_qh = bg[66 + ib];
+                const uint32_t g_qs = ld_u16_unaligned(bg + 2 + 2 * lane);
+                const uint32_t g_sg = bg[74 + lane];
+                const int wqg0 = swar_apply_signs4_i8(sGrid[(g_qs & 0xFFu) | ((g_qh << (8 - 2 * l)) & 256u)], g_sg & 0xFu);
+                const int wqg1 = swar_apply_signs4_i8(sGrid[(g_qs >> 8)    | ((g_qh << (7 - 2 * l)) & 256u)], g_sg >> 4);
+                int dg = sdot4_i32(wqg0, xq.x, 0);
+                dg = sdot4_i32(wqg1, xq.y, dg);
+                acc_g = fmaf(static_cast<float>(dg), xd * wsg, acc_g);
+
+                const uint8_t* bu = wu + static_cast<size_t>(b) * 110u;
+                const uint32_t u_sc4 = ld_u32_unaligned(bu + 106);
+                const float wsu = ld_fp16_as_f32(bu) * static_cast<float>(1 + 2 * ((u_sc4 >> (ib * 4)) & 15u)) * u_ext;
+                const uint32_t u_qh = bu[66 + ib];
+                const uint32_t u_qs = ld_u16_unaligned(bu + 2 + 2 * lane);
+                const uint32_t u_sg = bu[74 + lane];
+                const int wqu0 = swar_apply_signs4_i8(sGrid[(u_qs & 0xFFu) | ((u_qh << (8 - 2 * l)) & 256u)], u_sg & 0xFu);
+                const int wqu1 = swar_apply_signs4_i8(sGrid[(u_qs >> 8)    | ((u_qh << (7 - 2 * l)) & 256u)], u_sg >> 4);
+                int du = sdot4_i32(wqu0, xq.x, 0);
+                du = sdot4_i32(wqu1, xq.y, du);
+                acc_u = fmaf(static_cast<float>(du), xd * wsu, acc_u);
+            }
+            const float vg = wave32_sum(acc_g);
+            const float vu = wave32_sum(acc_u);
+            if (lane == 0) act_out[static_cast<size_t>(p) * inter + j] = static_cast<half_t>(situ_f32(vg, vu, beta, lb));
+            return;
+        }
+    }
     for (int k0 = 0; k0 < d16; k0 += 32) {
         const int c = k0 + lane;
         if (c < d16) {
@@ -3208,6 +3378,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w2_gguf_i8(
 
     __shared__ alignas(16) int8_t sAq[1152];
     __shared__ float sAd[72];
+    __shared__ uint32_t sGrid[(GT == 21u) ? 512 : 1];
     if (tid < i16) {
         *reinterpret_cast<int4*>(sAq + tid * 16) =
             *reinterpret_cast<const int4*>(A_q8 + static_cast<size_t>(p) * inter + tid * 16);
@@ -3215,7 +3386,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w2_gguf_i8(
     if (tid < nblk_g) {
         sAd[tid] = A_d[static_cast<size_t>(p) * nblk_g + tid];
     }
-    __syncthreads();
+    if constexpr (GT == 21u) {
+        sGrid[tid]       = strata::ink::kInkIq3SGrid[tid];
+        sGrid[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+    }
+    sync_lds_halo_pf();
     if (row >= D) return;
 
     const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
@@ -3224,6 +3399,31 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w2_gguf_i8(
     const float ext_sc = hdr->dn_scale;
 
     float acc = 0.0f;
+    if constexpr (GT == 21u) {
+        if ((inter & 127) == 0) {
+            const int q4 = lane & 7;
+            const int nh = inter >> 7;
+            for (int h = 0; h < nh; ++h) {
+                const int b = h >> 1;
+                const int half_sb = h & 1;
+                const int ib = (half_sb << 2) + (lane >> 3);
+                const int a4 = *reinterpret_cast<const int*>(sAq + (h << 7) + (lane << 2));
+                const float ad = sAd[(b << 3) + ib];
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 110u;
+                const uint32_t sc4 = ld_u32_unaligned(blk + 106);
+                const float wsc = ld_fp16_as_f32(blk) * static_cast<float>(1 + 2 * ((sc4 >> (ib * 4)) & 15u)) * ext_sc;
+                const uint32_t qh = blk[66 + ib];
+                const uint32_t qs_b = blk[2 + (half_sb << 5) + lane];
+                const uint32_t sg_nib = (blk[74 + (half_sb << 4) + (lane >> 1)] >> ((lane & 1) * 4)) & 15u;
+                const int w4 = swar_apply_signs4_i8(sGrid[qs_b | ((qh << (8 - q4)) & 256u)], sg_nib);
+                const int d = sdot4_i32(w4, a4, 0);
+                acc = fmaf(static_cast<float>(d), ad * wsc, acc);
+            }
+            const float yk = wave32_sum(acc);
+            if (lane == 0) y_part[static_cast<size_t>(p) * D + row] = yk;
+            return;
+        }
+    }
     for (int k0 = 0; k0 < i16; k0 += 32) {
         const int c = k0 + lane;
         if (c < i16) {
@@ -3242,6 +3442,311 @@ __global__ void __launch_bounds__(256) k_halo_moe_direct_w2_gguf_i8(
     }
     const float yk = wave32_sum(acc);
     if (lane == 0) y_part[static_cast<size_t>(p) * D + row] = yk;
+}
+
+// Compact Active-Expert sdot4_i32 GGUF Grouped MoE for DFlash 2 Tree16 Verify (B <= 16, 0 empty blocks!).
+// Grid: ((inter + 7) / 8, max_unique), Block: 256 (25.1 KB LDS -> 2 WG/CU, 0 VGPR/scratch spills!).
+template <uint32_t GT>
+__global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w13_situ_gguf_i8(
+    const GpuExpertDesc* __restrict__ exps,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ bucket_tok,
+    const int32_t* __restrict__ active_eids,  // [129]: [128] = n_active
+    const int8_t* __restrict__ X_q8,          // [B, D]
+    const float* __restrict__ X_d,            // [B, D / (G16 ? 16 : 32)]
+    half_t* __restrict__ bucket_act,          // [B * top_k, inter]
+    int D, int inter, float beta, float lb) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int n_act = active_eids[128];
+    if (static_cast<int>(blockIdx.y) >= n_act) return;
+    const int eid = active_eids[blockIdx.y];
+    const int beg = exp_off[eid];
+    const int m_e = exp_off[eid + 1] - beg;
+    if (m_e <= 0 || m_e > 16) return;
+    const GpuExpertDesc desc = exps[eid];
+    if (!desc.body) return;
+
+    constexpr bool G16 = (GT == 17u || GT == 22u);
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int j = blockIdx.x * 8 + wave;
+    const int d16 = D >> 4;
+    const int nblk_g = D >> (G16 ? 4 : 5);
+
+    __shared__ alignas(16) int8_t sXq[8 * 2304];   // 18,432 B
+    __shared__ float sXd[8 * 144];                 //  4,608 B
+    __shared__ uint32_t sGrid[(GT == 21u) ? 512 : 1];  // 2,048 B -> 25.1 KB total (2 WG/CU!)
+
+    if constexpr (GT == 21u) {
+        sGrid[tid]       = strata::ink::kInkIq3SGrid[tid];
+        sGrid[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+    }
+
+    const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
+    const bool interleaved = (hdr->flags & 1u) != 0;
+    const size_t rb = hip_gguf_row_bytes(GT, D);
+    const int rg = interleaved ? (2 * j) : j;
+    const int ru = interleaved ? (2 * j + 1) : (inter + j);
+    const uint8_t* wg = desc.body + 32 + static_cast<size_t>(rg) * rb;
+    const uint8_t* wu = desc.body + 32 + static_cast<size_t>(ru) * rb;
+    const float g_ext = hdr->gate_scale;
+    const float u_ext = hdr->up_scale;
+
+    for (int t0 = 0; t0 < m_e; t0 += 8) {
+        const int tm = (m_e - t0 < 8) ? (m_e - t0) : 8;
+        for (int t = 0; t < tm; ++t) {
+            const int tok = bucket_tok[beg + t0 + t];
+            if (tid < d16) {
+                *reinterpret_cast<int4*>(sXq + static_cast<size_t>(t) * D + tid * 16) =
+                    *reinterpret_cast<const int4*>(X_q8 + static_cast<size_t>(tok) * D + tid * 16);
+            }
+            if (tid < nblk_g) {
+                sXd[t * 144 + tid] = X_d[static_cast<size_t>(tok) * nblk_g + tid];
+            }
+        }
+        sync_lds_halo_pf();
+
+        if (j < inter) {
+            float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (GT == 21u) {
+                if ((D & 255) == 0) {
+                    const int ib = lane >> 2;
+                    const int l = lane & 3;
+                    const int nsb = D >> 8;
+                    for (int b = 0; b < nsb; ++b) {
+                        const int col8 = (b << 8) + (lane << 3);
+                        const int sidx = (b << 3) + ib;
+                        const uint8_t* bg = wg + static_cast<size_t>(b) * 110u;
+                        const uint32_t g_sc4 = ld_u32_unaligned(bg + 106);
+                        const float wsg = ld_fp16_as_f32(bg) * static_cast<float>(1 + 2 * ((g_sc4 >> (ib * 4)) & 15u)) * g_ext;
+                        const uint32_t g_qh = bg[66 + ib];
+                        const uint32_t g_qs = ld_u16_unaligned(bg + 2 + 2 * lane);
+                        const uint32_t g_sg = bg[74 + lane];
+                        const int wqg0 = swar_apply_signs4_i8(sGrid[(g_qs & 0xFFu) | ((g_qh << (8 - 2 * l)) & 256u)], g_sg & 0xFu);
+                        const int wqg1 = swar_apply_signs4_i8(sGrid[(g_qs >> 8)    | ((g_qh << (7 - 2 * l)) & 256u)], g_sg >> 4);
+
+                        const uint8_t* bu = wu + static_cast<size_t>(b) * 110u;
+                        const uint32_t u_sc4 = ld_u32_unaligned(bu + 106);
+                        const float wsu = ld_fp16_as_f32(bu) * static_cast<float>(1 + 2 * ((u_sc4 >> (ib * 4)) & 15u)) * u_ext;
+                        const uint32_t u_qh = bu[66 + ib];
+                        const uint32_t u_qs = ld_u16_unaligned(bu + 2 + 2 * lane);
+                        const uint32_t u_sg = bu[74 + lane];
+                        const int wqu0 = swar_apply_signs4_i8(sGrid[(u_qs & 0xFFu) | ((u_qh << (8 - 2 * l)) & 256u)], u_sg & 0xFu);
+                        const int wqu1 = swar_apply_signs4_i8(sGrid[(u_qs >> 8)    | ((u_qh << (7 - 2 * l)) & 256u)], u_sg >> 4);
+
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) {
+                            if (t < tm) {
+                                const int2 xq = *reinterpret_cast<const int2*>(sXq + static_cast<size_t>(t) * D + col8);
+                                const float xd = sXd[t * 144 + sidx];
+                                int dg = sdot4_i32(wqg0, xq.x, 0);
+                                dg = sdot4_i32(wqg1, xq.y, dg);
+                                int du = sdot4_i32(wqu0, xq.x, 0);
+                                du = sdot4_i32(wqu1, xq.y, du);
+                                acc_g[t] = fmaf(static_cast<float>(dg), xd * wsg, acc_g[t]);
+                                acc_u[t] = fmaf(static_cast<float>(du), xd * wsu, acc_u[t]);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < tm) {
+                            const float vg = wave32_sum(acc_g[t]);
+                            const float vu = wave32_sum(acc_u[t]);
+                            if (lane == 0) {
+                                bucket_act[static_cast<size_t>(beg + t0 + t) * inter + j] =
+                                    static_cast<half_t>(situ_f32(vg, vu, beta, lb));
+                            }
+                        }
+                    }
+                    goto done_w13_chunk;
+                }
+            }
+            for (int k0 = 0; k0 < d16; k0 += 32) {
+                const int c = k0 + lane;
+                if (c < d16) {
+                    const int col = c << 4;
+                    const int sidx = G16 ? c : (c >> 1);
+                    int4 wqg, wqu;
+                    float wsg, wsu;
+                    decode_gguf_16_i8<GT>(wg, col, g_ext, wqg, wsg);
+                    decode_gguf_16_i8<GT>(wu, col, u_ext, wqu, wsu);
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < tm) {
+                            const int4 xq = *reinterpret_cast<const int4*>(sXq + static_cast<size_t>(t) * D + col);
+                            const float xd = sXd[t * 144 + sidx];
+                            int dg = sdot4_i32(wqg.x, xq.x, 0);
+                            dg = sdot4_i32(wqg.y, xq.y, dg);
+                            dg = sdot4_i32(wqg.z, xq.z, dg);
+                            dg = sdot4_i32(wqg.w, xq.w, dg);
+                            int du = sdot4_i32(wqu.x, xq.x, 0);
+                            du = sdot4_i32(wqu.y, xq.y, du);
+                            du = sdot4_i32(wqu.z, xq.z, du);
+                            du = sdot4_i32(wqu.w, xq.w, du);
+                            acc_g[t] = fmaf(static_cast<float>(dg), xd * wsg, acc_g[t]);
+                            acc_u[t] = fmaf(static_cast<float>(du), xd * wsu, acc_u[t]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < tm) {
+                    const float vg = wave32_sum(acc_g[t]);
+                    const float vu = wave32_sum(acc_u[t]);
+                    if (lane == 0) {
+                        bucket_act[static_cast<size_t>(beg + t0 + t) * inter + j] =
+                            static_cast<half_t>(situ_f32(vg, vu, beta, lb));
+                    }
+                }
+            }
+        }
+    done_w13_chunk:
+        if (t0 + 8 < m_e) sync_lds_halo_pf();
+    }
+}
+
+// Grid: ((D + 7) / 8, max_unique), Block: 256 (13.6 KB LDS -> 2+ WG/CU, 0 VGPR/scratch spills!).
+template <uint32_t GT>
+__global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w2_gguf_i8(
+    const GpuExpertDesc* __restrict__ exps,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ active_eids,  // [129]: [128] = n_active
+    const int8_t* __restrict__ A_q8,          // [B * top_k, inter]
+    const float* __restrict__ A_d,            // [B * top_k, inter / (G16 ? 16 : 32)]
+    float* __restrict__ bucket_y,             // [B * top_k, D]
+    int D, int inter) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int n_act = active_eids[128];
+    if (static_cast<int>(blockIdx.y) >= n_act) return;
+    const int eid = active_eids[blockIdx.y];
+    const int beg = exp_off[eid];
+    const int m_e = exp_off[eid + 1] - beg;
+    if (m_e <= 0 || m_e > 16) return;
+    const GpuExpertDesc desc = exps[eid];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    if (!desc.body) {
+        if (lane == 0 && row < D) {
+            for (int mi = 0; mi < m_e; ++mi) bucket_y[static_cast<size_t>(beg + mi) * D + row] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr bool G16 = (GT == 17u || GT == 22u);
+    const int i16 = inter >> 4;
+    const int nblk_g = inter >> (G16 ? 4 : 5);
+
+    __shared__ alignas(16) int8_t sAq[8 * 1152];   // 9,216 B
+    __shared__ float sAd[8 * 72];                  // 2,304 B
+    __shared__ uint32_t sGrid[(GT == 21u) ? 512 : 1];  // 2,048 B -> 13.6 KB total!
+
+    if constexpr (GT == 21u) {
+        sGrid[tid]       = strata::ink::kInkIq3SGrid[tid];
+        sGrid[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+    }
+
+    const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
+    const size_t rb = hip_gguf_row_bytes(GT, inter);
+    const uint8_t* wr = desc.body + desc.dn_offset + static_cast<size_t>(row) * rb;
+    const float ext_sc = hdr->dn_scale;
+
+    for (int t0 = 0; t0 < m_e; t0 += 8) {
+        const int tm = (m_e - t0 < 8) ? (m_e - t0) : 8;
+        for (int t = 0; t < tm; ++t) {
+            const size_t brow = static_cast<size_t>(beg + t0 + t);
+            if (tid < i16) {
+                *reinterpret_cast<int4*>(sAq + static_cast<size_t>(t) * inter + tid * 16) =
+                    *reinterpret_cast<const int4*>(A_q8 + brow * inter + tid * 16);
+            }
+            if (tid < nblk_g) {
+                sAd[t * 72 + tid] = A_d[brow * nblk_g + tid];
+            }
+        }
+        sync_lds_halo_pf();
+
+        if (row < D) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (GT == 21u) {
+                if ((inter & 127) == 0) {
+                    const int q4 = lane & 7;
+                    const int nh = inter >> 7;
+                    for (int h = 0; h < nh; ++h) {
+                        const int b = h >> 1;
+                        const int half_sb = h & 1;
+                        const int ib = (half_sb << 2) + (lane >> 3);
+                        const int col4 = (h << 7) + (lane << 2);
+                        const int sidx = (b << 3) + ib;
+                        const uint8_t* blk = wr + static_cast<size_t>(b) * 110u;
+                        const uint32_t sc4 = ld_u32_unaligned(blk + 106);
+                        const float wsc = ld_fp16_as_f32(blk) * static_cast<float>(1 + 2 * ((sc4 >> (ib * 4)) & 15u)) * ext_sc;
+                        const uint32_t qh = blk[66 + ib];
+                        const uint32_t qs_b = blk[2 + (half_sb << 5) + lane];
+                        const uint32_t sg_nib = (blk[74 + (half_sb << 4) + (lane >> 1)] >> ((lane & 1) * 4)) & 15u;
+                        const int w4 = swar_apply_signs4_i8(sGrid[qs_b | ((qh << (8 - q4)) & 256u)], sg_nib);
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) {
+                            if (t < tm) {
+                                const int a4 = *reinterpret_cast<const int*>(sAq + static_cast<size_t>(t) * inter + col4);
+                                const float ad = sAd[t * 72 + sidx];
+                                const int d = sdot4_i32(w4, a4, 0);
+                                acc[t] = fmaf(static_cast<float>(d), ad * wsc, acc[t]);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < tm) {
+                            const float yk = wave32_sum(acc[t]);
+                            if (lane == 0) bucket_y[static_cast<size_t>(beg + t0 + t) * D + row] = yk;
+                        }
+                    }
+                    goto done_w2_chunk;
+                }
+            }
+            for (int k0 = 0; k0 < i16; k0 += 32) {
+                const int c = k0 + lane;
+                if (c < i16) {
+                    const int col = c << 4;
+                    const int sidx = G16 ? c : (c >> 1);
+                    int4 wq;
+                    float wsc;
+                    decode_gguf_16_i8<GT>(wr, col, ext_sc, wq, wsc);
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < tm) {
+                            const int4 aq = *reinterpret_cast<const int4*>(sAq + static_cast<size_t>(t) * inter + col);
+                            const float ad = sAd[t * 72 + sidx];
+                            int d = sdot4_i32(wq.x, aq.x, 0);
+                            d = sdot4_i32(wq.y, aq.y, d);
+                            d = sdot4_i32(wq.z, aq.z, d);
+                            d = sdot4_i32(wq.w, aq.w, d);
+                            acc[t] = fmaf(static_cast<float>(d), ad * wsc, acc[t]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < tm) {
+                    const float yk = wave32_sum(acc[t]);
+                    if (lane == 0) bucket_y[static_cast<size_t>(beg + t0 + t) * D + row] = yk;
+                }
+            }
+        }
+    done_w2_chunk:
+        if (t0 + 8 < m_e) sync_lds_halo_pf();
+    }
 }
 
 template <uint32_t GT>

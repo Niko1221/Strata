@@ -559,7 +559,7 @@ public:
 
     bool supports_sampled_spec() const noexcept override {
         if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
-        return halo_ && halo_->cfg.sampled_tree && has_dspark_;
+        return halo_ && halo_->cfg.sampled_tree && (has_dspark_ || has_df2_);
     }
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
@@ -2631,7 +2631,10 @@ public:
                 !hip_ok(alloc_gpu_buffer(halo_->d_active_eids, 129 * sizeof(int32_t), mem_info_.is_uma), "halo active eids", err)) {
                 return false;
             }
-            if (halo_->cfg.screen_u4 && has_dspark_ && packed_trunk_.count("model.llm.unembed.weight") > 0 && (c_.hidden & 63) == 0) {
+            if (has_df2_ && df2_) {
+                df2_->h.halo_fast_head = !halo_->cfg.exact_mode;
+            }
+            if (halo_->cfg.screen_u4 && (has_dspark_ || has_df2_) && packed_trunk_.count("model.llm.unembed.weight") > 0 && (c_.hidden & 63) == 0) {
                 const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
@@ -2648,6 +2651,10 @@ public:
                     halo_->screen_u4.V = V;
                     halo_->screen_u4.D = D;
                     halo_->screen_u4.ready = true;
+                    if (has_df2_ && df2_ && !halo_->cfg.exact_mode) {
+                        df2_->h.screen_u4_q4 = reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr);
+                        df2_->h.screen_u4_sc = reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr);
+                    }
                 } else {
                     halo_->screen_u4.release();
                     (void)hipGetLastError();
@@ -5183,12 +5190,13 @@ public:
         if (r9700_v2() && r9700_->cfg.spec_opt && has_df2_) {
             return df2_spec_step_greedy_r9700(slot, anchor_tok, anchor_pos, max_emit, out_emitted, out_drafted, err);
         }
-        if (!has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         if (halo_ && halo_->cfg.tree16) {
             return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
                                          /*sampled=*/false, 0.0f, 0, 1.0f, 0.0f, 0, 0,
                                          out_emitted, out_drafted, err);
         }
+        if (!has_dspark_) return 0;
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
         if (anchor_pos < 1 || sl.dspark_len < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
@@ -5858,7 +5866,7 @@ public:
             return dspark_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);
         }
-        if (!halo_ || !halo_->cfg.sampled_tree || !has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!halo_ || !halo_->cfg.sampled_tree || !(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
                                      /*sampled=*/true, temperature, top_k, top_p, min_p, rng_seed, rng_offset,
                                      out_emitted, out_drafted, err);
@@ -13356,26 +13364,31 @@ private:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& err) {
-        if (!halo_ || !has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+        if (!halo_ || !(has_dspark_ || has_df2_) || max_emit <= 0 || out_emitted == nullptr) return 0;
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
-        if (anchor_pos < 1 || sl.dspark_len < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
+        if (anchor_pos < 1 || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
         if (c_.head_dim > 128 || c_.d_rel > 16 || (c_.rel_extent & 3) != 0) return 0;
-        if (static_cast<int>(dspark_qkv_.size()) != dspark_cfg_.n_layers ||
-            dspark_qkv_[0].dev_ptr == nullptr || dspark_gu_[0].dev_ptr == nullptr) return 0;
+        if (has_df2_) {
+            if (!df2_ || !df2_->ready || df2_->hi[slot] < anchor_pos || !df2_->ensure_slot(slot)) return 0;
+        } else {
+            if (sl.dspark_len < anchor_pos) return 0;
+            if (static_cast<int>(dspark_qkv_.size()) != dspark_cfg_.n_layers ||
+                dspark_qkv_[0].dev_ptr == nullptr || dspark_gu_[0].dev_ptr == nullptr) return 0;
+        }
         for (bool ok_l : layer_all_gpu_) if (!ok_l) return 0;
 
-        const int D = dspark_cfg_.hidden;
-        const int H = dspark_cfg_.n_head;
-        const int KV = dspark_cfg_.n_kv;
-        const int hd = dspark_cfg_.head_dim;
-        const int kv_dim = KV * hd;
-        const int q_dim = H * hd;
-        const int inter = dspark_cfg_.inter;
-        const int rank = dspark_cfg_.markov_rank;
-        const int B_ds = dspark_cfg_.block_size;
-
-        if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
+        const int D = has_df2_ ? c_.hidden : dspark_cfg_.hidden;
+        if (!has_df2_) {
+            const int H = dspark_cfg_.n_head;
+            const int KV = dspark_cfg_.n_kv;
+            const int hd = dspark_cfg_.head_dim;
+            const int kv_dim = KV * hd;
+            const int q_dim = H * hd;
+            const int inter = dspark_cfg_.inter;
+            const int B_ds = dspark_cfg_.block_size;
+            if (!ensure_dspark_scratch(B_ds, D, q_dim, kv_dim, inter, err)) return 0;
+        }
         if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
         if (!ensure_tree_scratch(err)) return 0;
 
@@ -13397,27 +13410,36 @@ private:
             }
         }
 
-        const int old_ds_cap = sl.dspark_cap;
-        if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
-        if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
-            std::vector<uint16_t*> pt(max_slots_, nullptr);
-            for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
-                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_k[il].dev_ptr);
-                if (!d_ds_k_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_k_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds k ptrs", err)) return 0;
-                (void)hipMemcpyAsync(d_ds_k_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
-                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_v[il].dev_ptr);
-                if (!d_ds_v_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_v_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds v ptrs", err)) return 0;
-                (void)hipMemcpyAsync(d_ds_v_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+        if (!has_df2_) {
+            const int old_ds_cap = sl.dspark_cap;
+            if (!ensure_dspark_slot_cap(sl, anchor_pos + 8, err)) return 0;
+            if (!d_ds_k_ptrs_[0].dev_ptr || sl.dspark_cap != old_ds_cap) {
+                std::vector<uint16_t*> pt(max_slots_, nullptr);
+                for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
+                    for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_k[il].dev_ptr);
+                    if (!d_ds_k_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_k_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds k ptrs", err)) return 0;
+                    (void)hipMemcpyAsync(d_ds_k_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                    for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_v[il].dev_ptr);
+                    if (!d_ds_v_ptrs_[il].dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_v_ptrs_[il], max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds v ptrs", err)) return 0;
+                    (void)hipMemcpyAsync(d_ds_v_ptrs_[il].dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                }
+                for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_frnn.dev_ptr);
+                if (!d_ds_frnn_ptrs_.dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_frnn_ptrs_, max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds frnn ptrs", err)) return 0;
+                (void)hipMemcpyAsync(d_ds_frnn_ptrs_.dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
+                ++dspark_ptr_gen_;
             }
-            for (int s = 0; s < max_slots_; ++s) pt[s] = reinterpret_cast<uint16_t*>(slots_[s].dspark_frnn.dev_ptr);
-            if (!d_ds_frnn_ptrs_.dev_ptr && !hip_ok(alloc_gpu_buffer(d_ds_frnn_ptrs_, max_slots_ * sizeof(uint16_t*), mem_info_.is_uma), "ds frnn ptrs", err)) return 0;
-            (void)hipMemcpyAsync(d_ds_frnn_ptrs_.dev_ptr, pt.data(), max_slots_ * sizeof(uint16_t*), hipMemcpyHostToDevice, stream_);
-            ++dspark_ptr_gen_;
         }
 
         if (sl.tree_cool_rem > 0) {
             --sl.tree_cool_rem;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
+            if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size()) {
+                df2_skip_[slot] = std::max(df2_skip_[slot], 1);
+            }
+            return 0;
+        }
+        if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) {
+            --df2_skip_[slot];
             return 0;
         }
 
@@ -13428,192 +13450,221 @@ private:
             (void)hipEventRecord(tev[0], stream_);
         }
 
-        // ---- STAGE 1: On-GPU W=4 Beam Draft (with 115MB INT4 UnembedScreenU4 when enabled -> 0.0000 KLD!) ----
-        int32_t* d_hdr = reinterpret_cast<int32_t*>(d_dspark_toks_.dev_ptr);
-        const int32_t h_in[2] = {anchor_pos, anchor_tok};
-        if (!hip_ok(hipMemcpyAsync(d_hdr, h_in, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream_), "halo beam hdr", err)) return 0;
-
-        const bool use_u4_screen = (halo_->cfg.screen_u4 && halo_->screen_u4.ready && D == 2304);
-        hipGraphExec_t& beam_g = use_u4_screen ? halo_->graph_beam_u4_exec : graph_beam_draft_exec_;
-        int& beam_s = use_u4_screen ? halo_->beam_u4_slot : beam_graph_slot_;
-        uint64_t& beam_gen = use_u4_screen ? halo_->beam_u4_gen : beam_graph_gen_;
-
-        if (beam_g != nullptr && beam_s == slot && beam_gen == dspark_ptr_gen_) {
-            if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam graph launch", err)) return 0;
-        } else {
-            if (beam_g != nullptr) { (void)hipGraphExecDestroy(beam_g); beam_g = nullptr; }
-            if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo beam cap begin", err)) return 0;
-
-            const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
-            k_embed_lookup<<<1, 256, 0, stream_>>>(
-                emb_pk.buf.dev_ptr, emb_pk.info.fmt, static_cast<int>(emb_pk.info.rows()),
-                f32_ptr("model.llm.embed_norm.weight"),
-                d_hdr + 1, nullptr, nullptr,
-                reinterpret_cast<float*>(ds_cur_.dev_ptr), 1, D, c_.rms_eps);
-            k_fill_dspark_masks<<<((B_ds - 1) * D + 255) / 256, 256, 0, stream_>>>(
-                reinterpret_cast<const float*>(dspark_f32_.at("mask_embed").dev_ptr),
-                reinterpret_cast<float*>(ds_cur_.dev_ptr) + D, B_ds - 1, D);
-
-            float* cur = reinterpret_cast<float*>(ds_cur_.dev_ptr);
-            float* res = reinterpret_cast<float*>(ds_res_.dev_ptr);
-            float* h   = reinterpret_cast<float*>(ds_h_.dev_ptr);
-            float* q   = reinterpret_cast<float*>(ds_q_.dev_ptr);
-            float* kd  = reinterpret_cast<float*>(ds_k_.dev_ptr);
-            float* vd  = reinterpret_cast<float*>(ds_v_.dev_ptr);
-            float* ao  = reinterpret_cast<float*>(ds_ao_.dev_ptr);
-            float* mg  = reinterpret_cast<float*>(ds_mg_.dev_ptr);
-            float* qkv_cat = reinterpret_cast<float*>(ds_qkv_.dev_ptr);
-            float* gu_cat  = reinterpret_cast<float*>(ds_gu_.dev_ptr);
-
-            for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
-                const std::string p = "layers." + std::to_string(il);
-                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".input_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
-                launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_qkv_[il].dev_ptr), h, nullptr, qkv_cat, B_ds, q_dim + 2 * kv_dim, D);
-                k_dspark_split_qkv_norm_rope<<<dim3(H + 2 * KV, B_ds), 128, 0, stream_>>>(
-                    qkv_cat, ds_f32(p + ".self_attn.q_norm.weight"), ds_f32(p + ".self_attn.k_norm.weight"),
-                    d_hdr, q, kd, vd, B_ds, H, KV, hd, dspark_cfg_.rms_eps, dspark_cfg_.rope_theta);
-                const int swa_w = dspark_cfg_.is_swa[il] ? dspark_cfg_.swa_win : 0;
-                k_dspark_block_attn_dyn<<<dim3((H + 3) / 4, B_ds), 128, 0, stream_>>>(
-                    q, reinterpret_cast<const uint16_t*>(sl.dspark_k[il].dev_ptr),
-                    reinterpret_cast<const uint16_t*>(sl.dspark_v[il].dev_ptr),
-                    kd, vd, d_hdr, ao, B_ds, H, KV, swa_w);
-                launch_bf16_opt(ds_bf16(p + ".self_attn.o_proj.weight"), ao, nullptr, h, B_ds, D, q_dim);
-                k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
-
-                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".post_attention_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
-                launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_gu_[il].dev_ptr), h, nullptr, gu_cat, B_ds, 2 * inter, D);
-                k_swiglu_split_f32<<<(B_ds * inter + 255) / 256, 256, 0, stream_>>>(gu_cat, mg, B_ds, inter);
-                launch_bf16_opt(ds_bf16(p + ".mlp.down_proj.weight"), mg, nullptr, h, B_ds, D, inter);
-                k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
-            }
-
-            k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32("norm.weight"), cur, B_ds, D, dspark_cfg_.rms_eps);
-            k_dspark_load_frnn_zero<<<(std::max(D, rank) + 255) / 256, 256, 0, stream_>>>(
-                reinterpret_cast<const uint16_t*>(sl.dspark_frnn.dev_ptr), d_hdr,
-                res, reinterpret_cast<float*>(d_beam_st_a_.dev_ptr), D, rank);
-
-            const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
-            const int V = c_.vocab_unpadded;
-            constexpr int kScreenBlks = 256;
-            constexpr int kNumCand = kScreenBlks * 2;
-
-            if (use_u4_screen) {
-                k5_dspark_base_top2_screen_u4<<<kScreenBlks, 256, 0, stream_>>>(
-                    reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr),
-                    reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr),
-                    cur + D,
-                    reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
-                    reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
-                    kBeamMaxSteps, D, V);
-            } else {
-                k5_dspark_base_top2_screen<<<kScreenBlks, 256, 0, stream_>>>(
-                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                    cur + D,
-                    reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
-                    reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
-                    kBeamMaxSteps, D, V);
-            }
-
-            BeamTreeNode* d_pool = reinterpret_cast<BeamTreeNode*>(d_beam_pool_.dev_ptr);
-            int32_t* d_cnt  = reinterpret_cast<int32_t*>(d_beam_cnt_.dev_ptr);
-            int32_t* d_btok = reinterpret_cast<int32_t*>(d_beam_tok_.dev_ptr);
-            int32_t* d_bnod = reinterpret_cast<int32_t*>(d_beam_node_.dev_ptr);
-            float*   d_blp  = reinterpret_cast<float*>(d_beam_lp_.dev_ptr);
-            float*   d_sta  = reinterpret_cast<float*>(d_beam_st_a_.dev_ptr);
-            float*   d_stb  = reinterpret_cast<float*>(d_beam_st_b_.dev_ptr);
-            float*   d_lat  = reinterpret_cast<float*>(d_beam_lat_.dev_ptr);
-            float*   d_cor  = reinterpret_cast<float*>(d_beam_corr_.dev_ptr);
-            float*   d_sco  = reinterpret_cast<float*>(d_beam_scores_.dev_ptr);
-
-            k5_beam_init<<<1, 32, 0, stream_>>>(d_hdr, d_pool, d_cnt, d_btok, d_bnod, d_blp);
-            for (int step = 1; step <= kBeamMaxSteps; ++step) {
-                const int w_in = (step == 1) ? 1 : kBeamW;
-                k5_beam_markov_proj_bf16<<<dim3((rank + 7) / 8, w_in), 256, 0, stream_>>>(
-                    d_btok, d_sta, d_stb, d_lat,
-                    cur + static_cast<size_t>(step) * D, res,
-                    ds_f32("markov_head.markov_w1.weight"),
-                    ds_bf16("markov_head.rnn_proj.weight"),
-                    ds_f32("markov_head.rnn_proj.bias"),
-                    D, rank);
-                k5_beam_markov_corr_bf16<<<dim3((D + 7) / 8, w_in), 256, 0, stream_>>>(
-                    d_lat,
-                    ds_bf16("markov_head.hidden_out.weight"),
-                    ds_f32("markov_head.hidden_out.bias"),
-                    d_cor, D, rank);
-                if (use_u4_screen) {
-                    k5_beam_cand_scores_exact_base_halo<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        cur + static_cast<size_t>(step) * D,
-                        d_cor, d_sco, w_in, kNumCand, D, V);
-                } else {
-                    k5_beam_cand_scores<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        reinterpret_cast<const float*>(d_dspark_cand_v_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                        d_cor, d_sco, w_in, kNumCand, D, V);
-                }
-                k5_beam_select_step<<<1, 256, 0, stream_>>>(
-                    d_sco,
-                    reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
-                    d_stb, d_sta, d_btok, d_bnod, d_blp, d_pool, d_cnt,
-                    w_in, kNumCand, step, rank, c_.logit_softcap);
-            }
-
-            hipGraph_t g = nullptr;
-            if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo beam cap end", err)) return 0;
-            hipError_t ie = hipGraphInstantiate(&beam_g, g, nullptr, nullptr, 0);
-            (void)hipGraphDestroy(g);
-            if (!hip_ok(ie, "halo beam instantiate", err)) return 0;
-            beam_s = slot;
-            beam_gen = dspark_ptr_gen_;
-            if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam launch(first)", err)) return 0;
-        }
-
-        if (tprof) (void)hipEventRecord(tev[1], stream_);
-        BeamTreeNode h_pool[kTreePoolMax];
-        int32_t h_cnt = 0;
-        if (!hip_ok(hipMemcpyAsync(h_pool, d_beam_pool_.dev_ptr, sizeof(h_pool), hipMemcpyDeviceToHost, stream_), "halo pool D2H", err) ||
-            !hip_ok(hipMemcpyAsync(&h_cnt, d_beam_cnt_.dev_ptr, sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "halo cnt D2H", err) ||
-            !hip_ok(hipStreamSynchronize(stream_), "halo draft sync", err)) {
-            return 0;
-        }
-        h_cnt = std::max(1, std::min(h_cnt, kTreePoolMax));
-
-        // ---- STAGE 2: Build M <= 16 Tree + WS7 PLD Suffix Graft + Strix Halo Bayes Cost Sizing ----
         int32_t t_tok[kTreeMaxM]{}, t_par[kTreeMaxM]{}, t_dep[kTreeMaxM]{};
         float   t_prob[kTreeMaxM]{}, t_cond_q[kTreeMaxM]{};
         t_tok[0] = anchor_tok; t_par[0] = -1; t_dep[0] = 0; t_prob[0] = 1.0f; t_cond_q[0] = 1.0f;
-
-        const int max_depth_allowed = std::min(kBeamMaxSteps, max_emit - 1);
-        int pool_to_tree[kTreePoolMax];
-        for (int i = 0; i < kTreePoolMax; ++i) pool_to_tree[i] = -1;
-        pool_to_tree[0] = 0;
+        const int max_depth_allowed = std::min(has_df2_ ? 7 : kBeamMaxSteps, std::min(7, max_emit - 1));
         int n_sel = 1;
 
-        while (n_sel < kTreeMaxM) {
-            int best_p = -1;
-            float best_lp = -1e29f;
-            for (int i = 1; i < h_cnt; ++i) {
-                if (pool_to_tree[i] >= 0) continue;
-                if (h_pool[i].depth > max_depth_allowed) continue;
-                const int par_i = h_pool[i].parent;
-                if (par_i < 0 || par_i >= h_cnt || pool_to_tree[par_i] < 0) continue;
-                if (h_pool[i].cum_lp > best_lp) {
-                    best_lp = h_pool[i].cum_lp;
-                    best_p = i;
-                }
+        if (has_df2_) {
+            int32_t df_ids[7]{};
+            float   df_conf[7]{};
+            if (!df2_->draft(slot, anchor_tok, anchor_pos, df_ids, df_conf, err)) {
+                if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
+                return 0;
             }
-            if (best_p < 0) break;
-            const int par_i = h_pool[best_p].parent;
-            const float par_lp = (par_i == 0) ? 0.0f : h_pool[par_i].cum_lp;
-            pool_to_tree[best_p] = n_sel;
-            t_tok[n_sel] = h_pool[best_p].tok;
-            t_par[n_sel] = pool_to_tree[par_i];
-            t_dep[n_sel] = h_pool[best_p].depth;
-            t_prob[n_sel] = std::exp(std::max(-40.0f, std::min(0.0f, h_pool[best_p].cum_lp)));
-            t_cond_q[n_sel] = std::exp(std::max(-20.0f, std::min(0.0f, h_pool[best_p].cum_lp - par_lp)));
-            ++n_sel;
+            if (tprof) (void)hipEventRecord(tev[1], stream_);
+            double cum = 1.0;
+            for (int i = 0; i < max_depth_allowed; ++i) {
+                const double c = std::pow(std::max(0.0, std::min(1.0, static_cast<double>(df_conf[i]))), df2_->conf_pow);
+                cum *= c;
+                t_tok[n_sel] = df_ids[i];
+                t_par[n_sel] = n_sel - 1;
+                t_dep[n_sel] = i + 1;
+                t_cond_q[n_sel] = 1.0f;
+                t_prob[n_sel] = static_cast<float>(cum);
+                ++n_sel;
+            }
+        } else {
+            const int H = dspark_cfg_.n_head;
+            const int KV = dspark_cfg_.n_kv;
+            const int hd = dspark_cfg_.head_dim;
+            const int kv_dim = KV * hd;
+            const int q_dim = H * hd;
+            const int inter = dspark_cfg_.inter;
+            const int rank = dspark_cfg_.markov_rank;
+            const int B_ds = dspark_cfg_.block_size;
+
+            // ---- STAGE 1: On-GPU W=4 Beam Draft (with 115MB INT4 UnembedScreenU4 when enabled -> 0.0000 KLD!) ----
+            int32_t* d_hdr = reinterpret_cast<int32_t*>(d_dspark_toks_.dev_ptr);
+            const int32_t h_in[2] = {anchor_pos, anchor_tok};
+            if (!hip_ok(hipMemcpyAsync(d_hdr, h_in, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream_), "halo beam hdr", err)) return 0;
+
+            const bool use_u4_screen = (halo_->cfg.screen_u4 && halo_->screen_u4.ready && D == 2304);
+            hipGraphExec_t& beam_g = use_u4_screen ? halo_->graph_beam_u4_exec : graph_beam_draft_exec_;
+            int& beam_s = use_u4_screen ? halo_->beam_u4_slot : beam_graph_slot_;
+            uint64_t& beam_gen = use_u4_screen ? halo_->beam_u4_gen : beam_graph_gen_;
+
+            if (beam_g != nullptr && beam_s == slot && beam_gen == dspark_ptr_gen_) {
+                if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam graph launch", err)) return 0;
+            } else {
+                if (beam_g != nullptr) { (void)hipGraphExecDestroy(beam_g); beam_g = nullptr; }
+                if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo beam cap begin", err)) return 0;
+
+                const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
+                k_embed_lookup<<<1, 256, 0, stream_>>>(
+                    emb_pk.buf.dev_ptr, emb_pk.info.fmt, static_cast<int>(emb_pk.info.rows()),
+                    f32_ptr("model.llm.embed_norm.weight"),
+                    d_hdr + 1, nullptr, nullptr,
+                    reinterpret_cast<float*>(ds_cur_.dev_ptr), 1, D, c_.rms_eps);
+                k_fill_dspark_masks<<<((B_ds - 1) * D + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(dspark_f32_.at("mask_embed").dev_ptr),
+                    reinterpret_cast<float*>(ds_cur_.dev_ptr) + D, B_ds - 1, D);
+
+                float* cur = reinterpret_cast<float*>(ds_cur_.dev_ptr);
+                float* res = reinterpret_cast<float*>(ds_res_.dev_ptr);
+                float* h   = reinterpret_cast<float*>(ds_h_.dev_ptr);
+                float* q   = reinterpret_cast<float*>(ds_q_.dev_ptr);
+                float* kd  = reinterpret_cast<float*>(ds_k_.dev_ptr);
+                float* vd  = reinterpret_cast<float*>(ds_v_.dev_ptr);
+                float* ao  = reinterpret_cast<float*>(ds_ao_.dev_ptr);
+                float* mg  = reinterpret_cast<float*>(ds_mg_.dev_ptr);
+                float* qkv_cat = reinterpret_cast<float*>(ds_qkv_.dev_ptr);
+                float* gu_cat  = reinterpret_cast<float*>(ds_gu_.dev_ptr);
+
+                for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
+                    const std::string p = "layers." + std::to_string(il);
+                    k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".input_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
+                    launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_qkv_[il].dev_ptr), h, nullptr, qkv_cat, B_ds, q_dim + 2 * kv_dim, D);
+                    k_dspark_split_qkv_norm_rope<<<dim3(H + 2 * KV, B_ds), 128, 0, stream_>>>(
+                        qkv_cat, ds_f32(p + ".self_attn.q_norm.weight"), ds_f32(p + ".self_attn.k_norm.weight"),
+                        d_hdr, q, kd, vd, B_ds, H, KV, hd, dspark_cfg_.rms_eps, dspark_cfg_.rope_theta);
+                    const int swa_w = dspark_cfg_.is_swa[il] ? dspark_cfg_.swa_win : 0;
+                    k_dspark_block_attn_dyn<<<dim3((H + 3) / 4, B_ds), 128, 0, stream_>>>(
+                        q, reinterpret_cast<const uint16_t*>(sl.dspark_k[il].dev_ptr),
+                        reinterpret_cast<const uint16_t*>(sl.dspark_v[il].dev_ptr),
+                        kd, vd, d_hdr, ao, B_ds, H, KV, swa_w);
+                    launch_bf16_opt(ds_bf16(p + ".self_attn.o_proj.weight"), ao, nullptr, h, B_ds, D, q_dim);
+                    k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
+
+                    k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32(p + ".post_attention_layernorm.weight"), h, B_ds, D, dspark_cfg_.rms_eps);
+                    launch_bf16_opt(reinterpret_cast<const uint16_t*>(dspark_gu_[il].dev_ptr), h, nullptr, gu_cat, B_ds, 2 * inter, D);
+                    k_swiglu_split_f32<<<(B_ds * inter + 255) / 256, 256, 0, stream_>>>(gu_cat, mg, B_ds, inter);
+                    launch_bf16_opt(ds_bf16(p + ".mlp.down_proj.weight"), mg, nullptr, h, B_ds, D, inter);
+                    k_vec_add<<<(B_ds * D + 255) / 256, 256, 0, stream_>>>(cur, h, cur, B_ds * D);
+                }
+
+                k_rms_norm_rows<<<B_ds, 256, 0, stream_>>>(cur, ds_f32("norm.weight"), cur, B_ds, D, dspark_cfg_.rms_eps);
+                k_dspark_load_frnn_zero<<<(std::max(D, rank) + 255) / 256, 256, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(sl.dspark_frnn.dev_ptr), d_hdr,
+                    res, reinterpret_cast<float*>(d_beam_st_a_.dev_ptr), D, rank);
+
+                const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
+                const int V = c_.vocab_unpadded;
+                constexpr int kScreenBlks = 256;
+                constexpr int kNumCand = kScreenBlks * 2;
+
+                if (use_u4_screen) {
+                    k5_dspark_base_top2_screen_u4<<<kScreenBlks, 256, 0, stream_>>>(
+                        reinterpret_cast<const uint32_t*>(halo_->screen_u4.d_q4.dev_ptr),
+                        reinterpret_cast<const half_t*>(halo_->screen_u4.d_sc.dev_ptr),
+                        cur + D,
+                        reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
+                        reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
+                        kBeamMaxSteps, D, V);
+                } else {
+                    k5_dspark_base_top2_screen<<<kScreenBlks, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                        cur + D,
+                        reinterpret_cast<float*>(d_dspark_cand_v_.dev_ptr),
+                        reinterpret_cast<int32_t*>(d_dspark_cand_i_.dev_ptr),
+                        kBeamMaxSteps, D, V);
+                }
+
+                BeamTreeNode* d_pool = reinterpret_cast<BeamTreeNode*>(d_beam_pool_.dev_ptr);
+                int32_t* d_cnt  = reinterpret_cast<int32_t*>(d_beam_cnt_.dev_ptr);
+                int32_t* d_btok = reinterpret_cast<int32_t*>(d_beam_tok_.dev_ptr);
+                int32_t* d_bnod = reinterpret_cast<int32_t*>(d_beam_node_.dev_ptr);
+                float*   d_blp  = reinterpret_cast<float*>(d_beam_lp_.dev_ptr);
+                float*   d_sta  = reinterpret_cast<float*>(d_beam_st_a_.dev_ptr);
+                float*   d_stb  = reinterpret_cast<float*>(d_beam_st_b_.dev_ptr);
+                float*   d_lat  = reinterpret_cast<float*>(d_beam_lat_.dev_ptr);
+                float*   d_cor  = reinterpret_cast<float*>(d_beam_corr_.dev_ptr);
+                float*   d_sco  = reinterpret_cast<float*>(d_beam_scores_.dev_ptr);
+
+                k5_beam_init<<<1, 32, 0, stream_>>>(d_hdr, d_pool, d_cnt, d_btok, d_bnod, d_blp);
+                for (int step = 1; step <= kBeamMaxSteps; ++step) {
+                    const int w_in = (step == 1) ? 1 : kBeamW;
+                    k5_beam_markov_proj_bf16<<<dim3((rank + 7) / 8, w_in), 256, 0, stream_>>>(
+                        d_btok, d_sta, d_stb, d_lat,
+                        cur + static_cast<size_t>(step) * D, res,
+                        ds_f32("markov_head.markov_w1.weight"),
+                        ds_bf16("markov_head.rnn_proj.weight"),
+                        ds_f32("markov_head.rnn_proj.bias"),
+                        D, rank);
+                    k5_beam_markov_corr_bf16<<<dim3((D + 7) / 8, w_in), 256, 0, stream_>>>(
+                        d_lat,
+                        ds_bf16("markov_head.hidden_out.weight"),
+                        ds_f32("markov_head.hidden_out.bias"),
+                        d_cor, D, rank);
+                    if (use_u4_screen) {
+                        k5_beam_cand_scores_exact_base_halo<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            cur + static_cast<size_t>(step) * D,
+                            d_cor, d_sco, w_in, kNumCand, D, V);
+                    } else {
+                        k5_beam_cand_scores<<<(kNumCand + 7) / 8, 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            reinterpret_cast<const float*>(d_dspark_cand_v_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                            d_cor, d_sco, w_in, kNumCand, D, V);
+                    }
+                    k5_beam_select_step<<<1, 256, 0, stream_>>>(
+                        d_sco,
+                        reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
+                        d_stb, d_sta, d_btok, d_bnod, d_blp, d_pool, d_cnt,
+                        w_in, kNumCand, step, rank, c_.logit_softcap);
+                }
+
+                hipGraph_t g = nullptr;
+                if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo beam cap end", err)) return 0;
+                hipError_t ie = hipGraphInstantiate(&beam_g, g, nullptr, nullptr, 0);
+                (void)hipGraphDestroy(g);
+                if (!hip_ok(ie, "halo beam instantiate", err)) return 0;
+                beam_s = slot;
+                beam_gen = dspark_ptr_gen_;
+                if (!hip_ok(hipGraphLaunch(beam_g, stream_), "halo beam launch(first)", err)) return 0;
+            }
+
+            if (tprof) (void)hipEventRecord(tev[1], stream_);
+            BeamTreeNode h_pool[kTreePoolMax];
+            int32_t h_cnt = 0;
+            if (!hip_ok(hipMemcpyAsync(h_pool, d_beam_pool_.dev_ptr, sizeof(h_pool), hipMemcpyDeviceToHost, stream_), "halo pool D2H", err) ||
+                !hip_ok(hipMemcpyAsync(&h_cnt, d_beam_cnt_.dev_ptr, sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "halo cnt D2H", err) ||
+                !hip_ok(hipStreamSynchronize(stream_), "halo draft sync", err)) {
+                return 0;
+            }
+            h_cnt = std::max(1, std::min(h_cnt, kTreePoolMax));
+
+            int pool_to_tree[kTreePoolMax];
+            for (int i = 0; i < kTreePoolMax; ++i) pool_to_tree[i] = -1;
+            pool_to_tree[0] = 0;
+
+            while (n_sel < kTreeMaxM) {
+                int best_p = -1;
+                float best_lp = -1e29f;
+                for (int i = 1; i < h_cnt; ++i) {
+                    if (pool_to_tree[i] >= 0) continue;
+                    if (h_pool[i].depth > max_depth_allowed) continue;
+                    const int par_i = h_pool[i].parent;
+                    if (par_i < 0 || par_i >= h_cnt || pool_to_tree[par_i] < 0) continue;
+                    if (h_pool[i].cum_lp > best_lp) {
+                        best_lp = h_pool[i].cum_lp;
+                        best_p = i;
+                    }
+                }
+                if (best_p < 0) break;
+                const int par_i = h_pool[best_p].parent;
+                const float par_lp = (par_i == 0) ? 0.0f : h_pool[par_i].cum_lp;
+                pool_to_tree[best_p] = n_sel;
+                t_tok[n_sel] = h_pool[best_p].tok;
+                t_par[n_sel] = pool_to_tree[par_i];
+                t_dep[n_sel] = h_pool[best_p].depth;
+                t_prob[n_sel] = std::exp(std::max(-40.0f, std::min(0.0f, h_pool[best_p].cum_lp)));
+                t_cond_q[n_sel] = std::exp(std::max(-20.0f, std::min(0.0f, h_pool[best_p].cum_lp - par_lp)));
+                ++n_sel;
+            }
         }
 
         // WS7: Prompt Lookup Drafting (n-gram suffix continuation graft, 0.0000 KLD!)
@@ -13630,14 +13681,14 @@ private:
                         if (t_par[j] == cur_n && t_tok[j] == pld_cont[k]) { found = j; break; }
                     }
                     if (found >= 0) {
-                        // Boost expected acceptance prior when DSpark AND PLD agree!
+                        // Boost expected acceptance prior when drafter AND PLD agree!
                         t_prob[found] = std::max(t_prob[found], t_prob[cur_n] * 0.80f);
                         cur_n = found;
                     } else if (n_sel < kTreeMaxM) {
                         t_tok[n_sel] = pld_cont[k];
                         t_par[n_sel] = cur_n;
                         t_dep[n_sel] = t_dep[cur_n] + 1;
-                        t_cond_q[n_sel] = 0.65f;
+                        t_cond_q[n_sel] = has_df2_ ? 1.0f : 0.65f;
                         t_prob[n_sel] = t_prob[cur_n] * 0.65f;
                         cur_n = n_sel++;
                     } else {
@@ -13648,40 +13699,70 @@ private:
         }
 
         // Strix Halo Wave-8 Adaptive Per-Slot EWMA Tree Budget (#681 MoE Expert-Union Law):
-        // Keep Prose tight at M<=4 (29 unique experts/visit vs 51.7 at M=8), widen to M<=8 on Code
-        // (ewma_acc >= 3.0), and M<=10..12 when PLD hits or ewma_acc >= 4.5 (ToolCall/JSON)!
         const float slot_ewma = (slot < static_cast<int>(halo_->slot_ewma_acc.size())) ? halo_->slot_ewma_acc[slot] : 2.0f;
         const int max_m_cap = halo_->cfg.exact_mode
             ? 12
-            : ((pld_hit || slot_ewma >= 3.8f) ? 10 : ((slot_ewma >= 2.3f) ? 8 : 4));
+            : (has_df2_
+                ? (pld_hit ? 10 : 8)
+                : ((pld_hit || slot_ewma >= 3.8f) ? 10 : ((slot_ewma >= 2.3f) ? 8 : 4)));
         static const int kCandMsExact[] = {3, 4, 5, 6, 8, 10, 12};
         static const int kCandMsFast[]  = {2, 3, 4, 5, 6, 8, 10};
         const int* cand_ms = halo_->cfg.exact_mode ? kCandMsExact : kCandMsFast;
         const int n_cand_ms = 7;
         int M = 1;
-        double best_score = sampled ? 0.88 : (halo_->cfg.exact_mode ? 0.88 : 0.96);
+        double best_score = sampled ? 1.08 : (halo_->cfg.exact_mode ? 0.88 : 1.02);
         double chosen_cost_ratio = 1.0;
-        const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.16;
-        const double slope = 3.8;
-        for (int ci = 0; ci < n_cand_ms; ++ci) {
-            const int cm = cand_ms[ci];
-            if (cm > n_sel || cm > max_m_cap) continue;
-            double exp_acc = 1.0;
-            for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
-            const double cost = draft_ratio + 1.0 + slope * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(cm)));
-            const double score = exp_acc / cost;
-            if (score > best_score) {
-                best_score = score;
-                M = cm;
-                chosen_cost_ratio = cost;
+        if (has_df2_) {
+            const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.23;
+            const double slope = 3.4;
+            for (int ci = 0; ci < n_cand_ms; ++ci) {
+                const int cm = cand_ms[ci];
+                if (cm > n_sel || cm > max_m_cap) continue;
+                double exp_acc = 1.0;
+                for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
+                const int cm_p1 = (halo_->cfg.pass0_prune && cm > halo_->cfg.pass0_survive) ? halo_->cfg.pass0_survive : cm;
+                const double ex0 = (15.0 / 16.0) - std::pow(15.0 / 16.0, static_cast<double>(cm));
+                const double ex1 = (15.0 / 16.0) - std::pow(15.0 / 16.0, static_cast<double>(cm_p1));
+                const double extra_exp = 0.375 * ex0 + 0.625 * ex1;
+                const double cost = draft_ratio + 1.0 + slope * extra_exp;
+                const double score = exp_acc / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    M = cm;
+                    chosen_cost_ratio = cost;
+                }
+            }
+        } else {
+            best_score = sampled ? 0.88 : (halo_->cfg.exact_mode ? 0.88 : 0.96);
+            const double draft_ratio = halo_->cfg.exact_mode ? 0.0 : 0.16;
+            const double slope = 3.8;
+            for (int ci = 0; ci < n_cand_ms; ++ci) {
+                const int cm = cand_ms[ci];
+                if (cm > n_sel || cm > max_m_cap) continue;
+                double exp_acc = 1.0;
+                for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
+                const double cost = draft_ratio + 1.0 + slope * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(cm)));
+                const double score = exp_acc / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    M = cm;
+                    chosen_cost_ratio = cost;
+                }
             }
         }
         if (M < 2) {
             sl.tree_ema_gain = 0.80f * sl.tree_ema_gain + 0.20f * 0.65f;
             if (sl.tree_ema_gain < 0.82f) sl.tree_cool_rem = 12;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
+            if (has_df2_ && static_cast<size_t>(slot) < df2_skip_.size()) {
+                df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 3);
+                df2_skip_[slot] = df2_plain_run_[slot];
+            }
             if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
             return 0;
+        }
+        if (has_df2_ && static_cast<size_t>(slot) < df2_plain_run_.size()) {
+            df2_plain_run_[slot] = 0;
         }
 
         TreeMetaDev h_tmeta{};
@@ -13749,7 +13830,7 @@ private:
 
         // Upload compact step inputs (100% HIP-Graph-invariant!)
         HaloStepParams h_sp{};
-        h_sp.max_emit = std::min(max_emit, 12);
+        h_sp.max_emit = std::min(max_emit, 8);
         h_sp.top_k = top_k;
         h_sp.temperature = temperature;
         h_sp.top_p = top_p;
@@ -13775,7 +13856,7 @@ private:
             return 0;
         }
 
-        const int n_acc = std::max(1, std::min(h_wp.n_acc, std::min(max_emit, 12)));
+        const int n_acc = std::max(1, std::min(h_wp.n_acc, std::min(max_emit, 8)));
         for (int i = 0; i < n_acc; ++i) out_emitted[i] = h_wp.emitted[i];
 
         if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) {
@@ -13783,39 +13864,53 @@ private:
             if (n_acc > 1) halo_->pld[slot].record(out_emitted, n_acc - 1, anchor_pos + 1);
         }
 
-        // Async DSpark context commit for the n_acc winning tokens (no sync needed — stays queued on stream_!)
+        // Async DFlash 2 / DSpark context commit for the n_acc winning tokens (stays queued on stream_!)
         k_fill_win_slot_pos<<<1, 32, 0, stream_>>>(
             reinterpret_cast<int32_t*>(sc_slot_ids_.dev_ptr),
             reinterpret_cast<int32_t*>(sc_pos_.dev_ptr),
             slot, anchor_pos, n_acc);
-        hipGraphExec_t& cg_exec = halo_->graph_ctx16_exec[n_acc];
-        if (cg_exec != nullptr && halo_->ctx16_gen[n_acc] == dspark_ptr_gen_ && halo_->ctx16_scratch_B[n_acc] == scratch_B_) {
-            (void)hipGraphLaunch(cg_exec, stream_);
+        if (has_df2_) {
+            df2_->ingest_dev(
+                reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr),
+                reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr),
+                n_acc);
+            int32_t win_slots[16], win_pos[16];
+            for (int i = 0; i < n_acc; ++i) { win_slots[i] = slot; win_pos[i] = anchor_pos + i; }
+            df2_->note_ingest(win_slots, win_pos, n_acc);
         } else {
-            if (cg_exec) { (void)hipGraphExecDestroy(cg_exec); cg_exec = nullptr; }
-            if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
-                launch_dspark_ctx_kernels_from(
-                    n_acc,
-                    reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
-                hipGraph_t cg = nullptr;
-                if (hipStreamEndCapture(stream_, &cg) == hipSuccess) {
-                    if (hipGraphInstantiate(&cg_exec, cg, nullptr, nullptr, 0) == hipSuccess) {
-                        halo_->ctx16_gen[n_acc] = dspark_ptr_gen_;
-                        halo_->ctx16_scratch_B[n_acc] = scratch_B_;
-                        (void)hipGraphLaunch(cg_exec, stream_);
-                    }
-                    (void)hipGraphDestroy(cg);
-                }
+            hipGraphExec_t& cg_exec = halo_->graph_ctx16_exec[n_acc];
+            if (cg_exec != nullptr && halo_->ctx16_gen[n_acc] == dspark_ptr_gen_ && halo_->ctx16_scratch_B[n_acc] == scratch_B_) {
+                (void)hipGraphLaunch(cg_exec, stream_);
             } else {
-                launch_dspark_ctx_kernels_from(
-                    n_acc,
-                    reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
-                    reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                if (cg_exec) { (void)hipGraphExecDestroy(cg_exec); cg_exec = nullptr; }
+                if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                    launch_dspark_ctx_kernels_from(
+                        n_acc,
+                        reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                    hipGraph_t cg = nullptr;
+                    if (hipStreamEndCapture(stream_, &cg) == hipSuccess) {
+                        if (hipGraphInstantiate(&cg_exec, cg, nullptr, nullptr, 0) == hipSuccess) {
+                            halo_->ctx16_gen[n_acc] = dspark_ptr_gen_;
+                            halo_->ctx16_scratch_B[n_acc] = scratch_B_;
+                            (void)hipGraphLaunch(cg_exec, stream_);
+                        }
+                        (void)hipGraphDestroy(cg);
+                    }
+                } else {
+                    launch_dspark_ctx_kernels_from(
+                        n_acc,
+                        reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
+                        reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr));
+                }
             }
         }
         if (tprof) {
@@ -14456,12 +14551,65 @@ private:
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
                 k_moe_build_buckets_compact_halo<<<1, 128, 0, stream_>>>(
                     tk_i, d_off, d_btk, d_s2b, d_act_eids, B, c_.top_k);
-                if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 const int max_u = std::min(c_.n_experts, B * c_.top_k);
-                k_halo_moe_grouped_gemv_w13_situ<<<dim3((c_.inter + 3) / 4, max_u), 256, 0, stream_>>>(
-                    d_exps, d_off, d_btk, d_act_eids, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
-                    d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
+                const bool halo_gguf_i8 = (!halo_->cfg.exact_mode && !exact_rows_ &&
+                                           D <= 2304 && (D & 31) == 0 &&
+                                           c_.inter <= 1152 && (c_.inter & 31) == 0);
+                const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                auto dispatch_tree_rco_gt = [](uint32_t gt, auto&& fn) {
+                    switch (gt) {
+                        case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                        case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                        case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                        case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                        case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                        case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                        case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                        case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                        default: break;
+                    }
+                };
+                if (halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt)) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                    float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    dispatch_tree_rco_gt(gu_gt, [&](auto gt_tag) {
+                        constexpr uint32_t kGt = decltype(gt_tag)::value;
+                        if constexpr (kGt == 17u || kGt == 22u) {
+                            const int nb16 = B * (D >> 4);
+                            k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                        } else {
+                            const int nb32 = B * (D >> 5);
+                            k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                        }
+                        k_halo_moe_grouped_gemv_w13_situ_gguf_i8<kGt><<<dim3((c_.inter + 7) / 8, max_u), 256, 0, stream_>>>(
+                            d_exps, d_off, d_btk, d_act_eids, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    });
+                } else {
+                    if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                    k_halo_moe_grouped_gemv_w13_situ<<<dim3((c_.inter + 3) / 4, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_btk, d_act_eids, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                }
+                if (halo_gguf_i8 && gguf_type_is_rco_i8(dn_gt)) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const int tot_pairs = B * c_.top_k;
+                    dispatch_tree_rco_gt(dn_gt, [&](auto gt_tag) {
+                        constexpr uint32_t kGt = decltype(gt_tag)::value;
+                        if constexpr (kGt == 17u || kGt == 22u) {
+                            const int nb16 = tot_pairs * (c_.inter >> 4);
+                            k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                        } else {
+                            const int nb32 = tot_pairs * (c_.inter >> 5);
+                            k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                        }
+                        k_halo_moe_grouped_gemv_w2_gguf_i8<kGt><<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                            d_exps, d_off, d_act_eids, aq, ad, d_by, D, c_.inter);
+                    });
+                } else {
+                    k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
+                }
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
             } else if (use_direct_moe) {
@@ -14557,11 +14705,35 @@ private:
         maybe_tap(c_.n_visits, h_norm);
 
         constexpr int kArgBlks = 256;
+        const bool use_q8row_batch = (!halo_->cfg.exact_mode && !exact_rows_ &&
+                                      unemb_pk.info.fmt == 100 && D == 2304 && B <= 12);
         half_t* h_f16 = reinterpret_cast<half_t*>(d_tree_h_f16_.dev_ptr);
-        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(h_norm, h_f16, B * D);
+        if (!use_q8row_batch) {
+            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(h_norm, h_f16, B * D);
+        }
+        auto launch_q8row_batch = [&](float cap) {
+            const int urows = static_cast<int>(unemb_pk.info.rows());
+            float* out_v = reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr);
+            int32_t* out_i = reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr);
+            if (B <= 4) {
+                k6_tree_unembed_q8row_batch_halo<4><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else if (B <= 6) {
+                k6_tree_unembed_q8row_batch_halo<6><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else if (B <= 8) {
+                k6_tree_unembed_q8row_batch_halo<8><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            } else {
+                k6_tree_unembed_q8row_batch_halo<12><<<kArgBlks, 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, urows, h_norm, out_v, out_i, B, V, cap);
+            }
+        };
 
         if (!sampled) {
-            if (B <= 4) {
+            if (use_q8row_batch) {
+                launch_q8row_batch(0.0f);
+            } else if (B <= 4) {
                 k_unembed_argmax_batch_stage1<4><<<kArgBlks, 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
@@ -14597,10 +14769,14 @@ private:
                 reinterpret_cast<const HaloStepParams*>(halo_->d_step_params.dev_ptr),
                 B, reinterpret_cast<WinPath16*>(halo_->d_win_path.dev_ptr));
         } else {
-            k6_tree_unembed_top1_per_blk_halo<<<dim3(kArgBlks, B), 256, 0, stream_>>>(
-                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
-                reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr), B, V, D, c_.logit_softcap);
+            if (use_q8row_batch) {
+                launch_q8row_batch(c_.logit_softcap);
+            } else {
+                k6_tree_unembed_top1_per_blk_halo<<<dim3(kArgBlks, B), 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                    h_norm, h_f16, reinterpret_cast<float*>(d_tree_arg_v_.dev_ptr),
+                    reinterpret_cast<int32_t*>(d_tree_arg_i_.dev_ptr), B, V, D, c_.logit_softcap);
+            }
             k6_tree_verify_stochastic_walk_halo<<<1, 256, 0, stream_>>>(
                 d_tm, reinterpret_cast<const int32_t*>(sc_tok_ids_.dev_ptr),
                 reinterpret_cast<const float*>(halo_->d_draft_q.dev_ptr),

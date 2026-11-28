@@ -1733,6 +1733,167 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
     }
 }
 
+// Opt-in Strix Halo / Strix Point sdot4_i32 Q8ROW (fmt==100) DFlash 2 head (17.1 KB LDS -> 2+ WG/CU).
+__global__ void __launch_bounds__(256) k_hdf2_head_logits_q8row_i8(
+    const uint8_t* __restrict__ unemb_raw, int vocab_rows,
+    const float* __restrict__ hid, float* __restrict__ logits,
+    int n, int V) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ alignas(16) int8_t s_hq[7 * 2304];
+    __shared__ float s_hd[7 * 36];
+
+    const int sub8 = tid & 7;
+    const int tot_g = n * 36;
+    for (int g = (tid >> 3); g < tot_g; g += 32) {
+        const float4 v0 = *reinterpret_cast<const float4*>(hid + g * 64 + sub8 * 8 + 0);
+        const float4 v1 = *reinterpret_cast<const float4*>(hid + g * 64 + sub8 * 8 + 4);
+        float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+        am = fmaxf(am, __shfl_xor(am, 1, 32));
+        am = fmaxf(am, __shfl_xor(am, 2, 32));
+        am = fmaxf(am, __shfl_xor(am, 4, 32));
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        *reinterpret_cast<int2*>(s_hq + g * 64 + sub8 * 8) = make_int2(
+            pack4_i8(clamp_i8(v0.x * inv), clamp_i8(v0.y * inv), clamp_i8(v0.z * inv), clamp_i8(v0.w * inv)),
+            pack4_i8(clamp_i8(v1.x * inv), clamp_i8(v1.y * inv), clamp_i8(v1.z * inv), clamp_i8(v1.w * inv)));
+        if (sub8 == 0) s_hd[g] = am * (1.0f / 127.0f);
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1150__) || defined(__gfx1151__))
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+
+    const float* row_sc = reinterpret_cast<const float*>(unemb_raw);
+    const int8_t* W_q8 = reinterpret_cast<const int8_t*>(unemb_raw + (size_t)vocab_rows * 4);
+    const int j0 = lane * 8;
+    const int sub = j0 >> 6;
+    for (int v = blockIdx.x * 8 + wave; v < V; v += gridDim.x * 8) {
+        float acc[7] = {0, 0, 0, 0, 0, 0, 0};
+        const int8_t* wr = W_q8 + (size_t)v * 2304;
+        for (int s = 0; s < 9; ++s) {
+            const int off = (s << 8) + j0;
+            const int2 wv = *reinterpret_cast<const int2*>(wr + off);
+#pragma unroll
+            for (int t = 0; t < 7; ++t) {
+                if (t < n) {
+                    const int2 hv = *reinterpret_cast<const int2*>(s_hq + t * 2304 + off);
+                    int d = sdot4_i32(wv.x, hv.x, 0);
+                    d = sdot4_i32(wv.y, hv.y, d);
+                    acc[t] = fmaf((float)d, s_hd[t * 36 + (s << 2) + sub], acc[t]);
+                }
+            }
+        }
+        const float rsc = row_sc[v];
+#pragma unroll
+        for (int t = 0; t < 7; ++t) {
+            if (t < n) {
+                const float z = wave32_sum(acc[t]) * rsc;
+                if (lane == 0) logits[(size_t)t * V + v] = z;
+            }
+        }
+    }
+}
+
+// Opt-in Strix Halo / Strix Point INT4 Screen (UnembedScreenU4) DFlash 2 head (2x less DRAM = 245 MB!).
+__global__ void __launch_bounds__(256) k_hdf2_head_logits_u4(
+    const uint32_t* __restrict__ q4_w, const half_t* __restrict__ sc_w,
+    const float* __restrict__ hid, float* __restrict__ logits,
+    int n, int V) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ alignas(16) int8_t s_hq[7 * 2304];
+    __shared__ float s_hd[7 * 36];
+    __shared__ uint16_t s_nib2[256];
+
+    {
+        int lo = (int)(tid & 15);
+        int hi = (int)((tid >> 4) & 15);
+        if (lo >= 8) lo -= 16;
+        if (hi >= 8) hi -= 16;
+        s_nib2[tid] = (uint16_t)((lo & 0xFF) | ((hi & 0xFF) << 8));
+    }
+    const int sub8 = tid & 7;
+    const int tot_g = n * 36;
+    for (int g = (tid >> 3); g < tot_g; g += 32) {
+        const float4 v0 = *reinterpret_cast<const float4*>(hid + g * 64 + sub8 * 8 + 0);
+        const float4 v1 = *reinterpret_cast<const float4*>(hid + g * 64 + sub8 * 8 + 4);
+        float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+        am = fmaxf(am, __shfl_xor(am, 1, 32));
+        am = fmaxf(am, __shfl_xor(am, 2, 32));
+        am = fmaxf(am, __shfl_xor(am, 4, 32));
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        *reinterpret_cast<int2*>(s_hq + g * 64 + sub8 * 8) = make_int2(
+            pack4_i8(clamp_i8(v0.x * inv), clamp_i8(v0.y * inv), clamp_i8(v0.z * inv), clamp_i8(v0.w * inv)),
+            pack4_i8(clamp_i8(v1.x * inv), clamp_i8(v1.y * inv), clamp_i8(v1.z * inv), clamp_i8(v1.w * inv)));
+        if (sub8 == 0) s_hd[g] = am * (1.0f / 127.0f);
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1150__) || defined(__gfx1151__))
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+
+    auto unpack4 = [&](uint32_t w8, int& w_lo, int& w_hi) {
+        const uint32_t p0 = s_nib2[w8 & 0xFFu];
+        const uint32_t p1 = s_nib2[(w8 >> 8) & 0xFFu];
+        const uint32_t p2 = s_nib2[(w8 >> 16) & 0xFFu];
+        const uint32_t p3 = s_nib2[(w8 >> 24) & 0xFFu];
+        w_lo = (int)(p0 | (p1 << 16));
+        w_hi = (int)(p2 | (p3 << 16));
+    };
+
+    for (int v = blockIdx.x * 8 + wave; v < V; v += gridDim.x * 8) {
+        float acc[7] = {0, 0, 0, 0, 0, 0, 0};
+        const uint4* wr4 = reinterpret_cast<const uint4*>(q4_w + (size_t)v * 288);
+        const half_t* sr = sc_w + (size_t)v * 36;
+        for (int k32 = lane; k32 < 72; k32 += 32) {
+            const uint4 w32 = wr4[k32];
+            const int g = k32 >> 1;
+            const float wsc = (float)sr[g];
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            unpack4(w32.x, w0, w1);
+            unpack4(w32.y, w2, w3);
+            unpack4(w32.z, w4, w5);
+            unpack4(w32.w, w6, w7);
+            const int col = k32 << 5;
+#pragma unroll
+            for (int t = 0; t < 7; ++t) {
+                if (t < n) {
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(s_hq + t * 2304 + col + 0);
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(s_hq + t * 2304 + col + 16);
+                    int dot = sdot4_i32(w0, (int)x0.x, 0);
+                    dot = sdot4_i32(w1, (int)x0.y, dot);
+                    dot = sdot4_i32(w2, (int)x0.z, dot);
+                    dot = sdot4_i32(w3, (int)x0.w, dot);
+                    dot = sdot4_i32(w4, (int)x1.x, dot);
+                    dot = sdot4_i32(w5, (int)x1.y, dot);
+                    dot = sdot4_i32(w6, (int)x1.z, dot);
+                    dot = sdot4_i32(w7, (int)x1.w, dot);
+                    acc[t] = fmaf((float)dot, wsc * s_hd[t * 36 + g], acc[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 7; ++t) {
+            if (t < n) {
+                const float z = wave32_sum(acc[t]);
+                if (lane == 0) logits[(size_t)t * V + v] = z;
+            }
+        }
+    }
+}
+
 // Stage 1 (adapted from tjm8874's top-16 part kernel, MIT): grid (chunks, rows), 256 threads = 8 waves. Each wave extracts its top-16 by shuffles; 128 threads
 // rank the 128 wave winners. Also the softcapped chunk (max, sum exp) over every column.
 __global__ void __launch_bounds__(256) k_hdf2_tile_part(const float* __restrict__ logits, int V, float cap, float2* __restrict__ part, float2* __restrict__ part_lse) {
@@ -1984,6 +2145,9 @@ struct HipDf2Hooks {
     bool r9700_fast = false;          // Opt-in R9700 FAST mode only (strictly false everywhere else!)
     bool compact_rings = false;       // Opt-in R9700 C16..C64 compact 1088-token context rings
     std::function<void(const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out)> head_top16;
+    bool halo_fast_head = false;      // opt-in Strix Halo / Strix Point sdot4_i32 / INT4 screen head
+    const uint32_t* screen_u4_q4 = nullptr;
+    const half_t* screen_u4_sc = nullptr;
 };
 
 struct InkHipDFlash2 {
@@ -2749,7 +2913,13 @@ struct InkHipDFlash2 {
             mark(5, st);
         } else {
             const int head_blocks = head_blocks_n;
-            k_hdf2_head_logits<<<head_blocks, 256, 0, st>>>(h.unemb, h.unemb_fmt, h.unemb_rows, d_hd + kHidden, d_logits, R7, kHidden, V);
+            if (h.halo_fast_head && h.screen_u4_q4 != nullptr && h.screen_u4_sc != nullptr && kHidden == 2304) {
+                k_hdf2_head_logits_u4<<<head_blocks, 256, 0, st>>>(h.screen_u4_q4, h.screen_u4_sc, d_hd + kHidden, d_logits, R7, V);
+            } else if (h.halo_fast_head && h.unemb_fmt == 100 && kHidden == 2304) {
+                k_hdf2_head_logits_q8row_i8<<<head_blocks, 256, 0, st>>>(h.unemb, h.unemb_rows, d_hd + kHidden, d_logits, R7, V);
+            } else {
+                k_hdf2_head_logits<<<head_blocks, 256, 0, st>>>(h.unemb, h.unemb_fmt, h.unemb_rows, d_hd + kHidden, d_logits, R7, kHidden, V);
+            }
             mark(4, st);
             const int nchunk = (V + kTopChunk - 1) / kTopChunk;
             k_hdf2_tile_part<<<dim3(nchunk, R7), 256, 0, st>>>(d_logits, V, cap, d_part, d_part_lse);

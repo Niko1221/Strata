@@ -215,11 +215,21 @@ inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int pe
         cfg.wddm_flush_stride = detail::env_int("STRATA_INK_STRIXHALO_FLUSH", cfg.exact_mode ? 12 : 48, 0, 48);
         cfg.prefill_chunk     = detail::env_int("STRATA_INK_STRIXHALO_CHUNK", cfg.exact_mode ? 512 : 4096, 0, 8192);
         cfg.swa_fused         = detail::env_truthy("STRATA_INK_STRIXHALO_SWA_FUSED", !cfg.exact_mode);
+        cfg.pass0_prune       = detail::env_truthy("STRATA_INK_STRIXHALO_PASS0_PRUNE", true);
+        cfg.pass0_survive     = detail::env_int("STRATA_INK_STRIXHALO_PASS0_SURVIVE", 6, 4, 16);
+        cfg.tree16            = detail::env_truthy("STRATA_INK_STRIXHALO_TREE16", true);
+        cfg.sampled_tree      = detail::env_truthy("STRATA_INK_STRIXHALO_SAMPLED_TREE", true);
+        cfg.screen_u4         = detail::env_truthy("STRATA_INK_STRIXHALO_SCREEN_U4", true);
+        cfg.pld               = detail::env_truthy("STRATA_INK_STRIXHALO_PLD", true);
         cfg.c64_opt           = detail::env_truthy("STRATA_INK_STRIXHALO_C64", true);
+        cfg.c64_spec          = detail::env_truthy("STRATA_INK_STRIXHALO_C64_SPEC", false);
+        cfg.c64_draft_k       = detail::env_int("STRATA_INK_STRIXHALO_C64_K", 2, 1, 3);
+        cfg.async_ckpt        = detail::env_truthy("STRATA_INK_STRIXHALO_ASYNC_CKPT", false);
         if (!cfg.exact_mode) {
-            cfg.trunk_q8      = detail::env_truthy("STRATA_INK_STRIXHALO_TRUNK_Q8", true);
-            cfg.sf4_trunk     = detail::env_truthy("STRATA_HALO_SF4_TRUNK", false);
-            cfg.pf_iu4        = detail::env_truthy("STRATA_INK_STRIXHALO_PF_IU4", false);
+            cfg.trunk_q8        = detail::env_truthy("STRATA_INK_STRIXHALO_TRUNK_Q8", true);
+            cfg.sf4_trunk       = detail::env_truthy("STRATA_HALO_SF4_TRUNK", false);
+            cfg.pf_iu4          = detail::env_truthy("STRATA_INK_STRIXHALO_PF_IU4", false);
+            cfg.turbo_tail_skip = detail::env_truthy("STRATA_INK_STRIXHALO_TURBO", false);
         }
         return cfg;
     }
