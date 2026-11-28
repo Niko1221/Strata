@@ -1,0 +1,42 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_PCIE_OFF acts only with an explicit --pcie-frac 0, so its own effect is plus-pcie-frac0-pcie-off minus plus-pcie-frac0; the engine log must say 'STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip' (a 'not taken' line voids the arm). RDNA_MMVQ_WAVE=3 prints its own line when on; it may serve no matrix of this pack. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it; order warm-up, base, 2 arms, base-m1, arms, base-late (drift_check): judge each arm against the two base starts around it. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-rdna-mmvq-wave3": {
+   "env": {
+    "STRATA_RDNA_MMVQ_WAVE": "3"
+   }
+  },
+  "plus-adapt-persist": {
+   "env": {
+    "STRATA_ADAPT_PERSIST": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-pcie-frac0": {
+   "args": {
+    "--pcie-frac": "0"
+   }
+  },
+  "plus-pcie-frac0-pcie-off": {
+   "args": {
+    "--pcie-frac": "0"
+   },
+   "env": {
+    "STRATA_PCIE_OFF": "1"
+   }
+  }
+ }
+}

@@ -124,3 +124,7 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# run-pancake-v0223.sh: the rendered preset and the port preset's turn log
+/pancake-v0223-*.json
+/pancake-turns.jsonl
