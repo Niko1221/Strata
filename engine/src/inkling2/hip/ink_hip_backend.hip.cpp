@@ -2184,11 +2184,13 @@ public:
         layer_dn_class_.assign(c_.n_phys, 3);
         layer_gu_sk23_.assign(c_.n_phys, 0);
         layer_dn_sk23_.assign(c_.n_phys, 0);
+        layer_gu_gguf_type_.assign(c_.n_phys, 0);
+        layer_dn_gguf_type_.assign(c_.n_phys, 0);
         for (int il = 0; il < c_.n_phys; ++il) {
             std::vector<GpuExpertDesc> tbl(c_.n_experts);
             std::vector<GpuExpertDesc> peer_tbl(ep2_active_ ? c_.n_experts : 0);
-            bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true, all_gu_sk23 = true;
-            bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true, all_dn_sk23 = true;
+            bool all_gu_sk = true, all_gu_sf4 = true, all_gu_mx8 = true, all_gu_sk23 = true, all_gu_gguf = true;
+            bool all_dn_sk = true, all_dn_sf4 = true, all_dn_mx8 = true, all_dn_sk23 = true, all_dn_gguf = true;
             for (int e = 0; e < c_.n_experts; ++e) {
                 const int dir_idx = model.dir_index_of[il * c_.n_experts + e];
                 GpuExpertDesc d{};
@@ -2205,21 +2207,25 @@ public:
                     if (d.gu_code != CODE_MX8) all_gu_mx8 = false;
                     if (d.gu_code == CODE_SF4 || d.gu_code == CODE_MX8 || d.gu_code == CODE_GGUF_RAW) all_gu_sk = false;
                     if (d.gu_code != CODE_S2_K && d.gu_code != CODE_S3_K) all_gu_sk23 = false;
+                    if (d.gu_code != CODE_GGUF_RAW) all_gu_gguf = false;
                     if (d.dn_code != CODE_SF4) all_dn_sf4 = false;
                     if (d.dn_code != CODE_MX8) all_dn_mx8 = false;
                     if (d.dn_code == CODE_SF4 || d.dn_code == CODE_MX8 || d.dn_code == CODE_GGUF_RAW) all_dn_sk = false;
                     if (d.dn_code != CODE_S2_K && d.dn_code != CODE_S3_K) all_dn_sk23 = false;
+                    if (d.dn_code != CODE_GGUF_RAW) all_dn_gguf = false;
                 } else if (ep2_active_ && dir_idx >= 0 && peer_expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                     pd.body = peer_expert_gpu_arena_.dev_ptr + peer_expert_gpu_offset_[dir_idx];
                     pd.dn_offset = dir[dir_idx].dn_offset;
                     pd.gu_code = dir[dir_idx].gu_code_id;
                     pd.dn_code = dir[dir_idx].dn_code_id;
                     layer_all_gpu_[il] = false;
-                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = false;
+                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_gu_gguf = false;
+                    all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = all_dn_gguf = false;
                 } else {
                     layer_all_gpu_[il] = false;
                     layer_all_ep2_[il] = false;
-                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = false;
+                    all_gu_sk = all_gu_sf4 = all_gu_mx8 = all_gu_sk23 = all_gu_gguf = false;
+                    all_dn_sk = all_dn_sf4 = all_dn_mx8 = all_dn_sk23 = all_dn_gguf = false;
                 }
                 tbl[e] = d;
                 if (ep2_active_) peer_tbl[e] = pd;
@@ -2228,6 +2234,11 @@ public:
             layer_dn_class_[il] = all_dn_sk ? 0 : (all_dn_sf4 ? 1 : (all_dn_mx8 ? 2 : 3));
             layer_gu_sk23_[il] = all_gu_sk23 ? 1 : 0;
             layer_dn_sk23_[il] = all_dn_sk23 ? 1 : 0;
+            if (model.kind == ModelSourceKind::Gguf && model.gguf_adapter &&
+                il < static_cast<int>(model.gguf_adapter->layers.size())) {
+                if (all_gu_gguf) layer_gu_gguf_type_[il] = model.gguf_adapter->layers[il].gu_type;
+                if (all_dn_gguf) layer_dn_gguf_type_[il] = model.gguf_adapter->layers[il].dn_type;
+            }
             h_layer_exps_[il] = tbl;
             if (!upload_raw(d_layer_exps_[il], tbl.data(), tbl.size() * sizeof(GpuExpertDesc), err)) return false;
             if (ep2_active_) {
@@ -10497,8 +10508,64 @@ private:
 
                         const bool use_i8_sk = use_i8_moe_wmma_ ||
                             (halo_ && !halo_->cfg.exact_mode && mem_info_.gen == AmdGen::Rdna35 && !std::getenv("STRATA_HIP_MOE_I8"));
+                        const bool halo_gguf_i8 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                   mem_info_.gen == AmdGen::Rdna35 && (D & 63) == 0 && (c_.inter & 63) == 0);
+                        const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                        const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                        auto dispatch_gguf_w13 = [&](uint32_t gt) {
+                            auto run = [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = B * (D >> 4);
+                                    k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                } else {
+                                    const int nb32 = B * (D >> 5);
+                                    k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                                }
+                                k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            };
+                            switch (gt) {
+                                case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: run(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: run(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: run(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: run(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: run(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: run(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: run(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
+                        auto dispatch_gguf_w2 = [&](uint32_t gt) {
+                            auto run = [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = tot_pairs * (c_.inter >> 4);
+                                    k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                } else {
+                                    const int nb32 = tot_pairs * (c_.inter >> 5);
+                                    k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                                }
+                                k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            };
+                            switch (gt) {
+                                case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: run(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: run(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: run(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: run(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: run(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: run(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: run(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
                         pmark(6);
-                        if (use_i8_sk && layer_gu_class_[ip] == 0) {
+                        if (halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt)) {
+                            dispatch_gguf_w13(gu_gt);
+                        } else if (use_i8_sk && layer_gu_class_[ip] == 0) {
                             const int nb64 = B * (D >> 6);
                             k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
                             k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
@@ -10531,7 +10598,9 @@ private:
                             }
                         }
                         pmark(7);
-                        if (use_i8_sk && layer_dn_class_[ip] == 0) {
+                        if (halo_gguf_i8 && gguf_type_is_rco_i8(dn_gt)) {
+                            dispatch_gguf_w2(dn_gt);
+                        } else if (use_i8_sk && layer_dn_class_[ip] == 0) {
                             const int nb64 = tot_pairs * (c_.inter >> 6);
                             k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
                             k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
@@ -14784,6 +14853,8 @@ private:
     std::vector<uint8_t> layer_dn_class_;
     std::vector<uint8_t> layer_gu_sk23_;
     std::vector<uint8_t> layer_dn_sk23_;
+    std::vector<uint32_t> layer_gu_gguf_type_;
+    std::vector<uint32_t> layer_dn_gguf_type_;
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
