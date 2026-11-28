@@ -1446,6 +1446,11 @@ void usage() {
                  "                       deviation from `cpu_s2` is attributed.\n"
                  "  --pool-tasks N       Batched CPU expert tasks per GU/Down phase (0..4096). Default 0 =\n"
                  "                       3 per participating thread; positive counts are capped by row count.\n"
+#if defined(__APPLE__)
+                 "  --host-core WHERE    macOS places the host thread.\n"
+                 "  --pool-cores LIST    Use the list length as the worker count unless --pool-workers is set.\n"
+                 "                       macOS places the workers. STRATA_POOL_CORES also sets the list.\n"
+#else
                  "  --host-core WHERE    The host thread's core: first (the default: the first physical core, as always) or\n"
                  "                       last (the last physical core, the workers on the others).  Windows sends a GPU's\n"
                  "                       interrupts to one logical processor, usually the first, and every copy that lands\n"
@@ -1460,6 +1465,7 @@ void usage() {
                  "                       process may not use are left out.  The worker count is the list's length unless\n"
                  "                       --pool-workers says otherwise.  Moves threads only, never a result.\n"
                  "                       STRATA_POOL_CORES sets it too.\n"
+#endif
                  "  --aux-cpus SET       Where the threads that are neither pool workers nor the host thread run (the\n"
                  "                       adaptive tier's job thread, the prefill helpers, the CUDA driver's threads, ...):\n"
                  "                       off (the default: wherever they were created), auto (the SMT siblings of the host's\n"
@@ -9023,6 +9029,7 @@ int main(int argc, char** argv) {
         const strata::kernels::cpu::CpuTopology ht = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
         // the pool's own order, not a fresh detection's: STRATA_NUMA_SPLIT interleaves the sockets
         const std::vector<int>& wc = pool.worker_cores();
+#if !defined(__APPLE__)
         std::string on;
         for (int i = 0; i < pool.workers() && i < (int) wc.size(); ++i)
             on += (i > 0 ? "," : "") + std::to_string(wc[(size_t) i]);
@@ -9032,6 +9039,7 @@ int main(int argc, char** argv) {
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last      ? "last"
                      : strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Sibling ? "sibling"
                                                                                                              : "first");
+#endif
         // the same facts in plain words, and whether each worker has a physical core of its own
         std::fprintf(stderr, "strata generate: %s\n", pool.placement_line().c_str());
         // --aux-cpus: the plan, now the workers' CPUs are known; the threads that exist already (the CUDA driver's) move

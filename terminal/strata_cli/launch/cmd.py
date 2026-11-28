@@ -137,7 +137,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
-                        "two entries on one core are kept with a warning")
+                        "two entries on one core are kept with a warning. On macOS the list only sets the worker count: "
+                        "macOS places the threads")
     a = p.add_argument_group("who can use it")
     a.add_argument("--access", type=_choice("a way to share Strata", S.ACCESS_KINDS), metavar="local|lan|address|cloudflare|tailscale",
                    help="local: this computer only; lan: your network; address: one address of this computer (see --listen); "

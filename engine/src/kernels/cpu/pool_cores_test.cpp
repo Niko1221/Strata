@@ -71,7 +71,13 @@ int main() {
                    "default: the workers sit on the topology's cores, in its order");
             const std::string line = pool.placement_line();
             std::printf("  default: %s\n", line.c_str());
+#if defined(__APPLE__)
+            expect(line.find("macOS places the workers and the host thread") != std::string::npos &&
+                   line.find("logical processors") == std::string::npos,
+                   "default: macOS chooses where the threads run");
+#else
             expect(line.rfind("CPU workers on logical processors ", 0) == 0, "the start-up line starts as documented");
+#endif
             std::vector<long> cores;
             bool known = true;
             for (int i = 0; i < n; ++i) {
@@ -107,7 +113,13 @@ int main() {
         expect(std::string(pool.plan_limit()).find("--pool-cores") != std::string::npos, "list: the start-up line names the list");
         const std::string line = pool.placement_line();
         std::printf("  list %s: %s\n", join(want).c_str(), line.c_str());
+#if defined(__APPLE__)
+        expect(line.find("macOS places the workers and the host thread") != std::string::npos &&
+               line.find("--pool-cores") != std::string::npos && line.find("logical processors") == std::string::npos,
+               "list: macOS can use the worker count but cannot pin the workers");
+#else
         expect(line.find("your --pool-cores list") != std::string::npos, "list: the line says it is the person's list");
+#endif
 
         // --pool-workers under the list: the first N entries
         cpu::ExpertPool one(1, true, true);
