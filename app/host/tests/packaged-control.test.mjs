@@ -6,6 +6,8 @@ import { existsSync } from 'node:fs';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, realpathSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { tmpdir as osTmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 // the canonical scratch root: on a Mac the temp folder is /var/folders/..., which resolves to /private/var/...; the paths the host reports are the resolved ones
 const tmpdir = () => realpathSync(osTmpdir());
 import { bundledPython, componentsDirectory, controlEnvironment, createControl, findControl, runCli } from '../server/control-runtime.mjs';
@@ -90,7 +92,7 @@ test('runCli passes the arguments untouched (no shell) and reads JSON', async ()
 
 // ---------------------------------------------------------------------------------- native-control in packaged mode
 
-function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
+function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], inventory = {}, controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-packaged-test-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
@@ -125,7 +127,7 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   let statusAnswer = { state: 'ready' }, metricsDown = false, healthDown = false;
   const control = {
     control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python.exe') }, version: controlVersion,
-    async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda', ...(/^deepseek/.test(c.id) ? { component_status: 'retired', retired: 'deepseek', name: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw', retired_line: 'DeepSeek - no longer supported.', refusal: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started. Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' } : {}) })) }; },
+    async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda', ...(/^deepseek/.test(c.id) ? { component_status: 'retired', retired: 'deepseek', name: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw', retired_line: 'DeepSeek - no longer supported.', refusal: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started. Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' } : {}), ...inventory[c.id] })) }; },
     async engine() {
       calls.push(['engine']);
       return engineUsable
@@ -213,6 +215,60 @@ test('packaged: models come from Control, no python, git or engine process is st
     assert.equal(installer.options.env.STRATA_NO_ACQUIRE, '1', 'the installer process itself may not acquire; only its explicit install job does');
     assert.equal(installer.options.env.STRATA_INSTALL_DIR, f.install);
     assert.equal(installer.options.env.PYTHONNOUSERSITE, '1');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: custom builds keep their identity, size and exact source through the installed snapshot and catalog', async () => {
+  const officialId = 'inkling-2-mini-sq-20';
+  const custom = [
+    { id: 'inkling-2-mini-custom-alpha', name: 'Alpha runtime name', custom: true, display_name: 'My Alpha tune', base_family: 'inkling-2-mini', base_model: 'SQ-20', custom_bytes: 7 * 1024 ** 3 },
+    { id: 'inkling-2-mini-custom-beta', name: 'Beta runtime name', custom: true, display_name: 'My Beta merge', base_family: 'inkling-2-mini', base_model: 'SQ-20', custom_bytes: 9 * 1024 ** 3 },
+  ];
+  const f = packagedFixture({ ids: [officialId, ...custom.map(m => m.id)], inventory: Object.fromEntries(custom.map(m => [m.id, m])) });
+  try {
+    const sources = [join(f.root, 'My models', 'Alpha.strata'), join(f.root, 'My models', 'Beta shards')];
+    for (const [i, row] of custom.entries()) {
+      const path = join(f.install, `strata-${row.id}.json`);
+      const config = JSON.parse(readFileSync(path, 'utf8'));
+      // Inventory has the display metadata; only the saved config records whether the person picked a file or a folder.
+      writeFileSync(path, JSON.stringify({ ...config, custom_source: sources[i] }));
+    }
+    f.catalog.families.push({ family: 'inkling-2-mini', title: 'Inkling-2-Mini', about: '', images: true, experimental: false, sizes: [
+      { id: officialId, model: 'SQ-20', download_gb: 20, ram_needed_gb: 22, experts_gb: 19, about: '', on_this_pc: 'fits', installed: true },
+    ] });
+    const state = await f.native.refresh(true);
+    assert.equal(state.available, true, state.error);
+    assert.deepEqual(state.installed.models.map(m => m.model), [officialId, ...custom.map(m => m.id)]);
+    for (const [i, expected] of custom.entries()) {
+      const row = state.installed.models.find(m => m.model === expected.id);
+      assert.equal(row.custom, true, 'Control custom identity survives the packaged inventory mapping');
+      assert.equal(row.model_name, expected.name);
+      assert.equal(row.display_name, expected.display_name);
+      assert.equal(row.base_family, expected.base_family);
+      assert.equal(row.base_model, expected.base_model);
+      assert.equal(row.custom_bytes, expected.custom_bytes);
+      assert.equal(row.diskBytes, expected.custom_bytes);
+      assert.equal(row.diskGb, expected.custom_bytes / 1024 ** 3);
+      assert.equal(row.custom_source, sources[i], 'the original file or folder is preserved exactly');
+      assert.equal(row.ready, true);
+    }
+    const official = state.installed.models[0];
+    assert.equal(official.custom, undefined);
+    assert.equal(official.custom_source, undefined);
+    assert.equal(official.ready, true);
+
+    const built = await build({ entryPoints: [fileURLToPath(new URL('../src/lib/native-catalog.ts', import.meta.url))], bundle: true, write: false, platform: 'node', format: 'esm' });
+    const { nativeCatalogModels, catalogVersionLabel } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+    const plain = nativeCatalogModels(state.catalog.families);
+    const groups = nativeCatalogModels(state.catalog.families, state.installed.models);
+    assert.deepEqual(groups.map(g => ({ ...g, sizes: g.sizes.filter(s => !s.custom) })), plain, 'every official catalog row stays unchanged');
+    const versions = groups.find(g => g.family === 'inkling-2-mini').sizes;
+    assert.deepEqual(versions.map(s => s.id), [officialId, ...custom.map(m => m.id)], 'the same quant keeps three distinct selection ids');
+    assert.deepEqual(versions.map(s => s.model), ['SQ-20', 'SQ-20', 'SQ-20']);
+    assert.deepEqual(versions.slice(1).map(catalogVersionLabel), custom.map(m => m.display_name));
+    assert.deepEqual(versions.slice(1).map(s => s.customBytes), custom.map(m => m.custom_bytes));
+    assert.deepEqual(versions.slice(1).map(s => s.download_gb), [7, 9]);
+    assert.ok(versions.slice(1).every(s => s.custom && s.installed && s.sourceFamily === 'inkling-2-mini'));
   } finally { await f.native.close(); f.cleanup(); }
 });
 
@@ -527,6 +583,39 @@ test('packaged: a local GGUF folder is checked by Control, then installed from w
     await assert.rejects(() => f.native.localPreview('  '), /Choose a folder/);
     await f.native.plan({ family: 'qwen', model: 'IQ3_S', gguf_dir: 'D:/models/iq3s' });
     assert.equal(f.rpc.at(-1).arguments.gguf_dir, 'D:/models/iq3s');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: custom plans forward the picked file or folder and name without changing official plans', async () => {
+  const f = packagedFixture();
+  try {
+    await f.native.refresh(true);
+    const official = { family: 'qwen', model: 'IQ3_S', gguf_dir: 'D:/models/official' };
+    await f.native.plan(official);
+    const before = f.rpc.at(-1).arguments;
+    assert.equal(before.gguf_dir, official.gguf_dir);
+    assert.equal(before.custom_label, undefined);
+    for (const gguf_dir of ['D:/My models/My tune.strata', 'D:/My models/My GGUF shards']) {
+      await f.native.plan({ family: 'inkling-2-mini', model: 'SQ-20', gguf_dir, custom_label: 'My custom SQ-20' });
+      assert.equal(f.rpc.at(-1).name, 'strata_install');
+      assert.deepEqual(f.rpc.at(-1).arguments, { family: 'inkling-2-mini', model: 'SQ-20', gguf_dir, custom_label: 'My custom SQ-20', confirm: false });
+    }
+    await f.native.plan(official);
+    assert.deepEqual(f.rpc.at(-1).arguments, before, 'an official plan keeps the same arguments after custom plans');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: custom plans refuse names that clean to empty without sending an official install plan', async () => {
+  const f = packagedFixture();
+  try {
+    await f.native.refresh(true);
+    for (const custom_label of ['', '   ', '...', '---', '///', '\u0000']) {
+      await assert.rejects(
+        () => f.native.plan({ family: 'inkling-2-mini', model: 'SQ-20', gguf_dir: 'D:/My models/My tune.strata', custom_label }),
+        /Choose a display name for this custom build/,
+      );
+      assert.equal(f.rpc.filter(c => c.name === 'strata_install').length, 0, 'an invalid custom name never becomes an official plan');
+    }
   } finally { await f.native.close(); f.cleanup(); }
 });
 
