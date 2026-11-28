@@ -1243,7 +1243,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
             d[0] = make_uint4(q[0], q[1], q[2], q[3]);
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
-            if constexpr (WT == T_IQ4_XS && GU) {
+            if constexpr (WT == T_IQ4_XS) {
                 if (g_i8_parity) {
                     *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) =
                         make_float2(half_at(raw[4]), (float) ((int) (raw[4] >> 16) - 32));
@@ -1366,7 +1366,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 } else
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
-                    if constexpr (WT == T_IQ4_XS && GU) {
+                    if constexpr (WT == T_IQ4_XS) {
                         if (g_i8_parity) {
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
