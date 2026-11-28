@@ -2509,6 +2509,7 @@ struct InkCudaModel {
         fp8_trunk.free_all();
         all_sf4_vram = false;
         if (d_trunk) { cudaFree(d_trunk); d_trunk = nullptr; }
+        d_trunk_managed = false;
     }
 };
 
