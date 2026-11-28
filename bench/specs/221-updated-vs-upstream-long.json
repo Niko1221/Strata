@@ -42,7 +42,6 @@
     "STRATA_KV_PREFETCH": "1",
     "STRATA_PF_GROUP_SCRATCH": "1",
     "STRATA_PF_HC_REGION": "1",
-    "STRATA_HC_Q8": "0",
     "STRATA_PREFILL_CPU_SHARE": "0.6",
     "STRATA_HIP_WMMA": "1",
     "STRATA_SELECT_WMMA": "1",
@@ -74,21 +73,17 @@
     "STRATA_HIPBLASLT_TUNING": "<REPO>/terminal/tools/hip/gfx1100-hipblaslt-100401.txt",
     "STRATA_RDNA_MMVQ_WAVE": "3",
     "STRATA_GR_RDNA": "1",
-    "STRATA_GR_RDNA_Q8": "1",
     "STRATA_RDNA_Q6K": "1",
     "STRATA_VERIFY_ECAP": "0",
     "STRATA_VERIFY_ECAP_MIN_ROWS": "9",
-    "STRATA_GR_RDNA_A8": "1",
-    "STRATA_GR_INJ_UP": "1",
     "STRATA_GR_FUSED": "1",
     "STRATA_COMBINE_CPU": "1",
     "STRATA_WAIT_FUSE": "1",
     "STRATA_ROUTE_PUBLISH": "1",
     "STRATA_ENGINE_NICE": "0",
-    "STRATA_POOL_FUSE_PHASES": "1",
     "STRATA_EXPDEC_DOWN": "1"
    }
   }
  },
- "note": "Same arms, long prompts: the standard long set 10K / 32K / 64K / 100K tokens, cold prompt, then a 256-token reply: prompt tok/s and decode tok/s of every case (longdec cases record both). One request per engine start, 5 reps. The plain upstream arm may not hold 100K tokens at its default KV format: a failed arm is recorded, not hidden."
+ "note": "Same arms as spec 220 (rewritten for the v0.2.23 line, same dropped keys, see its note), long prompts: the standard long set 10K / 32K / 64K / 100K tokens, cold prompt, then a 256-token reply: prompt tok/s and decode tok/s of every case (longdec cases record both). One request per engine start, 5 reps. The plain upstream arm may not hold 100K tokens at its default KV format: a failed arm is recorded, not hidden."
 }
