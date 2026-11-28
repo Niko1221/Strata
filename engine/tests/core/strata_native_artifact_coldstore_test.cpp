@@ -72,6 +72,9 @@ int main() {
     expert.dn_offset = dn_off;
 
     std::array<Section, 6> sections{};
+    for (size_t i = 0; i < sections.size(); ++i)
+        sections[i].id = static_cast<uint32_t>(i);
+
     uint64_t cursor = kPage;
     sections[0].offset = cursor;
     sections[0].bytes = compressed.size();
