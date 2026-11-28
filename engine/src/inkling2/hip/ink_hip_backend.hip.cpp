@@ -8948,7 +8948,8 @@ private:
                     }
                 }
                 pmark(3);
-                const dim3 fgrid(c_.n_head, (B + 127) / 128);
+                const int g_size = c_.n_head / c_.n_kv;
+                const dim3 fgrid(((B + 127) / 128) * g_size, c_.n_kv);
                 const half_t* rel_proj_p = reinterpret_cast<const half_t*>(halo_->rel_proj_f16[ip].dev_ptr);
                 if (is_swa) {
                     if (is_fp8) {
