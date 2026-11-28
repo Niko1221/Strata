@@ -27,6 +27,7 @@
 #include "strata/prefill/fused_tq_default.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
@@ -73,6 +74,37 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+__device__ int g_i8_parity = 0;
+
+__device__ __forceinline__ float i8_parity_div(float a, float b) {
+#if defined(__HIPCC__)
+    return a / b;
+#else
+    return __fdiv_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float i8_parity_d_inv(float amax) {
+    return amax == 0.0f ? 0.0f : i8_parity_div(127.0f, amax);
+}
+
+__device__ __forceinline__ int i8_parity_code(float xi, float d_inv, float amax) {
+    return amax == 0.0f ? 0 : (int) roundf(xi * d_inv);
+}
+
+__device__ __forceinline__ float i8_parity_scale(float amax, float d_inv) {
+    return amax == 0.0f ? 0.0f : i8_parity_div(1.0f, d_inv);
+}
+
+void i8_parity_init() {
+    static const int on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_I8_PARITY");
+        return v != nullptr && v[0] == '1' ? 1 : 0;
+    }();
+    static const cudaError_t copied = on ? cudaMemcpyToSymbol(g_i8_parity, &on, sizeof(on)) : cudaSuccess;
+    ck(copied, "STRATA_PF_FUSED_I8_PARITY");
+}
+
 // STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): the launch check ck() after a launch reports the first error the process has pending, which can come from
 // any earlier kernel of any stream (an "illegal memory access" at "experts_native" names the check, not the kernel).  With the switch on every launch of the
 // native fused kernels is followed by a stream synchronize and, on an error, a line that names THIS launch: stage, pair, rows, experts, tile, grid and the memory
@@ -107,6 +139,17 @@ void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
 constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
+__device__ __forceinline__ int i8_parity_dot32(const uint4& w0, const uint4& w1, const uint4& a0, const uint4& a1) {
+    int s = STRATA_DP4A((int) w0.x, (int) a0.x, 0);
+    s = STRATA_DP4A((int) w0.y, (int) a0.y, s);
+    s = STRATA_DP4A((int) w0.z, (int) a0.z, s);
+    s = STRATA_DP4A((int) w0.w, (int) a0.w, s);
+    s = STRATA_DP4A((int) w1.x, (int) a1.x, s);
+    s = STRATA_DP4A((int) w1.y, (int) a1.y, s);
+    s = STRATA_DP4A((int) w1.z, (int) a1.z, s);
+    s = STRATA_DP4A((int) w1.w, (int) a1.w, s);
+    return s;
+}
 // 16 warps, each 64 weight rows x 16 routed rows; WW of them along the weight rows and 16 / WW along the routed rows: a
 // work item is (WR = 64 WW weight rows) x (TR = 256 / WW routed rows of one expert) - 256 x 64 or 128 x 128, chosen
 // per launch by the rows per expert (pick_ww)
@@ -261,8 +304,18 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
             a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
         }
         uint8_t* out = xa + w * AB;
-        const int c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
-        const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+        const bool i8_parity = g_i8_parity != 0;
+        int c0, c1;
+        float di0 = 0.0f, di1 = 0.0f;
+        if (i8_parity) {
+            di0 = i8_parity_d_inv(a0);
+            di1 = i8_parity_d_inv(a1);
+            c0 = i8_parity_code(v0, di0, a0);
+            c1 = i8_parity_code(v1, di1, a1);
+        } else {
+            c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
+            c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+        }
         out[lane] = (uint8_t) (int8_t) c0;
         out[32 + lane] = (uint8_t) (int8_t) c1;
         int s0 = c0, s1 = c1;   // the codes' sums per 32 values (the formats with a minimum read them)
@@ -271,7 +324,13 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
             s0 += __shfl_xor_sync(0xffffffffu, s0, o);
             s1 += __shfl_xor_sync(0xffffffffu, s1, o);
         }
-        if (lane == 0) *(float4*) (out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, isfinite(a1) ? a1 / 127.0f : 0.0f, (float) s0, (float) s1);
+        if (lane == 0) {
+            if (i8_parity) {
+                *(float4*) (out + 64) = make_float4(i8_parity_scale(a0, di0), i8_parity_scale(a1, di1), (float) s0, (float) s1);
+            } else {
+                *(float4*) (out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, isfinite(a1) ? a1 / 127.0f : 0.0f, (float) s0, (float) s1);
+            }
+        }
     }
 }
 
@@ -312,6 +371,7 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
                                    const float* __restrict__ signs, uint8_t* __restrict__ ha) {
     constexpr int BLK = D_ROWS_K / 128;   // Hadamard blocks a row (5 for n_ff 640)
     const int lane = threadIdx.x & 31;
+    const bool i8_parity = g_i8_parity != 0;
     const int64_t warps_per_blk = (int64_t) (blockDim.x / 32);
     const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
     const int64_t total = n * BLK;
@@ -333,14 +393,29 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
             float am = fabsf(vk);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-            const int code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(vk * (127.0f / am)))) : 0;
+            int code;
+            float di = 0.0f;
+            if (i8_parity) {
+                di = i8_parity_d_inv(am);
+                code = i8_parity_code(vk, di, am);
+            } else {
+                code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(vk * (127.0f / am)))) : 0;
+            }
             int cs = code;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
             uint8_t* o = ha + row * H_ROW_BYTES + ((128 * b + 32 * k) / 64) * AB;
             const int hh = k & 1;
             o[32 * hh + lane] = (uint8_t) (int8_t) code;
-            if (lane == 0) { *(float*) (o + 64 + 4 * hh) = isfinite(am) ? am / 127.0f : 0.0f; *(float*) (o + 72 + 4 * hh) = (float) cs; }
+            if (lane == 0) {
+                if (i8_parity) {
+                    *(float*) (o + 64 + 4 * hh) = i8_parity_scale(am, di);
+                    *(float*) (o + 72 + 4 * hh) = (float) cs;
+                } else {
+                    *(float*) (o + 64 + 4 * hh) = isfinite(am) ? am / 127.0f : 0.0f;
+                    *(float*) (o + 72 + 4 * hh) = (float) cs;
+                }
+            }
         }
     }
 }
@@ -1168,7 +1243,16 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
             d[0] = make_uint4(q[0], q[1], q[2], q[3]);
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
-            *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+            if constexpr (WT == T_IQ4_XS && GU) {
+                if (g_i8_parity) {
+                    *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) =
+                        make_float2(half_at(raw[4]), (float) ((int) (raw[4] >> 16) - 32));
+                } else {
+                    *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+                }
+            } else {
+                *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+            }
             }
         };
 #pragma unroll
@@ -1282,6 +1366,43 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 } else
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
+                    if constexpr (WT == T_IQ4_XS && GU) {
+                        if (g_i8_parity) {
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const int wr0 = 64 * wf + 16 * i + g, wr1 = wr0 + 8;
+                                const uint4 w00 = *(const uint4*) (W + wr0 * WLD + 32 * h);
+                                const uint4 w01 = *(const uint4*) (W + wr0 * WLD + 32 * h + 16);
+                                const uint4 w10 = *(const uint4*) (W + wr1 * WLD + 32 * h);
+                                const uint4 w11 = *(const uint4*) (W + wr1 * WLD + 32 * h + 16);
+                                const float2 swa = *(const float2*) (S + wr0 * 4 + 2 * h);
+                                const float2 swb = *(const float2*) (S + wr1 * 4 + 2 * h);
+                                const int m0 = __float2int_rn(swa.y), m1 = __float2int_rn(swb.y);
+#pragma unroll
+                                for (int n = 0; n < 2; ++n) {
+                                    if (n == 1 && !on1) break;
+                                    const int ar0 = nb0 + 8 * n + 2 * tig, ar1 = ar0 + 1;
+                                    const uint4 a00 = *(const uint4*) (sa + ar0 * AB + 32 * h);
+                                    const uint4 a01 = *(const uint4*) (sa + ar0 * AB + 32 * h + 16);
+                                    const uint4 a10 = *(const uint4*) (sa + ar1 * AB + 32 * h);
+                                    const uint4 a11 = *(const uint4*) (sa + ar1 * AB + 32 * h + 16);
+                                    const float dx0 = *(const float*) (sa + ar0 * AB + 64 + 4 * h);
+                                    const float dx1 = *(const float*) (sa + ar1 * AB + 64 + 4 * h);
+                                    const int d00 = i8_parity_dot32(w00, w01, a00, a01);
+                                    const int d01 = i8_parity_dot32(w00, w01, a10, a11);
+                                    const int d10 = i8_parity_dot32(w10, w11, a00, a01);
+                                    const int d11 = i8_parity_dot32(w10, w11, a10, a11);
+                                    const float p00 = __fmul_rn(swa.x, dx0), p01 = __fmul_rn(swa.x, dx1);
+                                    const float p10 = __fmul_rn(swb.x, dx0), p11 = __fmul_rn(swb.x, dx1);
+                                    acc[i][n][0] = fmaf((float) (d00 * m0), p00, acc[i][n][0]);
+                                    acc[i][n][1] = fmaf((float) (d01 * m0), p01, acc[i][n][1]);
+                                    acc[i][n][2] = fmaf((float) (d10 * m1), p10, acc[i][n][2]);
+                                    acc[i][n][3] = fmaf((float) (d11 * m1), p11, acc[i][n][3]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq, sa + b_off + 32 * h);
 #pragma unroll
@@ -1352,13 +1473,17 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                     for (int i = 0; i < 4; ++i) {
                         float gt = acc[i][n][c], up = acc[i][n][2 + c];
                         if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }   // (the expert's s_gate / s_up)
-                        const float hv = gt / (1.0f + __expf(-gt)) * up;
+                        const float hv = g_i8_parity
+                            ? __fmul_rn(i8_parity_div(gt, 1.0f + __expf(-gt)), up)
+                            : gt / (1.0f + __expf(-gt)) * up;
                         h[i] = isfinite(hv) ? hv : 0.0f;
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
                     for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                     const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                    const float d_inv = g_i8_parity ? i8_parity_d_inv(am) : 0.0f;
+                    const float hscale = g_i8_parity ? i8_parity_scale(am, d_inv) : am / 127.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if constexpr (is_tq(WT)) {
                         // (CUDA, STRATA_PF_FUSED_TQ=1, a Hadamard-folded down: set_down_rotation) H as FP32, n_ff values at the start of the row's
@@ -1378,7 +1503,10 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
                         int code[4], cs = 0;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
+                        for (int i = 0; i < 4; ++i) {
+                            code[i] = g_i8_parity ? i8_parity_code(h[i], d_inv, am) : __float2int_rn(h[i] * inv);
+                            cs += code[i];
+                        }
 #pragma unroll
                         for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
                         if (r < nrows) {
@@ -1387,7 +1515,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #pragma unroll
                             for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code[i];
                             if (g == 0) {
-                                *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                                *(float*) (o + 64 + 4 * hh) = hscale;
                                 *(float*) (o + 72 + 4 * hh) = (float) cs;
                             }
                         }
@@ -1396,8 +1524,11 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
-                        if (g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            const int code = g_i8_parity ? i8_parity_code(h[i], d_inv, am) : __float2int_rn(h[i] * inv);
+                            o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code;
+                        }
+                        if (g == 0) *(float*) (o + 64 + 4 * hh) = hscale;
                     }
                 }
             }
@@ -3628,6 +3759,7 @@ bool native_supported(int gu_type, int d_type) {
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
+    i8_parity_init();
     const int64_t nblk = rows * (cols / 64);
     quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act_native");
@@ -3725,6 +3857,7 @@ void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, 
 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+    i8_parity_init();
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;

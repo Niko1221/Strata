@@ -89,6 +89,21 @@ namespace MMQ = strata::prefill::mmq;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+bool divergence_env_is_one(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+uint64_t fnv1a64_floats(const float* values, size_t count) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < count * sizeof(float); ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 constexpr int kThreads = 256;
 constexpr int kChunkCells = 256;   // attention split-K chunk; the kernel's block must stay == HD (qs/pacc are indexed by tid)
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
@@ -1756,6 +1771,23 @@ struct Engine {
     RouteMode route_mode = RouteMode::Default;
     int i8_few = 0;
     bool route_trace = false;
+    uint64_t fused_route_mask = [] {
+        const char* value = std::getenv("STRATA_Q36_ROUTE_FUSED_MASK");
+        if (value == nullptr || value[0] == '\0') return ~uint64_t(0);
+        char* end = nullptr;
+        const uint64_t mask = std::strtoull(value, &end, 16);
+        if (end == value || *end != '\0' || value[0] == '-') {
+            std::fprintf(stderr, "strata-q36: некорректный STRATA_Q36_ROUTE_FUSED_MASK=%s; включены все слои\n", value);
+            return ~uint64_t(0);
+        }
+        return mask;
+    }();
+    bool divergence_trace = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE");
+    bool divergence_trace_floats = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE_FLOATS");
+    int divergence_trace_layer = [] {
+        const char* value = std::getenv("STRATA_Q36_DIVERGENCE_TRACE_LAYER");
+        return value != nullptr ? std::atoi(value) : -1;
+    }();
     cudaEvent_t route_ev0 = nullptr, route_ev1 = nullptr;
     uint64_t route_calls[4] = {};
     double route_ms[4] = {};
@@ -2204,6 +2236,9 @@ struct Engine {
                                : route_mode == RouteMode::Grouped ? "grouped" : "default";
             std::fprintf(stderr, "strata-q36: prompt route selector: mode=%s trace=%d states=%zu\n", mode, route_trace ? 1 : 0,
                          m->layers.size() + (m->has_mtp ? 1 : 0));
+            if (route_env && std::strcmp(route_env, "fused") == 0)
+                std::fprintf(stderr, "strata-q36: fused layer mask=0x%016llx\n",
+                             (unsigned long long) fused_route_mask);
         }
         if (mmq_built && first_bad >= 0) {
             const Layer& L = m->layers[(size_t) first_bad];
@@ -3149,14 +3184,16 @@ struct Engine {
             group_entries(L, nullptr, T, wbase);
             if (!xq_post) quant(h, N, T, xq);
             static const bool p4_on = [] { const char* v = std::getenv("STRATA_Q36_P4"); return v != nullptr && v[0] == '1'; }();
+            const bool fused_layer_selected = li < 64 && (fused_route_mask & (uint64_t(1) << li));
             const bool fused_ok = route_mode == RouteMode::Fused
-                ? (fxa && strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type))
+                ? (fused_layer_selected && fxa && strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type))
                 : (route_mode == RouteMode::Default && p4_on && fxa &&
                    strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type));
             const bool i8_l = route_mode == RouteMode::Int8
                 ? (i8xq && K::native_expert_i8_supported(L.L) &&
                    K::q36_i8_chunk_takes(n_ent, (int) g.n_expert, i8_few))
-                : (route_mode == RouteMode::Default && i8xq && K::native_expert_i8_supported(L.L) &&
+                : ((route_mode == RouteMode::Default || (route_mode == RouteMode::Fused && !fused_layer_selected)) &&
+                   i8xq && K::native_expert_i8_supported(L.L) &&
                    K::native_expert_i8_prompt(L.L, n_ent / std::max<int64_t>(1, ((int64_t) g.n_expert + 15) / 16)));
             if (fused_ok) {   // 0216-accel P4: the fused int8 prompt kernels come first (2.4x int8 on 8K)
                 route_id = 0;
@@ -3203,6 +3240,33 @@ struct Engine {
             route_ms[route_id] += (double) ms;
             ++route_calls[route_id];
         }
+        if (divergence_trace && !graph_mode &&
+            (divergence_trace_layer < 0 || (int) li == divergence_trace_layer)) {
+            const void* gu_image = route_id == 0 ? fha : route_id == 1 ? i8scr : nullptr;
+            int32_t first_row = 0;
+            std::vector<float> gu_host(64);
+            if (gu_image != nullptr)
+                CK(cudaMemcpyAsync(gu_host.data(), gu_image, gu_host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            if (prow != nullptr)
+                CK(cudaMemcpyAsync(&first_row, prow, sizeof(first_row), cudaMemcpyDeviceToHost, st));
+            if (gu_image != nullptr || prow != nullptr) CK(cudaStreamSynchronize(st));
+            if (gu_image != nullptr) {
+                const uint64_t hash = fnv1a64_floats(gu_host.data(), gu_host.size());
+                std::fprintf(stderr,
+                             "strata-q36: divergence stage=gu layer=%zu p0=%lld T=%d route=%d buffer=%s fnv1a64=%016llx\n",
+                             li, (long long) p0, T, route_id, route_id == 0 ? "fha" : "i8scr",
+                             (unsigned long long) hash);
+            }
+            const int sample = std::min(64, N);
+            std::vector<float> out_host((size_t) sample);
+            CK(cudaMemcpyAsync(out_host.data(), eparts + (size_t) first_row * N,
+                               (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            const uint64_t hash = fnv1a64_floats(out_host.data(), out_host.size());
+            std::fprintf(stderr,
+                         "strata-q36: divergence stage=down layer=%zu p0=%lld T=%d route=%d row=%d fnv1a64=%016llx\n",
+                         li, (long long) p0, T, route_id, first_row, (unsigned long long) hash);
+        }
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
         if (T <= kGemmT) {
@@ -3222,6 +3286,24 @@ struct Engine {
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+        if (divergence_trace && !graph_mode &&
+            (divergence_trace_layer < 0 || (int) li == divergence_trace_layer)) {
+            const int sample = std::min(64, N);
+            std::vector<float> host((size_t) sample);
+            CK(cudaMemcpyAsync(host.data(), hout + (size_t) (T - 1) * N,
+                                (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            const uint64_t hash = fnv1a64_floats(host.data(), host.size());
+            std::fprintf(stderr,
+                         "strata-q36: divergence layer=%zu p0=%lld T=%d route=%d hout_fnv1a64=%016llx stage=out\n",
+                         li, (long long) p0, T, route_id, (unsigned long long) hash);
+            if (divergence_trace_floats &&
+                (divergence_trace_layer >= 0 || li == 0)) {
+                std::fprintf(stderr, "strata-q36: divergence floats layer=%zu:", li);
+                for (float value : host) std::fprintf(stderr, " %.9g", value);
+                std::fprintf(stderr, "\n");
+            }
+        }
         if (pf) {
             cudaEventRecord(prof_b, st);
             cudaEventSynchronize(prof_b);
@@ -3321,6 +3403,21 @@ struct Engine {
         mm(m->head, hn, lg, n);
         k_argmax<<<dim3(kArgBlocks, n), kThreads, 0, st>>>(lg, (int) g.n_vocab, pk, amv, ami, false);
         k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
+        if (divergence_trace) {
+            CK(cudaStreamSynchronize(st));
+            std::vector<int32_t> picks((size_t) n);
+            CK(cudaMemcpy(picks.data(), pk, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            const int sample = std::min(64, (int) g.n_vocab);
+            for (int row = 0; row < n; ++row) {
+                std::vector<float> host((size_t) sample);
+                CK(cudaMemcpy(host.data(), lg + (size_t) row * g.n_vocab,
+                              (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost));
+                const uint64_t hash = fnv1a64_floats(host.data(), host.size());
+                std::fprintf(stderr,
+                             "strata-q36: divergence head row=%d argmax=%d logits_fnv1a64=%016llx\n",
+                             row, picks[(size_t) row], (unsigned long long) hash);
+            }
+        }
         if (profile) {
             cudaEventRecord(prof_h, st);
             cudaEventSynchronize(prof_h);
@@ -5317,7 +5414,9 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.att_mb = att_mb;
-    E.use_graph = graph;
+    E.use_graph = graph && !E.divergence_trace;
+    if (E.divergence_trace)
+        std::fprintf(stderr, "strata-q36: divergence trace enabled; CUDA graph disabled\n");
     E.cli_super_chunk = cli_super_chunk;
     E.cli_fa_layer = cli_fa_layer;
     E.cli_fa_tile = cli_fa_tile;
