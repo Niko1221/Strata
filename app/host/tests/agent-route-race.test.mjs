@@ -78,7 +78,7 @@ test('(b) a turn whose own message never shows up in the session events ends wit
 
 test('(a) events that are not this turn\'s do not keep it alive: after the engine grace the stall limit ends it', async t => {
   let ticks = 0;
-  const r = rig(t, { liveMs: 3_600_000, stallMs: 1200, stallToolMs: 1200, engineGraceMs: 500, engineProgress: () => ++ticks });
+  const r = rig(t, { liveMs: 3_600_000, stallMs: 1200, localStallMs: 1200, stallToolMs: 1200, engineGraceMs: 500, engineProgress: () => ++ticks });
   const x = r.turn('chat-x');
   await sleep(300);
   let seq = 0;

@@ -668,6 +668,20 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
      * quiet, a lost event) the turn is stopped and ended with a plain message instead of showing "thinking" forever. A running tool gets
      * a longer allowance than a quiet model (a build can be silent for minutes). Whatever the assistant finished is kept.
      */
+    const endStalled = sinceMs => {
+      turn.stopping = true;
+      void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+      for (const child of turn.children.values()) {
+        if (!child.done) void boundedRpc(runtime, 'subagents/interruptByParent', { childSessionId: child.id, parentSessionId: sessionId, mode: 'continuable' }).catch(() => {});
+      }
+      if (sessionMap[c.id]?.sessionId === sessionId) {
+        delete sessionMap[c.id];
+        c.route = null;
+        try { persist(); } catch (e) { log(`agent · could not save the retired session mapping: ${e.message}`); }
+      }
+      const minutes = Math.max(1, Math.round(sinceMs / 60_000));
+      void turn.finish(`The assistant stopped answering for ${minutes > 1 ? `${minutes} minutes` : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
+    };
     turn.watchdog = setInterval(() => {
       if (turn.finished || turn.stopping) return;
       // #5996: a helper that has worked longer than the person's time limit is stopped (that helper only; the chat goes on and gets its report).
@@ -681,6 +695,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
       if (waitingForUser) { turn.lastActivity = Date.now(); return; }
+      // Engine progress from another chat cannot keep a turn alive when its own prompt never appears in the Harness event stream.
+      if (!turn.live && turn.promptedAt && Date.now() - turn.promptedAt >= liveMs) {
+        endStalled(Date.now() - turn.promptedAt);
+        return;
+      }
       const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
       const limit = turnStallLimit({ local: turn.route?.kind === 'local', toolRunning, stallMs, localStallMs, stallToolMs });
       // A local engine reading a long prompt sends the Harness nothing for minutes (#3623). Its /metrics progress counts as activity,

@@ -348,7 +348,7 @@ class InklingGgufImportTests(unittest.TestCase):
         cfg, _ = adopt.plan(**kw)
         self.assertEqual(cfg["args"][cfg["args"].index("--vision") + 1], str(vision))
 
-    def test_strata_mcp_install_plan_accepts_inkling_gguf_file(self):
+    def test_strata_mcp_install_plan_accepts_inkling_model_file(self):
         sys.path.insert(0, str(ROOT / "tools"))
         import strata_mcp
 
@@ -356,16 +356,23 @@ class InklingGgufImportTests(unittest.TestCase):
         folder.mkdir()
         gguf = folder / "Inkling-2-Mini-UD-Q4_K_XL.gguf"
         gguf.write_bytes(make_inkling_gguf(architecture="inkling2", expert_type=12))
+        native = folder / "Inkling-2-Mini-SQv2-20-CHiPS.STRATA"
+        native.write_bytes(make_fake_strata())
+        notes = folder / "notes.txt"
+        notes.write_text("not a model", encoding="utf-8")
         install_dir = self.root / "mcp-install"
         install_dir.mkdir()
         strata = strata_mcp.Strata(install_dir, ROOT)
         tools = strata_mcp.Tools(strata)
         with mock.patch.object(strata, "hardware", return_value={"ram_gb": 32, "gpus": [{"index": 0, "name": "RTX 5070", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}]}), \
              mock.patch.object(strata, "inkling_visible", return_value=True):
-            plan, argv = tools.install_plan("inkling-2-mini", "SQ-15", 32768, "no", None, None, None, None, None, None, None, gguf_dir=str(gguf))
-        self.assertEqual(plan["download_gb"], 0.0)
-        self.assertIn("--gguf-dir", argv)
-        self.assertIn(str(gguf), argv)
+            for source in (gguf, native):
+                with self.subTest(source=source):
+                    plan, argv = tools.install_plan("inkling-2-mini", "SQ-15", 32768, "no", None, None, None, None, None, None, None, gguf_dir=str(source))
+                    self.assertEqual(plan["download_gb"], 0.0)
+                    self.assertEqual(argv[argv.index("--gguf-dir") + 1], str(source))
+            with self.assertRaisesRegex(strata_mcp.ToolError, r"\.gguf/\.strata file"):
+                tools.install_plan("inkling-2-mini", "SQ-15", 32768, "no", None, None, None, None, None, None, None, gguf_dir=str(notes))
 
 
 if __name__ == "__main__":

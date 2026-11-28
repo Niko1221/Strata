@@ -34,7 +34,8 @@ import { openLoopbackUrl } from './open-loopback.mjs';
 import { customLabel } from './local-models.mjs';
 import { markEngine, engineRefusal } from './engine-version.mjs';
 import { friendlyModelName } from './model-names.mjs';
-import { isInkling, resolveInklingExpertCacheDir, sc117RunContext, withInklingContext } from './inkling.mjs';
+import { isHy4Family } from './hy4.mjs';
+import { isInkling, isInklingFamily, resolveInklingExpertCacheDir, sc117RunContext, withInklingContext } from './inkling.mjs';
 import { parseSaved as parseRoles, mirror as mirrorRoles } from './gpu-roles.mjs';
 import { configContextLimit } from './dsv41-context.mjs';
 import { PROJECTION_KEY, probeRefusalProjection, projectionModelReason, projectionView, projectionRequested, admitProjection, applyProjection, clearOwnedProjection } from './refusal-projection.mjs';
@@ -323,7 +324,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    const models=(list.models??[]).filter(m=>m.component_status!=='invalid'&&m.source_config).map(m=>({...(disk[m.id]??{}),model:m.id,config:basename(m.source_config),configPath:m.source_config,model_name:m.name,context:m.context_tokens??0,backend:m.backend,ready:(m.component_status==='present'||onlyPictures(m))&&!(disk[m.id]?.partsMissing),/* Only the picture file is gone (run config has the picture section, the file does not exist): the model is not "missing files". It loads, and the Load fetches the picture file again. */picturesMissing:m.component_status!=='present'&&onlyPictures(m),engineMissing:m.missing?.some(p=>p?.part==='engine'&&['missing','invalid'].includes(p.status))===true,missing:missingNames(m.missing,disk[m.id]?.missingFiles),images:'off',port:undefined,last_used:null}));
    const cores=os.cpus().length;
    return {summary:engine.usable?`Strata Control is ready; engine ${engine.engine.version} (${engine.engine.platform}-${engine.engine.backend}).`:(engine.notice??'No engine for this PC was found.'),
-    installDir:list.install_dir,engine:{usable:engine.usable,notice:engine.notice,wrongMake:engine.wrongMake===true,version:engine.engine?.version??null,backend:engine.backend,componentsDir:engine.components_dir,previous:engine.previous??null,pinned:engine.pinned??null,updateNotice:engine.update_notice??null,updateAvailable:engine.update_available??null},
+    installDir:list.install_dir,engine:{usable:engine.usable,notice:engine.notice,wrongMake:engine.wrongMake===true,version:engine.engine?.version??null,backend:engine.backend,componentsDir:engine.components_dir,previous:engine.previous??null,pinned:engine.pinned??null,updateNotice:engine.update_notice??null,updateAvailable:engine.update_available??null,shapes:Array.isArray(engine.shapes)?engine.shapes.map(s=>({shape:s.shape,component:s.component,usable:s.usable===true,version:s.engine?.version??null,backend:s.engine?.backend??null,notice:s.notice??null})):[]},
     installed:{strata_folder:list.install_dir,data_folder:null,engine:engine.engine?{version:engine.engine.version,backend:engine.engine.backend,folder:engine.engine.root}:{folder:null,version:null},models,usage:installer.installed?.usage??null},
     hardware:installer.hardware?{...installer.hardware,cpu:{...(installer.hardware.cpu??{}),cores:installer.hardware.cpu?.cores??cores},gpus:installer.hardware.gpus??[]}:{cpu:{cores},ram_gb:Math.round(os.totalmem()/1024**3),gpus:[]},
     recommendation:installer.recommendation??null,installerError:installer.error??null,install:installer.install??null,running:null};
@@ -401,7 +402,16 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function startAdmission(args,config,dedicatedExe=null){
   let exe=dedicatedExe,binarySha256=null;
   // DeepSeek has its own checked executable; generic Qwen availability says nothing about it.
-  if(!exe&&packaged){const engine=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));exe=engine.engine?.exe??null;}
+  if(!exe&&packaged){
+   const report=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});
+   const inkling=isInkling(config);
+   const engine=inkling?report.shapes?.find(s=>s.shape==='inkling2'):report;
+   if(!engine?.usable||inkling&&!engine.engine?.exe){
+    const notice=engine?.notice??(inkling?'The Inkling-2 engine component (strata-inkling) is missing.':'');
+    throw new Error(ENGINE_NOT_RECOGNISED+(notice?` ${notice}`:''));
+   }
+   exe=engine.engine?.exe??null;
+  }
   else if(!exe&&typeof config.exe==='string')exe=resolve(config.cwd??repo(),config.exe);
   if(exe)binarySha256=q36FileSha256(exe);
   const {kvCapability=null,memoryCapability=null}=q36Config(config,args.model)?await probeQ36For(args.model,exe):{};
@@ -520,7 +530,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      one in the signed feed) through Control's component updater, and shows it in the job's own progress (install.engine, install.parts,
      one combined download total). A failed engine download keeps the model files and ends with a retry message. */
   job.engineAbort=new AbortController();
-  const engineStep=packaged&&typeof control.update==='function'?createEngineStep({control,signal:job.engineAbort.signal,onChange:()=>{if(job.rawResult)publish(job.rawResult);else emit();}}):null;
+  const engineStep=!isHy4Family(args.family)&&!isInklingFamily(args.family)&&packaged&&typeof control.update==='function'?createEngineStep({control,signal:job.engineAbort.signal,onChange:()=>{if(job.rawResult)publish(job.rawResult);else emit();}}):null;
   const publish=r=>{job.rawResult=r;job.summary=r.summary;job.result=engineStep&&r.install?{...r,install:engineStep.merge(r.install)}:r;emit();};
   /* No usable engine on this PC yet (a first run): the engine comes first, then setup. Setup reads the picture reader and the model families
      from the engine folder (step 4); while the engine was still coming it set pictures off, and Qwen3.6 came up text-only (0.2.15 release

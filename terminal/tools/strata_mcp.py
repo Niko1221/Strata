@@ -2811,11 +2811,12 @@ class Tools:
             from strata_control.profiles import ProfileError
 
             local = Path(os.path.expandvars(gguf_dir)).expanduser()
-            if not local.is_absolute() or not local.is_dir() or ".." in local.parts:
-                raise ToolError("gguf_dir must be an existing absolute folder")
+            is_model_file = local.is_file() and local.suffix.lower() in (".gguf", ".strata")
+            if not local.is_absolute() or (not local.is_dir() and not is_model_file) or ".." in local.parts:
+                raise ToolError("gguf_dir must be an existing absolute folder or .gguf/.strata file")
             # Empty acquisition folders retain the existing setup behavior.
             preview = {}
-            if any(local.glob("*.gguf")):
+            if is_model_file or any(local.glob("*.gguf")):
                 try:
                     preview = local_models.plan_import(str(local))
                 except ProfileError as error:

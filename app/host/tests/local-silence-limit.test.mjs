@@ -29,7 +29,8 @@ test('invalid bridge configuration fails before writing agent state', t => {
 // Harness or model. Only the Harness process and gateway transport are replaced.
 const bridgePath = fileURLToPath(new URL('../server/agent/agent-bridge.mjs', import.meta.url));
 const stubs = {
-  'harness-runtime.mjs': `export const resolveHarness = () => ({ok:true, dir:'fixture', version:'fixture'});
+  'harness-runtime.mjs': `export const HARNESS_START_TIMEOUT_MS = 25_000;
+    export const resolveHarness = () => ({ok:true, dir:'fixture', version:'fixture'});
     export const stopStaleAgent = () => null; export const redact = text => text;
     export class HarnessProcess { running = false; async start() { this.running = true; return {}; } async stop() { this.running = false; } }`,
   'gateway-client.mjs': `export class GatewayClient {
