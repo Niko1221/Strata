@@ -534,70 +534,73 @@ __device__ __forceinline__ uint32_t ld_u32_unaligned(const uint8_t* p) {
 }
 
 // Fast 8-weight aligned S_K unpack to 4 packed FP16x2 words (unscaled integer values in [-128..127]):
-// Switches ONCE per 8 weights and uses 32-bit loads (eliminates 8x runtime switch + 8x byte loads!)
+// Uses exact IEEE-754 FP16 exponent 0x6000 (512.0, ULP=0.5): 0x6000 | (q << 2) == 512.0 + 2*q for q in [0..255],
+// then a single packed v_pk_add_f16 (h2_sub) subtracts (512 + bias), eliminating all int->f32->f16 conversions!
+// Bit-identical to static_cast<half_t>((q << 1) - bias) for every valid q.
 __device__ __forceinline__ uint4 decode_sk_8_unscaled_f16(const uint8_t* pl, int code, int j0) {
     uint32_t w2[4];
+    constexpr uint32_t kBase512 = 0x60006000u;  // {512.0h, 512.0h}
     switch (code) {
         case CODE_S2_K: {
-            const uint16_t raw = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t raw = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t bias = h2_splat(515.0f);  // 512 + 3
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int a = static_cast<int>(((raw >> (4 * i)) & 3u) << 1) - 3;
-                const int b = static_cast<int>(((raw >> (4 * i + 2)) & 3u) << 1) - 3;
-                const hv2 h = {static_cast<half_t>(a), static_cast<half_t>(b)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t sh = static_cast<uint32_t>(4 * i);
+                const uint32_t pk = kBase512 | (((raw >> sh) & 3u) << 2) | (((raw >> (sh + 2u)) & 3u) << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S3_K: {
-            const uint16_t lo = ld_u16_unaligned(pl + (j0 >> 2));
-            const uint8_t  hi = pl[64 + (j0 >> 3)];
+            const uint32_t lo = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t hi = pl[64 + (j0 >> 3)];
+            const uint32_t bias = h2_splat(519.0f);  // 512 + 7
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t q0 = ((lo >> (4 * i)) & 3u) | (((hi >> (2 * i)) & 1u) << 2);
                 const uint32_t q1 = ((lo >> (4 * i + 2)) & 3u) | (((hi >> (2 * i + 1)) & 1u) << 2);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 7),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 7)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S4_K: {
             const uint32_t raw = ld_u32_unaligned(pl + (j0 >> 1));
+            const uint32_t bias = h2_splat(527.0f);  // 512 + 15
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (raw >> (8 * i)) & 0xFFu;
-                const hv2 h = {static_cast<half_t>(static_cast<int>((by & 15u) << 1) - 15),
-                               static_cast<half_t>(static_cast<int>((by >> 4) << 1) - 15)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | ((by & 15u) << 2) | ((by >> 4) << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S5_K: {
             const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 1));
-            const uint8_t  hi = pl[128 + (j0 >> 3)];
+            const uint32_t hi = pl[128 + (j0 >> 3)];
+            const uint32_t bias = h2_splat(543.0f);  // 512 + 31
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (lo >> (8 * i)) & 0xFFu;
                 const uint32_t q0 = (by & 15u) | (((hi >> (2 * i)) & 1u) << 4);
                 const uint32_t q1 = (by >> 4)  | (((hi >> (2 * i + 1)) & 1u) << 4);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 31),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 31)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S6_K: {
             const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 1));
-            const uint16_t hi = ld_u16_unaligned(pl + 128 + (j0 >> 2));
+            const uint32_t hi = ld_u16_unaligned(pl + 128 + (j0 >> 2));
+            const uint32_t bias = h2_splat(575.0f);  // 512 + 63
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (lo >> (8 * i)) & 0xFFu;
                 const uint32_t q0 = (by & 15u) | (((hi >> (4 * i)) & 3u) << 4);
                 const uint32_t q1 = (by >> 4)  | (((hi >> (4 * i + 2)) & 3u) << 4);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 63),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 63)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
