@@ -3114,11 +3114,11 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     }
 
     const half_t* arow = act_in + static_cast<size_t>(slot_k) * inter;
-    __shared__ alignas(16) half_t sA[1024];  // 2,048 B
+    __shared__ alignas(16) half_t sA[1152];  // 2,304 B (covers Inkling-2-Mini inter=1152)
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
-    const bool use_sa = (inter <= 1024 && (inter & 7) == 0);
+    const bool use_sa = (inter <= 1152 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
         const uint4* a8 = reinterpret_cast<const uint4*>(arow);
@@ -3935,13 +3935,13 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
     const int row = blockIdx.x * 8 + wave;
     const int m_e = end - beg;
 
-    __shared__ alignas(16) half_t sA[1024];  // 2,048 B (used when m_e == 1!)
+    __shared__ alignas(16) half_t sA[1152];  // 2,304 B (used when m_e == 1, covers inter=1152)
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
 
     const bool single_tok = (m_e == 1);
-    const bool use_sa = (single_tok && inter <= 1024 && (inter & 7) == 0);
+    const bool use_sa = (single_tok && inter <= 1152 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
         const uint4* a8 = reinterpret_cast<const uint4*>(bucket_act + static_cast<size_t>(beg) * inter);
