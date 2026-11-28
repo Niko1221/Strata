@@ -9561,6 +9561,27 @@ private:
                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                                    cur, bsave, r9700_any_quant_aout);
+            } else if (use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 31) == 0) {
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                const auto& qm = halo_->q8_wo[ip];
+                int8_t* xq = reinterpret_cast<int8_t*>(halo_->d_q8_xq.dev_ptr);
+                float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
+                const int ng = q_dim >> 5;
+                k_quant_f32_to_q8_32<<<(ng + 31) / 32, 256, 0, stream_>>>(aout, xq, xd, ng);
+                k_q8_g32_gemv1_wo_sconv_halo<<<(D + 7) / 8, 256, 0, stream_>>>(
+                    reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                    xq, xd,
+                    reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                    cur, bsave, D, q_dim);
             } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && !use_halo_q8_wo_pf && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                 float* bsave = nullptr;
@@ -13192,7 +13213,7 @@ private:
         int8_t* xq = reinterpret_cast<int8_t*>(halo_->d_q8_xq.dev_ptr);
         float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
         const int ng_tot = M * (K >> 5);
-        k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(X, xq, xd, M, K);
+        k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(X, xq, xd, ng_tot);
         const int grid = (N + 7) / 8;
         if (M == 1) {
             k_q8_g32_gemv_halo<1><<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
@@ -13211,7 +13232,7 @@ private:
         int8_t* xq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
         float*  xd = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
         const int ng_tot = M * (K >> 5);
-        k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(X, xq, xd, M, K);
+        k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(X, xq, xd, ng_tot);
         const dim3 grid((N + 127) / 128, (M + 127) / 128);
         k_q8_g32_gemm_wmma_halo<<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
     }
@@ -13226,10 +13247,10 @@ private:
         float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
         const int ng_tot = M * (K >> 5);
         if (three_in) {
-            k_halo_q8_quant_x3_g32<<<dim3((ng_tot + 255) / 256, 3), 256, 0, stream_>>>(
+            k_halo_q8_quant_x3_g32<<<dim3((ng_tot + 31) / 32, 3), 256, 0, stream_>>>(
                 q_in, k_in, v_in, xq, xd, M, K);
         } else {
-            k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(q_in, xq, xd, M, K);
+            k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(q_in, xq, xd, ng_tot);
         }
         const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
         const int ns = (W_sink && sinks_out) ? n_sink : 0;

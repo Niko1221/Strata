@@ -1280,9 +1280,24 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int row = blockIdx.x * 8 + wave;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+    const bool use_lds_x = (MT == 1 && K <= 4096);
+    __shared__ alignas(16) int8_t sXq[4096];
+    __shared__ float sXd[128];
+    if constexpr (MT == 1) {
+        if (use_lds_x) {
+            const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+            int4* sx4 = reinterpret_cast<int4*>(sXq);
+            for (int i = tid; i < k16; i += 256) sx4[i] = x4[i];
+            if (tid < ng) sXd[tid] = X_d[tid];
+            __syncthreads();
+        }
+    }
     if (row >= N) return;
 
-    const int ng = K >> 5;
+    const int8_t* xb = (MT == 1 && use_lds_x) ? sXq : X_q8;
+    const float*  db = (MT == 1 && use_lds_x) ? sXd : X_d;
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
     const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
     float acc[MT];
@@ -1297,12 +1312,12 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m < M) {
-                const uint4 x16 = *reinterpret_cast<const uint4*>(X_q8 + static_cast<size_t>(m) * K + k);
+                const uint4 x16 = *reinterpret_cast<const uint4*>(xb + static_cast<size_t>(m) * K + k);
                 int dot = sdot4_i32(static_cast<int>(w16.x), static_cast<int>(x16.x), 0);
                 dot = sdot4_i32(static_cast<int>(w16.y), static_cast<int>(x16.y), dot);
                 dot = sdot4_i32(static_cast<int>(w16.z), static_cast<int>(x16.z), dot);
                 dot = sdot4_i32(static_cast<int>(w16.w), static_cast<int>(x16.w), dot);
-                acc[m] = fmaf(static_cast<float>(dot), wsc * X_d[static_cast<size_t>(m) * ng + g], acc[m]);
+                acc[m] = fmaf(static_cast<float>(dot), wsc * db[static_cast<size_t>(m) * ng + g], acc[m]);
             }
         }
     }
@@ -1311,6 +1326,73 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
         if (m < M) {
             const float v = wave32_sum(acc[m]);
             if (lane == 0) Y[static_cast<size_t>(m) * N + row] = v;
+        }
+    }
+}
+
+// Fused M=1 Q8_G32 wo_ud GEMV + Post-Attn ShortConv4 + Residual Add / Block-Boundary Snapshot
+// Grid: ((D + 7) / 8,), Block: 256
+__global__ void __launch_bounds__(256) k_q8_g32_gemv1_wo_sconv_halo(
+    const int8_t* __restrict__ W_q8,       // [D, K]
+    const half_t* __restrict__ W_sc,       // [D, K/32]
+    const int8_t* __restrict__ X_q8,       // [K]
+    const float* __restrict__ X_d,         // [K/32]
+    const float* __restrict__ static_w,    // [D, 4] FP32
+    const int32_t* __restrict__ slot_ids,  // [1]
+    uint16_t* __restrict__ hist_pool,      // [max_slots, 3, D] BF16
+    float* __restrict__ cur,               // [D] FP32 (updated in-place!)
+    float* __restrict__ blk_save,          // nullptr or [D]
+    int D, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+#pragma clang fp contract(off)
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+
+    __shared__ alignas(16) int8_t sXq[4096];
+    __shared__ float sXd[128];
+    const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+    int4* sx4 = reinterpret_cast<int4*>(sXq);
+    for (int i = tid; i < k16; i += 256) sx4[i] = x4[i];
+    if (tid < ng) sXd[tid] = X_d[tid];
+    __syncthreads();
+
+    if (row >= D) return;
+    const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
+    const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
+    float acc = 0.0f;
+    for (int k = lane * 16; k < K; k += 512) {
+        const uint4 w16 = *reinterpret_cast<const uint4*>(wr + k);
+        const uint4 x16 = *reinterpret_cast<const uint4*>(sXq + k);
+        const int g = k >> 5;
+        int dot = sdot4_i32(static_cast<int>(w16.x), static_cast<int>(x16.x), 0);
+        dot = sdot4_i32(static_cast<int>(w16.y), static_cast<int>(x16.y), dot);
+        dot = sdot4_i32(static_cast<int>(w16.z), static_cast<int>(x16.z), dot);
+        dot = sdot4_i32(static_cast<int>(w16.w), static_cast<int>(x16.w), dot);
+        acc = fmaf(static_cast<float>(dot), static_cast<float>(sr[g]) * sXd[g], acc);
+    }
+    const float x0 = wave32_sum(acc);
+    if (lane == 0) {
+        const int slot = slot_ids[0];
+        uint16_t* h_slot = hist_pool + static_cast<size_t>(slot) * 3 * D;
+        const float h0 = bf16_to_f32(h_slot[0 * D + row]);
+        const float h1 = bf16_to_f32(h_slot[1 * D + row]);
+        const float h2 = bf16_to_f32(h_slot[2 * D + row]);
+        const float4 sw = *reinterpret_cast<const float4*>(static_w + static_cast<size_t>(row) * 4);
+        const float y = (x0 + sw.x * h0 + sw.y * h1 + sw.z * h2 + sw.w * x0) * 0.44721359549995793f;
+        h_slot[0 * D + row] = h_slot[1 * D + row];
+        h_slot[1 * D + row] = h_slot[2 * D + row];
+        h_slot[2 * D + row] = f32_to_bf16(x0);
+        if (blk_save != nullptr) {
+            blk_save[row] = cur[row];
+            cur[row] = y;
+        } else {
+            cur[row] += y;
         }
     }
 }
@@ -1706,21 +1788,19 @@ __global__ void __launch_bounds__(256) k_halo_q8_quant_x3_g32(
 
     const int br = blockIdx.y;
     const int ng = K >> 5;
-    const int gi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (br >= 3 || gi >= M * ng) return;
+    const int blk = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int sub = threadIdx.x & 7;
+    if (br >= 3 || blk >= M * ng) return;
     const float* X = (br == 0) ? X0 : ((br == 1) ? X1 : X2);
-    const int m = gi / ng;
-    const int g = gi - m * ng;
-    const float* xp = X + static_cast<size_t>(m) * K + (g << 5);
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(xp[i]));
-    const float sc = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
-    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-    X_d[static_cast<size_t>(br) * M * ng + gi] = sc;
-    int8_t* dst = X_q8 + (static_cast<size_t>(br) * M + m) * K + (g << 5);
-#pragma unroll
-    for (int i = 0; i < 32; ++i) dst[i] = static_cast<int8_t>(clamp_i8(xp[i] * inv));
+    const float4 v = *reinterpret_cast<const float4*>(X + static_cast<size_t>(blk) * 32 + sub * 4);
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    am = fmaxf(am, __shfl_xor(am, 1, 32));
+    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    const float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+    *reinterpret_cast<int32_t*>(X_q8 + static_cast<size_t>(br) * M * K + static_cast<size_t>(blk) * 32 + sub * 4) =
+        pack4_i8(clamp_i8(v.x * inv), clamp_i8(v.y * inv), clamp_i8(v.z * inv), clamp_i8(v.w * inv));
+    if (sub == 0) X_d[static_cast<size_t>(br) * M * ng + blk] = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
 }
 
 // Fusion 1B: Single-Launch Q8_G32 QKVRG + Direct Split + Optional FP32 Attn-Sink Proj!
@@ -1754,6 +1834,23 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     const int o_k = o_g + q_dim;
     const int o_v = o_k + kv_dim;
     const int tot_n = o_v + kv_dim;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+    const bool use_lds_x = (MT == 1 && K <= 2304);
+    constexpr int kNB = THREE_IN ? 3 : 1;
+    __shared__ alignas(16) int8_t sXq[kNB * 2304];
+    __shared__ float sXd[kNB * 72];
+    if constexpr (MT == 1) {
+        if (use_lds_x) {
+            const int tot16 = kNB * k16;
+            const int tot_g = kNB * ng;
+            const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+            int4* sx4 = reinterpret_cast<int4*>(sXq);
+            for (int i = tid; i < tot16; i += 256) sx4[i] = x4[i];
+            if (tid < tot_g) sXd[tid] = X_d[tid];
+            __syncthreads();
+        }
+    }
     if (row >= tot_n + n_sink) return;
 
     float acc[MT];
@@ -1784,13 +1881,12 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
         return;
     }
 
-    const int ng = K >> 5;
     int br = 0;
     if constexpr (THREE_IN) {
         br = (row < o_k) ? 0 : ((row < o_v) ? 1 : 2);
     }
-    const int8_t* xb = X_q8 + static_cast<size_t>(br) * M * K;
-    const float*  db = X_d  + static_cast<size_t>(br) * M * ng;
+    const int8_t* xb = (MT == 1 && use_lds_x) ? (sXq + br * K) : (X_q8 + static_cast<size_t>(br) * M * K);
+    const float*  db = (MT == 1 && use_lds_x) ? (sXd + br * ng) : (X_d + static_cast<size_t>(br) * M * ng);
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
     const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
 
