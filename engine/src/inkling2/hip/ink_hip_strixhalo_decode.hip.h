@@ -2685,4 +2685,69 @@ __global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w2(
     }
 }
 
+// =================================================================================================
+// Fast B=1 S6_K Unembed + Softcap using sdot4_i32 (1 barrier instead of 18, 2.4 KB LDS vs 8 KB!)
+// =================================================================================================
+__device__ __forceinline__ int2 decode_s6k_8_i8(const uint8_t* pl, int j0) {
+    const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 1));
+    const uint32_t hi = ld_u16_unaligned(pl + 128 + (j0 >> 2));
+    const int w0 = pack4_i8(
+        static_cast<int>(((lo & 15u) | ((hi & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 4) & 15u) | (((hi >> 2) & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 8) & 15u) | (((hi >> 4) & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 12) & 15u) | (((hi >> 6) & 3u) << 4)) << 1) - 63);
+    const int w1 = pack4_i8(
+        static_cast<int>((((lo >> 16) & 15u) | (((hi >> 8) & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 20) & 15u) | (((hi >> 10) & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 24) & 15u) | (((hi >> 12) & 3u) << 4)) << 1) - 63,
+        static_cast<int>((((lo >> 28) & 15u) | (((hi >> 14) & 3u) << 4)) << 1) - 63);
+    return make_int2(w0, w1);
+}
+
+// Grid: ((V + 7) / 8), Block: 256
+__global__ void __launch_bounds__(256) k_halo_unembed_s6k_i8_softcap(
+    const uint8_t* __restrict__ unemb_raw,
+    const int8_t* __restrict__ H_q8,        // [D]
+    const float* __restrict__ H_d64,        // [D/64]
+    float* __restrict__ logits_out,         // [V]
+    int V, int D, float softcap) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int v = blockIdx.x * 8 + wave;
+    const int nblk64 = D >> 6;
+
+    __shared__ alignas(16) int8_t sHq[2304];  // 2,304 B
+    __shared__ float sHd[36];                 //   144 B
+    const int d16 = D >> 4;
+    if (tid < d16) reinterpret_cast<int4*>(sHq)[tid] = reinterpret_cast<const int4*>(H_q8)[tid];
+    if (tid < nblk64) sHd[tid] = H_d64[tid];
+    __syncthreads();
+    if (v >= V) return;
+
+    const int nsb = D >> 8;
+    const uint8_t* wr = unemb_raw + static_cast<size_t>(v) * nsb * 198;
+    const int j0 = lane * 8;
+    const int sub = j0 >> 6;
+    float acc = 0.0f;
+
+    for (int s = 0; s < nsb; ++s) {
+        const uint8_t* blk = wr + static_cast<size_t>(s) * 198;
+        const float eff = decode_sk_sub_eff_i8(blk, CODE_S6_K, sub) * sHd[(s << 2) + sub];
+        const int2 wv = decode_s6k_8_i8(blk + 6, j0);
+        const int2 hv = *reinterpret_cast<const int2*>(sHq + (s << 8) + j0);
+        int d = sdot4_i32(wv.x, hv.x, 0);
+        d = sdot4_i32(wv.y, hv.y, d);
+        acc = fmaf(static_cast<float>(d), eff, acc);
+    }
+
+    const float val = wave32_sum(acc);
+    if (lane == 0) {
+        logits_out[v] = (softcap > 0.0f) ? (softcap * tanhf(val / softcap)) : val;
+    }
+}
+
 }  // namespace strata::inkling2::hip
