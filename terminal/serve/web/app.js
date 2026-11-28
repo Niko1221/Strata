@@ -38,6 +38,78 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   setTimeout(() => el.remove(), ms);
 }
 
+// ---- saving: an answer as Markdown, a code block with the suffix of its language ----
+const SAVE_EXT = {python: "py", py: "py", ipython: "py", javascript: "js", js: "js", node: "js", typescript: "ts",
+  ts: "ts", tsx: "tsx", jsx: "jsx", json: "json", jsonl: "jsonl", bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
+  console: "sh", fish: "fish", powershell: "ps1", ps1: "ps1", bat: "bat", cmd: "bat", sql: "sql", html: "html",
+  xml: "xml", svg: "svg", css: "css", scss: "scss", c: "c", h: "h", cpp: "cpp", "c++": "cpp", csharp: "cs",
+  cs: "cs", rust: "rs", rs: "rs", go: "go", java: "java", kotlin: "kt", kt: "kt", swift: "swift", ruby: "rb",
+  rb: "rb", php: "php", perl: "pl", lua: "lua", r: "r", julia: "jl", yaml: "yml", yml: "yml", toml: "toml",
+  ini: "ini", cfg: "ini", conf: "conf", env: "env", markdown: "md", md: "md", latex: "tex", tex: "tex",
+  diff: "diff", patch: "patch", csv: "csv", tsv: "tsv", cmake: "cmake", dockerfile: "Dockerfile",
+  makefile: "Makefile", text: "txt", txt: "txt", plaintext: "txt"};
+const stamp = () => {
+  const d = new Date(), z = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}`;
+};
+// a name for a block: Dockerfile/Makefile keep their own name, everything else gets its suffix
+function codeFileName(lang) {
+  const e = SAVE_EXT[String(lang || "").toLowerCase()] || "txt";
+  return /^[A-Z]/.test(e) ? e : `code-${stamp()}.${e}`;
+}
+const answerFileName = () => `answer-${stamp()}.md`;
+
+// The browser's own save dialog when it has one (Chromium, on a secure origin: folder + name), else its download flow.
+async function saveFile(name, text, btn) {
+  const body = text.endsWith("\n") ? text : text + "\n";
+  const done = (how) => {
+    if (btn) {
+      const use = btn.querySelector("use");
+      if (use) {
+        use.setAttribute("href", `${SPRITE}#i-check`);
+        setTimeout(() => use.setAttribute("href", `${SPRITE}#i-download`), 1500);
+      }
+    }
+    toast("success", how === "saved" ? tr("toast.saved", "Saved") : tr("toast.downloaded", "Saved to your downloads"),
+      name, 2000);
+  };
+  if (typeof window.showSaveFilePicker === "function") {
+    try {
+      const ext = name.includes(".") ? "." + name.split(".").pop() : ".txt";
+      const handle = await window.showSaveFilePicker({
+        suggestedName: name,
+        types: [{description: `${ext.slice(1).toUpperCase()} file`, accept: {"text/plain": [ext]}}],
+      });
+      const w = await handle.createWritable();
+      await w.write(body);
+      await w.close();
+      return done("saved");
+    } catch (e) {
+      if (e && e.name === "AbortError") return;          // the user closed the dialog
+    }
+  }
+  const blob = new Blob([body], {type: "text/plain;charset=utf-8"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  hintSaveOnce();
+  done("downloaded");
+}
+
+// Browsers without the File System Access API (Firefox, or Chromium on a non-secure origin) save
+// through their own download flow. Tell the user once how to make that flow ask for a location.
+let saveHinted = false;
+function hintSaveOnce() {
+  if (saveHinted) return;
+  saveHinted = true;
+  toast("info", tr("save.hintTitle", "Saved to your downloads folder"),
+    tr("save.hintBody", "To choose the folder and the name, turn on \u201cask where to save files\u201d in your browser's download settings."),
+    7000);
+}
+
 async function copyText(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
@@ -960,7 +1032,8 @@ function codeBlock(lang, code, complete) {
   const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span><span class="st-code__btns">` +
     (kind === "page" ? `<button class="st-btn st-btn--icon" data-preview-scripts aria-label="${esc(tr("preview.runScripts", "Run scripts"))}" aria-pressed="false" title="${esc(tr("preview.runScripts", "Run scripts"))}">${icon("warning")}</button>` : "") +
     (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
-    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
+    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button>` +
+    `<button class="st-btn st-btn--icon" data-code-save data-lang="${esc(lang || "")}" aria-label="${esc(tr("code.save", "Save the code"))}" title="${esc(tr("code.save", "Save the code"))}">${icon("download")}</button></span></div>`;
   const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
   return `<div class="st-code">${head}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
 }
@@ -1077,7 +1150,8 @@ function msgEl(m, i) {
       `<button class="st-btn st-btn--secondary msg-finish" type="button" data-msg-finish hidden ` +
       `title="${esc(tr("chat.finishFromThinkingTitle", "Write an answer from what the model worked out before you stopped it. It doesn't think any further."))}">` +
       `${esc(tr("chat.finishFromThinking", "Answer from this thinking"))}</button>` +
-      `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button></div>`;
+      `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button>` +
+      `<button class="st-btn st-btn--icon" data-msg-save aria-label="${esc(tr("chat.saveAnswer", "Save the answer as Markdown"))}" title="${esc(tr("chat.save", "Save as .md"))}">${icon("download")}</button></div>`;
     updateAssistant(el, m, false);
   }
   const actions = msgActions(m, i);                 // edit / regenerate / rewind (chats-ui.js), when switched on
@@ -1198,6 +1272,8 @@ function updateAssistant(el, m, streaming) {
   }
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
+  const sv = el.querySelector("[data-msg-save]");
+  if (sv) sv.hidden = streaming || !m.text;
   const finish = el.querySelector("[data-msg-finish]");
   if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
 }
@@ -1245,6 +1321,12 @@ function scrollDown(force) {
 $("chat").addEventListener("click", (e) => {
   const cc = e.target.closest("[data-code-copy]");
   if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
+  const cs = e.target.closest("[data-code-save]");
+  if (cs) {
+    const box = cs.closest(".st-code"), pre = box && box.querySelector("pre");
+    if (pre) saveFile(codeFileName(cs.dataset.lang), pre.textContent, cs);
+    return;
+  }
   // an svg/html block: flip between its code and its sandboxed preview. Closing the preview also turns scripts off.
   const pv = e.target.closest("[data-preview-toggle]");
   if (pv) {
@@ -1268,6 +1350,8 @@ $("chat").addEventListener("click", (e) => {
   }
   const mc = e.target.closest("[data-msg-copy]");
   if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
+  const ms = e.target.closest("[data-msg-save]");
+  if (ms) { const i = +ms.closest(".st-msg").dataset.i; saveFile(answerFileName(), messages[i].text || "", ms); return; }
   const mf = e.target.closest("[data-msg-finish]");
   if (mf) { const m = messages[+mf.closest(".st-msg").dataset.i]; if (m) finishFromThinking(m); return; }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
