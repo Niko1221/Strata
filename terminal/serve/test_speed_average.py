@@ -138,3 +138,35 @@ class AddedCodeIsDisplayOnly(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page's own code")
+class EngineTotal(unittest.TestCase):
+    """ai-factory patch (owner 2026-11-28): the Decode card shows what the engine writes, not one request's speed."""
+
+    def cards(self, live, last, totals):
+        return MonitorTab.cards(self, live, last, totals)
+
+    def test_three_slots_decoding_show_their_sum_and_each(self):
+        live = {"state": "idle", "slots": [{"state": "decoding", "tok_s": 29.0}, {"state": "decoding", "tok_s": 30.0},
+                                           {"state": "reading", "tok_s": None}, {"state": "decoding", "tok_s": 28.0}]}
+        self.assertEqual(self.cards(live, MonitorTab.LAST, MonitorTab.TOTALS)["speed"], ("87.0", "Decode now · 3 requests · 29.0 each"))
+
+    def test_the_run_total_divides_by_the_wall_time_and_keeps_the_per_request_average(self):
+        totals = dict(MonitorTab.TOTALS, decode_wall_ms=400000.0)   # 40000 tokens: 100 t/s on the wall, 40 per request
+        self.assertEqual(self.cards({"state": "idle"}, MonitorTab.LAST, totals)["speed"], ("100.0", "Decode · run total · 40.0 per request"))
+
+    def test_an_older_server_without_wall_time_keeps_the_run_average(self):
+        self.assertEqual(self.cards({"state": "idle"}, MonitorTab.LAST, MonitorTab.TOTALS)["speed"], ("40.0", "Decode · run average"))
+
+
+class DecodeSpans(unittest.TestCase):
+    def test_overlapping_spans_count_once_and_gaps_are_not_counted(self):
+        from serve.server import add_span
+        spans = []
+        self.assertEqual(add_span(spans, 10.0, 10.0), 10.0)    # [0, 10]
+        self.assertEqual(add_span(spans, 12.0, 6.0), 12.0)     # [6, 12] overlaps: [0, 12]
+        self.assertEqual(add_span(spans, 30.0, 5.0), 17.0)     # [25, 30] after a gap
+        self.assertEqual(add_span(spans, 31.0, 0.0), 17.0)     # nothing decoded
+        self.assertEqual(spans, [[0.0, 12.0], [25.0, 30.0]])

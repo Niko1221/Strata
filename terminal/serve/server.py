@@ -564,6 +564,24 @@ READY_CEILING_S = 7200.0
 READY_POLL_S = 5.0
 
 
+def add_span(spans: list, end: float, seconds: float) -> float:
+    """ai-factory patch (owner 2026-11-28): add the span [end - seconds, end] to `spans`, a sorted list of disjoint
+    [start, end] pairs kept merged, and return the total length the union covers. A request finishes when its decode
+    ends, so its span ends now; spans that touch or overlap merge, so the list holds one entry per idle gap."""
+    if seconds > 0:
+        start = end - seconds
+        kept, merged = [], [start, end]
+        for a, b in spans:
+            if b < merged[0] or a > merged[1]:
+                kept.append([a, b])
+            else:
+                merged = [min(a, merged[0]), max(b, merged[1])]
+        kept.append(merged)
+        kept.sort()
+        spans[:] = kept
+    return sum(b - a for a, b in spans)
+
+
 class ReadyDeadline:
     """The READY deadline of an engine start (#7060): `window_s` after the start, moved to `window_s` after the latest sign of life.
     `probe()` returns a tuple of counters that only grow while the engine works (log size, bytes read); any one growing is a sign of life.
@@ -5621,7 +5639,12 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "wrapup_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
+                       # ai-factory patch (owner 2026-11-28, "Totalul si pe cerere"): the wall time in which at least one
+                       # request decoded. decode_ms sums every request's own decode time, so with three batch slots decoding
+                       # at once output_tokens / decode_ms is one request's speed (30 t/s), not the engine's (~88).
+                       "decode_wall_ms": 0.0}
+        self.decode_spans = []                           # the union of the finished requests' decode spans, [start, end] s
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -8681,6 +8704,7 @@ class Service:
                                 t["prompt_ms"] += last.get("prompt_ms") or 0.0
                                 t["wrapup_ms"] += last.get("wrapup_ms") or 0.0
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
+                                t["decode_wall_ms"] = 1000 * add_span(self.decode_spans, time.time(), (last.get("decode_ms") or 0.0) / 1000)
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)

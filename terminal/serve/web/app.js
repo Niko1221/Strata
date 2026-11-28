@@ -863,9 +863,18 @@ function monitorRates(live, totals, last) {
   const promptAverage = totals ? rate(prefillOf(totals)) : null;
   const writing = live?.state === "generating" && live.phase !== "generating an image";
   const reading = live?.state === "reading";
-  const speed = writing ? rate(live.tok_s) : avg ?? previous;
+  // ai-factory patch (owner 2026-11-28): the batch slots decode beside the solo request, so "now" is the sum of every
+  // request decoding at this moment, and the run figure is its tokens over the wall time anything decoded
+  // (totals.decode_wall_ms); the per-request average stays in the label.
+  const decodingNow = (live?.slots || []).filter((s) => s.state === "decoding" && s.tok_s != null).map((s) => s.tok_s)
+    .concat(writing && live.tok_s != null ? [live.tok_s] : []);
+  const nowTotal = decodingNow.length ? decodingNow.reduce((a, b) => a + b, 0) : null;
+  const wallDecode = totals && totals.decode_wall_ms > 0 && totals.output_tokens > 0 ? rate(totals.output_tokens * 1000 / totals.decode_wall_ms) : null;
+  const speed = nowTotal != null ? rate(nowTotal) : wallDecode != null ? wallDecode : avg ?? previous;
   const prefill = writing || reading ? rate(live.prefill_tok_s_mean) : promptAverage ?? (last ? rate(prefillOf(last)) : null);
-  const speedLabel = writing ? "Decode now" : avg != null ? "Decode · run average" : previous != null ? "Decode last request" : "Decode";
+  const speedLabel = nowTotal != null ? (decodingNow.length > 1 ? `Decode now · ${decodingNow.length} requests · ${fmt(nowTotal / decodingNow.length, 1)} each` : "Decode now")
+    : wallDecode != null ? `Decode · run total · ${fmt(avg, 1)} per request`
+    : avg != null ? "Decode · run average" : previous != null ? "Decode last request" : "Decode";
   const prefillLabel = reading ? "Prefill now" : writing ? "Prefill this request" : promptAverage != null ? "Prefill · run average" : prefill != null ? "Prefill last request" : "Prefill";
   return {speed, prefill, speedLabel, prefillLabel};
 }
