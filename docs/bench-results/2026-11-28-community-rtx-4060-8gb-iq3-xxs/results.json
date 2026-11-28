@@ -1,0 +1,2746 @@
+{
+ "about": "Raw measurements for this report. Speeds are the engine timings (prompt_per_second / predicted_per_second) returned by the server; see README.md \"Method\" for each workload.",
+ "fields": {
+  "bench": "Short workload, 3 reps per config after a 4-token warm-up. per_run.prefill_tps: cold ~11K-token prompt; per_run.turn_s: prompt seconds of a ~30-token cached follow-up; per_run.decode_tps: 256-token answer, temperature 0, reasoning off. task_est_s = 8090/prefill + 8*turn + 1300/decode.",
+  "longctx": "longctx.mjs: one cold prompt of the target size with three code words at 10/50/90%, max_tokens 40, then a 300-token summary on the cached prefix. prefill_s is client time to first answer token; recall lists the three code words found.",
+  "gate": "One private multi-file Go repair task, run through the pi coding agent with reasoning effort medium, max_tokens 8192, 900 s deadline. success = the target test and the build pass with the task scope respected. completion_tokens includes reasoning tokens."
+ },
+ "base_engine_args": [
+  "--expert-cache auto",
+  "--prefill auto",
+  "--spec 4",
+  "--mtp <mtp/rt>",
+  "--max-context 32768",
+  "--kv int8",
+  "--pcie-frac 0.20",
+  "--spec-min-p 0.70",
+  "--vram-reserve-mib (default before tuning)",
+  "--mtp-draft-vocab draft_vocab_en.bin"
+ ],
+ "bench": [
+  {
+   "ts": "2026-11-28T02:57:17.646Z",
+   "label": "q-v0",
+   "description": "starting point: engine 0.1.44.1 (installed release), production flags",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 319.2,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7,
+   "decode_tps_median": 42.5,
+   "task_est_s": 61.5328468229397,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     319.2,
+     319.5,
+     319.2
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7,
+     0.7071000000000001,
+     0.6932
+    ],
+    "decode_tps": [
+     41.8,
+     42.5,
+     42.6
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:00:11.141Z",
+   "label": "w-pw12",
+   "description": "0.1.44.1, --pool-workers 12",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--pool-workers": "12"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 318.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7101000000000001,
+   "decode_tps_median": 45.3,
+   "task_est_s": 59.74682580476348,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     319.6,
+     317.3,
+     318.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7189,
+     0.6437999999999999,
+     0.7101000000000001
+    ],
+    "decode_tps": [
+     39.9,
+     45.3,
+     45.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:02:51.652Z",
+   "label": "w-pw14",
+   "description": "0.1.44.1, --pool-workers 14",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 320.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6912,
+   "decode_tps_median": 44,
+   "task_est_s": 60.32474243559188,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     320.4,
+     323.5,
+     318.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6819,
+     0.6912,
+     0.739
+    ],
+    "decode_tps": [
+     42.3,
+     44,
+     45
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:06:00.629Z",
+   "label": "w-pw20",
+   "description": "0.1.44.1, --pool-workers 20",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--pool-workers": "20"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 271.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.9887,
+   "decode_tps_median": 29.8,
+   "task_est_s": 81.34216195812911,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     275.2,
+     267.2,
+     271.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.9517,
+     1.0603,
+     0.9887
+    ],
+    "decode_tps": [
+     28.7,
+     30.7,
+     29.8
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:08:42.975Z",
+   "label": "w-pcie10",
+   "description": "0.1.44.1, --pcie-frac 0.10",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--pcie-frac": "0.10"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 320.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7666000000000001,
+   "decode_tps_median": 39.5,
+   "task_est_s": 64.27026038136513,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     320.7,
+     322.9,
+     320.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7975,
+     0.7666000000000001,
+     0.6945
+    ],
+    "decode_tps": [
+     39.5,
+     43.4,
+     38.4
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:11:25.840Z",
+   "label": "w-pcie30",
+   "description": "0.1.44.1, --pcie-frac 0.30",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--pcie-frac": "0.30"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 317.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6855,
+   "decode_tps_median": 40.6,
+   "task_est_s": 62.967978906270595,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     313.6,
+     322.9,
+     317.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6855,
+     0.7135,
+     0.6586000000000001
+    ],
+    "decode_tps": [
+     40.3,
+     40.6,
+     44.4
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:14:07.411Z",
+   "label": "w-smp60",
+   "description": "0.1.44.1, --spec-min-p 0.60",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--spec-min-p": "0.60"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 321.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7088,
+   "decode_tps_median": 42.9,
+   "task_est_s": 61.10545888333475,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     316.4,
+     322.8,
+     321.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7457999999999999,
+     0.7088,
+     0.694
+    ],
+    "decode_tps": [
+     40.6,
+     42.9,
+     43.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:16:54.195Z",
+   "label": "w-smp80",
+   "description": "0.1.44.1, --spec-min-p 0.80",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--spec-min-p": "0.80"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 318.2,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7397999999999999,
+   "decode_tps_median": 41.2,
+   "task_est_s": 62.89605952902552,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     314.8,
+     318.2,
+     319.5
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7397999999999999,
+     0.8667,
+     0.6908
+    ],
+    "decode_tps": [
+     41.2,
+     37.4,
+     43.6
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:19:36.510Z",
+   "label": "w-tail7",
+   "description": "0.1.44.1, STRATA_ROUTE_TAIL_SKIP=7 (already its default)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 323,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7065,
+   "decode_tps_median": 43,
+   "task_est_s": 60.93099776801786,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     314.1,
+     323,
+     323.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6889,
+     0.7065,
+     0.7383
+    ],
+    "decode_tps": [
+     43.3,
+     43,
+     40.4
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:22:16.458Z",
+   "label": "w-vr450",
+   "description": "0.1.44.1, --vram-reserve-mib 450",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 388.5,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7039,
+   "decode_tps_median": 42.5,
+   "task_est_s": 57.043116117798476,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     383.8,
+     388.5,
+     390.5
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7732,
+     0.682,
+     0.7039
+    ],
+    "decode_tps": [
+     43.3,
+     41.3,
+     42.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T03:24:43.117Z",
+   "label": "w-vr250",
+   "description": "0.1.44.1, --vram-reserve-mib 250",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "250"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 372.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6912999999999999,
+   "decode_tps_median": 42.9,
+   "task_est_s": 57.52825465272191,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     372.9,
+     372.8,
+     373.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6317,
+     0.7059,
+     0.6912999999999999
+    ],
+    "decode_tps": [
+     40.7,
+     43.6,
+     42.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:04:55.672Z",
+   "label": "x-v0",
+   "description": "0.2.23 engine under the 0.2.23 server, defaults",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 537.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.8721,
+   "decode_tps_median": 22,
+   "task_est_s": 81.12167261900734,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     539.3,
+     531.1,
+     537.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.8721,
+     0.8666,
+     0.8863
+    ],
+    "decode_tps": [
+     22,
+     22.4,
+     21.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:07:29.081Z",
+   "label": "x-v0-oldsrv",
+   "description": "0.2.23 engine under the 0.1.44.1 server",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 654.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.871,
+   "decode_tps_median": 28.1,
+   "task_est_s": 65.58437619282833,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     657.1,
+     654.9,
+     654.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.8607,
+     0.871,
+     0.8917
+    ],
+    "decode_tps": [
+     27.6,
+     28.7,
+     28.1
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:09:47.126Z",
+   "label": "w-q4all-vr450",
+   "description": "0.1.44.1, reserve 450, --mtp-q4 all",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--mtp-q4": "all"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 387.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7048,
+   "decode_tps_median": 39.9,
+   "task_est_s": 59.102662100786304,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     385.2,
+     387.4,
+     388.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6881,
+     0.7675,
+     0.7048
+    ],
+    "decode_tps": [
+     44.2,
+     39.9,
+     39.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:12:03.168Z",
+   "label": "w-q4head-vr450",
+   "description": "0.1.44.1, reserve 450, --mtp-q4 head",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--mtp-q4": "head"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 387.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7084,
+   "decode_tps_median": 42.5,
+   "task_est_s": 57.14363565559454,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     384.9,
+     389.8,
+     387.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7027,
+     0.7803,
+     0.7084
+    ],
+    "decode_tps": [
+     42.5,
+     40.7,
+     44.1
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:14:19.266Z",
+   "label": "w-pw12-vr450",
+   "description": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "12"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 391.1,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.735,
+   "decode_tps_median": 42.8,
+   "task_est_s": 56.93907851566514,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     386.9,
+     391.1,
+     391.1
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7476,
+     0.735,
+     0.7119
+    ],
+    "decode_tps": [
+     42,
+     44.3,
+     42.8
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:16:14.382Z",
+   "label": "x-vr450",
+   "description": "0.2.23, reserve 450",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 654.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.869,
+   "decode_tps_median": 28.7,
+   "task_est_s": 64.61063668503957,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     655.8,
+     654.3,
+     654.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.869,
+     0.863,
+     0.8756
+    ],
+    "decode_tps": [
+     28.3,
+     28.7,
+     31.3
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:19:02.030Z",
+   "label": "q-v0",
+   "description": "starting point: engine 0.1.44.1 (installed release), production flags",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 314,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7387999999999999,
+   "decode_tps_median": 40.6,
+   "task_est_s": 63.69443564368862,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     313.6,
+     314,
+     317.2
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6892999999999999,
+     0.7387999999999999,
+     0.7423
+    ],
+    "decode_tps": [
+     41.6,
+     40.6,
+     39.1
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:21:18.995Z",
+   "label": "w-vr450",
+   "description": "0.1.44.1, --vram-reserve-mib 450",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 388.6,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7068,
+   "decode_tps_median": 41.8,
+   "task_est_s": 57.57320065109201,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     386,
+     390.2,
+     388.6
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7068,
+     0.7637999999999999,
+     0.6942999999999999
+    ],
+    "decode_tps": [
+     41.8,
+     39.2,
+     43.3
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:23:41.725Z",
+   "label": "w-pw12-vr450",
+   "description": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "12"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 390.1,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7298,
+   "decode_tps_median": 46.2,
+   "task_est_s": 54.71520037641586,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     388.1,
+     390.7,
+     390.1
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7298,
+     0.6647000000000001,
+     0.7863
+    ],
+    "decode_tps": [
+     41.4,
+     46.2,
+     46.2
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:26:15.702Z",
+   "label": "q-v0",
+   "description": "starting point: engine 0.1.44.1 (installed release), production flags",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 320,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7015,
+   "decode_tps_median": 42.8,
+   "task_est_s": 61.26708177570094,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     319.2,
+     323.3,
+     320
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7729,
+     0.7015,
+     0.6434
+    ],
+    "decode_tps": [
+     40.2,
+     42.8,
+     43.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:28:32.526Z",
+   "label": "w-vr450",
+   "description": "0.1.44.1, --vram-reserve-mib 450",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 389.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7385,
+   "decode_tps_median": 42.3,
+   "task_est_s": 57.421749294818426,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     384.9,
+     389.3,
+     391.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7385,
+     0.7345,
+     0.7524
+    ],
+    "decode_tps": [
+     42.6,
+     41.4,
+     42.3
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:30:47.334Z",
+   "label": "w-pw12-vr450",
+   "description": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "12"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 389.1,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6924,
+   "decode_tps_median": 43.9,
+   "task_est_s": 55.943526554650674,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     384.7,
+     391.4,
+     389.1
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6924,
+     0.7095,
+     0.6678999999999999
+    ],
+    "decode_tps": [
+     43.9,
+     45.6,
+     43.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:33:03.747Z",
+   "label": "y-pw13",
+   "description": "0.2.23, reserve 450, 13 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 655,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7171000000000001,
+   "decode_tps_median": 34,
+   "task_est_s": 56.323239155814996,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     657,
+     654.9,
+     655
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6738,
+     0.7477,
+     0.7171000000000001
+    ],
+    "decode_tps": [
+     34,
+     34.6,
+     34
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:34:57.560Z",
+   "label": "y-pw12",
+   "description": "0.2.23, reserve 450, 12 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "12"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 654.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7472000000000001,
+   "decode_tps_median": 31.5,
+   "task_est_s": 59.61180012663479,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     656.8,
+     654.2,
+     654.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7472000000000001,
+     0.7104,
+     0.7752
+    ],
+    "decode_tps": [
+     31.3,
+     32.5,
+     31.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:37:02.399Z",
+   "label": "y-pw13-vr250",
+   "description": "0.2.23, reserve 250, 13 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "250",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 529.6,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7392000000000001,
+   "decode_tps_median": 32.1,
+   "task_est_s": 61.6877221259094,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     529.6,
+     528.9,
+     529.8
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7392000000000001,
+     0.7042999999999999,
+     0.7449
+    ],
+    "decode_tps": [
+     31.8,
+     32.2,
+     32.1
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:38:53.979Z",
+   "label": "y-pw13-perf0",
+   "description": "0.2.23, 13 workers, STRATA_SM89_PERF=0",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_SM89_PERF": "0"
+    }
+   },
+   "prefill_tps_median": 710.5,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.8467,
+   "decode_tps_median": 32.1,
+   "task_est_s": 58.65839001010652,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     712.4,
+     710.5,
+     708.6
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.8467,
+     0.7714,
+     0.9437000000000001
+    ],
+    "decode_tps": [
+     29.1,
+     32.1,
+     32.7
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:41:16.398Z",
+   "label": "y-pw13-adf0",
+   "description": "0.2.23, 13 workers, STRATA_ADAPT_FETCH=0",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ADAPT_FETCH": "0"
+    }
+   },
+   "prefill_tps_median": 653.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.8503999999999999,
+   "decode_tps_median": 31,
+   "task_est_s": 61.121968732440266,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     655.9,
+     652.5,
+     653.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.8178,
+     0.8503999999999999,
+     0.9055
+    ],
+    "decode_tps": [
+     29.8,
+     31,
+     31.6
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:43:05.936Z",
+   "label": "y-pw13-pcie10",
+   "description": "0.2.23, 13 workers, --pcie-frac 0.10",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13",
+     "--pcie-frac": "0.10"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 654.2,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7697,
+   "decode_tps_median": 30.1,
+   "task_est_s": 61.71321762432572,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     656.5,
+     653.9,
+     654.2
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7654,
+     0.7697,
+     0.8783
+    ],
+    "decode_tps": [
+     30.1,
+     30.7,
+     29.8
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:44:51.040Z",
+   "label": "y-pw14",
+   "description": "0.2.23, reserve 450, 14 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 656.2,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.677,
+   "decode_tps_median": 35.4,
+   "task_est_s": 54.46772220815963,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     656.8,
+     655.7,
+     656.2
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6593,
+     0.677,
+     0.7172999999999999
+    ],
+    "decode_tps": [
+     36.9,
+     35.4,
+     34.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T04:46:37.110Z",
+   "label": "y-pw13",
+   "description": "0.2.23, reserve 450, 13 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 656.6,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7335,
+   "decode_tps_median": 31.7,
+   "task_est_s": 59.1985115445114,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     657.1,
+     656.6,
+     654.4
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7657,
+     0.7335,
+     0.709
+    ],
+    "decode_tps": [
+     30.6,
+     31.7,
+     32
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T05:35:04.614Z",
+   "label": "y-pw13-d026",
+   "description": "0.2.23, 13 workers, STRATA_DEFAULTS=026",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_DEFAULTS": "026"
+    }
+   },
+   "prefill_tps_median": 421.8,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7952,
+   "decode_tps_median": 31.8,
+   "task_est_s": 66.42180916646537,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     418,
+     422,
+     421.8
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7802,
+     0.8422000000000001,
+     0.7952
+    ],
+    "decode_tps": [
+     30.1,
+     31.8,
+     33.1
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T05:36:53.657Z",
+   "label": "y-pw13",
+   "description": "0.2.23, reserve 450, 13 workers",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 655,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7152000000000001,
+   "decode_tps_median": 33.4,
+   "task_est_s": 56.994900726790696,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     656,
+     654.5,
+     655
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7389,
+     0.706,
+     0.7152000000000001
+    ],
+    "decode_tps": [
+     31.9,
+     33.4,
+     34.2
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:16:52.328Z",
+   "label": "bis-v0_1_44_1",
+   "description": "bisect: v0.1.44.1 source build, reserve 450, 13 workers",
+   "settings": {
+    "engine_exe": "bis-v0_1_44_1/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 387.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 29.2952,
+   "decode_tps_median": 42.5,
+   "task_est_s": 285.81648476535827,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     383.6,
+     387.7,
+     388
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     29.427,
+     29.2952,
+     29.1965
+    ],
+    "decode_tps": [
+     42.5,
+     43.1,
+     41.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:19:58.903Z",
+   "label": "bis-v0_2_0-beta",
+   "description": "bisect: v0.2.0-beta",
+   "settings": {
+    "engine_exe": "bis-v0_2_0-beta/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 389.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7116,
+   "decode_tps_median": 42.4,
+   "task_est_s": 57.10208733540773,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     384.2,
+     390.4,
+     389.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7116,
+     0.7132999999999999,
+     0.6698
+    ],
+    "decode_tps": [
+     42.4,
+     41.6,
+     44.2
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:22:23.437Z",
+   "label": "bis-v0_2_15",
+   "description": "bisect: v0.2.15",
+   "settings": {
+    "engine_exe": "bis-v0_2_15/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 532.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.565,
+   "decode_tps_median": 40.9,
+   "task_est_s": 51.49162538215843,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     612.7,
+     532.2,
+     532.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5642,
+     0.565,
+     0.6179
+    ],
+    "decode_tps": [
+     41.4,
+     40.9,
+     39.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:25:44.824Z",
+   "label": "bis-v0_2_5",
+   "description": "bisect: v0.2.5",
+   "settings": {
+    "engine_exe": "bis-v0_2_5/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 388.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6712,
+   "decode_tps_median": 40.8,
+   "task_est_s": 58.06675148485354,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     384.9,
+     390.6,
+     388.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6425,
+     0.7185,
+     0.6712
+    ],
+    "decode_tps": [
+     41.6,
+     40.6,
+     40.8
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:28:31.600Z",
+   "label": "bis-v0_2_20",
+   "description": "bisect: v0.2.20",
+   "settings": {
+    "engine_exe": "bis-v0_2_20/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {}
+   },
+   "prefill_tps_median": 441.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.7774,
+   "decode_tps_median": 30.7,
+   "task_est_s": 66.88007569569453,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     441.7,
+     446.9,
+     439.8
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7774,
+     0.7394,
+     0.7862
+    ],
+    "decode_tps": [
+     30.4,
+     30.7,
+     32.3
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:30:54.843Z",
+   "label": "z-0223-tail7",
+   "description": "0.2.23, reserve 450, 13 workers, STRATA_ROUTE_TAIL_SKIP=7",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 655.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5989,
+   "decode_tps_median": 40.3,
+   "task_est_s": 49.394755131114536,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     656.3,
+     655.3,
+     655.1
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5989,
+     0.6204,
+     0.5929
+    ],
+    "decode_tps": [
+     41.2,
+     40.2,
+     40.3
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:36:10.925Z",
+   "label": "z-0223-tail7-pw14",
+   "description": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 656.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5445,
+   "decode_tps_median": 40.9,
+   "task_est_s": 48.456261992220256,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     658.5,
+     655.9,
+     656.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5423,
+     0.5445,
+     0.5936
+    ],
+    "decode_tps": [
+     42.3,
+     40.9,
+     39.7
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T06:37:57.187Z",
+   "label": "z-0223-tail7",
+   "description": "0.2.23, reserve 450, 13 workers, STRATA_ROUTE_TAIL_SKIP=7",
+   "settings": {
+    "engine_exe": "q0223/strata.exe",
+    "changed_args": {
+     "--max-context": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "13"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 656.3,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5919,
+   "decode_tps_median": 38.9,
+   "task_est_s": 50.48090300825653,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     659,
+     655.1,
+     656.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5467000000000001,
+     0.5942999999999999,
+     0.5919
+    ],
+    "decode_tps": [
+     38.9,
+     39.2,
+     38.5
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T13:34:53.518Z",
+   "label": "c-128k",
+   "description": "128K, --kv-resident 32768 (draft layer dropped at start)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 764.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5059,
+   "decode_tps_median": 30,
+   "task_est_s": 57.95984548188832,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     771.3,
+     763.7,
+     764.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.49810000000000004,
+     0.5724,
+     0.5059
+    ],
+    "decode_tps": [
+     28.6,
+     31.2,
+     30
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:11:32.978Z",
+   "label": "c-128k-vram",
+   "description": "128K, KV in VRAM (draft layer dropped)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 440.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5614,
+   "decode_tps_median": 27.7,
+   "task_est_s": 69.7922718841093,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     440.4,
+     444.5,
+     433.1
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5892999999999999,
+     0.5614,
+     0.551
+    ],
+    "decode_tps": [
+     27.5,
+     29.4,
+     27.7
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:13:18.696Z",
+   "label": "c-64k-vram",
+   "description": "64K, KV in VRAM (draft layer dropped)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "65536",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 732.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5377000000000001,
+   "decode_tps_median": 27.9,
+   "task_est_s": 61.937935975400066,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     735.4,
+     732.7,
+     732.5
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5264,
+     0.5834,
+     0.5377000000000001
+    ],
+    "decode_tps": [
+     27.4,
+     27.9,
+     30.4
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:15:05.307Z",
+   "label": "c-256k",
+   "description": "256K, --kv-resident 32768 (draft layer dropped)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "262144",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   },
+   "prefill_tps_median": 727.8,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.5413,
+   "decode_tps_median": 29.2,
+   "task_est_s": 59.966639069140626,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     730.1,
+     727.8,
+     723.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5262,
+     0.5413,
+     0.5721
+    ],
+    "decode_tps": [
+     29.2,
+     30.2,
+     27.9
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:23:53.220Z",
+   "label": "c-128k-keep",
+   "description": "128K, --kv-resident 32768, STRATA_MTP_KEEP=1 (adopted 128K config)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7",
+     "STRATA_MTP_KEEP": "1"
+    }
+   },
+   "prefill_tps_median": 462.4,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.599,
+   "decode_tps_median": 44.7,
+   "task_est_s": 51.37044878970143,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     464.1,
+     462.4,
+     461.3
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.5387000000000001,
+     0.6297999999999999,
+     0.599
+    ],
+    "decode_tps": [
+     44.9,
+     44.7,
+     40
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:32:02.982Z",
+   "label": "c-256k-keep",
+   "description": "256K, kv-resident, MTP keep (VRAM spills)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "262144",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7",
+     "STRATA_MTP_KEEP": "1"
+    }
+   },
+   "prefill_tps_median": 408,
+   "prefill_tokens": 11345,
+   "turn_s_median": 2.8541,
+   "decode_tps_median": 10.6,
+   "task_est_s": 165.30274080651128,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     404.8,
+     411.6,
+     408
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     2.9593000000000003,
+     2.8106999999999998,
+     2.8541
+    ],
+    "decode_tps": [
+     9.9,
+     10.6,
+     10.7
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:34:55.108Z",
+   "label": "c-192k-keep",
+   "description": "192K, kv-resident, MTP keep (0 MiB free)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "196608",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7",
+     "STRATA_MTP_KEEP": "1"
+    }
+   },
+   "prefill_tps_median": 399.7,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6802999999999999,
+   "decode_tps_median": 27.4,
+   "task_est_s": 73.12783560955388,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     399,
+     399.7,
+     403.7
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.7,
+     0.6184,
+     0.6802999999999999
+    ],
+    "decode_tps": [
+     27.4,
+     24.7,
+     28
+    ],
+    "loop_flags": 0
+   }
+  },
+  {
+   "ts": "2026-11-28T14:44:41.802Z",
+   "label": "c-256k-r1200",
+   "description": "256K, kv-resident, MTP keep, reserve 1200 (0 cache slots)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "262144",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "1200",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7",
+     "STRATA_MTP_KEEP": "1"
+    }
+   },
+   "prefill_tps_median": 307.9,
+   "prefill_tokens": 11345,
+   "turn_s_median": 0.6808,
+   "decode_tps_median": 35.5,
+   "task_est_s": 68.34088284379874,
+   "loop_flags": 0,
+   "per_run": {
+    "prefill_tps": [
+     307.7,
+     313.5,
+     307.9
+    ],
+    "prefill_tokens": [
+     11345,
+     11345,
+     11345
+    ],
+    "turn_s": [
+     0.6614,
+     0.6808,
+     0.7332000000000001
+    ],
+    "decode_tps": [
+     35.5,
+     36,
+     34.3
+    ],
+    "loop_flags": 0
+   }
+  }
+ ],
+ "longctx": [
+  {
+   "ts": "2026-11-28T13:35:56.613Z",
+   "label": "c-128k",
+   "target": 30000,
+   "prompt_tokens": 27611,
+   "prefill_s": 37.29,
+   "prefill_tps": 746.1,
+   "recall": [
+    true,
+    true,
+    true
+   ],
+   "answer": "MARIGOLD-1090 TUNDRA-2270 LANTERN-3510",
+   "turn_s": 0.648,
+   "decode_tps": 27.9,
+   "description": "128K, --kv-resident 32768 (draft layer dropped at start)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   }
+  },
+  {
+   "ts": "2026-11-28T13:36:44.426Z",
+   "label": "c-128k",
+   "target": 60000,
+   "prompt_tokens": 56584,
+   "prefill_s": 75.35,
+   "prefill_tps": 754.2,
+   "recall": [
+    true,
+    true,
+    true
+   ],
+   "answer": "MARIGOLD-1180 TUNDRA-2540 LANTERN-3037",
+   "turn_s": 0.696,
+   "decode_tps": 31.3,
+   "description": "128K, --kv-resident 32768 (draft layer dropped at start)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   }
+  },
+  {
+   "ts": "2026-11-28T13:38:08.697Z",
+   "label": "c-128k",
+   "target": 120000,
+   "prompt_tokens": 118344,
+   "prefill_s": 160.015,
+   "prefill_tps": 742.1,
+   "recall": [
+    true,
+    true,
+    true
+   ],
+   "answer": "MARIGOLD-1360 TUNDRA-2089 LANTERN-3074",
+   "turn_s": 0.82,
+   "decode_tps": 30.6,
+   "description": "128K, --kv-resident 32768 (draft layer dropped at start)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   }
+  },
+  {
+   "ts": "2026-11-28T14:15:08.056Z",
+   "label": "c-256k",
+   "target": 240000,
+   "prompt_tokens": 232100,
+   "prefill_s": 327.166,
+   "prefill_tps": 711.2,
+   "recall": [
+    true,
+    true,
+    true
+   ],
+   "answer": "MARIGOLD-1720 TUNDRA-2178 LANTERN-3148",
+   "turn_s": 1.084,
+   "decode_tps": 27.5,
+   "description": "256K, --kv-resident 32768 (draft layer dropped)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "262144",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7"
+    }
+   }
+  },
+  {
+   "ts": "2026-11-28T14:23:56.784Z",
+   "label": "c-128k-keep",
+   "target": 120000,
+   "prompt_tokens": 118344,
+   "prefill_s": 280.223,
+   "prefill_tps": 423.3,
+   "recall": [
+    true,
+    true,
+    true
+   ],
+   "answer": "MARIGOLD-1360 TUNDRA-2089 LANTERN-3074",
+   "turn_s": 1.027,
+   "decode_tps": 34.5,
+   "description": "128K, --kv-resident 32768, STRATA_MTP_KEEP=1 (adopted 128K config)",
+   "settings": {
+    "engine_exe": "production config exe",
+    "changed_args": {
+     "--max-context": "131072",
+     "--kv-resident": "32768",
+     "--mtp-draft-vocab": "draft_vocab_en.bin",
+     "--vram-reserve-mib": "450",
+     "--pool-workers": "14"
+    },
+    "removed_args": [],
+    "env": {
+     "STRATA_ROUTE_TAIL_SKIP": "7",
+     "STRATA_MTP_KEEP": "1"
+    }
+   }
+  }
+ ],
+ "gate": [
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 1,
+   "ts": "2026-11-28T04:49:36.086Z",
+   "success": true,
+   "wall_s": 127.405,
+   "requests": 13,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 11008,
+   "completion_tokens": 3862,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 8220,
+   "cached_tokens": 82343,
+   "prefill_tps": 294.820202715789,
+   "decode_tps": 44.038998802668345,
+   "draft_accept": 0.8192090395480226
+  },
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 2,
+   "ts": "2026-11-28T04:50:59.922Z",
+   "success": true,
+   "wall_s": 80.605,
+   "requests": 9,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 9546,
+   "completion_tokens": 2070,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 8247,
+   "cached_tokens": 56758,
+   "prefill_tps": 324.0102306613392,
+   "decode_tps": 46.66934207500462,
+   "draft_accept": 0.8331265508684863
+  },
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 3,
+   "ts": "2026-11-28T04:52:38.751Z",
+   "success": true,
+   "wall_s": 95.787,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13223,
+   "completion_tokens": 2258,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11787,
+   "cached_tokens": 68477,
+   "prefill_tps": 338.1860123487961,
+   "decode_tps": 44.55072429454776,
+   "draft_accept": 0.8292404340376928
+  },
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 4,
+   "ts": "2026-11-28T04:54:08.888Z",
+   "success": true,
+   "wall_s": 87.043,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 9645,
+   "completion_tokens": 2395,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 8103,
+   "cached_tokens": 50032,
+   "prefill_tps": 325.37725772384493,
+   "decode_tps": 46.04202031231677,
+   "draft_accept": 0.8285714285714286
+  },
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 5,
+   "ts": "2026-11-28T04:55:22.879Z",
+   "success": true,
+   "wall_s": 70.894,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 8399,
+   "completion_tokens": 1692,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 7470,
+   "cached_tokens": 44775,
+   "prefill_tps": 325.83235554547485,
+   "decode_tps": 46.78466060383182,
+   "draft_accept": 0.8637770897832817
+  },
+  {
+   "label": "gate-w-pw12-vr450",
+   "config": "0.1.44.1, reserve 450, 12 workers (tuned old engine)",
+   "rep": 6,
+   "ts": "2026-11-28T04:57:04.712Z",
+   "success": true,
+   "wall_s": 98.735,
+   "requests": 7,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13213,
+   "completion_tokens": 2431,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11771,
+   "cached_tokens": 61244,
+   "prefill_tps": 346.0460904817482,
+   "decode_tps": 44.704181891404325,
+   "draft_accept": 0.8119517543859649
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 1,
+   "ts": "2026-11-28T04:59:31.906Z",
+   "success": true,
+   "wall_s": 107.37,
+   "requests": 10,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13614,
+   "completion_tokens": 2460,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11839,
+   "cached_tokens": 75976,
+   "prefill_tps": 447.37935986093794,
+   "decode_tps": 35.261790123545275,
+   "draft_accept": 0.7722277722277723
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 2,
+   "ts": "2026-11-28T05:01:15.452Z",
+   "success": true,
+   "wall_s": 99.901,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 9215,
+   "completion_tokens": 2390,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 7486,
+   "cached_tokens": 48520,
+   "prefill_tps": 387.0273959146534,
+   "decode_tps": 34.73822061822405,
+   "draft_accept": 0.8131926121372032
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 3,
+   "ts": "2026-11-28T05:03:02.617Z",
+   "success": true,
+   "wall_s": 104.025,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13275,
+   "completion_tokens": 2339,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11799,
+   "cached_tokens": 68873,
+   "prefill_tps": 442.6129884160615,
+   "decode_tps": 35.018482392695084,
+   "draft_accept": 0.799890049477735
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 4,
+   "ts": "2026-11-28T05:04:42.938Z",
+   "success": true,
+   "wall_s": 97.097,
+   "requests": 9,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 10445,
+   "completion_tokens": 2253,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 8825,
+   "cached_tokens": 60479,
+   "prefill_tps": 372.0567465587386,
+   "decode_tps": 36.29492161070193,
+   "draft_accept": 0.835320840431573
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 5,
+   "ts": "2026-11-28T05:06:03.543Z",
+   "success": true,
+   "wall_s": 76.705,
+   "requests": 7,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 8558,
+   "completion_tokens": 1788,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 7445,
+   "cached_tokens": 42575,
+   "prefill_tps": 423.5576567504679,
+   "decode_tps": 36.939172256780964,
+   "draft_accept": 0.823728813559322
+  },
+  {
+   "label": "gate-y-pw14",
+   "config": "0.2.23, reserve 450, 14 workers",
+   "rep": 6,
+   "ts": "2026-11-28T05:07:58.546Z",
+   "success": true,
+   "wall_s": 111.68,
+   "requests": 7,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13615,
+   "completion_tokens": 2513,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11769,
+   "cached_tokens": 63006,
+   "prefill_tps": 484.454561545776,
+   "decode_tps": 33.09880117274861,
+   "draft_accept": 0.7919608908202064
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 1,
+   "ts": "2026-11-28T06:40:21.180Z",
+   "success": true,
+   "wall_s": 94.433,
+   "requests": 8,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 9629,
+   "completion_tokens": 2889,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 7494,
+   "cached_tokens": 55162,
+   "prefill_tps": 425.76400606773365,
+   "decode_tps": 43.3928426592648,
+   "draft_accept": 0.7819698173153297
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 2,
+   "ts": "2026-11-28T06:42:09.905Z",
+   "success": true,
+   "wall_s": 105.765,
+   "requests": 11,
+   "http_errors": 0,
+   "edits": 2,
+   "max_prompt_tokens": 13676,
+   "completion_tokens": 2909,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11893,
+   "cached_tokens": 103820,
+   "prefill_tps": 445.64936354541004,
+   "decode_tps": 43.261844956329185,
+   "draft_accept": 0.7928082191780822
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 3,
+   "ts": "2026-11-28T06:44:19.948Z",
+   "success": true,
+   "wall_s": 127.046,
+   "requests": 12,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 15923,
+   "completion_tokens": 3510,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 13208,
+   "cached_tokens": 123039,
+   "prefill_tps": 416.36718996280183,
+   "decode_tps": 42.30271388179826,
+   "draft_accept": 0.7998506348020911
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 4,
+   "ts": "2026-11-28T06:45:43.351Z",
+   "success": true,
+   "wall_s": 80.43,
+   "requests": 9,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 13037,
+   "completion_tokens": 1924,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11818,
+   "cached_tokens": 75133,
+   "prefill_tps": 461.52704607850404,
+   "decode_tps": 43.12682964005685,
+   "draft_accept": 0.8057825267127593
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 5,
+   "ts": "2026-11-28T06:47:36.441Z",
+   "success": true,
+   "wall_s": 110.126,
+   "requests": 12,
+   "http_errors": 0,
+   "edits": 2,
+   "max_prompt_tokens": 13997,
+   "completion_tokens": 3073,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 11902,
+   "cached_tokens": 107560,
+   "prefill_tps": 435.25165386120375,
+   "decode_tps": 43.08175439334357,
+   "draft_accept": 0.8010933557611438
+  },
+  {
+   "label": "gate-z-0223-tail7-pw14",
+   "config": "0.2.23, reserve 450, 14 workers, STRATA_ROUTE_TAIL_SKIP=7 (adopted 32K config)",
+   "rep": 6,
+   "ts": "2026-11-28T06:50:49.422Z",
+   "success": true,
+   "wall_s": 189.979,
+   "requests": 14,
+   "http_errors": 0,
+   "edits": 1,
+   "max_prompt_tokens": 11903,
+   "completion_tokens": 5931,
+   "reasoning_tokens": 0,
+   "prompt_new_tokens": 7453,
+   "cached_tokens": 95948,
+   "prefill_tps": 266.96420895779005,
+   "decode_tps": 38.592201265064205,
+   "draft_accept": 0.7590735434574976
+  }
+ ]
+}
