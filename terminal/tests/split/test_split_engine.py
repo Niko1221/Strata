@@ -862,17 +862,24 @@ class LaunchManifest(unittest.TestCase):
 
 
 class Sm75OptIn(unittest.TestCase):
-    def run_sm75(self, mode, *, ram=24, n=2, model=None):
+    def run_sm75(self, mode, *, ram=24, n=2, model=None, drafting="auto", allow_untested=False, predict=False):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Apply()
             cfg = fixture.cfg(tmp)
             cfg["split_engine"] = mode
+            cfg["drafting"] = drafting
             devices = cards(n, name="NVIDIA GeForce RTX 2080 Ti", vram_mib=22528, cc=75)
             # A synthetic model isolates launch policy; this is not a hardware fit measurement.
             facts = model or udq4(routed_bytes=8 * GIB, embd_ram_bytes=4 * GIB)
-            return fixture.run_apply(cfg, cards_=devices, avail=ram, model=facts)
+            if predict:
+                native = Path(tmp) / "model.gguf"
+                native.write_bytes(b"synthetic fixture")
+                return S.expected(cfg, system="linux", allow_untested=allow_untested,
+                                  native=str(native), probe=lambda indexes: devices,
+                                  ram=lambda: (125.0, ram), scan=lambda path: facts)
+            return fixture.run_apply(cfg, cards_=devices, avail=ram, model=facts, allow_untested=allow_untested)
 
     def test_sm75_runs_only_on_explicit_on(self):
         self.assertFalse(self.run_sm75("auto").use_split)
@@ -887,6 +894,20 @@ class Sm75OptIn(unittest.TestCase):
     def test_sm75_does_not_enable_other_card_counts(self):
         self.assertFalse(self.run_sm75("on", n=1).use_split)
         self.assertFalse(self.run_sm75("on", n=3).use_split)
+
+    def test_tester_override_cannot_bypass_sm75_scope(self):
+        for predict in (False, True):
+            for mode, n in (("auto", 2), ("on", 1), ("on", 3), ("on", 4)):
+                with self.subTest(predict=predict, mode=mode, cards=n):
+                    result = self.run_sm75(mode, n=n, drafting="mtp", allow_untested=True, predict=predict)
+                    self.assertFalse(result if predict else result.use_split)
+
+    def test_explicit_pair_still_runs_with_a_tester_override(self):
+        for predict in (False, True):
+            for drafting in ("auto", "mtp"):
+                with self.subTest(predict=predict, drafting=drafting):
+                    result = self.run_sm75("on", drafting=drafting, allow_untested=True, predict=predict)
+                    self.assertTrue(result if predict else result.use_split)
 
 
 if __name__ == "__main__":

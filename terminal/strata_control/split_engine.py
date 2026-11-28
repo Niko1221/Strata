@@ -462,6 +462,8 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
     """The rules that apply to Auto after the general rule said yes (AMD: expert types, card counts, architectures; NVIDIA: the split must beat DFlash2 on the card).
     None: they pass."""
     amd = cards[0].vendor == "amd"
+    if not amd and any(c.cc == 75 for c in cards) and (mode_ != "on" or not _sm75_pair(cards)):
+        return Decision(False, ["the SM75 all-cards split engine needs exactly two cards and --split-engine on"], d.cards)
     if amd and mode_ != "on" and not set(model.routed_types) <= AUTO_SPLIT_AMD_EXPERT_TYPES:
         return Decision(False, ["this model's experts (" + "/".join(sorted(set(model.routed_types) - AUTO_SPLIT_AMD_EXPERT_TYPES)) + ") run faster on the layer split on AMD today; the all-cards split engine starts for them only with --split-engine on"], d.cards)
     if amd and mode_ != "on" and d.cards not in AUTO_SPLIT_AMD_CARD_COUNTS:
