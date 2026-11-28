@@ -75,6 +75,7 @@ void ck(cudaError_t e, const char* what) {
 }
 
 __device__ int g_i8_parity = 0;
+__device__ int g_i8_dp4a = 0;
 
 __device__ __forceinline__ float i8_parity_div(float a, float b) {
 #if defined(__HIPCC__)
@@ -103,6 +104,12 @@ void i8_parity_init() {
     }();
     static const cudaError_t copied = on ? cudaMemcpyToSymbol(g_i8_parity, &on, sizeof(on)) : cudaSuccess;
     ck(copied, "STRATA_PF_FUSED_I8_PARITY");
+    static const int dp4a = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_I8_DP4A");
+        return v != nullptr && v[0] == '1' ? 1 : 0;
+    }();
+    static const cudaError_t copied_dp4a = dp4a ? cudaMemcpyToSymbol(g_i8_dp4a, &dp4a, sizeof(dp4a)) : cudaSuccess;
+    ck(copied_dp4a, "STRATA_PF_FUSED_I8_DP4A");
 }
 
 // STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): the launch check ck() after a launch reports the first error the process has pending, which can come from
@@ -1367,7 +1374,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
                     if constexpr (WT == T_IQ4_XS) {
-                        if (g_i8_parity) {
+                        if (g_i8_parity && g_i8_dp4a) {
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 const int wr0 = 64 * wf + 16 * i + g, wr1 = wr0 + 8;
@@ -1430,10 +1437,23 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                                 mma32(d, a, bq[2 * n], bq[2 * n + 1]);
 #pragma unroll
                                 for (int q = 0; q < 4; ++q) {
-                                    const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
-                                    acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
-                                    if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
-                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                    if constexpr (WT == T_IQ4_XS) {
+                                        if (g_i8_parity) {
+                                            const int dot = d[q] - MAGIC;
+                                            const int m = q < 2 ? __float2int_rn(wa1) : __float2int_rn(wb1);
+                                            const int t = dot * m;
+                                            const float p = __fmul_rn(q < 2 ? wa0 : wb0, h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                            acc[i][n][q] = fmaf((float) t, p, acc[i][n][q]);
+                                        } else {
+                                            const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                            acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                        }
+                                    } else {
+                                        const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                        acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                        if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
+                                            acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                    }
                                 }
                             }
                         }
