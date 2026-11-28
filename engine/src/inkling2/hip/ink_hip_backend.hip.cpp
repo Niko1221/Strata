@@ -10557,10 +10557,17 @@ private:
                         k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, 1);
                         const dim3 g2((D + 127) / 128, c_.n_experts, 1);
+                        const bool use_halo_small_w13 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                         B <= 8 && D <= 2304 && (D & 7) == 0 && layer_gu_class_[ip] == 0);
+                        const bool use_halo_small_w2 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                        B <= 8 && c_.inter <= 1152 && (c_.inter & 7) == 0 && layer_dn_class_[ip] == 0);
                         // Use exact FP16 WMMA for B < 64 (0.09 ms faster at B=8 AND bit-consistent with B=1 decode!)
                         const bool small_i8 = false;
                         pmark(6);
-                        if (small_i8 && layer_gu_class_[ip] == 0) {
+                        if (use_halo_small_w13) {
+                            k_halo_moe_grouped_w13_situ_small<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else if (small_i8 && layer_gu_class_[ip] == 0) {
                             k_moe_grouped_w13_situ_wmma_sk_i8<<<g13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                         } else if (small_i8 && layer_gu_class_[ip] == 1) {
@@ -10571,7 +10578,10 @@ private:
                                 d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                         }
                         pmark(7);
-                        if (small_i8 && layer_dn_class_[ip] == 0) {
+                        if (use_halo_small_w2) {
+                            k_halo_moe_grouped_w2_small<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                d_exps, d_off, d_act, d_by, D, c_.inter);
+                        } else if (small_i8 && layer_dn_class_[ip] == 0) {
                             k_moe_grouped_w2_wmma_sk_i8<<<g2, 256, 0, stream_>>>(
                                 d_exps, d_off, d_act, d_by, D, c_.inter);
                         } else if (small_i8 && layer_dn_class_[ip] == 1) {

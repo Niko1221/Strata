@@ -2750,4 +2750,198 @@ __global__ void __launch_bounds__(256) k_halo_unembed_s6k_i8_softcap(
     }
 }
 
+// =================================================================================================
+// Small-batch (B <= 8, DFlash 2 verify) Grouped S_K MoE: zero sW LDS, zero K-loop barriers,
+// 1.0x expert weight reads, bit-exact with k_moe_direct_w13_situ / k_moe_direct_w2_par!
+// =================================================================================================
+// Grid: ((inter + 3) / 4, n_experts), Block: 256
+__global__ void __launch_bounds__(256) k_halo_moe_grouped_w13_situ_small(
+    const GpuExpertDesc* __restrict__ exps,
+    const int32_t* __restrict__ exp_off,
+    const int32_t* __restrict__ bucket_tok,
+    const half_t* __restrict__ X_f16,
+    half_t* __restrict__ bucket_act,
+    int D, int inter, float beta, float lb) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int eid = blockIdx.y;
+    const int beg = exp_off[eid];
+    const int m_e = exp_off[eid + 1] - beg;
+    if (m_e <= 0) return;
+    const GpuExpertDesc desc = exps[eid];
+    if (!desc.body) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int j = blockIdx.x * 4 + (wave >> 1);
+    const int row = (j << 1) | (wave & 1);
+    const int nsb = D >> 8;
+    const int code = desc.gu_code;
+    const int sb_b = sk_sb_bytes(code);
+    const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2;
+    const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * sb_b;
+    const int j0 = lane * 8;
+    const int sub = j0 >> 6;
+    const int d8 = D >> 3;
+
+    __shared__ alignas(16) half_t sX[4 * 2304];  // 18,432 B (2 WG/CU!)
+    __shared__ float s_gu[8][4];                 //    128 B
+
+    for (int t0 = 0; t0 < m_e; t0 += 4) {
+        const int tm = (m_e - t0 < 4) ? (m_e - t0) : 4;
+        for (int t = 0; t < tm; ++t) {
+            const int tok = bucket_tok[beg + t0 + t];
+            const uint4* src8 = reinterpret_cast<const uint4*>(X_f16 + static_cast<size_t>(tok) * D);
+            uint4* dst8 = reinterpret_cast<uint4*>(sX + static_cast<size_t>(t) * D);
+            for (int i = tid; i < d8; i += 256) dst8[i] = src8[i];
+        }
+        __syncthreads();
+
+        if (j < inter) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            auto run_sk = [&](int c_tag, int sb_stride) {
+                for (int s = 0; s < nsb; ++s) {
+                    const uint8_t* blk = wr + static_cast<size_t>(s) * sb_stride;
+                    const float eff = decode_sk_sub_eff_i8(blk, c_tag, sub);
+                    const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, c_tag, j0);
+                    const int x_off = (s << 8) + j0;
+                    if (tm == 1) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(sX + x_off);
+                        float d = fdot2_f32(wv.x, xv.x, 0.0f);
+                        d = fdot2_f32(wv.y, xv.y, d);
+                        d = fdot2_f32(wv.z, xv.z, d);
+                        d = fdot2_f32(wv.w, xv.w, d);
+                        acc[0] = fmaf(d, eff, acc[0]);
+                    } else {
+                        for (int t = 0; t < tm; ++t) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(sX + static_cast<size_t>(t) * D + x_off);
+                            float d = fdot2_f32(wv.x, xv.x, 0.0f);
+                            d = fdot2_f32(wv.y, xv.y, d);
+                            d = fdot2_f32(wv.z, xv.z, d);
+                            d = fdot2_f32(wv.w, xv.w, d);
+                            acc[t] = fmaf(d, eff, acc[t]);
+                        }
+                    }
+                }
+            };
+            if (code == CODE_S2_K) {
+                run_sk(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                run_sk(CODE_S3_K, 102);
+            } else {
+                run_sk(code, sb_b);
+            }
+            for (int t = 0; t < tm; ++t) {
+                const float v = wave32_sum(acc[t]);
+                if (lane == 0) s_gu[wave][t] = v;
+            }
+        }
+        __syncthreads();
+
+        if (j < inter && lane == 0 && (wave & 1) == 0) {
+            const float inv_sq = 1.0f / static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
+            for (int t = 0; t < tm; ++t) {
+                const float v = situ_f32(s_gu[wave][t], s_gu[wave + 1][t], beta, lb) * inv_sq;
+                bucket_act[static_cast<size_t>(beg + t0 + t) * inter + j] = static_cast<half_t>(v);
+            }
+        }
+        if (t0 + 4 < m_e) __syncthreads();
+    }
+}
+
+// Grid: ((D + 7) / 8, n_experts), Block: 256
+__global__ void __launch_bounds__(256) k_halo_moe_grouped_w2_small(
+    const GpuExpertDesc* __restrict__ exps,
+    const int32_t* __restrict__ exp_off,
+    const half_t* __restrict__ bucket_act,
+    float* __restrict__ bucket_y,
+    int D, int inter) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int eid = blockIdx.y;
+    const int beg = exp_off[eid];
+    const int m_e = exp_off[eid + 1] - beg;
+    if (m_e <= 0) return;
+    const GpuExpertDesc desc = exps[eid];
+    if (!desc.body) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int i8 = inter >> 3;
+
+    __shared__ alignas(16) half_t sA[8 * 1152];  // 18,432 B (holds all m_e <= 8 tokens, 2 WG/CU!)
+
+    const uint8_t* W = desc.body + desc.dn_offset;
+    const int pair = row >> 1;
+    const int is_odd = row & 1;
+    const int sb_per_pair = (2 * inter) >> 8;
+    const int sub_per_row = inter >> 6;
+    const int code = desc.dn_code;
+    const int sb_b = sk_sb_bytes(code);
+    const uint8_t* pr = W + static_cast<size_t>(pair) * sb_per_pair * sb_b;
+    const int sub_lane = lane >> 3;
+    const int l8 = lane & 7;
+
+    for (int t0 = 0; t0 < m_e; t0 += 8) {
+        const int tm = (m_e - t0 < 8) ? (m_e - t0) : 8;
+        for (int t = 0; t < tm; ++t) {
+            const uint4* src8 = reinterpret_cast<const uint4*>(bucket_act + static_cast<size_t>(beg + t0 + t) * inter);
+            uint4* dst8 = reinterpret_cast<uint4*>(sA + static_cast<size_t>(t) * inter);
+            for (int i = tid; i < i8; i += 256) dst8[i] = src8[i];
+        }
+        __syncthreads();
+
+        if (row < D) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            auto run_sk_w2 = [&](int c_tag, int sb_stride) {
+                for (int sg0 = 0; sg0 < sub_per_row; sg0 += 4) {
+                    const int sg = sg0 + sub_lane;
+                    if (sg < sub_per_row) {
+                        const int sub_global = is_odd * sub_per_row + sg;
+                        const uint8_t* blk = pr + static_cast<size_t>(sub_global >> 2) * sb_stride;
+                        const int g = sub_global & 3;
+                        const float eff = decode_sk_sub_eff_i8(blk, c_tag, g);
+                        const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, c_tag, (g << 6) + l8 * 8);
+                        const int a_off = (sg << 6) + l8 * 8;
+                        if (tm == 1) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(sA + a_off);
+                            float d = fdot2_f32(wv.x, xv.x, 0.0f);
+                            d = fdot2_f32(wv.y, xv.y, d);
+                            d = fdot2_f32(wv.z, xv.z, d);
+                            d = fdot2_f32(wv.w, xv.w, d);
+                            acc[0] = fmaf(d, eff, acc[0]);
+                        } else {
+                            for (int t = 0; t < tm; ++t) {
+                                const uint4 xv = *reinterpret_cast<const uint4*>(sA + static_cast<size_t>(t) * inter + a_off);
+                                float d = fdot2_f32(wv.x, xv.x, 0.0f);
+                                d = fdot2_f32(wv.y, xv.y, d);
+                                d = fdot2_f32(wv.z, xv.z, d);
+                                d = fdot2_f32(wv.w, xv.w, d);
+                                acc[t] = fmaf(d, eff, acc[t]);
+                            }
+                        }
+                    }
+                }
+            };
+            if (code == CODE_S2_K) {
+                run_sk_w2(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                run_sk_w2(CODE_S3_K, 102);
+            } else {
+                run_sk_w2(code, sb_b);
+            }
+            for (int t = 0; t < tm; ++t) {
+                const float yk = wave32_sum(acc[t]);
+                if (lane == 0) bucket_y[static_cast<size_t>(beg + t0 + t) * D + row] = yk;
+            }
+        }
+        if (t0 + 8 < m_e) __syncthreads();
+    }
+}
+
 }  // namespace strata::inkling2::hip
