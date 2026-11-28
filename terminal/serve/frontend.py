@@ -72,6 +72,9 @@ class ChatTemplate:
                **kwargs) -> str:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
+        cont = bool(kwargs.pop("continue_final_message", False))
+        if cont:
+            add_generation_prompt = False
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
@@ -83,8 +86,27 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                   **kwargs)
+        return self._open_final_turn(out, messages) if cont else out
+
+    @staticmethod
+    def _open_final_turn(out: str, messages: list[dict]) -> str:
+        """`continue_final_message`: the prompt cut right after the last assistant message's text, so that turn stays
+        open (no end-of-turn token, no new generation prompt) and the model goes on writing it.  The template's own
+        start of that turn (its empty thinking block) stays in front of the text, nothing is added after it.  The
+        template trims the text, so trailing whitespace of the prefill is not kept."""
+        last = messages[-1] if messages else None
+        if not (isinstance(last, dict) and last.get("role") == "assistant" and not last.get("tool_calls")
+                and not _has_image(last.get("content"))):
+            raise TemplateRequestError("continue_final_message needs the last message to be an assistant message with text")
+        text = _text_of(last.get("content")).strip()
+        if not text:
+            raise TemplateRequestError("continue_final_message needs the last assistant message to have non-empty text")
+        at = out.rfind(text)
+        if at < 0:
+            raise TemplateRequestError("continue_final_message: the template did not render the last assistant text")
+        return out[:at + len(text)]
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -726,6 +748,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
+    cont = req.get("continue_final_message")
+    if cont is not None and not isinstance(cont, bool):
+        raise ValueError("continue_final_message must be true or false")
+    # the last message is checked where the prompt is rendered (ChatTemplate.render): a 400 there as well
+    if cont:
+        kwargs["continue_final_message"] = True
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
