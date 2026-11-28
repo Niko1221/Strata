@@ -1,8 +1,8 @@
 # Strata on an Intel Arc: the SYCL engine
 
 This page is for people who build the Intel Arc engine from source or run it in a container, and for those who maintain the
-port. For the released Linux engine package, start with [INTEL_ARC.md](INTEL_ARC.md). For Qwen3.6-35B-A3B on
-an Arc B580, see the [experimental source build](QWEN36_SYCL.md).
+port. For the released Linux engine package, start with [INTEL_ARC.md](INTEL_ARC.md). For Qwen3.6-35B-A3B, see the
+[SYCL source build](QWEN36_SYCL.md).
 
 Strata's engine is CUDA. On an Intel Arc it runs as Strata's own engine ported to SYCL (`sycl/`), behind the same server:
 OpenAI and Anthropic APIs, streaming, tool calls, MCP and the web app are unchanged. Everything Intel-specific lives in `sycl/`;
@@ -93,7 +93,7 @@ The build takes about 3 minutes and ends with `BUILD EXIT 0` and `errors: 0`. Se
 `--pull` matters because the image starts from a community image whose tag moves, and `docker build` reuses an old copy unless
 told to fetch the current one. An old copy can hold a device compiler (ocloc from Compute Runtime 26.22.38646, IGC 2.36.3) that
 crashes on the Battlemage kernels (`IGC: Internal Compiler Error: Floating point exception`, then `gen compiler command failed
-with exit code 245`, #3219). `sycl/tools/build.sh` checks the version and stops with the fix.
+with exit code 245`, #3219). `engine/sycl/tools/build.sh` checks the version and stops with the fix.
 
 ## How to run it by hand
 
@@ -120,7 +120,7 @@ Serve the port with `terminal/serve/server.py --engine strata` and `engine/sycl/
 the oneAPI runtime image with the serve pipes attached. Paths in the config's `args` are the container's. A config:
 
 ```json
-{"engine": "strata", "exe": "<repo>/sycl/serve/strata-sycl.sh",
+{"engine": "strata", "exe": "<repo>/engine/sycl/serve/strata-sycl.sh",
  "args": ["--pack", "/work/pack", "--native", "<shard 1>", "--ple-gguf", "<shard 2>",
           "--expert-profile", "terminal/data/expert-profile-coder.bin", "--expert-cache", "auto", "--stream-experts",
           "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5", "--mtp", "/work/mtp/rt",
@@ -348,7 +348,7 @@ the GPU reader.
 - **CPU reader:** `strata-vision` (Strata's own reader). Setup compiles it into `engine-sycl/`, the server runs it on the host, and
   the engine in the container reads the embeddings from the host's `/dev/shm`, which `strata-sycl.sh` shares
   (`STRATA_SYCL_SHM=0` keeps a private one).
-- **SYCL reader:** `strata-vision-sycl`, the same program on llama.cpp's SYCL backend. `setup --backend sycl --vision gpu`
+- **SYCL reader:** `strata-vision-sycl` runs Strata's vision encoder on Intel GPUs with oneMKL. `setup --backend sycl --vision gpu`
   compiles it on the host when the oneAPI compiler (`icx`, `icpx`, `intel-oneapi-mkl-devel`) is installed; otherwise setup says so
   and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not start, the server falls back to
   the CPU reader with one log line. It takes VRAM the experts would use, which is why the rule gives it to 24 GB cards only. Nobody

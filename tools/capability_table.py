@@ -35,7 +35,7 @@ PKG_RE = re.compile(r"^strata-(control|dsv41|engine)-(\d+(?:\.\d+)*)-(.+?)\.(?:t
 KIND_WORDS = {"control": "Control", "dsv41": "DeepSeek engines", "engine": "engines"}
 MARK_RE = re.compile(r"<!-- cap:(\S+?) -->(.*?)<!-- /cap -->", re.S)
 STATUS_WORD = {"yes": "supported", "untested": "package present, untested",
-               "source-only": "experimental source build", "no": "does not run"}
+               "source-only": "source build", "no": "does not run"}
 
 
 def read_json(path):
@@ -118,9 +118,10 @@ def label(cap, col):
 
 def cell_text(cap, fam, col):
     c = fam["cells"][col]
-    if c["supported"] in ("yes", "source-only"):
-        status = "runs" if c["supported"] == "yes" else STATUS_WORD["source-only"]
-        return status + (" (%s)" % c["hardware"] if c["hardware"] else "")
+    if c["supported"] == "yes":
+        return "runs" + (" (%s)" % c["hardware"] if c["hardware"] else "")
+    if c["supported"] == "source-only":
+        return c["hardware"] or STATUS_WORD["source-only"]
     if c["supported"] == "untested":
         return "package present, not tested"
     return "does not run"
@@ -130,14 +131,13 @@ def summary(cap, fam):
     yes = ["%s%s" % (label(cap, c["id"]), " (%s)" % fam["cells"][c["id"]]["hardware"] if fam["cells"][c["id"]]["hardware"] else "")
            for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "yes"]
     untested = [label(cap, c["id"]) for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "untested"]
-    source_only = [c["label"] + (" (%s)" % cell["hardware"] if cell["hardware"] else "")
-                   for c in cap["columns"] if (cell := fam["cells"][c["id"]])["supported"] == "source-only"]
+    source_only = [c["label"] for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "source-only"]
     no = [label(cap, c["id"]) for c in cap["columns"] if fam["cells"][c["id"]]["supported"] == "no"]
     s = "%s runs in the desktop app and in the Terminal. Hardware: %s." % (fam["name"], "; ".join(yes))
     if untested:
         s += " Package present but not tested: %s." % ", ".join(untested)
     if source_only:
-        s += " Experimental source build for %s." % ", ".join(source_only)
+        s += " A source build is available for %s." % ", ".join(source_only)
     if no:
         s += " Does not run on: %s." % ", ".join(no)
     return s + " Per-hardware limits and measurements: [CAPABILITIES.md](CAPABILITIES.md#%s)." % fam["id"]

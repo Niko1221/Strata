@@ -221,8 +221,7 @@ parameters, 3 billion active per token, 256 experts, Apache 2.0). Strata runs
 path, chosen by the file. On NVIDIA and AMD it is in the app's model list and in setup (`--family qwen36`). It reads
 pictures and serves several requests at once.
 
-Linux Arc B580 users can run `UD-Q4_K_XL` with the [experimental SYCL source build](QWEN36_SYCL.md) and
-`STRATA_SYCL_QWEN35=ON`. This route uses a prepared GGUF and manual server settings.
+On Intel Arc, see the [SYCL source build](QWEN36_SYCL.md).
 
 | Size | File | RAM setup plans for | In plain words |
 | --- | ---: | ---: | --- |
