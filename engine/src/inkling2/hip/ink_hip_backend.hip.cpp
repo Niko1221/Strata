@@ -7880,21 +7880,32 @@ private:
             }
         };
 
+        const bool use_bf16_blk = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B >= 64 && (D & 3) == 0);
         auto run_attnres = [&](const std::vector<const float*>& ptrs, const float* cur_p, const float* q_p,
                                int nq, float* out_p) {
             BlockPtrs12 bp{};
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
-            if (nq == 3) {
-                k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
-            } else if (nq == 4) {
-                if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
-                    r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+            if (use_bf16_blk) {
+                if (nq == 3) {
+                    k1_attn_res_mix_multi<3, true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                } else if (nq == 4) {
+                    k1_attn_res_mix_multi<4, true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
                 } else {
-                    k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    k1_attn_res_mix<true><<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
                 }
             } else {
-                k1_attn_res_mix<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+                if (nq == 3) {
+                    k1_attn_res_mix_multi<3, false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                } else if (nq == 4) {
+                    if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
+                        r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    } else {
+                        k1_attn_res_mix_multi<4, false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                    }
+                } else {
+                    k1_attn_res_mix<false><<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+                }
             }
         };
 
@@ -7904,9 +7915,13 @@ private:
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
             if ((D & 3) == 0 && D <= 4096) {
-                k1_attn_res_mix_norm_fused<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                if (use_bf16_blk) {
+                    k1_attn_res_mix_norm_fused<true><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                } else {
+                    k1_attn_res_mix_norm_fused<false><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                }
             } else {
-                k1_attn_res_mix<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
+                k1_attn_res_mix<false><<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
                 k_rms_norm_rows<<<B, 256, 0, stream_>>>(out_p, nw_p, out_p, B, D, c_.rms_eps);
             }
         };
@@ -9566,7 +9581,13 @@ private:
                         ++n_blocks;
                         r9700::launch_r9700_copy_f32(cur, asc, static_cast<size_t>(B) * D, stream_);
                     } else {
-                        (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        if (use_bf16_blk) {
+                            const int n4 = (B * D) >> 2;
+                            k_f32_to_bf16_vec4<<<(n4 + 255) / 256, 256, 0, stream_>>>(
+                                cur, reinterpret_cast<uint16_t*>(sc_blocks_[n_blocks].dev_ptr), n4);
+                        } else {
+                            (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        }
                         blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
                         ++n_blocks;
                         (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -10980,11 +11001,12 @@ private:
                 } else {
                     bank_ptrs.clear();
                     n_bank = 0;
+                    const size_t blk_copy_bytes = static_cast<size_t>(B) * D * (use_bf16_blk ? 2u : 4u);
                     for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
                         if (r9700_v2() && !exact_rows_) {
                             r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
                         } else {
-                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, blk_copy_bytes, hipMemcpyDeviceToDevice, stream_);
                         }
                         bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
                         ++n_bank;

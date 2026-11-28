@@ -32,7 +32,38 @@ struct BlockPtrs12 {
 //     score[s] = dot(rms_norm(state[s], eps=1e-6), queries[q]) / sqrt(D)
 //     w = softmax(score)
 //     out[m, q, d] = sum_s w[s] * rms_norm(state[s])[m, d]
+__global__ void __launch_bounds__(256) k_f32_to_bf16_vec4(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int n4) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = reinterpret_cast<const float4*>(src)[i];
+    const uint32_t lo = static_cast<uint32_t>(f32_to_bf16(v.x)) | (static_cast<uint32_t>(f32_to_bf16(v.y)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(f32_to_bf16(v.z)) | (static_cast<uint32_t>(f32_to_bf16(v.w)) << 16);
+    reinterpret_cast<uint2*>(dst)[i] = make_uint2(lo, hi);
+}
+
+template <bool BF16_BLK>
+__device__ __forceinline__ float4 load_attnres_state4(
+    const BlockPtrs12& bp, int n_blocks, const float* cur, int s, int m, int D, int i) {
+    if (s < n_blocks) {
+        if constexpr (BF16_BLK) {
+            const uint2 b4 = reinterpret_cast<const uint2*>(
+                reinterpret_cast<const uint16_t*>(bp.p[s]) + static_cast<size_t>(m) * D)[i];
+            return make_float4(
+                bf16_to_f32(static_cast<uint16_t>(b4.x & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(b4.x >> 16)),
+                bf16_to_f32(static_cast<uint16_t>(b4.y & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(b4.y >> 16)));
+        }
+        return reinterpret_cast<const float4*>(bp.p[s] + static_cast<size_t>(m) * D)[i];
+    }
+    return reinterpret_cast<const float4*>(cur + static_cast<size_t>(m) * D)[i];
+}
+
 // Grid: (n_queries, M), Block: 256 (8 waves, Wave32 DPP reductions!)
+template <bool BF16_BLK = false>
 __global__ void __launch_bounds__(256) k1_attn_res_mix(
     BlockPtrs12 bp,
     int n_blocks,
@@ -60,13 +91,10 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix(
     const int d4 = D >> 2;
     const float4* qv4 = reinterpret_cast<const float4*>(qv);
     for (int s = 0; s < n_states; ++s) {
-        const float4* sv4 = reinterpret_cast<const float4*>(
-            (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                           : (cur + static_cast<size_t>(m) * D));
         float ss = 0.0f;
         float dot = 0.0f;
         for (int i = tid; i < d4; i += 256) {
-            const float4 x = sv4[i];
+            const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
             const float4 q4 = qv4[i];
             ss  = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
             dot = fmaf(x.x, q4.x, fmaf(x.y, q4.y, fmaf(x.z, q4.z, fmaf(x.w, q4.w, dot))));
@@ -104,10 +132,7 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix(
     for (int i = tid; i < d4; i += 256) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int s = 0; s < n_states; ++s) {
-            const float4* sv4 = reinterpret_cast<const float4*>(
-                (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                               : (cur + static_cast<size_t>(m) * D));
-            const float4 x = sv4[i];
+            const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
             const float w = s_scores[s];
             a0 = fmaf(w, x.x, a0); a1 = fmaf(w, x.y, a1);
             a2 = fmaf(w, x.z, a2); a3 = fmaf(w, x.w, a3);
@@ -118,6 +143,7 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix(
 
 // Wave-6C Fused AttnRes(nq=1) + RMSNorm: computes depth mix in registers (float4 reg[4]), normalizes, and writes ONCE!
 // Deletes 45 kernel launches + 45 full [B, D] DRAM round-trips per forward! Grid: (M,), Block: 256
+template <bool BF16_BLK = false>
 __global__ void __launch_bounds__(256) k1_attn_res_mix_norm_fused(
     BlockPtrs12 bp,
     int n_blocks,
@@ -143,12 +169,9 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_norm_fused(
     __shared__ float s_out_inv;
 
     for (int s = 0; s < n_states; ++s) {
-        const float4* sv4 = reinterpret_cast<const float4*>(
-            (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                           : (cur + static_cast<size_t>(m) * D));
         float ss = 0.0f, dot = 0.0f;
         for (int i = tid; i < d4; i += 256) {
-            const float4 x = sv4[i];
+            const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
             const float4 q4 = qv4[i];
             ss  = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
             dot = fmaf(x.x, q4.x, fmaf(x.y, q4.y, fmaf(x.z, q4.z, fmaf(x.w, q4.w, dot))));
@@ -189,10 +212,7 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_norm_fused(
         if (i < d4) {
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (int s = 0; s < n_states; ++s) {
-                const float4* sv4 = reinterpret_cast<const float4*>(
-                    (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                                   : (cur + static_cast<size_t>(m) * D));
-                const float4 x = sv4[i];
+                const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
                 const float w = s_scores[s];
                 a0 = fmaf(w, x.x, a0); a1 = fmaf(w, x.y, a1);
                 a2 = fmaf(w, x.z, a2); a3 = fmaf(w, x.w, a3);
@@ -227,7 +247,7 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_norm_fused(
 // Single-Pass Multi-Query AttnRes Depth Mix (nq in 1..4): reads each depth state ONCE for all nq queries!
 // Cuts DRAM traffic 3x-4x on Global layers (nq=3) and Cross-Pass Messages (nq=4) at B=512..2048!
 // Grid: (M,), Block: 256
-template <int NQ>
+template <int NQ, bool BF16_BLK = false>
 __global__ void __launch_bounds__(256) k1_attn_res_mix_multi(
     BlockPtrs12 bp,
     int n_blocks,
@@ -251,16 +271,13 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_multi(
     __shared__ float s_ir[16];
 
     for (int s = 0; s < n_states; ++s) {
-        const float4* sv4 = reinterpret_cast<const float4*>(
-            (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                           : (cur + static_cast<size_t>(m) * D));
         float ss = 0.0f;
         float dot[NQ];
 #pragma unroll
         for (int q = 0; q < NQ; ++q) dot[q] = 0.0f;
 
         for (int i = tid; i < d4; i += 256) {
-            const float4 x = sv4[i];
+            const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
             ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
@@ -309,10 +326,7 @@ __global__ void __launch_bounds__(256) k1_attn_res_mix_multi(
 #pragma unroll
         for (int q = 0; q < NQ; ++q) { a0[q] = 0.0f; a1[q] = 0.0f; a2[q] = 0.0f; a3[q] = 0.0f; }
         for (int s = 0; s < n_states; ++s) {
-            const float4* sv4 = reinterpret_cast<const float4*>(
-                (s < n_blocks) ? (bp.p[s] + static_cast<size_t>(m) * D)
-                               : (cur + static_cast<size_t>(m) * D));
-            const float4 x = sv4[i];
+            const float4 x = load_attnres_state4<BF16_BLK>(bp, n_blocks, cur, s, m, D, i);
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
                 const float w = s_w[q][s];
