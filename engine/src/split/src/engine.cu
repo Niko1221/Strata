@@ -514,6 +514,9 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+#if FNX_CUDA_PEER && !FNX_HIP
+        ck(cuda_peer_clear_mailbox(b.ring.pk, (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long)), "peer ring clear");
+#endif
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }

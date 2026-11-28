@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -139,6 +140,60 @@ void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false)
             for (size_t i = 0; i < count; ++i)
                 if (output[i] != input[0][i] + input[1][i])
                     throw std::runtime_error("exchange differs from the exact CPU sum");
+        }
+    }
+}
+
+// The same tag can occur again after Engine::clear_rings. Leave the second
+// card behind so stale tagged words cannot pass merely by being overwritten.
+void reused_tags(int rows, bool capture, int call) {
+    std::array<Card, 2> cards{Card(0), Card(1)};
+    for (auto &c : cards) {
+        c.reset();
+        c.ring.peer = c.ring.onehop = true;
+        for (int d = 0; d < 2; ++d) c.ring.peer_pk[d] = cards[d].ring.pk;
+        if (capture) {
+            check(cudaSetDevice(c.dev));
+            check(cudaStreamBeginCapture(c.stream, cudaStreamCaptureModeThreadLocal));
+            fnx::ring_sum(c.ring, c.values, rows, c.tag, call, c.stream);
+            check(cudaStreamEndCapture(c.stream, &c.graph));
+            check(cudaGraphInstantiate(&c.exec, c.graph, 0));
+        }
+    }
+    const unsigned tag = 2;
+    const size_t count = (size_t)rows * fnx::N;
+    for (int replay = 0; replay < 2; ++replay) {
+        for (auto &c : cards) {
+            check(cudaSetDevice(c.dev));
+            if (replay) {
+                check(fnx::cuda_peer_clear_mailbox(nullptr, 1));
+                check(fnx::cuda_peer_clear_mailbox(c.ring.pk, (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2) * 8));
+                std::vector<unsigned long long> mailbox((size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2));
+                check(cudaMemcpy(mailbox.data(), c.ring.pk, mailbox.size() * 8, cudaMemcpyDeviceToHost));
+                if (std::any_of(mailbox.begin(), mailbox.end(), [](auto x) { return x != 0; }))
+                    throw std::runtime_error("peer mailbox retained a tag after clearing");
+            }
+            const float value = (c.dev ? 2.f : 1.f) * (replay ? 4.f : 1.f);
+            const std::vector<float> input(count, value);
+            check(cudaMemcpy(c.values, input.data(), count * 4, cudaMemcpyHostToDevice));
+            check(cudaMemcpy(c.tag, &tag, sizeof(tag), cudaMemcpyHostToDevice));
+        }
+        for (auto &c : cards) {
+            if (replay && c.dev) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            check(cudaSetDevice(c.dev));
+            if (capture) check(cudaGraphLaunch(c.exec, c.stream));
+            else fnx::ring_sum(c.ring, c.values, rows, c.tag, call, c.stream);
+        }
+        for (auto &c : cards) {
+            check(cudaSetDevice(c.dev));
+            check(cudaStreamSynchronize(c.stream));
+            unsigned error = 0;
+            check(cudaMemcpy(&error, c.ring.err, sizeof(error), cudaMemcpyDeviceToHost));
+            std::vector<float> output(count);
+            check(cudaMemcpy(output.data(), c.values, count * 4, cudaMemcpyDeviceToHost));
+            const float expected = replay ? 12.f : 3.f;
+            if (error || std::any_of(output.begin(), output.end(), [&](float x) { return x != expected; }))
+                throw std::runtime_error("peer exchange reused a stale tag after mailbox clearing");
         }
     }
 }
@@ -478,6 +533,10 @@ int main(int argc, char **argv) {
                         for (bool graph : {false, true})
                             sums(peer, f32, rows, graph);
             std::puts("PASS 40 exchange cases, both cards, three changed-input/tag replays per case");
+            for (int rows : {1, 3, 16})
+                for (bool graph : {false, true})
+                    for (int call : {0, 1}) reused_tags(rows, graph, call);
+            std::puts("PASS 12 reused-tag cases, both mailbox sets, delayed peer, direct and graph");
             for (bool peer : {false, true})
                 for (int rows : {1, 3, 4, 7, 16})
                     for (bool graph : {false, true})

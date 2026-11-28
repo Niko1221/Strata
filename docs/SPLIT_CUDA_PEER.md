@@ -55,6 +55,9 @@ small-chunk kernels, both gather plans, both buffer sets, empty row partitions a
 reference. It returns 77 without two SM75 devices; a failed peer
 probe on that hardware fails the test. `split_cuda_peer_test --nccl` additionally tests the runtime-loaded library.
 
+Tag rollover clears the decode peer mailboxes before tags are reused. Regression cases repeat a tag with different
+inputs and delay one card, exercising both mailbox sets with direct launches and CUDA Graphs.
+
 The default binary must still have no undefined peer API symbol. CUDA on/off builds, the existing split/CPU/Python
 tests, independent transport checks, sanitizers and final-revision model measurements are separate validation gates.
 Run `split_cuda_peer_test --sanitizer` under Compute Sanitizer with `CUDA_MODULE_LOADING=EAGER`. This keeps the

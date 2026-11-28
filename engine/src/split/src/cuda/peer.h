@@ -20,6 +20,11 @@
 namespace fnx {
 inline cudaError_t cuda_peer_alloc(void **p, size_t n, int) { return cudaMalloc(p, n); }
 
+// A tag restart must clear device mailboxes as well as the host ring buffers.
+inline cudaError_t cuda_peer_clear_mailbox(void *p, size_t bytes) {
+    return p ? cudaMemset(p, 0, bytes) : cudaSuccess;
+}
+
 namespace peer_detail {
 __global__ void k_fill(unsigned *p, size_t n, unsigned seed) { // remote stores into the peer's buffer
     for (size_t e = blockIdx.x * (size_t)blockDim.x + threadIdx.x; e < n; e += (size_t)gridDim.x * blockDim.x)
