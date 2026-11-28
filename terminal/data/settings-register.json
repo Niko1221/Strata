@@ -4059,13 +4059,13 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5686,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5686,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13617,7 +13617,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2016,
+     "line": 2137,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -53701,7 +53701,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5428,
+     "line": 5555,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60699,7 +60699,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5172,
+     "line": 5299,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61346,7 +61346,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5447,
+     "line": 5574,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72240,6 +72240,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_ATTN8_GQA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 662,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b89c5e56dc",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "b89c5e56dc",
+   "last_date": "2026-11-28",
+   "status": "rollback",
+   "owner": "qwen35/q36",
+   "note": "--kv fp8 decode attention: 0 takes the per-head k_attn_part8 instead of the grouped k_attn_part8g (one block per KV head's 8 query heads)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_BLAS_F32",
    "backends": [
     "cuda-hip"
@@ -72247,7 +72280,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2368,
+     "line": 2489,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72280,7 +72313,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5517,
+     "line": 5644,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72315,7 +72348,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2233,
+     "line": 2354,
      "backend": "cuda-hip",
      "fn": "envn"
     }
@@ -72348,7 +72381,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2232,
+     "line": 2353,
      "backend": "cuda-hip",
      "fn": "envn"
     }
@@ -72381,13 +72414,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5684,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5684,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72420,7 +72453,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3446,
+     "line": 3573,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72455,7 +72488,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4279,
+     "line": 4406,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72488,7 +72521,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4361,
+     "line": 4488,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72521,37 +72554,37 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4904,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4904,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 5030,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 5030,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5307,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5307,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72584,7 +72617,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2899,
+     "line": 3026,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72617,7 +72650,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 1996,
+     "line": 2117,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72650,13 +72683,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4276,
+     "line": 4403,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4301,
+     "line": 4428,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72689,7 +72722,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2406,
+     "line": 2527,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72724,7 +72757,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3510,
+     "line": 3637,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72757,7 +72790,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3513,
+     "line": 3640,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72790,7 +72823,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3518,
+     "line": 3645,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72823,7 +72856,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3524,
+     "line": 3651,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72856,7 +72889,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
+     "line": 4603,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72889,25 +72922,25 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3210,
+     "line": 3337,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3365,
+     "line": 3492,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4391,
+     "line": 4518,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
+     "line": 4603,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72940,7 +72973,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5518,
+     "line": 5645,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72973,7 +73006,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4740,
+     "line": 4867,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73009,7 +73042,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3127,
+     "line": 3254,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73042,7 +73075,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2468,
+     "line": 2589,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73075,7 +73108,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2407,
+     "line": 2528,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77939,7 +77972,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5429,
+     "line": 5556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
