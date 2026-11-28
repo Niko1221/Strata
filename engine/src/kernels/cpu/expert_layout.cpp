@@ -410,6 +410,17 @@ void expert_set_oracle_q8_0(bool enabled) { g_oracle_q8_0.store(enabled, std::me
 
 bool expert_oracle_q8_0_enabled() { return g_oracle_q8_0.load(std::memory_order_relaxed); }
 
+// STRATA_UNSAFE_SCALAR_EXPERTS=1 (issue #7295): let a CPU without AVX512-VNNI/VBMI run the canonical Q2_0
+// pack anyway, through the scalar oracle, so loop-transformer decode can be exercised on such hardware.
+// Read once and cached: an env var, not a CLI flag, so it cannot be set by accident from a saved preset.
+bool expert_scalar_fallback_enabled() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_UNSAFE_SCALAR_EXPERTS");
+        return s && s[0] && std::strcmp(s, "0") != 0;
+    }();
+    return v;
+}
+
 const char* CpuFeatures::reason() const {
     if (usable()) return "ok";
     // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
@@ -451,13 +462,23 @@ CpuFeatures cpu_features() {
 void cpu_require_expert_support() {
     const CpuFeatures f = cpu_features();
     if (f.usable()) return;
+    if (expert_scalar_fallback_enabled()) {
+        std::fprintf(stderr,
+                     "strata: this CPU cannot run the expert kernel: %s.\n"
+                     "        STRATA_UNSAFE_SCALAR_EXPERTS is set: continuing on the scalar oracle instead of exiting.\n"
+                     "        This is orders of magnitude slower than the real kernel and exists ONLY to exercise decode\n"
+                     "        (e.g. the loop-transformer path, issue #7295) on hardware without AVX-512. Do not use it to serve.\n",
+                     f.reason());
+        return;
+    }
     std::fprintf(stderr,
                  "strata: this CPU cannot run the expert kernel: %s.\n"
                  "        The pack in --pack is the AVX-512 Q2_0 pack (its folder has no native_experts.txt): its CPU kernel needs\n"
                  "        AVX512-VNNI and AVX512-VBMI (Intel Ice Lake / AMD Zen 4 or newer).\n"
                  "        An i-quant (IQ3_XXS, IQ3_S, ...), NVFP4 or Unsloth pack has native_experts.txt in its folder and runs on an\n"
                  "        AVX2 CPU as well: build that pack (setup does it on a CPU without AVX-512) and give its folder as --pack.\n"
-                 "        The scalar fallback exists for tests only and is far too slow to decode with.\n",
+                 "        The scalar fallback exists for tests only and is far too slow to decode with; set\n"
+                 "        STRATA_UNSAFE_SCALAR_EXPERTS=1 to use it anyway (never for real serving).\n",
                  f.reason());
     std::exit(1);
 }
