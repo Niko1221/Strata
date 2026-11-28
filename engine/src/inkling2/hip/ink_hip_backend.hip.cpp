@@ -9886,7 +9886,26 @@ private:
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
-                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
+                const bool halo_gguf_i8 = (!use_r9700_q8_dir && halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                           mem_info_.gen == AmdGen::Rdna35 &&
+                                           D <= 2304 && (D & 31) == 0 &&
+                                           c_.inter <= 1152 && (c_.inter & 31) == 0);
+                const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                const uint32_t dn_gt = layer_dn_gguf_type_[ip];
+                auto dispatch_rco_gt = [](uint32_t gt, auto&& fn) {
+                    switch (gt) {
+                        case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                        case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                        case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                        case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                        case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                        case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                        case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                        case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                        default: break;
+                    }
+                };
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1) && !(halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt))) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
                 const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
@@ -10053,6 +10072,51 @@ private:
                             reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
                             reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
                             reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
+                } else if (halo_gguf_i8 && (gguf_type_is_rco_i8(gu_gt) || gguf_type_is_rco_i8(dn_gt))) {
+                    pmark(6);
+                    if (gguf_type_is_rco_i8(gu_gt)) {
+                        int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                        float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                        dispatch_rco_gt(gu_gt, [&](auto gt_tag) {
+                            constexpr uint32_t kGt = decltype(gt_tag)::value;
+                            if constexpr (kGt == 17u || kGt == 22u) {
+                                const int nb16 = B * (D >> 4);
+                                k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                            } else {
+                                const int nb32 = B * (D >> 5);
+                                k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                            }
+                            k_halo_moe_direct_w13_situ_gguf_i8<kGt><<<dim3((c_.inter + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                                d_exps, tk_i, xq, xd, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                                B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        });
+                    } else {
+                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
+                    pmark(7);
+                    if (gguf_type_is_rco_i8(dn_gt)) {
+                        half_t* act16 = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
+                        int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                        float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                        dispatch_rco_gt(dn_gt, [&](auto gt_tag) {
+                            constexpr uint32_t kGt = decltype(gt_tag)::value;
+                            if constexpr (kGt == 17u || kGt == 22u) {
+                                const int nb16 = B * c_.top_k * (c_.inter >> 4);
+                                k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(act16, aq, ad, nb16);
+                            } else {
+                                const int nb32 = B * c_.top_k * (c_.inter >> 5);
+                                k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(act16, aq, ad, nb32);
+                            }
+                            k_halo_moe_direct_w2_gguf_i8<kGt><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                                d_exps, tk_i, aq, ad, y_part, B, c_.top_k, D, c_.inter);
+                        });
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                             y_part, B, c_.top_k, D, c_.inter);
                     }
                 } else {
@@ -10632,31 +10696,82 @@ private:
                             }
                         }
                     } else {
-                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, 1);
                         const dim3 g2((D + 127) / 128, c_.n_experts, 1);
+                        const bool use_halo_gguf_small = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                          mem_info_.gen == AmdGen::Rdna35 &&
+                                                          B <= 8 && D <= 2304 && (D & 31) == 0 &&
+                                                          c_.inter <= 1152 && (c_.inter & 31) == 0);
+                        const uint32_t gu_gt = layer_gu_gguf_type_[ip];
+                        const uint32_t dn_gt = layer_dn_gguf_type_[ip];
                         const bool use_halo_small_w13 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
                                                          B <= 8 && D <= 2304 && (D & 7) == 0 && layer_gu_class_[ip] == 0);
                         const bool use_halo_small_w2 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
                                                         B <= 8 && c_.inter <= 1152 && (c_.inter & 7) == 0 && layer_dn_class_[ip] == 0);
+                        auto dispatch_small_rco_gt = [](uint32_t gt, auto&& fn) {
+                            switch (gt) {
+                                case 16u: fn(std::integral_constant<uint32_t, 16u>{}); break;
+                                case 17u: fn(std::integral_constant<uint32_t, 17u>{}); break;
+                                case 18u: fn(std::integral_constant<uint32_t, 18u>{}); break;
+                                case 19u: fn(std::integral_constant<uint32_t, 19u>{}); break;
+                                case 20u: fn(std::integral_constant<uint32_t, 20u>{}); break;
+                                case 21u: fn(std::integral_constant<uint32_t, 21u>{}); break;
+                                case 22u: fn(std::integral_constant<uint32_t, 22u>{}); break;
+                                case 42u: fn(std::integral_constant<uint32_t, 42u>{}); break;
+                                default: break;
+                            }
+                        };
                         // Use exact FP16 WMMA for B < 64 (0.09 ms faster at B=8 AND bit-consistent with B=1 decode!)
                         const bool small_i8 = false;
                         pmark(6);
-                        if (use_halo_small_w13) {
-                            k_halo_moe_grouped_w13_situ_small<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                        } else if (small_i8 && layer_gu_class_[ip] == 0) {
-                            k_moe_grouped_w13_situ_wmma_sk_i8<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                        } else if (small_i8 && layer_gu_class_[ip] == 1) {
-                            k_moe_grouped_w13_situ_wmma_sf4_i8<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        if (use_halo_gguf_small && gguf_type_is_rco_i8(gu_gt)) {
+                            int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                            float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                            dispatch_small_rco_gt(gu_gt, [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = B * (D >> 4);
+                                    k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                                } else {
+                                    const int nb32 = B * (D >> 5);
+                                    k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
+                                }
+                                k_halo_moe_grouped_w13_situ_gguf_i8_small<kGt><<<dim3((c_.inter + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            });
                         } else {
-                            k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                            if (use_halo_small_w13) {
+                                k_halo_moe_grouped_w13_situ_small<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (small_i8 && layer_gu_class_[ip] == 0) {
+                                k_moe_grouped_w13_situ_wmma_sk_i8<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (small_i8 && layer_gu_class_[ip] == 1) {
+                                k_moe_grouped_w13_situ_wmma_sf4_i8<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else {
+                                k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
                         }
                         pmark(7);
-                        if (use_halo_small_w2) {
+                        if (use_halo_gguf_small && gguf_type_is_rco_i8(dn_gt)) {
+                            int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                            float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                            dispatch_small_rco_gt(dn_gt, [&](auto gt_tag) {
+                                constexpr uint32_t kGt = decltype(gt_tag)::value;
+                                if constexpr (kGt == 17u || kGt == 22u) {
+                                    const int nb16 = tot_pairs * (c_.inter >> 4);
+                                    k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                                } else {
+                                    const int nb32 = tot_pairs * (c_.inter >> 5);
+                                    k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
+                                }
+                                k_halo_moe_grouped_w2_gguf_i8_small<kGt><<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            });
+                        } else if (use_halo_small_w2) {
                             k_halo_moe_grouped_w2_small<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
                                 d_exps, d_off, d_act, d_by, D, c_.inter);
                         } else if (small_i8 && layer_dn_class_[ip] == 0) {
