@@ -128,8 +128,9 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
     async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda' })) }; },
     async engine() {
       calls.push(['engine']);
+      const inkling = { shape: 'inkling2', usable: true, engine: { exe: join(root, 'strata-inkling.exe') } };
       return engineUsable
-        ? { usable: true, backend: 'cuda', components_dir: 'E:\\c', engine: { version: '0.1.45', platform: 'windows-x86_64', backend: 'cuda', exe: 'E:\\engine\\strata.exe', root: 'E:\\engine' } }
+        ? { usable: true, backend: 'cuda', components_dir: 'E:\\c', engine: { version: '0.1.45', platform: 'windows-x86_64', backend: 'cuda', exe: 'E:\\engine\\strata.exe', root: 'E:\\engine' }, ...(ids.some(id => id.startsWith('inkling-2-mini-sc117-')) ? { shapes: [inkling] } : {}) }
         : { usable: false, notice: 'No engine for this PC was found in E:\\c: the component folder holds no engine package. The app never downloads an engine while it starts or serves.', backend: 'cuda', engine: null, components_dir: 'E:\\c' };
     },
     async importPlan(path) { calls.push(['importPlan', path]); return { file_set_status: 'plausible', candidate_selection: { family: 'qwen', model: 'IQ3_S' }, file_count: 2, total_bytes: 1e9, issues: [] }; },
@@ -176,9 +177,10 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
     } };
     return child;
   };
-  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => requests, engineLogPollMs, resolveInklingScratch });
+  const openNative = () => createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => requests, engineLogPollMs, resolveInklingScratch });
+  const native = openNative();
   const others = () => spawned.filter(s => !String(s.args[0]).endsWith('strata_mcp.py'));
-  return { native, calls, saved, spawned, others, rpc, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, holdStart: fn => { startHold = fn; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
+  return { native, openNative, calls, saved, spawned, others, rpc, setStatus: v => { statusAnswer = v; }, setMetricsDown: v => { metricsDown = v; }, setHealthDown: v => { healthDown = v; }, holdStart: fn => { startHold = fn; }, failStart: (v, times = Infinity) => { startFailure = v; startFailureLeft = times; }, catalog, hardware, install, root, cleanup: () => { if (earlierInstallEnv === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlierInstallEnv; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 
@@ -1021,4 +1023,42 @@ test('packaged: SC117 loads at 131,072 (128K) context and redirects Expert scrat
     assert.deepEqual(f.saved[0].args, ['--kv-dtype', 'k8v8', '--expert-cache-dir', usbScratch, '--max-context', '131072']);
     assert.equal(readFileSync(path, 'utf8'), JSON.stringify(prepared));
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('packaged: SC117 remembers each GUI context across Host restarts before any load', async () => {
+  const ids = ['10', '15', '20'].map(size => `inkling-2-mini-sc117-sq-${size}`);
+  const [sq10, sq15, sq20] = ids;
+  const f = packagedFixture({ ids: [...ids, 'iq2_xs'] });
+  let native = f.native;
+  try {
+    const profiles = ids.map(id => {
+      const path = join(f.install, `strata-${id}.json`);
+      const config = JSON.parse(readFileSync(path, 'utf8'));
+      const preparedContext = id === sq20 ? '32768' : '16384';
+      const text = JSON.stringify({ ...config, arch: 'inkling2_loop', args: ['--max-context', preparedContext, '--kv-dtype', 'K8V8'] });
+      writeFileSync(path, text);
+      return { path, text };
+    });
+    assert.deepEqual((await native.refresh(true)).sc117Contexts, {});
+    native.saveSc117Context({ model: sq10, context: 16384 });
+    native.saveSc117Context({ model: sq15, context: 49152 });
+    const chosen = { [sq10]: 32768, [sq15]: 49152 };
+    assert.deepEqual(native.saveSc117Context({ model: sq10, context: 32768 }).sc117Contexts, chosen);
+    assert.throws(() => native.saveSc117Context({ model: sq10, context: '65536' }), /Choose an Inkling context/);
+    assert.throws(() => native.saveSc117Context({ model: 'iq2_xs', context: 32768 }), /installed SC117/);
+    assert.equal(f.saved.length, 0);
+    for (const { path, text } of profiles) assert.equal(readFileSync(path, 'utf8'), text);
+
+    await native.close();
+    native = f.openNative();
+    assert.deepEqual((await native.refresh(true)).sc117Contexts, chosen);
+    for (const [model, expected] of [[sq10, 32768], [sq15, 49152], [sq20, 32768]]) {
+      const job = await finish(native, native.operation('load', { model }).id);
+      assert.equal(job.state, 'done', job.error);
+      assert.equal(native.state().instances[0].context, expected);
+      const args = f.saved.at(-1).args;
+      assert.equal(args[args.indexOf('--max-context') + 1], String(expected));
+    }
+    for (const { path, text } of profiles) assert.equal(readFileSync(path, 'utf8'), text);
+  } finally { await native.close(); f.cleanup(); }
 });

@@ -16,6 +16,7 @@ export const isNativeJobBusy = (job: Pick<NativeJob, 'state'>): boolean => job.s
 export interface NativeInstance {id:string;apiModelId:string;model:string;label:string;custom?:boolean;display_name?:string;arch?:string|null;aliases?:string[];vision?:boolean;resourceProfile?:'work'|'performance'|null;context?:number;port:number;gpus:number[];status:'loading'|'ready'|'unloading'|'error';phase:string;loadedAt:string;error:string|null;/** One short line when the model was loaded without picture reading although it was on (no internet for the picture files, no room on the disk). */picturesNote?:string;metrics:Record<string,any>|null}
 export interface NativeState {
   servingPolicies?: Record<string, NativeServingPolicy>;
+  sc117Contexts?: Record<string, number>;
   /** The host has not had an answer from Control yet (it is still starting): not "nothing installed". */
   checking?: boolean;
   /** The picture reader (strata-vision) is installed with the engine, so models marked for pictures can read them here. */

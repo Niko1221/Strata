@@ -20,7 +20,7 @@ import { NativeDeleteDialog } from './NativeDelete';
 import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
-import { installedListPending, isNativeJobBusy, nativeAction, useNative, type NativeJob } from '../lib/native';
+import { applyNativeEvent, installedListPending, isNativeJobBusy, nativeAction, useNative, type NativeJob } from '../lib/native';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
 import { shownVision, steadyNoReader } from '../lib/pictures-choice';
@@ -43,8 +43,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
 }) {
     const native = useNative(), imageLibrary = useStore(s => s.imageModels), hardware = useStore(s => s.hardware);
     // The choices are kept while the page is closed (Models -> Monitor -> Models used to start them over and a person lost track of what was downloading).
-    const [family, setFamily] = useKept('models.family', ''), [size, setSize] = useKept('models.size', ''), [context, setContext] = useKept('models.context', DEFAULT_CONTEXT), [contextPicked, setContextPicked] = useKept('models.contextPicked', false), [vision, setVision] = useKept('models.vision', 'yes');
-    const [localContexts, setLocalContexts] = useKept<Record<string, number>>('models.localContexts', {});
+    const [family, setFamily] = useKept('models.family', ''), [size, setSize] = useKept('models.size', ''), [standardContext, setContext] = useKept('models.context', DEFAULT_CONTEXT), [contextPicked, setContextPicked] = useKept('models.contextPicked', false), [vision, setVision] = useKept('models.vision', 'yes');
     const manual = useStore(s => s.setup?.choices?.onboarding?.manual ?? false);
     const [expert, setExpert] = useKept('models.expert', manual), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto');
     const [resourceProfile, setResourceProfile] = useKept<'work' | 'performance'>('models.profile', 'work');
@@ -72,6 +71,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
     const installed = native?.installed?.models.find(m => m.model === selectedSize?.id), listPending = installedListPending(native);
+    const context = selectedSize?.localProfile ? native?.sc117Contexts?.[selectedSize.id] ?? (installed?.context || 8192) : standardContext;
     const runtimeUnavailable = installed?.runtime?.available === false
         ? installed.runtime.reason || 'A compatible engine is not available for this model.'
         : selectedSize?.localProfile && !installed?.ready
@@ -180,9 +180,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         setAppliedSig(sig);
         if (installed) {
             // The context it was prepared with when someone chose it; a model that holds the old default (32K, DeepSeek's 8K) without the marker opens at the new default.
-            if (selectedSize.localProfile)
-                setContext(localContexts[selectedSize.id] ?? (installed.context || 8192));
-            else if (installed.context)
+            if (!selectedSize.localProfile && installed.context)
                 setContext(openingContext(installed.context, contextList, installed.contextChosen === true, selectedSize.multi_file ? [OLD_DEEPSEEK_CONTEXT] : undefined));
             // Off only when the person turned it off (a saved choice on a model that has the picture files); a model prepared without them (images 'off', or an old "off" saved while the engine had no reader) starts with it ON.
             // The first time this version is seen as installed it opens from its saved settings; from then on that value is the person's (a host report that changes while a job runs never changes it).
@@ -225,6 +223,15 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     finally {
         setPending(false);
     } }
+    function pickContext(tokens: number) {
+        if (selectedSize?.localProfile) {
+            const model = selectedSize.id;
+            void perform(async () => applyNativeEvent(await api.post('/api/native/sc117-context', { model, context: tokens })));
+        } else {
+            setContextPicked(true);
+            setContext(tokens);
+        }
+    }
     /* Load model: no pop-up. The press itself is the yes. The plan is read first (Control checks the free disk space); a disk that is too small is said
        here, in the page, and nothing starts. Otherwise the download or the apply-and-load starts at once, with its size and notes in the page. */
     // The model is on this computer and only its picture files are missing: the Load fetches those files itself (about 0.9 GB, once) and goes on; it does not run the installer again.
@@ -232,8 +239,8 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     async function load() { if (!selectedSize || runtimeUnavailable)
         return; setPlan(null); setDrafterGb(null); await perform(async () => {
         if (selectedSize.localProfile) {
-            const requestedContext = localContexts[selectedSize.id] ?? (context > 0 && context !== installed?.context ? context : undefined);
-            const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, context: requestedContext } });
+            const fallback = native?.sc117Contexts?.[selectedSize.id] === undefined && context > 0 && context !== installed?.context ? context : undefined;
+            const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, context: fallback } });
             setJobId(result.id);
             return;
         }
@@ -277,7 +284,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
       {tr(fitState === 'ssd' ? <p className="small muted native-spill-note"><Icon name="disk" size={16}/>{tr("may run slower")}</p> : null)}
       {tr(selectedSize?.multi_file && deepseekContextNote(context) ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr(deepseekContextNote(context))}</p> : null)}
       <div className="native-choice__row">
-       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Select ariaLabel={tr("Conversation context")} value={String(context)} options={contextChoices(contextList, context).map(n => ({ value: String(n), label: n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens` }))} onChange={n => { const tokens = Number(n); if (selectedSize.localProfile) setLocalContexts(picks => ({ ...picks, [selectedSize.id]: tokens })); else setContextPicked(true); setContext(tokens); }}/></div>
+       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Select ariaLabel={tr("Conversation context")} value={String(context)} disabled={selectedSize.localProfile && pending} options={contextChoices(contextList, context).map(n => ({ value: String(n), label: n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens` }))} onChange={n => pickContext(Number(n))}/></div>
        {tr(draftingChoices ? <div className="native-choice__col"><span className="native-choice__label">{tr("Drafting")}</span><Select ariaLabel={tr("Drafting")} value={drafting} disabled={!!active} options={draftingChoices.map(v => ({ value: v, label: tr(draftingWords[v]) }))} onChange={v => setDrafting(String(v))}/></div> : null)}
        {tr(!isHy4Selected ? <div className="native-choice__col"><span className="native-choice__label">{tr("Computer use")}</span><div className="native-resource-choice"><button aria-pressed={resourceProfile === 'work'} data-selected={resourceProfile === 'work'} onClick={() => setResourceProfile('work')}><Icon name="computer" size={20}/><span><strong>{tr("Leave room for my work")}</strong><small>{tr("Keeps 5-8 GB of memory free for other programs.")}</small></span>{tr(resourceProfile === 'work' ? <Icon name="check" size={15}/> : null)}</button><button aria-pressed={resourceProfile === 'performance'} data-selected={resourceProfile === 'performance'} onClick={() => setResourceProfile('performance')}><Icon name="bolt" size={20}/><span><strong>{tr("Full performance")}</strong><small>{tr("Give Strata priority")}</small></span>{tr(resourceProfile === 'performance' ? <Icon name="check" size={15}/> : null)}</button></div></div> : null)}
       </div>
@@ -320,7 +327,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      <span className="native-manage-actions"><Btn size="sm" disabled={pending || !!active || (!v && (!localReady || loaded))} onClick={() => {
       if (v) { setSize(v.id); setManage(false); }
       else if (localReady && !loaded) void perform(async () => {
-        await nativeAction('operations', { kind: 'load', args: { model: m.model, ...(localContexts[m.model] ? { context: localContexts[m.model] } : {}) } });
+        await nativeAction('operations', { kind: 'load', args: { model: m.model } });
         setManage(false);
       });
      }}>{tr(localLoad ? (loaded ? 'Selected' : 'Load model') : selectedSize?.id === m.model ? 'Selected' : 'Use version')}</Btn><Btn size="sm" variant="danger" disabled={!!active} onClick={() => setDeleting(m.model)}>{tr("Delete")}</Btn></span>
