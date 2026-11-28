@@ -2361,6 +2361,14 @@ __device__ __forceinline__ void decode_gguf_16_i8(
     out_q = make_int4(out[0], out[1], out[2], out[3]);
 }
 
+__device__ __forceinline__ void sync_lds_halo_pf() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1150__) || defined(__gfx1151__))
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    sync_lds();
+#endif
+}
+
 template <uint32_t GT>
 __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
     const GpuExpertDesc* __restrict__ exps,
@@ -2374,7 +2382,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
     return;
 #endif
 #if defined(__HIP_DEVICE_COMPILE__) && INK_GFX11
-    const int eid = blockIdx.y;
+    const int eid = blockIdx.z;
     const int beg = exp_off[eid];
     const int end = exp_off[eid + 1];
     const int m_e = end - beg;
@@ -2382,7 +2390,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
     constexpr bool G16 = (GT == 17u || GT == 22u);
     constexpr int NG = G16 ? 4 : 2;
     constexpr int K_PER_G = G16 ? 1 : 2;
-    if (static_cast<int>(blockIdx.z) * BM >= m_e) return;
+    const int m_idx = blockIdx.x;
+    if (m_idx * BM >= m_e) return;
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
@@ -2399,20 +2408,20 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
     const int wm = wave >> 1;
     const int wn = wave & 1;
     const int N = 2 * inter;
-    const int n_blk = blockIdx.x * BN;
+    const int n_blk = blockIdx.y * BN;
     const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
     const size_t rb = hip_gguf_row_bytes(GT, D);
     const bool interleaved = (hdr->flags & 1u) != 0;
     const float gate_sc = hdr->gate_scale;
     const float up_sc = hdr->up_scale;
     const int nblk_g = D >> (G16 ? 4 : 5);
-    const int t_stride = gridDim.z * BM;
+    const int t_stride = gridDim.x * BM;
     const int col16 = wmma_acc_n(0, lane);
 
-    for (int t0 = blockIdx.z * BM; t0 < m_e; t0 += t_stride) {
+    for (int t0 = m_idx * BM; t0 < m_e; t0 += t_stride) {
         const int tm = (m_e - t0 < BM) ? (m_e - t0) : BM;
         if (tid < BM) sTok[tid] = (tid < tm) ? bucket_tok[beg + t0 + tid] : 0;
-        sync_lds();
+        sync_lds_halo_pf();
 
         fv8 acc[2][4];
 #pragma unroll
@@ -2454,7 +2463,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
                     if (q16 < NG) sWs[r * NG + q16] = 0.0f;
                 }
             }
-            sync_lds();
+            sync_lds_halo_pf();
 
             if (wm * 32 < tm) {
                 const bool do_m1 = (wm * 32 + 16 < tm);
@@ -2509,7 +2518,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_gguf_i8_128(
                     }
                 }
             }
-            sync_lds();
+            sync_lds_halo_pf();
         }
 
         if (wm * 32 < tm) {
@@ -2553,7 +2562,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_gguf_i8_128(
     return;
 #endif
 #if defined(__HIP_DEVICE_COMPILE__) && INK_GFX11
-    const int eid = blockIdx.y;
+    const int eid = blockIdx.z;
     const int beg = exp_off[eid];
     const int end = exp_off[eid + 1];
     const int m_e = end - beg;
@@ -2561,7 +2570,8 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_gguf_i8_128(
     constexpr bool G16 = (GT == 17u || GT == 22u);
     constexpr int NG = G16 ? 4 : 2;
     constexpr int K_PER_G = G16 ? 1 : 2;
-    if (static_cast<int>(blockIdx.z) * BM >= m_e) return;
+    const int m_idx = blockIdx.x;
+    if (m_idx * BM >= m_e) return;
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
@@ -2576,15 +2586,15 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_gguf_i8_128(
     const int l16 = lane & 15;
     const int wm = wave >> 1;
     const int wn = wave & 1;
-    const int n_blk = blockIdx.x * BN;
+    const int n_blk = blockIdx.y * BN;
     const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
     const size_t rb = hip_gguf_row_bytes(GT, inter);
     const float ext_sc = hdr->dn_scale;
     const int nblk_g = inter >> (G16 ? 4 : 5);
-    const int t_stride = gridDim.z * BM;
+    const int t_stride = gridDim.x * BM;
     const int col16 = wmma_acc_n(0, lane);
 
-    for (int t0 = blockIdx.z * BM; t0 < m_e; t0 += t_stride) {
+    for (int t0 = m_idx * BM; t0 < m_e; t0 += t_stride) {
         const int tm = (m_e - t0 < BM) ? (m_e - t0) : BM;
         fv8 acc[2][4];
 #pragma unroll
@@ -2624,7 +2634,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_gguf_i8_128(
                     if (q16 < NG) sWs[r * NG + q16] = 0.0f;
                 }
             }
-            sync_lds();
+            sync_lds_halo_pf();
 
             if (wm * 32 < tm) {
                 const bool do_m1 = (wm * 32 + 16 < tm);
@@ -2679,7 +2689,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_gguf_i8_128(
                     }
                 }
             }
-            sync_lds();
+            sync_lds_halo_pf();
         }
 
         if (wm * 32 < tm) {

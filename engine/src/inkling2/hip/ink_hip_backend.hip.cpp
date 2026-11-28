@@ -10597,6 +10597,8 @@ private:
                         const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
                         const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
+                        const dim3 g13_gguf(m_tiles_128, (2 * c_.inter + 127) / 128, c_.n_experts);
+                        const dim3 g2_gguf(m_tiles_128, (D + 127) / 128, c_.n_experts);
                         int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                         float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                         int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
@@ -10618,7 +10620,7 @@ private:
                                     const int nb32 = B * (D >> 5);
                                     k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
                                 }
-                                k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13, 256, 0, stream_>>>(
+                                k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13_gguf, 256, 0, stream_>>>(
                                     d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                             };
                             switch (gt) {
@@ -10643,7 +10645,7 @@ private:
                                     const int nb32 = tot_pairs * (c_.inter >> 5);
                                     k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
                                 }
-                                k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2, 256, 0, stream_>>>(
+                                k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2_gguf, 256, 0, stream_>>>(
                                     d_exps, d_off, aq, ad, d_by, D, c_.inter);
                             };
                             switch (gt) {
