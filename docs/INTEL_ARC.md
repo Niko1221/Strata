@@ -8,12 +8,11 @@ maxfridbe wrote the port in [#423](https://github.com/Niko1221/Strata/pull/423).
 official platform since 0.1.40.2. The maintainers test on an Arc Pro B70 (32 GB, `xe` driver) and an Arc A750 (8 GB, `i915`
 driver); results from other cards are community reports. The Mac and Windows builds have no Intel engine.
 
-For Qwen3.6-35B-A3B on an Arc B580, follow the [experimental SYCL source-build guide](QWEN36_SYCL.md). The
-instructions below use the released Intel package.
+For Qwen3.6-35B-A3B, see the [SYCL source build](QWEN36_SYCL.md).
 
 ## Quick start
 
-Install the [Terminal](INSTALL.md#the-terminal), then point `strata launch` at the folder that holds the model's `.gguf` files
+These steps use the released Intel package. Install the [Terminal](INSTALL.md#the-terminal), then point `strata launch` at the folder that holds the model's `.gguf` files
 (the Qwen3.8-Flash-Next files from ISTA-DASLab, for example IQ3_S or IQ2_XS):
 
 ```sh
@@ -28,8 +27,7 @@ pack for your model from the GGUF files (a few minutes, once), writes the run se
   add `--backend intel` once: the choice is remembered (in the settings file) for the next launch, `strata update` and the app's engine
   check. `strata launch --backend auto` goes back to the PC's own choice. Nothing is refused either way.
 - **Models are not downloaded for Intel cards yet.** Give the folder with `--model-path`; Strata does not touch your files.
-- **The draft layer (MTP) is not built for Intel cards**, so answers are a little slower than on a card with the full setup. An
-  existing `mtp/rt` folder in the data folder is used.
+- **The released Intel setup for Flash-Next** skips building the MTP draft layer and uses an existing `mtp/rt` folder when present.
 - `strata doctor --live` checks the driver, the render group and the card, and `strata update --check` shows the engine package.
 
 On Linux, `strata update` (Terminal) and Settings > Update (app) download the Intel engine package for a PC

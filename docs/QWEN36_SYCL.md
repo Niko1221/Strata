@@ -1,20 +1,13 @@
-# Experimental Qwen3.6 on Intel Arc
+# Qwen3.6 on Intel Arc
 
-An opt-in SYCL source build can run Qwen3.6-35B-A3B with hybrid CPU/GPU
-experts. Build with `STRATA_SYCL_QWEN35=ON` and use a prepared GGUF directly.
-Released packages and automatic model setup still use their existing support
-matrix. The default source build continues to report `qwen4exp`.
-
-The decoder is Strata's Qwen3.6 path ported to SYCL. For pictures, the existing
-CPU `strata-vision` helper encodes a model-matched projector and sends SVE1
-embeddings to the decoder. Hybrid execution keeps an expert arena in RAM and
-uses a bounded GPU expert cache. Plan RAM using the [Qwen3.6 model guide](QWEN36.md).
+With `STRATA_SYCL_QWEN35=ON`, one SYCL `strata` binary supports Qwen3.8-Flash-Next (`qwen4exp`) and
+Qwen3.6-35B-A3B (`qwen35moe`). It selects the decoder from the GGUF header at startup. Each engine process
+loads one model and can serve multiple sessions for that model.
 
 ## Build and check
 
-From the repository root in a [oneAPI environment](INTEL.md), run the following
-for a Battlemage B580 build. `STRATA_GGML_DIR` names a local checkout of the
-ggml dependency if the repository does not already have it.
+From the repository root, use a [oneAPI environment](INTEL.md). The B580 build was tested with oneAPI 2026.2.
+Set `STRATA_GGML_DIR` to the root of a local llama.cpp checkout if the vendored ggml dependency is unavailable.
 
 ```sh
 cmake -S engine/sycl -B build-q36-sycl -G Ninja \
@@ -34,9 +27,8 @@ ctest --test-dir build-q36-sycl -R '^strata_q36_' --output-on-failure
 
 ## Run a prepared model
 
-Start with the full Unsloth `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` and an 8192-token
-context. The following arguments select a small hybrid configuration for a
-B580 12 GB. `--mtp` is the number of draft tokens.
+This command starts the engine's serve protocol with the full Unsloth `UD-Q4_K_XL` GGUF and an 8192-token context.
+See the [model guide](MODELS.md#qwen36-35b-a3b) for RAM planning.
 
 ```sh
 build-q36-sycl/strata --native /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
@@ -44,12 +36,33 @@ build-q36-sycl/strata --native /path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
   --cpu-threads 6 --mtp 2 --no-graph --serve
 ```
 
-For the HTTP server, set `exe` to the absolute path to this `strata` binary,
-`arch` to `qwen35moe`, and `args` to the model arguments, excluding `--serve`.
-For vision, add `--vision` and configure the existing `vision` helper with the
-same model GGUF, its 2048-dimensional `mmproj-F16.gguf`, and `gpu: false`.
-The [model guide](QWEN36.md) documents the serve protocol and vision comparisons.
+For HTTP, set the config's `exe` to the absolute path to this `strata` binary, `arch` to `qwen35moe`,
+and `args` to the model arguments above without `--serve`. To reproduce the two-session MTP test, set `parallel` to
+2 and add `--batch-mtp` to `args`. From `terminal/`, use the setup Python environment or install `requirements.txt`, then run:
 
-The first scope is single-GPU Linux hybrid execution on B580 with graph
-capture off. Other Intel devices, graph capture, different quantizations and
-the default CPU quantization backend need separate qualification.
+```sh
+python -m serve.server --engine strata --config /path/to/config.json --host 127.0.0.1
+```
+
+## Images
+
+Build the CPU picture reader from the repository root:
+
+```sh
+cmake -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision --target strata-vision
+```
+
+In the server config's `vision` block, set `exe` to the absolute path to `build-vision/bin/strata-vision`,
+`model` to the same model GGUF, `mmproj` to the matching `mmproj-F16.gguf`, and `gpu` to `false`. The
+server enables image input when the block is present. The reader encodes images on the CPU and passes the
+embeddings to the SYCL engine.
+
+## Tested setup and limits
+
+The Linux Arc B580 12 GB test used hybrid CPU/GPU experts, two 8192-token session slots, MTP with two draft tokens,
+and CPU vision. The engine disables GPU command graph capture for hybrid experts. The example includes `--no-graph`
+to make that setting explicit.
+
+Other Intel devices, quantizations, GPU vision, graph capture in all-GPU mode, and the default CPU quantization
+backend still need validation for Qwen3.6.

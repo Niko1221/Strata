@@ -44,5 +44,5 @@ Model guide: [QWEN36.md](QWEN36.md).
 | NVIDIA DGX Spark | `cuda-cuda13` | package present, untested | The engine package is the same one; no page states a Qwen3.6 run on the Spark. | - |
 | AMD on Windows | `hip-rdna2`, `hip-rdna3`, `hip-rx9070` | supported | - | [QWEN36.md](QWEN36.md) |
 | AMD on Linux | `hip-halo`, `hip-rx6000`, `hip-rx7900`, `hip-rx9070` | supported | - | [QWEN36.md](QWEN36.md) |
-| Intel Arc on Linux | none | experimental source build: B580 12 GB | Unsloth UD-Q4_K_XL, CPU vision and graph capture off. See the [SYCL source build](QWEN36_SYCL.md). | - |
+| Intel Arc on Linux | none | experimental source build: B580 12 GB (Tested) | Tested with Unsloth UD-Q4_K_XL. See the [SYCL source build](QWEN36_SYCL.md). | - |
 | Apple silicon | none | does not run | The Mac engine does not run this family ([QWEN36.md](QWEN36.md)). | - |
