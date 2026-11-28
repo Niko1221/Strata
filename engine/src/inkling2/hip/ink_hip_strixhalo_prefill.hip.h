@@ -2191,24 +2191,37 @@ __global__ void __launch_bounds__(256) k_quant_f16_to_q8_32(
     if (sub == 0) dst_d[blk] = am * (1.0f / 127.0f);
 }
 
+// Carry-free branchless SWAR sign application for 4 packed unsigned magnitudes (each in [0..127]) in uint32.
+__device__ __forceinline__ int swar_apply_signs4_i8(uint32_t g, uint32_t nib) {
+    const uint32_t e = (nib & 1u) | ((nib & 2u) << 7) | ((nib & 4u) << 14) | ((nib & 8u) << 21);
+    const uint32_t m = e * 0xFFu;
+    const uint32_t a = g ^ m;
+    return static_cast<int>(((a & 0x7F7F7F7Fu) + e) ^ (a & 0x80808080u));
+}
+
+// Register-resident 4x IQ4_NL nibble LUT via v_perm_b32 (eliminates __constant__ scalar-cache serialization).
+__device__ __forceinline__ int swar_iq4nl_lut4_i8(uint32_t nibs) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr uint32_t L0 = 0xBFAD9881u;  // -127, -104, -83, -65
+    constexpr uint32_t L1 = 0xF6EADDCFu;  //  -49,  -35, -22, -10
+    constexpr uint32_t H0 = 0x26190D01u;  //    1,   13,  25,  38
+    constexpr uint32_t H1 = 0x71594535u;  //   53,   69,  89, 113
+    const uint32_t sel = nibs & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(L1, L0, sel);
+    const uint32_t hi = __builtin_amdgcn_perm(H1, H0, sel);
+    const uint32_t mask = ((nibs & 0x08080808u) >> 3) * 0xFFu;
+    return static_cast<int>(lo ^ ((lo ^ hi) & mask));
+#else
+    return pack4_i8(
+        kHaloIq4NlI8[nibs & 15u], kHaloIq4NlI8[(nibs >> 8) & 15u],
+        kHaloIq4NlI8[(nibs >> 16) & 15u], kHaloIq4NlI8[(nibs >> 24) & 15u]);
+#endif
+}
+
 // Pack 8 unsigned magnitude bytes from uint64 codebook entry + 8 sign bits into two packed int8x4 words.
 __device__ __forceinline__ void pack8_u64_signs_i8(uint64_t g, uint32_t sg, int& out0, int& out1) {
-    int p[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int base = half * 4;
-        const int m0 = static_cast<int>((g >> ((base + 0) * 8)) & 255u);
-        const int m1 = static_cast<int>((g >> ((base + 1) * 8)) & 255u);
-        const int m2 = static_cast<int>((g >> ((base + 2) * 8)) & 255u);
-        const int m3 = static_cast<int>((g >> ((base + 3) * 8)) & 255u);
-        p[half] = pack4_i8(
-            ((sg >> (base + 0)) & 1u) ? -m0 : m0,
-            ((sg >> (base + 1)) & 1u) ? -m1 : m1,
-            ((sg >> (base + 2)) & 1u) ? -m2 : m2,
-            ((sg >> (base + 3)) & 1u) ? -m3 : m3);
-    }
-    out0 = p[0];
-    out1 = p[1];
+    out0 = swar_apply_signs4_i8(static_cast<uint32_t>(g), sg & 0xFu);
+    out1 = swar_apply_signs4_i8(static_cast<uint32_t>(g >> 32), sg >> 4);
 }
 
 // Decode 16 consecutive weights (16-aligned `col`) from any of the 8 GSQ-RCO GGUF types into exact int8x16 + scale.
@@ -2228,11 +2241,7 @@ __device__ __forceinline__ void decode_gguf_16_i8(
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
             const uint32_t r4 = ld_u32_unaligned(blk + 2 + w * 4);
-            out[w] = pack4_i8(
-                kHaloIq4NlI8[(r4 >> qsh) & 15u],
-                kHaloIq4NlI8[(r4 >> (8u + qsh)) & 15u],
-                kHaloIq4NlI8[(r4 >> (16u + qsh)) & 15u],
-                kHaloIq4NlI8[(r4 >> (24u + qsh)) & 15u]);
+            out[w] = swar_iq4nl_lut4_i8((r4 >> qsh) & 0x0F0F0F0Fu);
         }
     } else if constexpr (GT == 42u) {  // Q2_0: 64 elems = 18 B
         const int b = col >> 6, in64 = col & 63;
@@ -2242,11 +2251,8 @@ __device__ __forceinline__ void decode_gguf_16_i8(
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
             const uint32_t qb = (q32 >> (w * 8)) & 0xFFu;
-            out[w] = pack4_i8(
-                static_cast<int>(qb & 3u) - 1,
-                static_cast<int>((qb >> 2) & 3u) - 1,
-                static_cast<int>((qb >> 4) & 3u) - 1,
-                static_cast<int>((qb >> 6) & 3u) - 1);
+            const uint32_t v = (qb & 3u) | (((qb >> 2) & 3u) << 8) | (((qb >> 4) & 3u) << 16) | (((qb >> 6) & 3u) << 24);
+            out[w] = static_cast<int>(((v | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
         }
     } else if constexpr (GT == 21u) {  // IQ3_S: 256 elems = 110 B
         const int b = col >> 8, idx = col & 255;
@@ -2262,16 +2268,8 @@ __device__ __forceinline__ void decode_gguf_16_i8(
             const uint32_t g1 = strata::ink::kInkIq3SGrid[blk[2 + ib * 8 + 2 * l] | ((qh << (8 - 2 * l)) & 256u)];
             const uint32_t g2 = strata::ink::kInkIq3SGrid[blk[2 + ib * 8 + 2 * l + 1] | ((qh << (7 - 2 * l)) & 256u)];
             const uint32_t sg = blk[74 + ib * 4 + l];
-            const int m0 = static_cast<int>(g1 & 255u), m1 = static_cast<int>((g1 >> 8) & 255u);
-            const int m2 = static_cast<int>((g1 >> 16) & 255u), m3 = static_cast<int>((g1 >> 24) & 255u);
-            out[p * 2 + 0] = pack4_i8(
-                (sg & 1u) ? -m0 : m0, (sg & 2u) ? -m1 : m1,
-                (sg & 4u) ? -m2 : m2, (sg & 8u) ? -m3 : m3);
-            const int n0 = static_cast<int>(g2 & 255u), n1 = static_cast<int>((g2 >> 8) & 255u);
-            const int n2 = static_cast<int>((g2 >> 16) & 255u), n3 = static_cast<int>((g2 >> 24) & 255u);
-            out[p * 2 + 1] = pack4_i8(
-                (sg & 16u) ? -n0 : n0, (sg & 32u) ? -n1 : n1,
-                (sg & 64u) ? -n2 : n2, (sg & 128u) ? -n3 : n3);
+            out[p * 2 + 0] = swar_apply_signs4_i8(g1, sg & 0xFu);
+            out[p * 2 + 1] = swar_apply_signs4_i8(g2, sg >> 4);
         }
     } else if constexpr (GT == 18u) {  // IQ3_XXS: 256 elems = 98 B
         const int b = col >> 8, idx = col & 255;
@@ -2287,16 +2285,8 @@ __device__ __forceinline__ void decode_gguf_16_i8(
             const uint8_t signs = kHipIq3XxsSigns[(aux32 >> static_cast<uint32_t>(7 * l)) & 127u];
             const uint32_t g1 = kHipIq3XxsGrid[qs[ib32 * 8 + 2 * l + 0]];
             const uint32_t g2 = kHipIq3XxsGrid[qs[ib32 * 8 + 2 * l + 1]];
-            const int m0 = static_cast<int>(g1 & 255u), m1 = static_cast<int>((g1 >> 8) & 255u);
-            const int m2 = static_cast<int>((g1 >> 16) & 255u), m3 = static_cast<int>((g1 >> 24) & 255u);
-            out[p * 2 + 0] = pack4_i8(
-                (signs & 1u) ? -m0 : m0, (signs & 2u) ? -m1 : m1,
-                (signs & 4u) ? -m2 : m2, (signs & 8u) ? -m3 : m3);
-            const int n0 = static_cast<int>(g2 & 255u), n1 = static_cast<int>((g2 >> 8) & 255u);
-            const int n2 = static_cast<int>((g2 >> 16) & 255u), n3 = static_cast<int>((g2 >> 24) & 255u);
-            out[p * 2 + 1] = pack4_i8(
-                (signs & 16u) ? -n0 : n0, (signs & 32u) ? -n1 : n1,
-                (signs & 64u) ? -n2 : n2, (signs & 128u) ? -n3 : n3);
+            out[p * 2 + 0] = swar_apply_signs4_i8(g1, signs & 0xFu);
+            out[p * 2 + 1] = swar_apply_signs4_i8(g2, signs >> 4);
         }
     } else if constexpr (GT == 16u) {  // IQ2_XXS: 256 elems = 66 B
         const int b = col >> 8, idx = col & 255;
