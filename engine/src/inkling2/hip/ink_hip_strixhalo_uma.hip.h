@@ -1324,6 +1324,160 @@ __global__ void __launch_bounds__(256) k3_flash_global_gqa_prefill_wmma_halo(
 #endif
 }
 
+// Opt-in GQA-grouped FlashDecoding Stage 1 (B <= 4, FP16 KV):
+// Loads each KV token once across all GQA_G query heads sharing a KV head.
+// Grid: (n_kv_heads, M, KSPLITS), Block: 256
+template <int GQA_G, int KSPLITS>
+__global__ void __launch_bounds__(256) k3_flash_gqa_splitkv_part_halo(
+    const float* __restrict__ Q,
+    const float* __restrict__ rel_bias,
+    const float* __restrict__ sink_logit,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ page_table,
+    int max_pages_per_slot,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int wave = threadIdx.x >> 5;      // 0..7
+    const int lane = threadIdx.x & 31;
+    const int kvh = blockIdx.x;
+    const int m = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (kvh >= n_kv_heads || m >= M || sp >= KSPLITS) return;
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const int d0 = lane * 4;
+    const int qh_base = kvh * GQA_G;
+    const int slot = slot_ids[m];
+    const int cur_pos = pos[m];
+    const float scale = rsqrtf(128.0f) * kLog2e;
+
+    float q0[GQA_G], q1[GQA_G], q2[GQA_G], q3[GQA_G];
+    float o0[GQA_G], o1[GQA_G], o2[GQA_G], o3[GQA_G];
+    float max_l[GQA_G], sum_exp[GQA_G];
+    const float* rb_row[GQA_G];
+#pragma unroll
+    for (int g = 0; g < GQA_G; ++g) {
+        const int qh = qh_base + g;
+        const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
+        q0[g] = qv.x * scale; q1[g] = qv.y * scale; q2[g] = qv.z * scale; q3[g] = qv.w * scale;
+        o0[g] = 0.0f; o1[g] = 0.0f; o2[g] = 0.0f; o3[g] = 0.0f;
+        max_l[g] = (sp == 0 && wave == 0 && sink_logit)
+            ? (sink_logit[static_cast<size_t>(m) * n_q_heads + qh] * kLog2e) : -1e30f;
+        sum_exp[g] = (sp == 0 && wave == 0 && sink_logit) ? 1.0f : 0.0f;
+        rb_row[g] = rel_bias ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
+    }
+
+    const int elems = n_kv_heads * 128;
+    const int kv_off = kvh * 128 + d0;
+    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
+
+    auto accum_token = [&](size_t base, int dist, bool check_rb) {
+        const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
+        const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
+        h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+        float pdot[GQA_G];
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            pdot[g] = halfwave16_sum(fmaf(q0[g], k0, fmaf(q1[g], k1, fmaf(q2[g], k2, q3[g] * k3))));
+        }
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            float sc = pdot[g] + __shfl_xor(pdot[g], 16, 32);
+            if (check_rb && rb_row[g] && dist < max_rel) sc += rb_row[g][dist] * kLog2e;
+            const float new_max = fmaxf(max_l[g], sc);
+            const float alpha = fast_exp2f_halo(max_l[g] - new_max);
+            const float beta = fast_exp2f_halo(sc - new_max);
+            o0[g] = fmaf(o0[g], alpha, beta * v0);
+            o1[g] = fmaf(o1[g], alpha, beta * v1);
+            o2[g] = fmaf(o2[g], alpha, beta * v2);
+            o3[g] = fmaf(o3[g], alpha, beta * v3);
+            sum_exp[g] = fmaf(sum_exp[g], alpha, beta);
+            max_l[g] = new_max;
+        }
+    };
+
+    if (swa_window <= 0) {
+        const int n_pages = (cur_pos >> 6) + 1;
+        const int pg_chunk = (n_pages + KSPLITS - 1) / KSPLITS;
+        const int pg_beg = sp * pg_chunk;
+        const int pg_end = min(n_pages, pg_beg + pg_chunk);
+        for (int pg = pg_beg; pg < pg_end; ++pg) {
+            const int kb = pg * 64;
+            const int t_end = min(64, cur_pos - kb + 1);
+            const size_t tok_pg_base = static_cast<size_t>(pt_row[pg]) * 64;
+            const bool pg_has_rb = (rb_row[0] != nullptr) && ((cur_pos - (kb + t_end - 1)) < max_rel);
+            if (pg_has_rb) {
+                for (int t = wave; t < t_end; t += 8) {
+                    const size_t base = (tok_pg_base + static_cast<size_t>(t)) * elems + kv_off;
+                    accum_token(base, cur_pos - (kb + t), true);
+                }
+            } else {
+                for (int t = wave; t < t_end; t += 8) {
+                    const size_t base = (tok_pg_base + static_cast<size_t>(t)) * elems + kv_off;
+                    accum_token(base, 0, false);
+                }
+            }
+        }
+    } else {
+        const int k_start = (cur_pos >= swa_window) ? (cur_pos - swa_window + 1) : 0;
+        const int total_kv = cur_pos - k_start + 1;
+        const int chunk = (total_kv + KSPLITS - 1) / KSPLITS;
+        const int sp_beg = k_start + sp * chunk;
+        const int sp_end = min(cur_pos + 1, sp_beg + chunk);
+        for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
+            const int ring_p = kp % swa_ring;
+            const int phys = pt_row[ring_p >> 6];
+            const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
+            const size_t base = tok_base * elems + kv_off;
+            accum_token(base, cur_pos - kp, true);
+        }
+    }
+
+    __shared__ float s_max[GQA_G][8];
+    __shared__ float s_sum[GQA_G][8];
+    __shared__ alignas(16) float4 s_o[GQA_G][8][32];
+#pragma unroll
+    for (int g = 0; g < GQA_G; ++g) {
+        if (lane == 0) { s_max[g][wave] = max_l[g]; s_sum[g][wave] = sum_exp[g]; }
+        s_o[g][wave][lane] = make_float4(o0[g], o1[g], o2[g], o3[g]);
+    }
+    sync_lds_halo();
+
+    if (wave < GQA_G) {
+        const int g = wave;
+        float gmax = -1e30f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_max[g][w]);
+        float tot_s = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[g][w] > 0.0f) {
+                const float wt = fast_exp2f_halo(s_max[g][w] - gmax);
+                tot_s += wt * s_sum[g][w];
+                const float4 p = s_o[g][w][lane];
+                r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+            }
+        }
+        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + (qh_base + g)) * KSPLITS + sp) * 130;
+        *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
+        if (lane == 0) {
+            dst[128] = (tot_s > 0.0f) ? (gmax * kLn2) : -1e30f;
+            dst[129] = tot_s;
+        }
+    }
+}
+
 // Tail SWA ring commit after intra-chunk FlashAttn: writes only the last min(M, swa_ring) tokens
 // from K_chunk / V_chunk into the fixed 1024-entry swa_pools_ ring!
 // Grid: (n_tail,), Block: 256
