@@ -1808,11 +1808,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) return;
 
-    __shared__ alignas(16) uint2 sXq[BM * LD4];   // 5,120 B
-    __shared__ alignas(16) uint2 sWq[BN * LD4];   // 5,120 B
-    __shared__ float sXd[BM];                     //   512 B
-    __shared__ float sWs[BN];                     //   512 B
-    __shared__ int32_t sTok[BM];                  //   512 B -> 11.8 KB (4 WG/CU!)
+    __shared__ alignas(16) uint2 sXq[2][BM * LD4];  // 10,240 B
+    __shared__ alignas(16) uint2 sWq[2][BN * LD4];  // 10,240 B
+    __shared__ float sXd[2][BM];                    //  1,024 B
+    __shared__ float sWs[2][BN];                    //  1,024 B
+    __shared__ int32_t sTok[BM];                    //    512 B -> 23.0 KB (2 WG/CU!)
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1837,13 +1837,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
         if (tid < BM) sTok[tid] = (tid < tm) ? bucket_tok[beg + t0 + tid] : 0;
         sync_lds();
 
-        fv8 acc[2][4];
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = fv8_zero();
-
-        for (int k0 = 0; k0 < D; k0 += BK) {
+        auto load_tile = [&](int k0, uint2 rxq[2], uint2 rwq[2], float rxd[2], float rws[2]) {
             const int kb64 = k0 >> 6;
             const int kb16 = k0 >> 4;
             const int s = k0 >> 8;
@@ -1854,23 +1848,50 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
                 const int r = idx >> 2, q16 = idx & 3;
                 if (r < tm) {
                     const int tok = sTok[r];
-                    sXq[r * LD4 + q16] = X_q4[static_cast<size_t>(tok) * nblk16 + kb16 + q16];
-                    if (q16 == 0) sXd[r] = X_d64[static_cast<size_t>(tok) * nblk64 + kb64];
+                    rxq[iter] = X_q4[static_cast<size_t>(tok) * nblk16 + kb16 + q16];
+                    if (q16 == 0) rxd[iter] = X_d64[static_cast<size_t>(tok) * nblk64 + kb64];
                 } else {
-                    sXq[r * LD4 + q16] = make_uint2(0u, 0u);
-                    if (q16 == 0) sXd[r] = 0.0f;
+                    rxq[iter] = make_uint2(0u, 0u);
+                    if (q16 == 0) rxd[iter] = 0.0f;
                 }
                 const int gn = n_blk + r;
                 if (gn < N) {
                     const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    sWq[r * LD4 + q16] = decode_sk23_16_i4(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
+                    rwq[iter] = decode_sk23_16_i4(blk + 6, code, (g << 6) + q16 * 16);
+                    if (q16 == 0) rws[iter] = decode_sk_sub_eff_i8(blk, code, g);
                 } else {
-                    sWq[r * LD4 + q16] = make_uint2(0u, 0u);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                    rwq[iter] = make_uint2(0u, 0u);
+                    if (q16 == 0) rws[iter] = 0.0f;
                 }
             }
-            sync_lds();
+        };
+        auto store_tile = [&](int buf, const uint2 rxq[2], const uint2 rwq[2], const float rxd[2], const float rws[2]) {
+#pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                const int idx = iter * 256 + tid;
+                const int r = idx >> 2, q16 = idx & 3;
+                sXq[buf][r * LD4 + q16] = rxq[iter];
+                sWq[buf][r * LD4 + q16] = rwq[iter];
+                if (q16 == 0) { sXd[buf][r] = rxd[iter]; sWs[buf][r] = rws[iter]; }
+            }
+        };
+
+        uint2 rxq[2], rwq[2];
+        float rxd[2] = {0.0f, 0.0f}, rws[2] = {0.0f, 0.0f};
+        load_tile(0, rxq, rwq, rxd, rws);
+        store_tile(0, rxq, rwq, rxd, rws);
+        sync_lds();
+
+        fv8 acc[2][4];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = fv8_zero();
+
+        int buf = 0;
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            const int kn = k0 + BK;
+            if (kn < D) load_tile(kn, rxq, rwq, rxd, rws);
 
             if (wm * 32 < tm) {
                 const bool do_m1 = (wm * 32 + 16 < tm);
@@ -1881,30 +1902,30 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
                     for (int ni = 0; ni < 4; ++ni) iacc[mi][ni] = iv8_zero();
 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
-                    iv2 b0 = wmma_ld_i4_k16_g11(&sWq[(wn * 64 +  0 + l16) * LD4 + kk]);
-                    iv2 b1 = wmma_ld_i4_k16_g11(&sWq[(wn * 64 + 16 + l16) * LD4 + kk]);
-                    iv2 b2 = wmma_ld_i4_k16_g11(&sWq[(wn * 64 + 32 + l16) * LD4 + kk]);
-                    iv2 b3 = wmma_ld_i4_k16_g11(&sWq[(wn * 64 + 48 + l16) * LD4 + kk]);
-                    iv2 a0 = wmma_ld_i4_k16_g11(&sXq[(wm * 32 + l16) * LD4 + kk]);
+                    iv2 b0 = wmma_ld_i4_k16_g11(&sWq[buf][(wn * 64 +  0 + l16) * LD4 + kk]);
+                    iv2 b1 = wmma_ld_i4_k16_g11(&sWq[buf][(wn * 64 + 16 + l16) * LD4 + kk]);
+                    iv2 b2 = wmma_ld_i4_k16_g11(&sWq[buf][(wn * 64 + 32 + l16) * LD4 + kk]);
+                    iv2 b3 = wmma_ld_i4_k16_g11(&sWq[buf][(wn * 64 + 48 + l16) * LD4 + kk]);
+                    iv2 a0 = wmma_ld_i4_k16_g11(&sXq[buf][(wm * 32 + l16) * LD4 + kk]);
                     iacc[0][0] = wmma_iu4_k16_g11(a0, b0, iacc[0][0]);
                     iacc[0][1] = wmma_iu4_k16_g11(a0, b1, iacc[0][1]);
                     iacc[0][2] = wmma_iu4_k16_g11(a0, b2, iacc[0][2]);
                     iacc[0][3] = wmma_iu4_k16_g11(a0, b3, iacc[0][3]);
                     if (do_m1) {
-                        iv2 a1 = wmma_ld_i4_k16_g11(&sXq[(wm * 32 + 16 + l16) * LD4 + kk]);
+                        iv2 a1 = wmma_ld_i4_k16_g11(&sXq[buf][(wm * 32 + 16 + l16) * LD4 + kk]);
                         iacc[1][0] = wmma_iu4_k16_g11(a1, b0, iacc[1][0]);
                         iacc[1][1] = wmma_iu4_k16_g11(a1, b1, iacc[1][1]);
                         iacc[1][2] = wmma_iu4_k16_g11(a1, b2, iacc[1][2]);
                         iacc[1][3] = wmma_iu4_k16_g11(a1, b3, iacc[1][3]);
                     }
                 }
-                const float ws0 = sWs[wn * 64 +  0 + col16];
-                const float ws1 = sWs[wn * 64 + 16 + col16];
-                const float ws2 = sWs[wn * 64 + 32 + col16];
-                const float ws3 = sWs[wn * 64 + 48 + col16];
+                const float ws0 = sWs[buf][wn * 64 +  0 + col16];
+                const float ws1 = sWs[buf][wn * 64 + 16 + col16];
+                const float ws2 = sWs[buf][wn * 64 + 32 + col16];
+                const float ws3 = sWs[buf][wn * 64 + 48 + col16];
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    const float xd0 = sXd[wm * 32 + wmma_acc_m(r, lane)];
+                    const float xd0 = sXd[buf][wm * 32 + wmma_acc_m(r, lane)];
                     acc[0][0][r] = fmaf(static_cast<float>(iacc[0][0][r]), xd0 * ws0, acc[0][0][r]);
                     acc[0][1][r] = fmaf(static_cast<float>(iacc[0][1][r]), xd0 * ws1, acc[0][1][r]);
                     acc[0][2][r] = fmaf(static_cast<float>(iacc[0][2][r]), xd0 * ws2, acc[0][2][r]);
@@ -1913,7 +1934,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
                 if (do_m1) {
 #pragma unroll
                     for (int r = 0; r < 8; ++r) {
-                        const float xd1 = sXd[wm * 32 + 16 + wmma_acc_m(r, lane)];
+                        const float xd1 = sXd[buf][wm * 32 + 16 + wmma_acc_m(r, lane)];
                         acc[1][0][r] = fmaf(static_cast<float>(iacc[1][0][r]), xd1 * ws0, acc[1][0][r]);
                         acc[1][1][r] = fmaf(static_cast<float>(iacc[1][1][r]), xd1 * ws1, acc[1][1][r]);
                         acc[1][2][r] = fmaf(static_cast<float>(iacc[1][2][r]), xd1 * ws2, acc[1][2][r]);
@@ -1921,7 +1942,11 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_sk_iu4_128(
                     }
                 }
             }
-            sync_lds();
+            if (kn < D) {
+                store_tile(buf ^ 1, rxq, rwq, rxd, rws);
+                sync_lds();
+                buf ^= 1;
+            }
         }
 
         if (wm * 32 < tm) {
