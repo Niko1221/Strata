@@ -1095,6 +1095,7 @@ def start_server(cfg_path, log_out, port, ready_wait=None):
     if ready_wait is None:
         ready_wait = ready_max_s()
     env = dict(os.environ, LD_LIBRARY_PATH="/opt/rocm/core-10.0/lib", HIP_VISIBLE_DEVICES="0")
+    env.setdefault("STRATA_TUNED_FLAGS", "0")   # an arm is exactly its config: the server adds no per-hardware tuned flags (strata_control/tuned_flags.py)
     preread_for_config(cfg_path, once=True)   # T-1006: a no-op when the caller did it already, or ABTEST_PREREAD is off
     try:
         log_size = os.path.getsize(json.loads(Path(cfg_path).read_text()).get("log"))   # STARTLOAD: the engine log is appended to
