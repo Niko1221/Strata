@@ -15,11 +15,11 @@ const load = async name => {
 const withI18n = async entry => {
   const built = await build({ stdin: { contents: `export * from './src/lib/i18n'; export * from './src/lib/${entry}';`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await mod.loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
+  for (const l of ['zh', 'zh-TW', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await mod.loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
   return mod;
 };
 
-const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const languages = ['en', 'zh', 'zh-TW', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
 test('the ui catalogs have the same keys and placeholders in all nine languages, none still English, none in another catalog', () => {
   const en = locale('ui-en');
@@ -243,7 +243,12 @@ test('#4722 paragraphs, lists and quotes share one measure; tables and code bloc
 test('#3723 a first start opens in the first of the computer\'s languages that Strata has', async () => {
   const { detectLanguage } = await withI18n('language-detect.ts');
   assert.equal(detectLanguage(['zh-CN', 'en']), 'zh');
-  assert.equal(detectLanguage(['zh-TW']), 'zh');
+  assert.equal(detectLanguage(['zh-TW']), 'zh-TW');
+  assert.equal(detectLanguage(['zh-HK', 'en']), 'zh-TW');
+  assert.equal(detectLanguage(['zh-Hant-TW']), 'zh-TW');
+  assert.equal(detectLanguage(['zh_TW']), 'zh-TW');
+  assert.equal(detectLanguage(['zh-Hans-HK']), 'zh', 'a Simplified script tag wins over the region');
+  assert.equal(detectLanguage(['zh-SG']), 'zh');
   assert.equal(detectLanguage(['pt-BR']), 'pt');
   assert.equal(detectLanguage(['sv-SE', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
   assert.equal(detectLanguage(['ja']), 'ja');

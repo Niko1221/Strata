@@ -1,0 +1,16 @@
+{
+ "fixa01": "正在檢查您的電腦可以執行什麼…",
+ "fixa02": "這需要幾秒鐘。",
+ "fixa03": "待下載",
+ "fixa04": "正在下載一個能加快回答速度的小助手。此操作只進行一次。",
+ "fixa05": "仍在檢查。首次啟動時最多可能需要一分鐘。",
+ "contextOptimizerHint": "程式設計助手需要騰出上下文空間時，由小型本地模型從較早的助手訊息和工具結果中選擇摘錄。預設關閉。選擇失敗時會使用常規摘要。",
+ "contextOptimizerConfigure": "配置本地模型",
+ "contextOptimizerEnable": "啟用 Context Optimizer",
+ "contextOptimizerTimeout": "超時秒數",
+ "contextOptimizerUnavailable": "無法讀取 Context Optimizer 設定。",
+ "contextOptimizerTest": "測試模型",
+ "contextOptimizerTestSuccess": "模型測試通過（{0} 毫秒）。",
+ "contextOptimizerTestFailure": "本地模型未返回有效選擇。請檢查伺服器、模型 ID 和超時設定。",
+ "contextOptimizerSaved": "已儲存。正在執行的聊天結束後，下一次助手請求會應用此設定。"
+}
