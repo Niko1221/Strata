@@ -1,0 +1,41 @@
+{
+ "exe": "<REPO>/build-hip/strata",
+ "args": [
+  "--pack",
+  "<STRATA_DATA>/packs/iq2_xs",
+  "--native",
+  "<STRATA_DATA>/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+  "--ple-gguf",
+  "<STRATA_DATA>/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf",
+  "--expert-profile",
+  "<REPO>/terminal/data/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "auto",
+  "--spec",
+  "4",
+  "--spec-min-p",
+  "0.5",
+  "--mtp",
+  "<STRATA_DATA>/mtp/rt",
+  "--max-context",
+  "131072",
+  "--kv",
+  "int8",
+  "--kv-resident",
+  "32768"
+ ],
+ "cwd": "<REPO>/terminal",
+ "tokenizer": "<STRATA_DATA>/packs/iq2_xs/tokenizer",
+ "model_name": "qwen3.8-flash-next-iq2_xs",
+ "log": "<REPO>/terminal/strata-iq2_xs.log",
+ "lib_dirs": [
+  "/opt/rocm/core-10.0/lib"
+ ],
+ "port": 8080,
+ "backend": "hip",
+ "env": {
+  "STRATA_HIPBLASLT_TUNING": "<REPO>/terminal/tools/hip/gfx1100-hipblaslt-100401.txt"
+ }
+}
