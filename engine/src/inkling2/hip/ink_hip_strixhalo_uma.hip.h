@@ -368,6 +368,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
     constexpr int LDK = HD + 8;   // 136 -> 64 * 136 * 2 = 17,408 B
     constexpr int LDV = BK + 8;   //  72 -> 128 * 72 * 2 = 18,432 B
     constexpr int LDP = BK + 8;   //  72 -> 128 * 72 * 2 = 18,432 B
+    constexpr float kLog2e = 1.4426950408889634f;
 
     union KvBuf {
         alignas(16) half_t sK[BK * LDK];
@@ -390,9 +391,9 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
     const int elems = n_kv_heads * HD;
     const int kv_off = kvh * HD;
     const int32_t* pt_row = page_table + slot * max_pages_per_slot;
-    const float scale = rsqrtf(128.0f);
+    const float scale = rsqrtf(128.0f) * kLog2e;
 
-    // 1. Load Q[128, 128] in two 64-row halves through kv.sK into each wave's persistent q_frag[8]!
+    // 1. Load Q[128, 128] in two 64-row halves through kv.sK into each wave's persistent q_frag[8] (pre-scaled by log2(e)/sqrt(128))!
     wmma_h_t q_frag[8];
     for (int half_q = 0; half_q < 2; ++half_q) {
         const int r_base = half_q * 64;
@@ -432,10 +433,10 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
             half_t* dst = &sR[r * 16 + c4 * 4];
             if (gm < M && c4 * 4 < d_rel) {
                 const float* rp = R_clip + (static_cast<size_t>(gm) * n_q_heads + qh) * d_rel + c4 * 4;
-                dst[0] = static_cast<half_t>(rp[0]);
-                dst[1] = static_cast<half_t>(rp[1]);
-                dst[2] = static_cast<half_t>(rp[2]);
-                dst[3] = static_cast<half_t>(rp[3]);
+                dst[0] = static_cast<half_t>(rp[0] * kLog2e);
+                dst[1] = static_cast<half_t>(rp[1] * kLog2e);
+                dst[2] = static_cast<half_t>(rp[2] * kLog2e);
+                dst[3] = static_cast<half_t>(rp[3] * kLog2e);
             } else {
                 dst[0] = static_cast<half_t>(0.0f); dst[1] = static_cast<half_t>(0.0f);
                 dst[2] = static_cast<half_t>(0.0f); dst[3] = static_cast<half_t>(0.0f);
@@ -459,7 +460,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
         row_gm[r] = gm;
         row_pos[r] = base_pos + gm;
         if (sink_logit && gm < M) {
-            row_max[r] = sink_logit[static_cast<size_t>(gm) * n_q_heads + qh];
+            row_max[r] = sink_logit[static_cast<size_t>(gm) * n_q_heads + qh] * kLog2e;
             row_sum[r] = 1.0f;
         } else {
             row_max[r] = -1e30f;
@@ -526,10 +527,10 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
         sync_lds();
 
         // 3C. Register-only 16-lane online softmax + ON-THE-FLY FUSED rel_logits_proj from LDS sR!
-        // ZERO persistent r_row VGPRs -> eliminates 64-VGPR register spill on 97% Global KV blocks!
         const int col16 = wmma_acc_n(0, lane);
         const bool blk_has_rb = (has_rel && (kb + BK - 1) > (q_min_pos - max_rel));
         const bool blk_full_causal = (kb + BK - 1 <= q_min_pos) && (swa_window <= 0 || (q_max_pos - kb < swa_window));
+        const bool blk_all_rb = (blk_has_rb && blk_full_causal && (q_max_pos - kb < max_rel));
 
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -542,6 +543,27 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     const float val = s_acc[kt][r];
+                    sv[kt] = val;
+                    lmax = fmaxf(lmax, val);
+                }
+            } else if (blk_all_rb && gm < M) {
+                const uint4 rl = *reinterpret_cast<const uint4*>(&sR[local_row * 16 + 0]);
+                const uint4 rh = *reinterpret_cast<const uint4*>(&sR[local_row * 16 + 8]);
+                const int d_base = qp - (kb + col16);
+#pragma unroll
+                for (int kt = 0; kt < 4; ++kt) {
+                    const half_t* pr = rel_proj_t + static_cast<size_t>(d_base - kt * 16) * 16;
+                    const uint4 pl = *reinterpret_cast<const uint4*>(pr + 0);
+                    const uint4 ph = *reinterpret_cast<const uint4*>(pr + 8);
+                    float val = s_acc[kt][r];
+                    val = fdot2_f32(rl.x, pl.x, val);
+                    val = fdot2_f32(rl.y, pl.y, val);
+                    val = fdot2_f32(rl.z, pl.z, val);
+                    val = fdot2_f32(rl.w, pl.w, val);
+                    val = fdot2_f32(rh.x, ph.x, val);
+                    val = fdot2_f32(rh.y, ph.y, val);
+                    val = fdot2_f32(rh.z, ph.z, val);
+                    val = fdot2_f32(rh.w, ph.w, val);
                     sv[kt] = val;
                     lmax = fmaxf(lmax, val);
                 }
@@ -561,15 +583,14 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                             const half_t* pr = rel_proj_t + static_cast<size_t>(dist) * 16;
                             const uint4 pl = *reinterpret_cast<const uint4*>(pr + 0);
                             const uint4 ph = *reinterpret_cast<const uint4*>(pr + 8);
-                            float rb = fdot2_f32(rl.x, pl.x, 0.0f);
-                            rb = fdot2_f32(rl.y, pl.y, rb);
-                            rb = fdot2_f32(rl.z, pl.z, rb);
-                            rb = fdot2_f32(rl.w, pl.w, rb);
-                            rb = fdot2_f32(rh.x, ph.x, rb);
-                            rb = fdot2_f32(rh.y, ph.y, rb);
-                            rb = fdot2_f32(rh.z, ph.z, rb);
-                            rb = fdot2_f32(rh.w, ph.w, rb);
-                            val += rb;
+                            val = fdot2_f32(rl.x, pl.x, val);
+                            val = fdot2_f32(rl.y, pl.y, val);
+                            val = fdot2_f32(rl.z, pl.z, val);
+                            val = fdot2_f32(rl.w, pl.w, val);
+                            val = fdot2_f32(rh.x, ph.x, val);
+                            val = fdot2_f32(rh.y, ph.y, val);
+                            val = fdot2_f32(rh.z, ph.z, val);
+                            val = fdot2_f32(rh.w, ph.w, val);
                         }
                         sv[kt] = val;
                         lmax = fmaxf(lmax, val);
@@ -585,7 +606,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
 
             const float nm = fmaxf(row_max[r], lmax);
             if (nm > row_max[r]) {
-                const float alpha = (row_sum[r] > 0.0f) ? __expf(row_max[r] - nm) : 0.0f;
+                const float alpha = (row_sum[r] > 0.0f) ? exp2f(row_max[r] - nm) : 0.0f;
 #pragma unroll
                 for (int d = 0; d < 8; ++d) o_acc[d][r] *= alpha;
                 row_sum[r] *= alpha;
@@ -595,7 +616,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
             float lsum = 0.0f;
 #pragma unroll
             for (int kt = 0; kt < 4; ++kt) {
-                const float pv = (sv[kt] > -1e20f) ? __expf(sv[kt] - nm) : 0.0f;
+                const float pv = (sv[kt] > -1e20f) ? exp2f(sv[kt] - nm) : 0.0f;
                 lsum += pv;
                 sP[local_row * LDP + kt * 16 + col16] = static_cast<half_t>(pv);
             }
