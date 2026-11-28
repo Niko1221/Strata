@@ -820,6 +820,17 @@ public:
                                         false
 #endif
         );
+        // STRATA_INK_PREFILL_CHUNK=N: tokens per prompt batch instead of the card's guard (512 on the 780M under Linux). Bigger
+        // batches give each expert more rows; the visits between flushes shrink in proportion, so a submission stays as long.
+        if (const char* ev = std::getenv("STRATA_INK_PREFILL_CHUNK"); ev && *ev) {
+            const int v = std::atoi(ev);
+            if (v >= 64) {
+                // keep each submission about as long as the guard's: fewer visits between flushes for a bigger batch
+                if (v > guard_.max_prefill_chunk && guard_.visit_flush_stride > 0)
+                    guard_.visit_flush_stride = std::max(1, guard_.visit_flush_stride * guard_.max_prefill_chunk / v);
+                guard_.max_prefill_chunk = v;
+            }
+        }
 
         // Opt-in AMD Radeon AI PRO R9700 32GB (gfx1201) fast/exact path (STRICTLY OFF by default!)
         if (r9700::master_requested()) {
@@ -961,6 +972,11 @@ public:
         moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
         unembed_one_row_lds_ = dec780;
         attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+        // Prompt kernels (with the 780M switch; STRATA_INK_PROMPT_780M=0 / =1 turns them off / on): the prompt attention with the 3 query heads of a KV
+        // head in one block (the same work per wave, the same logits), and the grouped prompt experts with the codec fixed per block and the K loop over two
+        // shared-memory stages (the same unpacking formulas; the logits are another rounding: 3,000 tokens as far from the one-token step as before).
+        prompt780_ = attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_PROMPT_780M"); ev && *ev) prompt780_ = (ev[0] != '0') && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -6417,7 +6433,14 @@ private:
             if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
-                if (is_fp8) {
+                if (prompt780_ && !is_fp8) {
+                    // the 3 query heads of a KV head in one block: each K / V tile loaded once (same work per wave)
+                    k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else if (is_fp8) {
                     k3_flash_swa_gqa_prefill_wmma<true><<<fgrid, 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -6910,7 +6933,11 @@ private:
                                 d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                         } else {
                             k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
-                            if (layer_gu_class_[ip] == 0) {
+                            if (prompt780_) {
+                                // gfx1103: every layer on the per-block codec-specialized kernel (same arithmetic)
+                                k_moe_grouped_w13_situ_wmma_128<true><<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else if (layer_gu_class_[ip] == 0) {
                                 k_moe_grouped_w13_situ_wmma_128_spec<0><<<g13, 256, 0, stream_>>>(
                                     d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                             } else if (layer_gu_class_[ip] == 1) {
@@ -6936,7 +6963,10 @@ private:
                             k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
                                 d_exps, d_off, aq, ad, d_by, D, c_.inter);
                         } else {
-                            if (layer_dn_class_[ip] == 0) {
+                            if (prompt780_) {
+                                k_moe_grouped_w2_wmma_128<true><<<g2, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_act, d_by, D, c_.inter);
+                            } else if (layer_dn_class_[ip] == 0) {
                                 k_moe_grouped_w2_wmma_128_spec<0><<<g2, 256, 0, stream_>>>(
                                     d_exps, d_off, d_act, d_by, D, c_.inter);
                             } else if (layer_dn_class_[ip] == 1) {
@@ -10007,6 +10037,7 @@ private:
     bool moe_fixed_shape_ = false;
     bool unembed_one_row_lds_ = false;
     bool attn_gqa3_ = false;
+    bool prompt780_ = false;   // the 780M prompt kernels (STRATA_INK_PROMPT_780M)
 
     // Several tokens' unembed of an S_K table on k_unembed_softcap_rows_sk (gfx1103 switch; same arithmetic per token as
     // k_unembed_softcap). False: not taken, the caller launches k_unembed_softcap.

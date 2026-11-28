@@ -14488,7 +14488,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 939,
+     "line": 950,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14521,7 +14521,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 946,
+     "line": 957,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14818,13 +14818,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2968,
+     "line": 2984,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2968,
+     "line": 2984,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15002,13 +15002,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 878,
+     "line": 889,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 878,
+     "line": 889,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15081,7 +15081,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 952,
+     "line": 963,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15114,13 +15114,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5681,
+     "line": 5697,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5681,
+     "line": 5697,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15255,13 +15255,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7541,
+     "line": 7861,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7541,
+     "line": 7861,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15294,13 +15294,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7574,
+     "line": 7894,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7574,
+     "line": 7894,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15455,37 +15455,37 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3228,
+     "line": 3244,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3228,
+     "line": 3244,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7686,
+     "line": 7716,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7686,
+     "line": 7716,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8623,
+     "line": 8653,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8623,
+     "line": 8653,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17006,7 +17006,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 960,
+     "line": 971,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17272,13 +17272,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2901,
+     "line": 2917,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2901,
+     "line": 2917,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17351,7 +17351,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1284,
+     "line": 1300,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17458,7 +17458,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2863,
+     "line": 2879,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17491,7 +17491,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10045,
+     "line": 10076,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17524,7 +17524,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5776,
+     "line": 5792,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17590,7 +17590,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2779,
+     "line": 2795,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17669,7 +17669,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2776,
+     "line": 2792,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17807,7 +17807,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10046,
+     "line": 10077,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18103,7 +18103,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 930,
+     "line": 941,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18149,13 +18149,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1246,
+     "line": 1262,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1246,
+     "line": 1262,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18294,7 +18294,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 931,
+     "line": 942,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -19697,6 +19697,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PREFILL_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 825,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:177"
+   ],
+   "status": "opt-in",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine. =N (>= 64): tokens per prompt batch instead of the card's dispatch guard (512 on the Radeon 780M under Linux); the layer visits between flushes shrink in proportion, so a submission stays about as long. Give the engine --chunk N too. 780M, SQ-20 v2, with the 780M prompt kernels: 2048 reads 8K 291 -> 354, 32K 265 -> 322 tok/s. See docs/RADEON_780M.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PROF",
    "backends": [
     "cuda-hip"
@@ -19765,6 +19795,36 @@
    "status": "rollback",
    "owner": "backends/hip",
    "note": "Inkling HIP hybrid engine. Unset (default): a promoted expert is used only after its DMA copy has finished (the engine waits), so which experts run from VRAM and which on the CPU depends on the routing history only and the logits repeat. =1: poll the copy and use the CPU path while it runs (timing dependent, for speed experiments, not for answers that must repeat). #6671.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_PROMPT_780M",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 979,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:189"
+   ],
+   "status": "rollback",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine. Unset: on where STRATA_INK_DECODE_780M is on (gfx1103). The prompt attention with the 3 query heads of a KV head in one block (same logits) and the grouped prompt experts with the codec fixed per block and a two-stage K loop (another rounding: a 3,000-token text as far from the one-token step as before, mean KL 0.0021). 780M, SQ-20 v2, 512-token batches: 8K 260 -> 291, 32K 224 -> 265 tok/s. =0: both off (0.2.23's logits); =1 on for any HIP card with 3 query heads per KV head (not measured there). See docs/RADEON_780M.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20229,7 +20289,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2821,
+     "line": 2837,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20262,7 +20322,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9806,
+     "line": 9836,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20361,7 +20421,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1937,
+     "line": 1953,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22358,7 +22418,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9796,
+     "line": 9826,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22628,7 +22688,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 907,
+     "line": 918,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -23703,7 +23763,7 @@
     "docs/DETAILS.md:318",
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
-    "docs/RADEON_780M.md:179",
+    "docs/RADEON_780M.md:209",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"

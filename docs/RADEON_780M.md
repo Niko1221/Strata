@@ -170,6 +170,36 @@ on 0.2.22: five different dumps in ten reads of one prompt). With `k_unembed_sof
 7 of 7 runs. For GGUF builds with IQ codecs the down kernel calls the IQ decoder instead of inlining it: inlined, it
 pushed the kernel to 256 registers with 41 spilled (expert down 11.1 -> 18.5 ms a token).
 
+**Reading prompts** (agents read long prompts). Three changes:
+
+- **Bigger prompt batches** (opt-in). The engine reads a prompt in batches of at most 512 tokens on the 780M under Linux (a
+  guard that keeps each GPU submission well under a second), so each expert gets about 32 tokens per batch and the grouped
+  expert kernels' 128-token tiles run three quarters empty. `STRATA_INK_PREFILL_CHUNK=2048` together with the engine flag
+  `--chunk 2048` reads 2,048 tokens per batch; the engine then flushes every 2 layer visits instead of 8, so a submission
+  stays about as long as before.
+- **Prompt attention** runs the 3 query heads of a KV head in one block, so each K / V tile is loaded once for the 3, and
+  loads K tiles 8 values at a time and builds the transposed V tile from 4 keys x 4 dims per thread (one 8-byte store
+  instead of four 2-byte ones). The same work per wave: the logits are byte-identical.
+- **Prompt experts**: the grouped gate/up and down kernels fix the block's codec at compile time and, for SF4, S2_K, S3_K
+  and S4_K, load the next step's token words and weight bytes into registers before the current step's matrix products
+  and unpack them into a second shared-memory stage after them (one barrier per step instead of two). This changes the
+  logits a little (another rounding of the same sums): fed in 512-token batches, a 3,000-token text of this repository
+  was as far from the one-token step as before (mean KL 0.00211 both, top-1 98.2% before, 97.9% now).
+
+The attention and expert kernels are on by default on gfx1103 (`STRATA_INK_PROMPT_780M=0` turns both off: then the
+logits are byte-identical to 0.2.23's). `strata-inkling --bench`, 32 tokens out, two rounds (prompt tok/s):
+
+| prompt | 0.2.23 kernels, 512-token batches | 780M prompt kernels | + 2,048-token batches |
+| ---: | ---: | ---: | ---: |
+| 8K | 260 / 263 | 291 / 295 | 354 / 358 |
+| 32K | 224 / 225 | 265 / 268 | 322 / 322 |
+| 128K | 140 | - | 219 |
+
+Decode after the prompt did not change (10.3-10.4 at 8K, 8.3 at 32K). Not kept (measured slower or no faster): one
+launch per codec, 512-thread expert blocks, the prompt attention with K and V in separate buffers and 2 barriers per
+tile instead of 4. The 3-head attention kernel is at 256 registers with 6 spilled, so loading the next tile during the
+current one does not fit; a kernel with 32 query rows per block would free them.
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).
