@@ -19878,7 +19878,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:177"
+    "docs/RADEON_780M.md:177",
+    "docs/RADEON_780M.md:302"
    ],
    "status": "opt-in",
    "owner": "backends/hip",
@@ -23325,7 +23326,8 @@
     "docs/RADEON_780M.md:203",
     "docs/RADEON_780M.md:213",
     "docs/RADEON_780M.md:215",
-    "docs/RADEON_780M.md:219"
+    "docs/RADEON_780M.md:219",
+    "docs/RADEON_780M.md:302"
    ],
    "status": "opt-in",
    "owner": "backends/hip",
@@ -23956,7 +23958,7 @@
     "docs/DETAILS.md:318",
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
-    "docs/RADEON_780M.md:308",
+    "docs/RADEON_780M.md:314",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"

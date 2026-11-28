@@ -299,6 +299,12 @@ drafts it still tries. Tried and not kept: longer or earlier backoffs and a high
 16K 350 ms, a 2-row one 191 ms against 126); a check attention with position tiles (as fast as the exact one, but not the
 one-token step's bits).
 
+**What to use on a 780M**, from the numbers above: SQ-20 v2 with `STRATA_INK_TRUNK_I8=1`, `STRATA_INK_PREFILL_CHUNK=2048`
+and `--chunk 2048`, and DFlash 2 (`--draft dflash2`) for code, edits and structured output; `--kv fp8` for long contexts.
+SQ-15 decodes 15-20% faster, but its 8-bit mode is about 4 times as far from SQ-20 v2's BF16 step (mean KL 0.012-0.019
+against 0.0028-0.0052). `tools/docker/gfx1103` builds an image that serves this way (`DRAFTING=dflash2`; `compose.yaml`
+shows the other two as commented settings).
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).
