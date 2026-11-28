@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(32) k_tree_walk_greedy_halo(
     const HaloStepParams* __restrict__ sp,
     int M_verify,
     WinPath16* __restrict__ out_wp) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(256) k_tree_pass0_prune_halo(
     const float* __restrict__ norm_w,       // [D]
     const uint8_t* __restrict__ unemb_raw,
     int unemb_fmt, int vocab_rows, int D, int M_in, int M_survive, float rms_eps) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(256) k_build_unembed_screen_u4(
     uint32_t* __restrict__ out_q4,   // [V, D/8]
     half_t* __restrict__ out_sc,     // [V, D/64]
     int V, int D) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(256) k5_dspark_base_top2_screen_u4(
     float* __restrict__ cand_val,         // [n_draft, gridDim.x * 2]
     int32_t* __restrict__ cand_id,        // [n_draft, gridDim.x * 2]
     int n_draft, int D, int V) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -580,7 +580,7 @@ __global__ void __launch_bounds__(256) k5_beam_cand_scores_exact_base_halo(
     const float* __restrict__ corr,        // [W_active, D]
     float* __restrict__ scores_out,        // [W_active, n_cand]
     int W_active, int n_cand, int D, int V) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -729,7 +729,7 @@ __global__ void __launch_bounds__(256) k6_tree_unembed_top1_per_blk_halo(
     float* __restrict__ blk_top_v,          // [M_verify, 256] (top-1 logit per block = 256 candidates!)
     int32_t* __restrict__ blk_top_i,        // [M_verify, 256]
     int M_verify, int V, int D, float softcap) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -830,7 +830,7 @@ __global__ void __launch_bounds__(256) k6_tree_verify_stochastic_walk_halo(
     const HaloStepParams* __restrict__ sp,
     int M_verify,
     WinPath16* __restrict__ out_wp) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1042,7 +1042,7 @@ __global__ void __launch_bounds__(256) k_sconv_commit_tree16_pruned_pair(
     const WinPath16* __restrict__ wp_ptr,
     const int32_t* __restrict__ orig_node_map,  // nullptr if not pruned, else [M_survive]
     int prune_visit, int rec_stride, int slot, int max_slots, int n_visits, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1096,7 +1096,7 @@ __global__ void __launch_bounds__(256) k3_kv_commit_tree16_pruned_all(
     const TreeMetaDev* __restrict__ tmeta,
     const int32_t* __restrict__ orig_node_map,
     int prune_visit, int slot, int n_visits, int elems) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1170,7 +1170,7 @@ __global__ void __launch_bounds__(256) k_gather_tree16_taps4(
     float* __restrict__ d0, float* __restrict__ d1,
     float* __restrict__ d2, float* __restrict__ d3,
     const WinPath16* __restrict__ wp_ptr, int D) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1209,7 +1209,7 @@ __global__ void __launch_bounds__(256) k_quant_bf16_to_q8_g32(
     int8_t* __restrict__ W_q8,
     half_t* __restrict__ W_sc,
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1240,7 +1240,7 @@ __global__ void __launch_bounds__(256) k_halo_q8_quant_x_g32(
     int8_t* __restrict__ X_q8,
     float* __restrict__ X_d,
     int M, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1272,7 +1272,7 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
     const float* __restrict__ X_d,     // [M, K/32]
     float* __restrict__ Y,             // [M, N]
     int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1324,7 +1324,7 @@ __global__ void __launch_bounds__(32) k_halo_turbo_tail_skip(
     int32_t* __restrict__ topk_ids,  // [B, K_top]
     float* __restrict__ topk_w,      // [B, K_top]
     int B, int K_top, float mass_thresh) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1375,7 +1375,7 @@ __global__ void __launch_bounds__(256) k_dspark_interleave_masks_halo(
     const float* __restrict__ mask_emb,    // [D]
     float* __restrict__ out_cur,           // [n_slots * L, D]
     int n_slots, int L, int D) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1398,7 +1398,7 @@ __global__ void __launch_bounds__(128) k_dspark_split_qkv_norm_rope_multi_halo(
     float* __restrict__ K_out,
     float* __restrict__ V_out,
     int B, int H, int KV, int hd, float eps, float theta) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1456,7 +1456,7 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn_multi_halo(
     const int32_t* __restrict__ anchor_pos_arr,   // [n_slots]
     float* __restrict__ O_out,                    // [n_slots * L, H, 128]
     int n_slots, int L, int H, int KV, int swa_win) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1520,7 +1520,7 @@ __global__ void __launch_bounds__(256) k_sconv_rec_multi_halo(
     const float* __restrict__ in_f32,          // [n_groups * L, C]
     uint16_t* const* __restrict__ rec_ptrs,    // [n_groups]
     int visit, int n_groups, int L, int C) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1540,7 +1540,7 @@ __global__ void __launch_bounds__(256) k_logits_argmax_rows_halo(
     const float* __restrict__ logits,  // [N_rows, V]
     int32_t* __restrict__ out_ids,     // [N_rows]
     int N_rows, int V) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1636,7 +1636,7 @@ __global__ void __launch_bounds__(128) k_moe_build_buckets_compact_halo(
     int32_t* __restrict__ slotk_bidx,        // [B * top_k]
     int32_t* __restrict__ active_eids,       // [129]: [0..n_act-1] = unique eids, [128] = n_act
     int B, int top_k) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1700,7 +1700,7 @@ __global__ void __launch_bounds__(256) k_halo_q8_quant_x3_g32(
     int8_t* __restrict__ X_q8,   // stride = M * K per branch
     float* __restrict__ X_d,     // stride = M * (K/32) per branch
     int M, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1741,7 +1741,7 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     float* __restrict__ v_out,
     float* __restrict__ sinks_out,
     int M, int q_dim, int r_dim, int kv_dim, int n_sink, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1846,7 +1846,7 @@ __global__ void __launch_bounds__(256) k2_shortconv4_kv_pair_tree_halo(
     float* __restrict__ k_out, float* __restrict__ v_out,
     int M, int C, int n_heads) {
 #pragma clang fp contract(off)
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1903,7 +1903,7 @@ __global__ void __launch_bounds__(256) k2_shortconv4_tree_post_halo(
     float* __restrict__ save_block_dst,     // nullptr (add mode) or sc_blocks_[n_blocks] (block start!)
     int M, int D) {
 #pragma clang fp contract(off)
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1950,7 +1950,7 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_fused_norm_halo(
     FPtr3 norm_w,
     MutFPtr3 dst_ptrs,
     int M, int D, int rank, float rms_eps) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -2128,7 +2128,7 @@ __global__ void __launch_bounds__(256) k_halo_router_topk_f16_fused(
     int32_t* __restrict__ topk_ids,     // [M, K_top]
     float* __restrict__ topk_weights,   // [M, K_top]
     int M, int D, int K_top, float route_scale) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -2306,7 +2306,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w13_situ(
     const half_t* __restrict__ X_f16,           // [B, D]
     half_t* __restrict__ bucket_act,            // [B * top_k, inter]
     int D, int inter, float beta, float lb) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -2508,7 +2508,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_grouped_gemv_w2(
     const half_t* __restrict__ bucket_act,      // [B * top_k, inter]
     float* __restrict__ bucket_y,               // [B * top_k, D]
     int D, int inter) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 

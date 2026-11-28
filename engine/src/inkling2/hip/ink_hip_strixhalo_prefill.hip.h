@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(32) k_test_iu4_wmma_halo(
     const uint2* __restrict__ A16,  // [16] rows of 16 int4
     const uint2* __restrict__ B16,  // [16] rows of 16 int4 (B^T)
     int32_t* __restrict__ C_out) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
   // [16, 16]
@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(128) k_halo_quant_act_iu4_16(
     uint2* __restrict__ X_q4,              // [M * (K/16)]
     float* __restrict__ X_d16,             // [M * (K/16)]
     int M, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(256) k_halo_quant_act_iu4_row(
     uint2* __restrict__ X_q4,              // [M, K/16]
     float* __restrict__ X_drow,            // [M]
     int M, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_iu4_128(
     const float* __restrict__ X_drow,    // [B] per-row activation scale!
     half_t* __restrict__ bucket_act,     // [B * top_k, inter]
     int D, int inter, float beta, float lb) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -477,7 +477,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_iu4_128(
     const float* __restrict__ act_drow,  // [B * top_k] per-row activation scale!
     float* __restrict__ bucket_y,        // [B * top_k, D]
     int D, int inter) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -671,7 +671,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_bm16(
     const half_t* __restrict__ X_f16,
     half_t* __restrict__ bucket_act,
     int D, int inter, float beta, float lb) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -825,7 +825,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_bm16(
     const half_t* __restrict__ bucket_act,
     float* __restrict__ bucket_y,
     int D, int inter) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -977,7 +977,7 @@ __global__ void __launch_bounds__(256) k_halo_unembed_wmma_softcap(
     const int32_t* __restrict__ want_idx,   // [n_want]
     float* __restrict__ logits_out,         // [n_want, V]
     int n_want, int V, int D, float softcap) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1117,7 +1117,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w13_situ_wmma_i8_64(
     const float* __restrict__ X_d64,    // [B, D/64]
     half_t* __restrict__ bucket_act,    // [B * top_k, inter]
     int D, int inter, float beta, float lb) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -1321,7 +1321,7 @@ __global__ void __launch_bounds__(256) k_halo_moe_w2_wmma_i8_64(
     const float* __restrict__ act_d64,  // [B * top_k, inter/64]
     float* __restrict__ bucket_y,       // [B * top_k, D]
     int D, int inter) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 

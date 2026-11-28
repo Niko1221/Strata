@@ -117,6 +117,35 @@ inline std::atomic<int8_t>& halo_warn_slot(int dev) noexcept {
     return slots[dev & 15];
 }
 
+// Per-ordinal 0..15 cached gate for AMD Strix Point (gfx1150, Radeon 880M/890M, RDNA 3.5 UMA):
+//  0 = unchecked, 1 = verified gfx1150 UMA (>= 12 GiB), -1 = refused
+inline std::atomic<int8_t>& point_gate_slot(int dev) noexcept {
+    static std::atomic<int8_t> slots[16]{};
+    return slots[dev & 15];
+}
+
+inline bool verify_strixpoint_device(int dev) noexcept {
+    if (dev < 0 || dev >= 16) return false;
+    const int8_t cached = point_gate_slot(dev).load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+
+    hipDeviceProp_t dp{};
+    if (hipGetDeviceProperties(&dp, dev) != hipSuccess) {
+        point_gate_slot(dev).store(-1, std::memory_order_release);
+        return false;
+    }
+
+    const bool arch_ok = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1150");
+    const bool is_uma = (dp.integrated != 0) || strata::hip_uma::is_known_amd_igpu_arch(dp.gcnArchName);
+    uint64_t eff_free = 0, eff_tot = 0;
+    strata::hip_uma::effective_uma_memory(is_uma, dp.totalGlobalMem, dp.totalGlobalMem, eff_free, eff_tot);
+    const bool mem_ok = (eff_tot >= (12ULL << 30)) || (dp.totalGlobalMem >= (12ULL << 30));
+
+    const bool pass = arch_ok && is_uma && mem_ok;
+    point_gate_slot(dev).store(pass ? 1 : -1, std::memory_order_release);
+    return pass;
+}
+
 inline bool verify_strixhalo_device(int dev) noexcept {
     if (dev < 0 || dev >= 16) return false;
     const int8_t cached = halo_gate_slot(dev).load(std::memory_order_acquire);
@@ -145,12 +174,12 @@ inline bool verify_strixhalo_device(int dev) noexcept {
 
     const bool pass = arch_ok && is_uma && name_ok && cu_ok && mem_ok;
     halo_gate_slot(dev).store(pass ? 1 : -1, std::memory_order_release);
-    if (!pass) {
+    if (!pass && !verify_strixpoint_device(dev)) {
         int8_t expected = 0;
         if (master_explicit() && halo_warn_slot(dev).compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
             std::fprintf(stderr,
                          "[ink-hip] STRATA_INK_STRIXHALO=1 ignored on GPU %d (%s, arch=%s, mp=%d, integrated=%d, mem=%.1f GiB): "
-                         "requires AMD Strix Halo gfx1151 (Radeon 8060S/8050S, >=16 WGP, >=60 GiB UMA); running baseline\n",
+                         "requires AMD Strix Halo gfx1151 or Strix Point gfx1150; running baseline\n",
                          dev, dp.name, dp.gcnArchName, dp.multiProcessorCount, dp.integrated,
                          static_cast<double>(eff_tot) / 1073741824.0);
         }
@@ -160,18 +189,38 @@ inline bool verify_strixhalo_device(int dev) noexcept {
 
 }  // namespace detail
 
-// Query Strix Halo opt-in configuration for a specific HIP ordinal `dev` (0..15).
+// Query Strix Halo / Strix Point opt-in configuration for a specific HIP ordinal `dev` (0..15).
 // Returns an all-false StrixHaloCfg with ZERO HIP calls when STRATA_INK_STRIXHALO is unset/0.
 inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int peer_dev = -1) noexcept {
     StrixHaloCfg cfg{};
     if (!detail::master_env_requested()) return cfg;
+    bool is_halo = false;
+    bool is_point = false;
     if (ep2_active) {
         // Multi-GPU EP2: require BOTH ordinals to pass hardware verification independently
-        if (!detail::verify_strixhalo_device(dev) || !detail::verify_strixhalo_device(peer_dev)) {
-            return cfg;
-        }
+        is_halo = detail::verify_strixhalo_device(dev) && detail::verify_strixhalo_device(peer_dev);
+        if (!is_halo) return cfg;
     } else {
-        if (!detail::verify_strixhalo_device(dev)) return cfg;
+        is_halo = detail::verify_strixhalo_device(dev);
+        if (!is_halo) is_point = detail::verify_strixpoint_device(dev);
+        if (!is_halo && !is_point) return cfg;
+    }
+
+    if (is_point) {
+        // Strix Point (gfx1150, 12-16 CUs): opt-in only when STRATA_INK_STRIXHALO=1 is explicitly set.
+        if (!detail::master_explicit()) return cfg;
+        cfg.enabled           = true;
+        cfg.exact_mode        = detail::exact_env_requested();
+        cfg.slab_arena        = detail::env_truthy("STRATA_INK_STRIXHALO_SLAB", false);
+        cfg.wddm_flush_stride = detail::env_int("STRATA_INK_STRIXHALO_FLUSH", 12, 0, 48);
+        cfg.prefill_chunk     = detail::env_int("STRATA_INK_STRIXHALO_CHUNK", cfg.exact_mode ? 512 : 2048, 0, 8192);
+        cfg.swa_fused         = detail::env_truthy("STRATA_INK_STRIXHALO_SWA_FUSED", !cfg.exact_mode);
+        cfg.c64_opt           = detail::env_truthy("STRATA_INK_STRIXHALO_C64", true);
+        if (!cfg.exact_mode) {
+            cfg.trunk_q8      = detail::env_truthy("STRATA_INK_STRIXHALO_TRUNK_Q8", true);
+            cfg.sf4_trunk     = detail::env_truthy("STRATA_HALO_SF4_TRUNK", false);
+        }
+        return cfg;
     }
 
     cfg.enabled = true;
