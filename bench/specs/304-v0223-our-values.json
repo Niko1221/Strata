@@ -1,0 +1,36 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "The old daily values where upstream assigns another one on gfx1100 (PF_F16 2, GDN_PP 2, CPU share armed with an automatic fraction up to 3072 tokens): theirs stay in both presets; ours are measured as arms. STRATA_PF_F16's meaning is upstream's here, old ledger rows do not carry over. long3k covers the CPU share's range. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it; order warm-up, base, 2 arms, base-m1, arms, base-late (drift_check): judge each arm against the two base starts around it. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-pf-f16-1": {
+   "env": {
+    "STRATA_PF_F16": "1"
+   }
+  },
+  "plus-gdn-pp-1": {
+   "env": {
+    "STRATA_GDN_PP": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-cpu-share": {
+   "env": {
+    "STRATA_PREFILL_CPU_SHARE": "0.6",
+    "STRATA_PREFILL_CPU_SHARE_MAX": "4096"
+   }
+  }
+ }
+}

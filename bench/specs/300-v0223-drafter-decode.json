@@ -1,0 +1,38 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Drafter and decode path. Stock has no drafting key: the server's Auto starts DFlash2 on gfx1100 when its pack is present; plus-mtp-drafting is the old daily's MTP (config key, check the '[strata] drafting' line in each arm's server log). plus-combine-cpu-wait-fuse minus plus-combine-cpu is WAIT_FUSE's part. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it; order warm-up, base, 2 arms, base-m1, arms, base-late (drift_check): judge each arm against the two base starts around it. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-mtp-drafting": {
+   "drafting": "mtp"
+  },
+  "plus-route-publish": {
+   "env": {
+    "STRATA_ROUTE_PUBLISH": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-combine-cpu": {
+   "env": {
+    "STRATA_COMBINE_CPU": "1"
+   }
+  },
+  "plus-combine-cpu-wait-fuse": {
+   "env": {
+    "STRATA_COMBINE_CPU": "1",
+    "STRATA_WAIT_FUSE": "1"
+   }
+  }
+ }
+}
