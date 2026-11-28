@@ -125,20 +125,30 @@ def all_tensors(s: dict, vocab: int, ple: bool = True):
         # the engine's native path always reads the PLE key; its hash constants are compiled in (kernels/ngram.cpp), so the table has
         # Flash-Next's 320001536 rows of n_embd/16; it is written SPARSE (zeros: IQ4_NL blocks with a zero scale are zero vectors)
         out += [("per_layer_token_embd.weight", [N // 16, PLE_ROWS], "ple_table"),
-                ("blk.1.ple_conv1d.weight", [4, H], "conv"), ("blk.1.ple_key.weight", [N, H], "dense"),
+                ("blk.1.ple_conv1d.weight", [4, H], "ple_conv1d"), ("blk.1.ple_key.weight", [N, H], "ple_key"),
                 ("blk.1.ple_norm_conv.weight", [H], "norm"), ("blk.1.ple_norm_key.weight", [H], "norm"),
-                ("blk.1.ple_norm_query.weight", [H], "norm"), ("blk.1.ple_value.weight", [N, N], "dense")]
+                ("blk.1.ple_norm_query.weight", [H], "norm"), ("blk.1.ple_value.weight", [N, N], "ple_value")]
     return out
 
 
 # ------------------------------------------------------------------ recipes (the type per role, as Unsloth's UD files)
 def recipe_type(recipe: str, role: str, layer: int, s: dict) -> str:
     ff256 = s["n_ff"] % 256 == 0
-    if role in ("router", "small", "norm", "inject", "small_mat", "conv", "ssm_a", "bias"):
+    if role in ("router", "norm", "small_mat", "conv", "ssm_a", "bias"):
         return "F32"
-    if role == "indexer":
+    if role in ("indexer", "hc", "inject", "small", "ple_value"):
+        # layer.cpp's block_layer_pre/lm_head_mix hard-require hc_*_down/up/inject and output_hc_down/up as
+        # WeightKind::Bf16InF32 (only hc_*_norm/output_hc_norm, role "norm" above, is F32), separately
+        # hard-requires ffn_gate_inp_shexp.weight (the only "small" tensor) as Bf16InF32 too ("the scalar gate
+        # reads it as bf16"), and ple_value.weight is BF16 in the real checkpoint too (ple_parity.cpp:1050,
+        # generate.cpp:6243 casts its pointer straight to `const uint16_t*`) - issue #7295, first seen when a
+        # canonical (non-native) Q2_0 pack actually reached session_capture for the first time.
         return "BF16"
-    if role in ("dense", "shexp", "hc"):
+    if role == "ple_conv1d":
+        return "F16"   # generate.cpp:6252: the PLE conv1d kernel reads a verbatim 2-byte F16 plane, not F32
+    if role == "ple_key":
+        return "Q2_0"   # the real checkpoint's ple_key is Q2_0 ("S2"); ple_parity.cpp:1049-1050
+    if role in ("dense", "shexp"):
         return "Q8_0"
     if role == "embd":
         return "Q8_0"
@@ -239,6 +249,13 @@ def emit_data(fh, ty: str, role: str, shape: list[int], rng: np.random.Generator
     if ty == "BF16":
         a = (0.02 * rng.standard_normal(int(np.prod(shape)))).astype("<f4")
         fh.write((a.view("<u4") >> 16).astype("<u2").tobytes())
+        return total
+    if ty == "F16":
+        # F16 is a pass-through ("P16") form in strata_pack.py: it checks the round trip is EXACT, so a fully
+        # random 2-byte pattern (the generic block below) risks landing on a NaN payload whose f32<->f16
+        # round trip does not bit-match and refuses the build. A small, genuinely finite value has no such
+        # risk (issue #7295, ple_conv1d.weight - the only F16 tensor this generator writes).
+        fh.write((0.02 * rng.standard_normal(int(np.prod(shape)))).astype("<f2").tobytes())
         return total
     nblk = total // tsz
     step = max(1, (64 << 20) // tsz)
