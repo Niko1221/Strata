@@ -11439,19 +11439,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3065,
+     "line": 3070,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3156,
+     "line": 3161,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3190,
+     "line": 3195,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -11597,13 +11597,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3126,
+     "line": 3131,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3152,
+     "line": 3157,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -13516,7 +13516,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 199,
+     "line": 219,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -14488,7 +14488,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 938,
+     "line": 939,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14521,7 +14521,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 945,
+     "line": 946,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14818,13 +14818,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2955,
+     "line": 2968,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2955,
+     "line": 2968,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15002,13 +15002,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 877,
+     "line": 878,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 877,
+     "line": 878,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15081,7 +15081,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 951,
+     "line": 952,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15114,13 +15114,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5667,
+     "line": 5681,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5667,
+     "line": 5681,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15255,13 +15255,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7294,
+     "line": 7541,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7294,
+     "line": 7541,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15294,13 +15294,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7327,
+     "line": 7574,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 7327,
+     "line": 7574,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15455,37 +15455,37 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3215,
+     "line": 3228,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3215,
+     "line": 3228,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7653,
+     "line": 7686,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7653,
+     "line": 7686,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8590,
+     "line": 8623,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8590,
+     "line": 8623,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16999,6 +16999,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DECODE_780M",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 960,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:151"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine. Unset: on for gfx1103 (Radeon 780M), off elsewhere. One-token decode kernels with the same arithmetic as the general ones (byte-identical logits): decode attention with the 3 query heads of a KV head in one block (K/V read once), the experts with D / inter fixed at compile time (gate/up per codec, 4 rows per wave; down 4 rows per wave), the S_K unembed with the hidden row in LDS once (one row, and up to 8 rows for several tokens). 780M, SQ-20 v2, --bench: decode 2K 10.3 -> 11.2, 32K 7.1 -> 9.4 tok/s. =0 turns them off, =1 on for any HIP card (not measured there). See docs/RADEON_780M.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DEC_PCIE_SHARE",
    "backends": [
     "cuda-hip"
@@ -17237,13 +17272,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2888,
+     "line": 2901,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2888,
+     "line": 2901,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17316,7 +17351,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1274,
+     "line": 1284,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17423,7 +17458,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2850,
+     "line": 2863,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17456,7 +17491,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9968,
+     "line": 10045,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17489,7 +17524,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5762,
+     "line": 5776,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17555,7 +17590,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2766,
+     "line": 2779,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17634,7 +17669,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2763,
+     "line": 2776,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17772,7 +17807,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9969,
+     "line": 10046,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17893,7 +17928,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_backend.h",
-     "line": 21,
+     "line": 22,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17911,8 +17946,14 @@
     },
     {
      "file": "engine/src/inkling2/metal/ink_metal_backend.mm",
-     "line": 236,
+     "line": 243,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
+     "line": 67,
+     "backend": "sycl",
      "fn": "getenv"
     },
     {
@@ -17924,12 +17965,6 @@
     {
      "file": "engine/src/inkling2/sycl/ink_sycl_backend.cpp",
      "line": 101,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
-     "line": 67,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -18068,7 +18103,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 929,
+     "line": 930,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18114,13 +18149,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1236,
+     "line": 1246,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1236,
+     "line": 1246,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18259,7 +18294,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 930,
+     "line": 931,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18358,7 +18393,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1274,
+     "line": 1275,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18457,7 +18492,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 190,
+     "line": 226,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -18490,7 +18525,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 189,
+     "line": 225,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -18523,7 +18558,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 188,
+     "line": 224,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }
@@ -19030,7 +19065,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 1655,
+     "line": 1674,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19102,7 +19137,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 2155,
+     "line": 2174,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19135,7 +19170,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 2811,
+     "line": 2830,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19240,7 +19275,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 672,
+     "line": 673,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19306,7 +19341,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 665,
+     "line": 666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19675,7 +19710,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 677,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20194,7 +20229,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2808,
+     "line": 2821,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20227,7 +20262,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9770,
+     "line": 9806,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20326,7 +20361,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1924,
+     "line": 1937,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20491,7 +20526,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 424,
+     "line": 435,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -20527,7 +20562,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 425,
+     "line": 436,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -20562,7 +20597,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 424,
+     "line": 435,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -20598,7 +20633,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 425,
+     "line": 436,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -20633,7 +20668,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 424,
+     "line": 435,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -20705,7 +20740,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2087,
+     "line": 2088,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20771,7 +20806,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2214,
+     "line": 2215,
      "backend": "cuda-hip",
      "fn": "env2"
     }
@@ -20804,7 +20839,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1839,
+     "line": 1840,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20837,7 +20872,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1843,
+     "line": 1844,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20909,7 +20944,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 425,
+     "line": 436,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -21282,7 +21317,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1687,
+     "line": 1688,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21348,7 +21383,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ink_sm120_table.hpp",
-     "line": 465,
+     "line": 476,
      "backend": "cuda",
      "fn": "env_get"
     }
@@ -21528,7 +21563,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1877,
+     "line": 1878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21573,7 +21608,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1879,
+     "line": 1880,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21651,7 +21686,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1880,
+     "line": 1881,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21717,7 +21752,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1135,
+     "line": 1136,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21750,7 +21785,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 89,
+     "line": 94,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 99,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -21783,7 +21824,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 188,
+     "line": 208,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -21816,7 +21857,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 185,
+     "line": 205,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -21849,7 +21890,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 187,
+     "line": 207,
      "backend": "hip",
      "fn": "env_int"
     }
@@ -21882,7 +21923,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 186,
+     "line": 206,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -21915,7 +21956,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 174,
+     "line": 186,
+     "backend": "hip",
+     "fn": "env_int"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 194,
      "backend": "hip",
      "fn": "env_int"
     }
@@ -21948,7 +21995,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 94,
+     "line": 104,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -21981,7 +22028,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 172,
+     "line": 192,
      "backend": "hip",
      "fn": "env_int"
     }
@@ -22014,7 +22061,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 200,
+     "line": 220,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22047,7 +22094,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 190,
+     "line": 210,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22080,7 +22127,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 177,
+     "line": 197,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22113,7 +22160,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 178,
+     "line": 198,
      "backend": "hip",
      "fn": "env_int"
     }
@@ -22146,7 +22193,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 196,
+     "line": 216,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22179,7 +22226,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 195,
+     "line": 215,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22212,7 +22259,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 184,
+     "line": 204,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22245,7 +22292,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 180,
+     "line": 200,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22278,7 +22325,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 181,
+     "line": 201,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22311,7 +22358,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9763,
+     "line": 9796,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22344,7 +22391,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 171,
+     "line": 191,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22377,7 +22424,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 176,
+     "line": 184,
+     "backend": "hip",
+     "fn": "env_truthy"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 196,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22410,7 +22463,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 179,
+     "line": 199,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22443,7 +22496,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 197,
+     "line": 217,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22476,7 +22529,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 198,
+     "line": 218,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22509,7 +22562,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 201,
+     "line": 221,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22542,7 +22595,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
-     "line": 183,
+     "line": 203,
      "backend": "hip",
      "fn": "env_truthy"
     }
@@ -22575,7 +22628,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 906,
+     "line": 907,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22668,7 +22721,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 684,
+     "line": 685,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22804,7 +22857,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 656,
+     "line": 657,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23648,9 +23701,9 @@
     "docs/DETAILS.md:310",
     "docs/DETAILS.md:317",
     "docs/DETAILS.md:318",
-    "docs/RADEON_780M.md:150",
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
+    "docs/RADEON_780M.md:179",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"
@@ -35359,7 +35412,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3661,
+     "line": 3666,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -35561,19 +35614,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3419,
+     "line": 3424,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3435,
+     "line": 3440,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3453,
+     "line": 3458,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -35714,7 +35767,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2807,
+     "line": 2812,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35750,7 +35803,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3418,
+     "line": 3423,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35785,7 +35838,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3434,
+     "line": 3439,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -35825,19 +35878,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2947,
+     "line": 2952,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2990,
+     "line": 2995,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3059,
+     "line": 3064,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35899,7 +35952,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3444,
+     "line": 3449,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35935,7 +35988,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2811,
+     "line": 2816,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35971,7 +36024,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2975,
+     "line": 2980,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36010,13 +36063,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2745,
+     "line": 2750,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3148,
+     "line": 3153,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36050,13 +36103,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2763,
+     "line": 2768,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3227,
+     "line": 3232,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36090,13 +36143,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2751,
+     "line": 2756,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3172,
+     "line": 3177,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36130,13 +36183,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2757,
+     "line": 2762,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3220,
+     "line": 3225,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36176,13 +36229,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2991,
+     "line": 2996,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3556,
+     "line": 3561,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -36227,7 +36280,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2927,
+     "line": 2932,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36262,7 +36315,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2934,
+     "line": 2939,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36295,7 +36348,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2945,
+     "line": 2950,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36328,7 +36381,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2921,
+     "line": 2926,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36361,7 +36414,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3357,
+     "line": 3362,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36399,7 +36452,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3179,
+     "line": 3184,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -36438,7 +36491,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2815,
+     "line": 2820,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36775,7 +36828,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3791,
+     "line": 3796,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36946,7 +36999,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2848,
+     "line": 2853,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -36979,7 +37032,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2861,
+     "line": 2866,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -37085,7 +37138,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3642,
+     "line": 3647,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -37165,7 +37218,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3652,
+     "line": 3657,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -37700,7 +37753,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3129,
+     "line": 3134,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -38027,7 +38080,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3372,
+     "line": 3377,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38060,7 +38113,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3201,
+     "line": 3206,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -38093,7 +38146,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3186,
+     "line": 3191,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -41866,13 +41919,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3503,
+     "line": 3508,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3584,
+     "line": 3589,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -53909,7 +53962,7 @@
     },
     {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
-     "line": 187,
+     "line": 223,
      "backend": "sycl",
      "fn": "env_truthy_arc"
     }

@@ -952,6 +952,15 @@ public:
         if (const char* ev = std::getenv("STRATA_HIP_MOE_I8")) {
             use_i8_moe_wmma_ = (std::atoi(ev) != 0);
         }
+        // One-token decode kernels, same arithmetic and same results as the general ones: the experts (B <= 4) with
+        // D / inter fixed at compile time and 4 down-projection rows per wave, and the unembed of an S_K table with the
+        // hidden row read into LDS once (k_unembed_softcap_one_sk). On by default on the Radeon 780M (gfx1103), where
+        // they were measured; STRATA_INK_DECODE_780M=1 / =0 turns them on / off on any HIP card.
+        bool dec780 = (std::strncmp(mem_info_.arch_name, "gfx1103", 7) == 0);
+        if (const char* ev = std::getenv("STRATA_INK_DECODE_780M"); ev && *ev) dec780 = (ev[0] != '0');
+        moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
+        unembed_one_row_lds_ = dec780;
+        attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -6425,7 +6434,17 @@ private:
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
-                if (is_fp8) {
+                if (attn_gqa3_) {
+                    // the 3 query heads of each KV head in one block (same partials, same arithmetic)
+                    const float* ksc = is_fp8 ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr;
+                    const float* vsc = is_fp8 ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr;
+                    (is_fp8 ? k3_flash_splitkv_part_gqa<true, 4, 3> : k3_flash_splitkv_part_gqa<false, 4, 3>)
+                        <<<dim3(c_.n_kv, B, 4), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
+                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else if (is_fp8) {
                     k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
                         q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -6637,6 +6656,9 @@ private:
                     r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                } else if (moe_fixed_shape_) {
+                    k_moe_direct_w13_situ_fx<4, 16><<<dim3(1152 / 16, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb);
                 } else {
                     k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
@@ -6648,6 +6670,10 @@ private:
                     r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                         y_part, B, c_.top_k, D, c_.inter);
+                } else if (moe_fixed_shape_) {
+                    const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
+                    k_moe_direct_w2_par<2304, 1152, 4><<<dim3(2304 / 32, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter);
                 } else {
                     k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
@@ -7395,7 +7421,8 @@ private:
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                     reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
-            } else {
+            } else if (!(B == 1 && launch_unembed_one(unemb_pk, h_norm, V, D)) &&
+                !launch_unembed_rows(unemb_pk, h_norm, reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D)) {
                 k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
@@ -7487,7 +7514,8 @@ private:
                         h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                         reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
                         argmax_out_host ? 0.0f : c_.logit_softcap);
-                } else {
+                } else if (!(n_want == 1 && launch_unembed_one(unemb_pk, h_norm, V, D)) &&
+                    !launch_unembed_rows(unemb_pk, h_norm, reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D)) {
                     k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
                         unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                         h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
@@ -9976,6 +10004,37 @@ private:
     };
     int blaslt_moe_min_b_ = 999999;
     bool use_i8_moe_wmma_ = true;
+    bool moe_fixed_shape_ = false;
+    bool unembed_one_row_lds_ = false;
+    bool attn_gqa3_ = false;
+
+    // Several tokens' unembed of an S_K table on k_unembed_softcap_rows_sk (gfx1103 switch; same arithmetic per token as
+    // k_unembed_softcap). False: not taken, the caller launches k_unembed_softcap.
+    bool launch_unembed_rows(const GpuPackedTensor& pk, const float* h_norm, float* out, int n_want, int V, int D) {
+        const int fmt = pk.info.fmt;
+        if (!unembed_one_row_lds_ || n_want < 2 || fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 ||
+            (D & 255) != 0 || D > 2304) return false;
+        const dim3 grid((V + 15) / 16, (n_want + 7) / 8);   // 8 waves x 2 vocab rows, 8 tokens
+        const auto* wi = reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
+        if (fmt == CODE_S6_K) k_unembed_softcap_rows_sk<CODE_S6_K, 2, 8><<<grid, 256, 0, stream_>>>(pk.buf.dev_ptr, fmt, h_norm, wi, out, n_want, V, D, c_.logit_softcap);
+        else k_unembed_softcap_rows_sk<0, 2, 8><<<grid, 256, 0, stream_>>>(pk.buf.dev_ptr, fmt, h_norm, wi, out, n_want, V, D, c_.logit_softcap);
+        return true;
+    }
+
+    // One-token unembed on k_unembed_softcap_one_sk (want index from sc_want_idx_, logits to sc_logits_). False: not
+    // taken (switched off, or a table that is not S_K / too wide), the caller launches k_unembed_softcap instead.
+    bool launch_unembed_one(const GpuPackedTensor& pk, const float* h_norm, int V, int D) {
+        const int fmt = pk.info.fmt;
+        if (!unembed_one_row_lds_ || fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 || (D & 255) != 0 || D > 16 * 256) return false;
+        const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
+        const auto* w = pk.buf.dev_ptr;
+        const auto* wi = reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
+        float* out = reinterpret_cast<float*>(sc_logits_.dev_ptr);
+        const float cap = c_.logit_softcap;
+        if (fmt == CODE_S6_K) k_unembed_softcap_one_sk<CODE_S6_K, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
+        else k_unembed_softcap_one_sk<0, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
+        return true;
+    }
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
     bool has_df2_ = false;                                   // DFlash 2 is the drafter (ink_hip_df2.hip.h)

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "ink_hip_common.hip.h"
+#include <type_traits>
 #include "ink_hip_iq_codecs.hip.h"
 #include "ink_hip_rdna2_gemm.hip.h"
 
@@ -321,6 +322,13 @@ __device__ __forceinline__ uint4 hip_gguf_decode_8_f16(uint32_t t, const uint8_t
         (void)hip_iq_decode_8(t, row, col, ext_scale, w);   // IQ3_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / Q2_0
     }
     return make_uint4(h2_pack(w[0], w[1]),h2_pack(w[2], w[3]), h2_pack(w[4], w[5]), h2_pack(w[6], w[7]));
+}
+
+// hip_gguf_decode_8_f16 behind a call, for kernels that keep many rows in registers (the 780M fixed-shape expert down
+// kernel, 4 rows per wave): inlined, its IQ codec cases pushed that kernel to 256 VGPRs with 41 spilled (moe down 11.1 ->
+// 18.5 ms a token); SQ packs never reach it.
+__device__ __noinline__ uint4 hip_gguf_decode_8_f16_call(uint32_t t, const uint8_t* row, int col, float ext_scale) {
+    return hip_gguf_decode_8_f16(t, row, col, ext_scale);
 }
 
 // Fast GGUF_RAW -> FP16 unpack kernel (for hipBLASLt L3-resident expert GEMM)
@@ -3084,29 +3092,259 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     }
 }
 
+// One row of k_moe_direct_w13_situ's dot product, the same statements as its codec branches. C >= 0 fixes the codec
+// at compile time (one branch left, the registers of that branch only); C = -1 reads it from desc.
+template <int C>
+__device__ __forceinline__ float w13_row_dot(const GpuExpertDesc& desc, int row, const half_t* __restrict__ xsrc, int lane,
+                                             int D, int inter, const half_t* s_e4m3, const uint32_t* s_sf4_pair,
+                                             const float* s_sf4_sc) {
+    const int code = C >= 0 ? C : static_cast<int>(desc.gu_code);
+    float acc = 0.0f;
+    if (code == CODE_SF4) {
+        const float* hdr = reinterpret_cast<const float*>(desc.body);
+        const float outer = hdr[0] / hdr[1];
+        const uint8_t* packed = desc.body + 16;
+        const uint8_t* scales = packed + static_cast<size_t>(2 * inter) * (D >> 1);
+        const uint8_t* pr = packed + static_cast<size_t>(row) * (D >> 1);
+        const uint8_t* sr = scales + static_cast<size_t>(row) * (D >> 4);
+        const int nblk = D >> 4;
+        for (int blk = lane; blk < nblk; blk += 32) {
+            const float sc = s_sf4_sc[sr[blk]] * outer;
+            const uint2 raw = *reinterpret_cast<const uint2*>(pr + blk * 8);
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xsrc + (blk << 4));
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xsrc + (blk << 4) + 8);
+            float d = fdot2_f32(s_sf4_pair[raw.x & 0xFFu], x0.x, 0.0f);
+            d = fdot2_f32(s_sf4_pair[(raw.x >> 8) & 0xFFu], x0.y, d);
+            d = fdot2_f32(s_sf4_pair[(raw.x >> 16) & 0xFFu], x0.z, d);
+            d = fdot2_f32(s_sf4_pair[(raw.x >> 24) & 0xFFu], x0.w, d);
+            d = fdot2_f32(s_sf4_pair[raw.y & 0xFFu], x1.x, d);
+            d = fdot2_f32(s_sf4_pair[(raw.y >> 8) & 0xFFu], x1.y, d);
+            d = fdot2_f32(s_sf4_pair[(raw.y >> 16) & 0xFFu], x1.z, d);
+            d = fdot2_f32(s_sf4_pair[(raw.y >> 24) & 0xFFu], x1.w, d);
+            acc = fmaf(d, sc, acc);
+        }
+    } else if (code == CODE_MX8) {
+        const uint8_t* W = desc.body;
+        const uint8_t* S = W + static_cast<size_t>(2 * inter) * D;
+        const uint8_t* wr = W + static_cast<size_t>(row) * D;
+        const uint8_t* sr = S + static_cast<size_t>(row) * (D >> 5);
+        const int nblk = D >> 5;
+        for (int blk = lane; blk < nblk; blk += 32) {
+            const float sc = ue8m0_to_f32(sr[blk]);
+            const uint8_t* wb = wr + (blk << 5);
+            const uint4* xp = reinterpret_cast<const uint4*>(xsrc + (blk << 5));
+            float d = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint4 xv = xp[q];
+                const hv2 h0 = {s_e4m3[wb[q*8+0]], s_e4m3[wb[q*8+1]]};
+                const hv2 h1 = {s_e4m3[wb[q*8+2]], s_e4m3[wb[q*8+3]]};
+                const hv2 h2 = {s_e4m3[wb[q*8+4]], s_e4m3[wb[q*8+5]]};
+                const hv2 h3 = {s_e4m3[wb[q*8+6]], s_e4m3[wb[q*8+7]]};
+                d = fdot2_f32(__builtin_bit_cast(uint32_t, h0), xv.x, d);
+                d = fdot2_f32(__builtin_bit_cast(uint32_t, h1), xv.y, d);
+                d = fdot2_f32(__builtin_bit_cast(uint32_t, h2), xv.z, d);
+                d = fdot2_f32(__builtin_bit_cast(uint32_t, h3), xv.w, d);
+            }
+            acc = fmaf(d, sc, acc);
+        }
+    } else if (code == CODE_GGUF_RAW) {
+        const HipGgufExpertHeader* hdr = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
+        const uint32_t gt = hdr->gu_type;
+        const size_t rb = hip_gguf_row_bytes(gt, D);
+        const int src_row = (hdr->flags & 1u) ? row : (((row & 1) ? inter : 0) + (row >> 1));
+        const float ext_sc = (row & 1) ? hdr->up_scale : hdr->gate_scale;
+        const uint8_t* wr = desc.body + 32 + static_cast<size_t>(src_row) * rb;
+        const int n8 = D >> 3;
+        for (int u = lane; u < n8; u += 32) {
+            const uint4 wv = hip_gguf_decode_8_f16(gt, wr, u << 3, ext_sc);
+            const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (u << 3));
+            float d = fdot2_f32(wv.x, xv.x, acc);
+            d = fdot2_f32(wv.y, xv.y, d);
+            d = fdot2_f32(wv.z, xv.z, d);
+            acc = fdot2_f32(wv.w, xv.w, d);
+        }
+    } else if (code == CODE_S2_K) {
+        const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2;
+        const int nsb = D >> 8;
+        const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * 70;
+        const int j0 = lane * 8;
+        const int sub = j0 >> 6;
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t* blk = wr + static_cast<size_t>(s) * 70;
+            const float eff = decode_sk_sub_eff_i8(blk, CODE_S2_K, sub);
+            const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
+            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S2_K, j0);
+            float d = fdot2_f32(wv.x, xv.x, 0.0f);
+            d = fdot2_f32(wv.y, xv.y, d);
+            d = fdot2_f32(wv.z, xv.z, d);
+            d = fdot2_f32(wv.w, xv.w, d);
+            acc = fmaf(d, eff, acc);
+        }
+    } else if (code == CODE_S3_K) {
+        const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2;
+        const int nsb = D >> 8;
+        const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * 102;
+        const int j0 = lane * 8;
+        const int sub = j0 >> 6;
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t* blk = wr + static_cast<size_t>(s) * 102;
+            const float eff = decode_sk_sub_eff_i8(blk, CODE_S3_K, sub);
+            const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
+            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, CODE_S3_K, j0);
+            float d = fdot2_f32(wv.x, xv.x, 0.0f);
+            d = fdot2_f32(wv.y, xv.y, d);
+            d = fdot2_f32(wv.z, xv.z, d);
+            d = fdot2_f32(wv.w, xv.w, d);
+            acc = fmaf(d, eff, acc);
+        }
+    } else {
+        const uint8_t* gu_ptr = desc.body + static_cast<size_t>(inter) * 2;
+        const int nsb = D >> 8;
+        const int sb_b = sk_sb_bytes(code);
+        const uint8_t* wr = gu_ptr + static_cast<size_t>(row) * nsb * sb_b;
+        const int j0 = lane * 8;
+        const int sub = j0 >> 6;
+        for (int s = 0; s < nsb; ++s) {
+            const uint8_t* blk = wr + static_cast<size_t>(s) * sb_b;
+            const float eff = decode_sk_sub_eff_i8(blk, code, sub);
+            const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (s << 8) + j0);
+            const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, code, j0);
+            float d = fdot2_f32(wv.x, xv.x, 0.0f);
+            d = fdot2_f32(wv.y, xv.y, d);
+            d = fdot2_f32(wv.z, xv.z, d);
+            d = fdot2_f32(wv.w, xv.w, d);
+            acc = fmaf(d, eff, acc);
+        }
+    }
+
+    return acc;
+}
+
+// k_moe_direct_w13_situ for D = 2304, inter = 1152 with the codec chosen once per block (one expert per block) and R inter
+// indices per wave (wave 2k: gate rows 2j, 2k+1: up rows 2j+1, j = j0 .. j0+R-1). Same arithmetic per row and the same SITU.
+// W (waves per SIMD the compiler must leave room for) keeps the unrolled rows from taking all the registers: on the 780M
+// R = 4, W = 16 measured 16.95 ms per token against 19.6 for the one-row kernel (R = 2 / 4 without the cap: 30 ms).
+// Grid: (1152 / (4R), B * top_k), Block: 256.
+template <int R, int W = 10>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(R > 1 ? W : 1))) k_moe_direct_w13_situ_fx(
+    const GpuExpertDesc* __restrict__ exps,
+    const int32_t* __restrict__ topk_ids,
+    const half_t* __restrict__ X_f16,
+    half_t* __restrict__ act_out,
+    int B, int top_k, float beta, float lb) {
+    constexpr int D = 2304, inter = 1152;
+    const int slot_k = blockIdx.y;
+    const int bx = blockIdx.x;
+    if (slot_k >= B * top_k) return;
+    const int b = slot_k / top_k;
+    const int eid = topk_ids[slot_k];
+    if (eid < 0) return;   // a slot dropped by the opt-in tail skip: no weight is read (its w2 partial is zero)
+    const GpuExpertDesc desc = exps[eid];
+    if (!desc.body) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int j0 = (bx * 4 + (wave >> 1)) * R;
+    const half_t* xrow = X_f16 + static_cast<size_t>(b) * D;
+
+    __shared__ alignas(16) half_t sX[2304];
+    __shared__ half_t s_e4m3[256];
+    __shared__ uint32_t s_sf4_pair[256];
+    __shared__ float s_sf4_sc[256];
+    {
+        const uint4* x8 = reinterpret_cast<const uint4*>(xrow);
+        uint4* sx8 = reinterpret_cast<uint4*>(sX);
+        for (int i = tid; i < (D >> 3); i += 256) sx8[i] = x8[i];
+    }
+    if (desc.gu_code == CODE_MX8) {
+        s_e4m3[tid] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(tid)));
+    } else if (desc.gu_code == CODE_SF4) {
+        const hv2 hp = {sf4_e2m1_f16(static_cast<uint32_t>(tid) & 15u), sf4_e2m1_f16(static_cast<uint32_t>(tid) >> 4)};
+        s_sf4_pair[tid] = __builtin_bit_cast(uint32_t, hp);
+        s_sf4_sc[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    }
+    __syncthreads();
+    if (j0 >= inter) return;
+
+    float accs[R];
+    auto rows = [&](auto ctag) {
+        constexpr int C = decltype(ctag)::value;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = ((j0 + r) << 1) | (wave & 1);
+            accs[r] = w13_row_dot<C>(desc, row, sX, lane, D, inter, s_e4m3, s_sf4_pair, s_sf4_sc);
+        }
+    };
+    switch (desc.gu_code) {
+        case CODE_SF4:  rows(std::integral_constant<int, CODE_SF4>{}); break;
+        case CODE_S3_K: rows(std::integral_constant<int, CODE_S3_K>{}); break;
+        case CODE_S4_K: rows(std::integral_constant<int, CODE_S4_K>{}); break;
+        case CODE_S2_K: rows(std::integral_constant<int, CODE_S2_K>{}); break;
+        default:
+            // any other codec: one row at a time (not unrolled), so its registers do not set the kernel's
+#pragma unroll 1
+            for (int r = 0; r < R; ++r) {
+                const int row = ((j0 + r) << 1) | (wave & 1);
+                accs[r] = w13_row_dot<-1>(desc, row, sX, lane, D, inter, s_e4m3, s_sf4_pair, s_sf4_sc);
+            }
+            break;
+    }
+
+    __shared__ float s_gu[8 * R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float val = wave32_sum(accs[r]);
+        if (lane == 0) s_gu[wave * R + r] = val;
+    }
+    __syncthreads();
+    if (lane == 0 && (wave & 1) == 0) {
+        for (int r = 0; r < R; ++r) {
+            const int j = j0 + r;
+            const float g = s_gu[wave * R + r];
+            const float u = s_gu[(wave + 1) * R + r];
+            float v = situ_f32(g, u, beta, lb);
+            if (desc.dn_code != CODE_SF4 && desc.dn_code != CODE_MX8 && desc.dn_code != CODE_GGUF_RAW) {
+                const float sq = static_cast<float>(reinterpret_cast<const half_t*>(desc.body)[j]);
+                v /= sq;
+            }
+            act_out[static_cast<size_t>(slot_k) * inter + j] = static_cast<half_t>(v);
+        }
+    }
+}
+
 // Stage 2A (Wave-6): Parallel-Expert w2 across all (b, k) active experts -> 8x more blocks (2,304 at B=1!),
 // LDS-cached sA[1024] (2 KB shared by all 8 waves), 1 KB SF4 LUT, zero-switch S2_K/S3_K hot loops!
 // Grid: ((D + 7) / 8, B * top_k), Block: 256
+// KD / KI > 0 fix D / inter at compile time (they must equal the D / inter passed) and KRPW rows per wave: same arithmetic.
+template <int KD = 0, int KI = 0, int KRPW = 1>
 __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     const GpuExpertDesc* __restrict__ exps,   // [128]
     const int32_t* __restrict__ topk_ids,     // [B, top_k]
     const half_t* __restrict__ act_in,        // [B * top_k, inter]
     float* __restrict__ y_part,               // [B * top_k, D] (reuses sc_bucket_y_!)
-    int B, int top_k, int D, int inter) {
+    int B, int top_k, int D_rt, int inter_rt) {
+    const int D = KD > 0 ? KD : D_rt;
+    const int inter = KI > 0 ? KI : inter_rt;
     const int slot_k = blockIdx.y;
+    const int bx = blockIdx.x;
     if (slot_k >= B * top_k) return;
     const int eid = topk_ids[slot_k];
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int row = blockIdx.x * 8 + wave;
+    constexpr int R = (KD > 0) ? KRPW : 1;                // rows per wave (R = 1 unless KD is fixed)
+    const int row0 = (bx * 8 + wave) * R;
     if (eid < 0) {   // a slot dropped by the opt-in tail skip: its partial output is zero, no weight is read
-        if (lane == 0 && row < D) y_part[static_cast<size_t>(slot_k) * D + row] = 0.0f;
+        for (int r = 0; r < R; ++r)
+            if (lane == 0 && row0 + r < D) y_part[static_cast<size_t>(slot_k) * D + row0 + r] = 0.0f;
         return;
     }
     const GpuExpertDesc desc = exps[eid];
     if (!desc.body) {
-        if (lane == 0 && row < D) y_part[static_cast<size_t>(slot_k) * D + row] = 0.0f;
+        for (int r = 0; r < R; ++r)
+            if (lane == 0 && row0 + r < D) y_part[static_cast<size_t>(slot_k) * D + row0 + r] = 0.0f;
         return;
     }
 
@@ -3130,8 +3368,12 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
         s_sf4_sc[tid] = e4m3fn_to_f32(static_cast<uint8_t>(tid));
     }
     __syncthreads();
-    if (row >= D) return;
+    if (row0 >= D) return;
     const half_t* asrc = use_sa ? sA : arow;
+    float accs[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+    const int row = row0 + r;
     float acc = 0.0f;
 
     if (desc.dn_code == CODE_SF4) {
@@ -3189,7 +3431,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
         const uint8_t* wr = desc.body + desc.dn_offset + static_cast<size_t>(row) * rb;
         const int n8 = inter >> 3;
         for (int u = lane; u < n8; u += 32) {
-            const uint4 wv = hip_gguf_decode_8_f16(dt, wr, u << 3, hdr->dn_scale);
+            const uint4 wv = (KD > 0) ? hip_gguf_decode_8_f16_call(dt, wr, u << 3, hdr->dn_scale) : hip_gguf_decode_8_f16(dt, wr, u << 3, hdr->dn_scale);
             const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (u << 3));
             float d = fdot2_f32(wv.x, xv.x, acc);
             d = fdot2_f32(wv.y, xv.y, d);
@@ -3273,9 +3515,14 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
             }
         }
     }
+    accs[r] = acc;
+    }
 
-    const float yk = wave32_sum(acc);
-    if (lane == 0) y_part[static_cast<size_t>(slot_k) * D + row] = yk;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float yk = wave32_sum(accs[r]);
+        if (lane == 0) y_part[static_cast<size_t>(slot_k) * D + row0 + r] = yk;
+    }
 }
 
 // Stage 2B (Wave-6): Deterministic weighted reduction across top_k=8 partial expert outputs in L2!

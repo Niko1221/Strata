@@ -141,6 +141,35 @@ Decode holds ~16 tok/s to 32K, then 12.1 at 64K and 9.8-9.9 at 96-128K (draft ac
 context cost, not the drafter). Memory stays flat: 38.1 of 50 GiB GTT at 131K. Raw:
 [docs/bench-results/2026-10-12-community-gfx1103](bench-results/2026-10-12-community-gfx1103/README.md).
 
+## 7a. Inkling-2-Mini on the 780M
+
+`strata-inkling` is a separate engine: none of the switches in sections 4 and 5, and not the hipBLASLt table, apply to it.
+Every number in this section was measured on a Ryzen 7 255, Radeon 780M, 60 GB DDR5-5600, Fedora kernel 7.3.4,
+`cwsr_enable=0`, the ROCm 10.1 image, Strata 0.2.23 (engine 0.1.70) built from this tree, Inkling-2-Mini SQ-20 v2, one slot,
+drafting off unless a line says otherwise.
+
+**One-token decode kernels.** On gfx1103 the engine uses these by itself (`STRATA_INK_DECODE_780M=0` turns them off, `=1`
+turns them on for another HIP card, not measured there):
+
+- decode attention runs the 3 query heads of each KV head in one block, so each key and value is read once, not 3 times;
+- the expert gate/up kernel picks its codec once per block, at compile time, and does 4 rows per wave;
+- the expert down kernel has its sizes at compile time and does 4 rows per wave;
+- the unembed reads the hidden row into shared memory once; several rows (a check, several slots) read up to 8 rows at once.
+
+The arithmetic is the same: the logits of a 3,000-token text of this repository, fed one token at a time, were byte-identical
+to 0.2.23's. `strata-inkling --bench`, 128 tokens out, two rounds (tok/s):
+
+| prompt | 0.2.23 | with the decode kernels |
+| ---: | ---: | ---: |
+| 2K | 10.3 / 10.3 | 11.2 / 11.3 |
+| 32K | 7.1 / 7.1 | 9.4 / 9.4 |
+
+The several-row unembed also fixed a repeatability problem: on this machine two launches of the general several-row kernel
+(`k_unembed_softcap`) on the same inputs gave a different logit row about once in 1,500 to 15,000 rows (measured with SQ-15
+on 0.2.22: five different dumps in ten reads of one prompt). With `k_unembed_softcap_rows_sk` the dumps were identical in
+7 of 7 runs. For GGUF builds with IQ codecs the down kernel calls the IQ decoder instead of inlining it: inlined, it
+pushed the kernel to 256 registers with 41 spilled (expert down 11.1 -> 18.5 ms a token).
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).
