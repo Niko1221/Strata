@@ -1310,6 +1310,15 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     }
 }
 
+// Issue #7295 / STRATA_UNSAFE_SCALAR_EXPERTS: the one place a single `ExpertJob` turns into a kernel call, so
+// the test-only scalar fallback (no AVX-512 kernel available) has exactly one branch to go through, not one
+// per call site. `expert_scalar_fallback_enabled()` is cached after its first read, so this costs one atomic
+// load per job on the fast (non-fallback) path.
+static inline void run_one_expert(const ExpertJob& j, ExpertScratch& scratch) {
+    if (expert_scalar_fallback_enabled()) s2_expert_scalar_q(j.blob, *j.act, j.out);
+    else s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
+}
+
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
@@ -1340,7 +1349,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
+            run_one_expert(j, scratch);
         } else if (mode_ == 1) {
             const int e = (int) i / parts_a_, part = (int) i % parts_a_;
             const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
@@ -1499,7 +1508,12 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
     if (n <= 0) return;
-    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
+    // The scalar fallback has no row-range kernel (`s2_expert_gu_rows`/`_down_rows` are AVX-512, same as the
+    // whole-blob one): route through `run()` -> `run_one_expert()`, exactly like the oracle contract does.
+    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled()) {
+        run(jobs, n);
+        return;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     jobs_ = jobs;
     const int threads = n_ + (host_works_ ? 1 : 0);
@@ -1519,8 +1533,9 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
-    if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
-        // one token at a time through the single-token path (the oracle contract has no multi kernel)
+    if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled()) {
+        // one token at a time through the single-token path (the oracle contract, and the scalar fallback,
+        // have no multi kernel)
         std::vector<ExpertJob> single;
         for (int e = 0; e < n; ++e)
             for (int t = 0; t < jobs[e].nt; ++t) {
@@ -1745,7 +1760,7 @@ void ExpertPool::prefetch_task(int j) {
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
+        for (int i = 0; i < n; ++i) run_one_expert(jobs[i], scratch_[0]);
         return;
     }
     // Wait for every worker to be parked BEFORE touching the batch, so the publish below is the only thing
@@ -1783,7 +1798,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
             hstate_.store(ci, std::memory_order_relaxed);
             hstate_ms_.store(now_ms(), std::memory_order_relaxed);
             const ExpertJob& j = jobs_[ci];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
+            run_one_expert(j, host_scratch_);
             done_.fetch_add(1, std::memory_order_release);
         }
     }

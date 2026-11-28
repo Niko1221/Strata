@@ -383,6 +383,15 @@ bool q2_rows_512_ok() {
 // CpuFeatures::reason, cpu_features, cpu_require_expert_support and the oracle flag live in expert_layout.cpp: this
 // file is compiled for AVX-512, and the code that finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
+    // issue #7295: expert_source.cpp quantizes the layer's shared activation through THIS function, before any
+    // expert job exists - so pool.cpp's own STRATA_UNSAFE_SCALAR_EXPERTS routing (run_one_expert) is reached
+    // only if this call already survived. The real AVX-512 code below has no feature check of its own (the
+    // file-wide contract is that cpu_require_expert_support() already refused to start otherwise), so the
+    // fallback must be the very first thing this function does, before any `_mm512_*` executes.
+    if (expert_scalar_fallback_enabled()) {
+        act_quant_q8_1_scalar_fallback(x, n, a);
+        return;
+    }
     if (expert_oracle_q8_0_enabled()) {
         quantize_oracle_q8_0(x, n, a);
         return;
@@ -620,62 +629,13 @@ void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_toke
     }
 }
 
-void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool quant_acts) {
-    // BOTH STAGES, which is what `quant_acts` promises and what `bench/micro/cpu_s2.cpp` does NOT do.
-    //
-    // The original's comment says the oracle "consume[s] the SAME INT8 activation values the VNNI path uses,
-    // at both stages", but its code quantizes only the INTERMEDIATE - the gate/up projections still see raw
-    // f32 `x`.  Feeding it an already-quantized input (which is what the engine does) makes the two coincide
-    // and hides the discrepancy entirely; feeding it a raw f32 input makes the comparison one between two
-    // DIFFERENT computations, and the gap measured here was 1.19e-02 - three times P2.S3's tolerance, and
-    // read as a kernel bug when it was a fixture bug.
-    float xq[H];
-    const float* x = x_in;
-    if (quant_acts) {
-        ActQ a1;
-        act_quant_q8_1(x_in, H, a1);
-        for (int i = 0; i < H; ++i) xq[i] = a1.scale[i / QKA] * (float) a1.q[i];
-        x = xq;
-    }
-    float ff[FF];
-    for (int r = 0; r < FF; ++r) {
-        const uint8_t* gc = blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU;
-        const uint8_t* gs = blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2;
-        const uint8_t* uc = blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU;
-        const uint8_t* us = blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2;
-        float sg = 0.f, su = 0.f;
-        for (int b = 0; b < SC_GU; ++b) {
-            const float dg = h2f(gs + 2 * b), du = h2f(us + 2 * b);
-            for (int j = 0; j < QK; ++j) {
-                const int o = b * QK + j;
-                sg += (float) (((gc[b * 16 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1) * dg * x[o];
-                su += (float) (((uc[b * 16 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1) * du * x[o];
-            }
-        }
-        ff[r] = (sg / (1.f + std::exp(-sg))) * su;
-    }
-    if (quant_acts) {
-        // Replace the exact intermediate with the INT8 values the VNNI path actually sees, so the two differ
-        // only by FP32 evaluation order.
-        ActQ a2;
-        act_quant_q8_1(ff, FF, a2);
-        for (int i = 0; i < FF; ++i) ff[i] = a2.scale[i / QKA] * (float) a2.q[i];
-    }
-    for (int r = 0; r < H; ++r) {
-        const uint8_t* dc = blob + O_D_CODES + (size_t) r * ROW_D;
-        const uint8_t* ds = blob + O_D_SCALES + (size_t) r * SC_D * 2;
-        float acc = 0.f;
-        for (int b = 0; b < SC_D; ++b) {
-            const float d = h2f(ds + 2 * b);
-            for (int j = 0; j < QK; ++j)
-                acc += (float) (((dc[b * 16 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1) * d * ff[b * QK + j];
-        }
-        out[r] = acc;
-    }
-}
-
 bool q2_rows_512_ok() {
     return kZmm && cpu_vnni_ok();
 }
+
+// `s2_expert_scalar` and `s2_expert_scalar_q` moved to expert_scalar.cpp (issue #7295): this file is compiled
+// with `/arch:AVX512`, and `act_quant_q8_1` above has an unconditional, hand-written AVX-512 branch (no runtime
+// feature check of its own - the file-wide contract is that `cpu_require_expert_support()` already refused to
+// start if this CPU cannot run it). A "scalar fallback" that calls into this TU is no fallback at all.
 
 }  // namespace strata::kernels::cpu
