@@ -2750,6 +2750,54 @@ __global__ void __launch_bounds__(256) k_halo_unembed_s6k_i8_softcap(
     }
 }
 
+// Grid: ((V + 7) / 8), Block: 256 (B=1 F_Q8ROW sdot4_i32 unembed under STRATA_INK_STRIXHALO=1)
+__global__ void __launch_bounds__(256) k_halo_unembed_q8row_i8_softcap(
+    const uint8_t* __restrict__ unemb_raw,
+    int vocab_rows,
+    const int8_t* __restrict__ H_q8,        // [D]
+    const float* __restrict__ H_d64,        // [D/64]
+    float* __restrict__ logits_out,         // [V]
+    int V, int D, float softcap) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int v = blockIdx.x * 8 + wave;
+    const int nblk64 = D >> 6;
+
+    __shared__ alignas(16) int8_t sHq[2304];  // 2,304 B
+    __shared__ float sHd[36];                 //   144 B
+    const int d16 = D >> 4;
+    if (tid < d16) reinterpret_cast<int4*>(sHq)[tid] = reinterpret_cast<const int4*>(H_q8)[tid];
+    if (tid < nblk64) sHd[tid] = H_d64[tid];
+    __syncthreads();
+    if (v >= V) return;
+
+    const float* row_sc = reinterpret_cast<const float*>(unemb_raw);
+    const int8_t* W_q8 = reinterpret_cast<const int8_t*>(unemb_raw + static_cast<size_t>(vocab_rows) * 4);
+    const int nsb = D >> 8;
+    const int8_t* wr = W_q8 + static_cast<size_t>(v) * D;
+    const int j0 = lane * 8;
+    const int sub = j0 >> 6;
+    float acc = 0.0f;
+
+    for (int s = 0; s < nsb; ++s) {
+        const int off = (s << 8) + j0;
+        const int2 wv = *reinterpret_cast<const int2*>(wr + off);
+        const int2 hv = *reinterpret_cast<const int2*>(sHq + off);
+        int d = sdot4_i32(wv.x, hv.x, 0);
+        d = sdot4_i32(wv.y, hv.y, d);
+        acc = fmaf(static_cast<float>(d), sHd[(s << 2) + sub], acc);
+    }
+
+    const float val = wave32_sum(acc) * row_sc[v];
+    if (lane == 0) {
+        logits_out[v] = (softcap > 0.0f) ? (softcap * tanhf(val / softcap)) : val;
+    }
+}
+
 // =================================================================================================
 // Small-batch (B <= 8, DFlash 2 verify) Grouped S_K MoE: zero sW LDS, zero K-loop barriers,
 // 1.0x expert weight reads, bit-exact with k_moe_direct_w13_situ / k_moe_direct_w2_par!

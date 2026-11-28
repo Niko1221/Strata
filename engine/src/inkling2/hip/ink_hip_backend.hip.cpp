@@ -11116,13 +11116,20 @@ private:
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                     reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
             } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B == 1 &&
-                       unemb_pk.info.fmt == CODE_S6_K && D <= 2304 && (D & 255) == 0) {
+                       (unemb_pk.info.fmt == CODE_S6_K || unemb_pk.info.fmt == 100) &&
+                       D <= 2304 && (D & 255) == 0) {
                 int8_t* hq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                 float*  hd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                 const int nb64 = D >> 6;
                 k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(h_norm, hq, hd, nb64);
-                k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
-                    unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                if (unemb_pk.info.fmt == CODE_S6_K) {
+                    k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                } else {
+                    k_halo_unembed_q8row_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, static_cast<int>(unemb_pk.info.rows()),
+                        hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                }
             } else {
                 k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
@@ -11260,15 +11267,23 @@ private:
                             reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
                             argmax_out_host ? 0.0f : c_.logit_softcap);
                     } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && n_want == 1 &&
-                               unemb_pk.info.fmt == CODE_S6_K && D <= 2304 && (D & 255) == 0) {
+                               (unemb_pk.info.fmt == CODE_S6_K || unemb_pk.info.fmt == 100) &&
+                               D <= 2304 && (D & 255) == 0) {
                         int8_t* hq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                         float*  hd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                         const int nb64 = D >> 6;
                         k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(
                             h_norm + static_cast<size_t>(want_idx[0]) * D, hq, hd, nb64);
-                        k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
-                            unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D,
-                            argmax_out_host ? 0.0f : c_.logit_softcap);
+                        if (unemb_pk.info.fmt == CODE_S6_K) {
+                            k_halo_unembed_s6k_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                                unemb_pk.buf.dev_ptr, hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D,
+                                argmax_out_host ? 0.0f : c_.logit_softcap);
+                        } else {
+                            k_halo_unembed_q8row_i8_softcap<<<(V + 7) / 8, 256, 0, stream_>>>(
+                                unemb_pk.buf.dev_ptr, static_cast<int>(unemb_pk.info.rows()),
+                                hq, hd, reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D,
+                                argmax_out_host ? 0.0f : c_.logit_softcap);
+                        }
                     } else {
                         k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
                             unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
