@@ -66,13 +66,20 @@ def read_manifest(path) -> dict:
         raw = f.read(length)
     try:
         from compression import zstd as _z
-        text = _z.decompress(raw)
     except ImportError:
         try:
             import zstandard
-            text = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 30)
         except ImportError:
             raise RuntimeError("this Python cannot read zstd: use --hf-json and --template or strata-inkling --export-tokenizer") from None
+        try:
+            text = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 30)
+        except zstandard.ZstdError as exc:
+            raise ValueError(f"invalid .strata Zstandard manifest: {exc}") from exc
+    else:
+        try:
+            text = _z.decompress(raw)
+        except _z.ZstdError as exc:
+            raise ValueError(f"invalid .strata Zstandard manifest: {exc}") from exc
     return json.loads(text.decode("utf-8"))
 
 

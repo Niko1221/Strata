@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,26 @@ def _minimal_o200k_hf_json() -> dict:
 
 
 class TestInklingTokenizer(unittest.TestCase):
+    def test_manifest_section_uses_layout_table_and_rejects_invalid_zstd(self):
+        for page, table in ((4096, 0x10), (16384, 0x20)):
+            with self.subTest(page=page), tempfile.TemporaryDirectory() as td:
+                header = bytearray(4096)
+                struct.pack_into("<8sIHH", header, 0, b"STRATA\x00\x01", 1, 1, 6)
+                for section in range(6):
+                    struct.pack_into("<I", header, table + section * 64 + 48, section)
+                invalid = b"invalid-zstd"
+                struct.pack_into("<QQ", header, table, page, len(invalid))
+                self.assertEqual(inkling_tokenizer._section0(header, page + len(invalid)), (page, len(invalid)))
+                path = Path(td) / "model.strata"
+                path.write_bytes(header.ljust(page, b"\x00") + invalid)
+                try:
+                    with self.assertRaisesRegex(ValueError, "invalid .strata Zstandard manifest"):
+                        inkling_tokenizer.read_manifest(path)
+                except RuntimeError as exc:
+                    if "this Python cannot read zstd" not in str(exc):
+                        raise
+                    self.skipTest(str(exc))
+
     def test_convert_and_roundtrip_o200k(self):
         hf = _minimal_o200k_hf_json()
         with tempfile.TemporaryDirectory() as td:
