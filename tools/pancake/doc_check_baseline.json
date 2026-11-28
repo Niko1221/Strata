@@ -1,0 +1,19 @@
+{
+ "refs": [
+  "bench/micro/hotrod_kernel_ab.sh",
+  "configs/pancake/flashnext-iq2_xs-turbo-hip.json",
+  "gate-dev/turbo-hip.json",
+  "rccl/rccl.h",
+  "rdna3/recommended-flags/gfx1100.json",
+  "terminal/data/tuned-flags.json",
+  "terminal/serve/server_parts/http_api.py",
+  "terminal/strata_control/tuned_flags.py",
+  "terminal/tests/tuning/test_tuned_flags.py",
+  "terminal/tools/hip/gfx1100-hipblaslt-100401.txt",
+  "tools/pancake/bench_updatedRD_conf.py",
+  "tools/pancake/build_updated.sh",
+  "tools/pancake/flag_diag.py",
+  "tools/pancake/flag_diag.sh",
+  "tools/pancake/test_flag_diag.py"
+ ]
+}

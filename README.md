@@ -235,3 +235,23 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
 
+## pancake-strata credits
+
+This repository is the pancake-strata fork; see [README-PANCAKE.md](README-PANCAKE.md). The credits below are carried over from the fork's earlier front page.
+
+Licence: MIT, like upstream (`LICENSE`: Copyright (c) 2026 Niko1221 and the Strata contributors).
+
+- **Niko1221** and the Strata contributors: the engine, terminal and app this branch is built on.
+- **nicejunjie** (Junjie Li) and the Strata-rdna3 contributors: the RDNA3 wave32 kernels (`RDNA_Q6K`, `GR_RDNA*`, `RDNA_MMVQ_WAVE`,
+  `COMBINE_CPU`, `WAIT_FUSE`, `ROUTE_PUBLISH`); commits are listed in README-PANCAKE.md section 5.
+- **jmnargi** (Strata-V100, MIT; upstream PR 3545): the verify-window expert cap that `STRATA_VERIFY_ECAP` adapts.
+- **miskahm** (upstream commit `7984688e3`): the gfx1100 hipBLASLt 100401 table.
+- **bramvanoploo** (strata-performance-setup, MIT): the list of host settings behind `host_tune.sh` (no code copied).
+- **jesdga95** (basalt, MIT), **merbanan** (upstream PRs 4040, 4039) and Niko1221's commits `9d3c8c366`, `03627326d`: the grammar path,
+  the 16-row windows and `--lookup-max-t`, ported onto `updated-strata-rdna3`.
+- **pancake-strata** (rocktboy1982): the pool phase fusion, the per-row ECAP form and its window gate, the learned profile, the tuned
+  flags, flag_diag, the status page, the host scripts, the build script and the measurements.
+
+The work line credits every other project it studied or took from (Strata forks, upstream pull requests, papers) in section 9 of the
+[`port/rdna3-decode` README](https://github.com/rocktboy1982/pancake-strata/blob/port/rdna3-decode/README.md) and in [LEADS.md](LEADS.md).
+Ideas only, no code, were taken from AGPL projects (jdominick05/caminus); no AGPL code is in this branch.
