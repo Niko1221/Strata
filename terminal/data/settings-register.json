@@ -14818,13 +14818,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3065,
+     "line": 3197,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3065,
+     "line": 3197,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15114,13 +15114,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5798,
+     "line": 5933,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5798,
+     "line": 5933,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15133,7 +15133,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:258"
+   ],
    "first_commit": "145dc302ec",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
@@ -15255,13 +15257,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 8151,
+     "line": 8168,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 8151,
+     "line": 8168,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15294,13 +15296,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 8184,
+     "line": 8201,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_codecs.hip.h",
-     "line": 8184,
+     "line": 8201,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15455,37 +15457,37 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3325,
+     "line": 3457,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3325,
+     "line": 3457,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7866,
+     "line": 8024,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7866,
+     "line": 8024,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8803,
+     "line": 8961,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8803,
+     "line": 8961,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16927,6 +16929,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_CHECK_780M",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 985,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:262"
+   ],
+   "status": "rollback",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine. Unset: on where STRATA_INK_DECODE_780M is on (gfx1103). A drafter's check (2-8 exact verify rows of one slot) runs the experts' (row, expert) pairs in expert order (shared experts read from L2) and the decode attention with each key read once for 4 rows (k3_flash_splitkv_part_gqa_rows: each row keeps the one-token split and key order, so the same bits as the one-token step). 780M, SQ-20 v2: an 8-row check 332 -> 276 ms (short prompt), 370 -> 320 ms at 16K. =0 off, =1 on for any HIP card with that model shape (not measured there). See docs/RADEON_780M.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_CHUNK_AUTO",
    "backends": [
     "cuda-hip"
@@ -17113,6 +17145,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DFLASH2_BACKOFF",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 2912,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:271"
+   ],
+   "status": "research",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine, DFlash 2 with measured times (STRATA_INK_DFLASH2_COST): the longest backoff in steps after drafts that do not pay (default 32; 0 = the fixed 1-2-3 skips). 64 measured the same as 32 on the 780M (prose 13.8-14.0, code 23.8-24.2 tok/s).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DFLASH2_CODEBOOK",
    "backends": [
     "cuda-hip",
@@ -17199,6 +17261,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DFLASH2_COST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 986,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:262"
+   ],
+   "status": "rollback",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine, DFlash 2. Unset: on where STRATA_INK_DECODE_780M is on (gfx1103). The window is sized from measured times (the draft, a plain step and each check size, per context range) and the drafter's confidences scaled by the accepted share; a slot that drafts without gain backs off 2, 4, .. 32 steps. Only changes which steps draft, never the text. =0: the fixed cost curve and 1-2-3 skips; =1 on for any HIP card (not measured there). See docs/RADEON_780M.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DFLASH2_DUMP",
    "backends": [
     "cuda-hip"
@@ -17272,13 +17364,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2998,
+     "line": 3129,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2998,
+     "line": 3129,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17351,7 +17443,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1381,
+     "line": 1388,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17451,6 +17543,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DFLASH2_MARGIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 2911,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "backends/hip",
+   "note": "Inkling HIP engine, DFlash 2 with measured times (STRATA_INK_DFLASH2_COST): a window must beat a plain step's tokens per ms by this factor (default 1.0, min 0.5). 1.1 measured the same as 1.0 on the 780M (prose 13.9-14.0, code 23.9-24.2 tok/s).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DFLASH2_NOINGEST",
    "backends": [
     "hip"
@@ -17458,7 +17578,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2960,
+     "line": 2979,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17471,7 +17591,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:295"
+   ],
    "first_commit": "28666d64d7",
    "first_date": "2026-11-26",
    "since": null,
@@ -17491,7 +17613,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10290,
+     "line": 10449,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17524,7 +17646,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5893,
+     "line": 6028,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17590,7 +17712,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2876,
+     "line": 2892,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17649,7 +17771,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/RADEON_780M.md:253"
+   ],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
    "since": null,
@@ -17669,7 +17793,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2873,
+     "line": 2889,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17807,7 +17931,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10291,
+     "line": 10450,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18136,13 +18260,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10201,
+     "line": 10360,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10201,
+     "line": 10360,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18185,13 +18309,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1343,
+     "line": 1350,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1343,
+     "line": 1350,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20325,7 +20449,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2918,
+     "line": 2937,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20358,7 +20482,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9986,
+     "line": 10144,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20457,7 +20581,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2034,
+     "line": 2041,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22454,7 +22578,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9976,
+     "line": 10134,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -23184,7 +23308,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1119,
+     "line": 1126,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -23832,7 +23956,7 @@
     "docs/DETAILS.md:318",
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
-    "docs/RADEON_780M.md:259",
+    "docs/RADEON_780M.md:308",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"

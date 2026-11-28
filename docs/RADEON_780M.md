@@ -250,6 +250,55 @@ and one token at a time (FP16 KV byte-identical too). FP8 KV against FP16 KV, on
 So with FP8 KV a long prompt now reads as fast as with FP16, and decode after a 128K prompt is a third faster than with
 FP16 (it reads half the bytes), for half the KV memory.
 
+**DFlash 2 drafting** (`--draft dflash2`). Measured first with `STRATA_INK_DFLASH2_PROF=1`
+(SQ-20 v2, 8-bit trunk, short prompt): a plain step takes 72 ms, the draft 21 ms (0.3 of a step; 12.5 ms of it is the head
+scoring 7 rows over the whole vocabulary), and a check grows by about 36 ms per row: 108 ms for 2 rows, 332 ms for 8 (4.6
+plain steps). The window rule in the engine prices a check of 8 rows at 2.7 plain steps and does not count the draft, so on
+prose it checked windows that cost more than they gave (prose 13.1-13.2 tok/s with DFlash 2 against 14.2-14.3 without). With
+`STRATA_HIP_PROF=2` the check's extra time per row was almost all experts (about 29 of the 36 ms): the rows of a chain
+pick mostly different experts. At a 16K context the attention adds about 12 ms per row, because each row reads the
+whole KV cache again.
+
+Three changes, on by default on gfx1103 (`STRATA_INK_CHECK_780M=0` / `STRATA_INK_DFLASH2_COST=0` turn them off; `=1` turns
+them on for another HIP card, not measured there):
+
+- **The window from measured times.** The engine times the draft, a plain step and the check of each size while it
+  serves, per context length (below 8K, 32K, 96K and above). It checks a window only when its expected tokens per
+  millisecond beat a plain step's. The drafter's confidences are scaled by how many of its drafts were accepted, for the
+  process and, faster, for each request. A size measured fewer than 3 times is guessed a little low, so it gets tried again.
+- **A backoff after drafts that do not pay.** Each slot keeps a running value of what a draft saved (in plain steps,
+  the draft's own time counted). While it is negative the slot skips drafting for 2, 4, 8, up to 32 steps; a draft that
+  pays after a skip halves the next one. `STRATA_INK_DFLASH2_BACKOFF=N` sets the longest skip (0: the fixed skips).
+- **Check kernels that read shared data once.** The check runs the experts' (row, expert) pairs in expert order, so rows
+  that share an expert read it from L2 (an 8-row check 332 -> 276 ms). Its attention reads each key once for 4 rows
+  (`k3_flash_splitkv_part_gqa_rows`): every row keeps the one-token kernel's split and the same key order per wave, so
+  its result is the one-token step's, bit for bit; only the loads are shared (an 8-row check at 16K 370 -> 320 ms).
+
+The text is the same with drafting on and off: every greedy reply below had the same hash with DFlash 2 and without, also
+with FP8 KV. Server, `reasoning_effort` none, 8-bit trunk, 2,048-token prompt batches, one request each after a warm-up
+request (tok/s):
+
+| request | drafting off | DFlash 2 before | DFlash 2 now |
+| --- | ---: | ---: | ---: |
+| short story (301 tokens) | 14.2-14.3 | 13.1 | 13.5-14.0 (4 runs) |
+| code: an LRU cache class with tests (600) | 14.1 | 20.4 | 24.2 |
+| list to JSON (444) | 14.1 | 22.6 | 27.1 |
+| rename a variable in a function (522) | 13.6 | 21.2 | 25.3 |
+| 60 KB of C++ (16K tokens), rewrite a function (500) | 12.0 | 13.4 | 15.9 |
+| the same, explain the file (350) | 12.1 | 11.5 | 13.4 |
+| 125 KB of C++ (over 32K tokens), rewrite a function (500) | 10.3 | 11.2 | 13.8 |
+
+At temperature 0.6 (seed 1; the text then differs with drafting but comes from the same distribution): story
+14.3 off / 13.9 now, code 14.1 / 24.5, JSON 14.1 / 27.2. With FP8 KV: code 14.0 / 24.4, JSON 14.0 / 26.8, the 16K
+rewrite 12.1 / 14.6, greedy text again the same on and off.
+
+Prose stays 2-5% below no drafting. With the drafter's context ingest switched off (`STRATA_INK_DFLASH2_NOINGEST=1`) prose
+read 14.1 like no drafting (3 runs), so the loss is the ingest of every token into the drafter's context and the few
+drafts it still tries. Tried and not kept: longer or earlier backoffs and a higher window margin (prose 13.8-14.1, code
+22.9-24.4, all within run-to-run noise); the prompt attention kernel for the check (8 blocks for 12 CUs: an 8-row check at
+16K 350 ms, a 2-row one 191 ms against 126); a check attention with position tiles (as fast as the exact one, but not the
+one-token step's bits).
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).

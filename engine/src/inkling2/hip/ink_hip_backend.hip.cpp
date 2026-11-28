@@ -977,6 +977,13 @@ public:
         // shared-memory stages (the same unpacking formulas; the logits are another rounding: 3,000 tokens as far from the one-token step as before).
         prompt780_ = attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_PROMPT_780M"); ev && *ev) prompt780_ = (ev[0] != '0') && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+        df2_cost_on_ = dec780;
+        // A drafter's check (2 to 8 rows of one slot, exact verify rows): the experts' (row, expert) pairs in expert order, so rows that share an expert read
+        // it from L2, and the decode attention with each key read once for 4 rows; the same arithmetic per row as the one-token step. With the 780M switch;
+        // STRATA_INK_CHECK_780M=1 / =0 on any HIP card. DFlash 2's window from measured times (df2_note) goes with it; STRATA_INK_DFLASH2_COST=1 / =0.
+        check780_ = dec780 && moe_fixed_shape_ && attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_CHECK_780M"); ev && *ev) check780_ = (ev[0] != '0') && moe_fixed_shape_ && attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_DFLASH2_COST"); ev && *ev) df2_cost_on_ = (ev[0] != '0');
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -2353,7 +2360,7 @@ public:
         }
         auto& sl = slots_[slot];
         sl.release();
-        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
+        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.allocated = true;
         sl.max_ctx = max_ctx;
         sl.seq_len = 0;
@@ -2381,7 +2388,7 @@ public:
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
-        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
+        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.seq_len = 0;
         sl.dspark_len = 0;
         sl.has_snap = false;
@@ -2679,7 +2686,7 @@ public:
         auto& sl = slots_[slot];
         sl.seq_len = seq_len;  // forward_batch only raises seq_len (std::max), so set it back here
         sl.dspark_len = std::min(sl.dspark_len, ck.dspark_len);
-        if (has_df2_) df2_->reset_slot(slot, seq_len);   // a restored conversation starts with an empty drafter ring and drafts from the first ingest on
+        if (has_df2_) { df2_->reset_slot(slot, seq_len); df2_slot_reset(slot); }   // a restored conversation starts with an empty drafter ring and drafts from the first ingest on
         sl.has_snap = false;
         sl.sconv_rec_n = 0;
         // DSpark's adaptive draft state restarts as for a fresh prompt (as in reset_slot)
@@ -2775,7 +2782,16 @@ public:
             }
             return true;
         }
+        // DFlash 2 measured-cost sizing: the host time of a plain step (1 row) and of a check (2..8 rows of one slot), taken where the step waits anyway
+        // (a check: the rows of a slot snapshotted at the check's first position, so a short prompt's tail is not taken for one)
+        bool df2_time = df2_cost_on_ && has_df2_ && logits_out != nullptr && B_tot <= 8 && batch.slot_ids[0] == batch.slot_ids[B_tot - 1];
+        if (df2_time && B_tot > 1) {
+            const int s0 = batch.slot_ids[0];
+            df2_time = s0 >= 0 && s0 < max_slots_ && slots_[s0].has_snap && slots_[s0].snap_seq_len == batch.pos[0];
+        }
+        const auto df2_t0 = std::chrono::steady_clock::now();
         const bool fb_ok = forward_batch_chunk(batch, logits_out, taps_out, err);
+        if (fb_ok && df2_time) df2_note(B_tot, batch.pos[0], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count());
         if (fb_ok && dbg_hash_on_) dbg_hash_print("fwd", B_tot, batch.pos.data(), -1, nullptr, batch.token_ids.data(), nullptr);
         return fb_ok;
     }
@@ -2891,6 +2907,9 @@ public:
         df2_ = std::move(d);
         df2_skip_.assign(max_slots_, 0);
         df2_plain_run_.assign(max_slots_, 0);
+        df2_ss_.assign(max_slots_, Df2Slot{});
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2_MARGIN"); e && *e) df2_margin_ = std::max(0.5, std::atof(e));
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2_BACKOFF"); e && *e) df2_back_max_ = std::max(0, std::atoi(e));
         has_df2_ = true;
     }
 
@@ -2966,15 +2985,106 @@ public:
     }
     int df2_off_ = 0;   // first row of the current batch that the drafter ingests
 
+    // Measured times for the DFlash 2 window (df2_cost_on_): [bucket][0] the draft, [1] a plain step, [m] a check of m rows (anchor + m - 1 drafts),
+    // kept per context length (the attention of every row grows with it). The first 3 keep their smallest (a first run may build a graph), then a running
+    // average with spikes clipped at 1.5x.
+    static int df2_bucket(int pos) noexcept { return pos < 8192 ? 0 : pos < 32768 ? 1 : pos < 98304 ? 2 : 3; }
+    double df2_t_[4][9] = {};
+    int df2_tn_[4][9] = {};
+    long df2_prof_n_ = 0;
+    // a bucket's plain step, else the nearest bucket's that has one; 0 = nothing measured yet (the fixed curve sizes the window)
+    double df2_plain_ms(int pos) const noexcept {
+        const int b = df2_bucket(pos);
+        for (int d = 0; d < 4; ++d) {
+            if (b - d >= 0 && df2_tn_[b - d][1] > 0) return df2_t_[b - d][1];
+            if (b + d < 4 && df2_tn_[b + d][1] > 0) return df2_t_[b + d][1];
+        }
+        return 0.0;
+    }
+    // a check of m rows: measured in this bucket, else another bucket's scaled by the plain steps, else a plain step plus 0.4 of one per extra row
+    // (780M, SQ-20 v2: 0.39); an unmeasured size is guessed a little low so that it gets tried and measured
+    double df2_check_ms(int pos, int m, double tp) const noexcept {
+        const int b = df2_bucket(pos);
+        const double guess = tp * (1.0 + 0.4 * (m - 1));
+        if (df2_tn_[b][m] >= 3) return df2_t_[b][m];
+        if (df2_tn_[b][m] > 0) return std::min(df2_t_[b][m], guess);   // fewer than 3 times (one may be an outlier): at most the guess, so it is tried again
+        for (int d = 1; d < 4; ++d)
+            for (int o : {b - d, b + d})
+                if (o >= 0 && o < 4 && df2_tn_[o][m] > 0 && df2_tn_[o][1] > 0) return df2_t_[o][m] * tp / df2_t_[o][1];
+        return guess;
+    }
+    // Per slot: the last window decision (resolved at the next draft from how far the anchor moved), the accepted share and the backoff.
+    struct Df2Slot {
+        int pend_pos = -1, pend_nd = 0;
+        double pend_s = 0.0, pend_tp = 0.0, pend_td = 0.0, pend_tc = 0.0;
+        double cal = -1.0;   // accepted drafts / the drafter's expected accepted drafts (this request)
+        double ben = 0.0;    // running time saved per draft, in plain steps (negative: drafting costs more than it saves)
+        int back = 0;        // the current backoff length after a draft that did not pay
+    };
+    std::vector<Df2Slot> df2_ss_;
+    double df2_cal_ = 1.0;      // the same share over the process
+    double df2_margin_ = 1.0;   // a window must beat a plain step's tokens per ms by this factor (STRATA_INK_DFLASH2_MARGIN)
+    int df2_back_max_ = 32;     // longest backoff in steps (STRATA_INK_DFLASH2_BACKOFF; 0 = the fixed 1-2-3 skips)
+    void df2_slot_reset(int slot) {
+        if (slot >= 0 && static_cast<size_t>(slot) < df2_ss_.size()) df2_ss_[slot] = Df2Slot{};
+    }
+    // What the last decision of this slot gave. anchor_pos - pend_pos = tokens that step produced (1 for a plain step, 1 + accepted drafts for a check).
+    void df2_resolve(int slot, int anchor_pos) {
+        if (slot < 0 || static_cast<size_t>(slot) >= df2_ss_.size()) return;
+        Df2Slot& ss = df2_ss_[slot];
+        if (ss.pend_pos < 0) return;
+        const int got = anchor_pos - ss.pend_pos;
+        const int nd = ss.pend_nd;
+        ss.pend_pos = -1;
+        if (got < 1 || got > nd + 1) return;   // the request went another way (a stop, a reset): nothing to learn
+        double saved;                          // in plain steps: what the step produced minus what it cost, the draft included
+        if (nd > 0) {
+            saved = got - (ss.pend_tc + ss.pend_td) / ss.pend_tp;
+            if (ss.pend_s > 0.0) {
+                const double r = std::max(0.0, std::min(2.0, (got - 1) / ss.pend_s));
+                df2_cal_ = std::max(0.3, std::min(1.5, 0.95 * df2_cal_ + 0.05 * r));
+                const double c0 = ss.cal > 0.0 ? ss.cal : df2_cal_;
+                ss.cal = std::max(0.2, std::min(1.5, 0.75 * c0 + 0.25 * r));
+            }
+        } else {
+            saved = -ss.pend_td / ss.pend_tp;
+        }
+        ss.ben = 0.7 * ss.ben + 0.3 * saved;
+        if (df2_back_max_ <= 0 || df2_noskip_) return;
+        if (ss.ben < 0.0) {
+            // drafting has cost more than it saved lately: skip a growing number of steps (2, 4, 8, .. df2_back_max_), the next draft probes again
+            // (a probe that paid halves it instead)
+            ss.back = (saved > 0.0) ? ss.back / 2 : std::min(df2_back_max_, ss.back > 0 ? 2 * ss.back : 2);
+            df2_skip_[slot] = ss.back;
+        } else {
+            ss.back = 0;
+        }
+    }
+    void df2_note(int m, int pos, double ms) {
+        const int b = df2_bucket(pos);
+        double& t = df2_t_[b][m];
+        int& n = df2_tn_[b][m];
+        t = (n == 0) ? ms : (n < 3) ? std::min(t, ms) : 0.85 * t + 0.15 * std::min(ms, 1.5 * t);
+        ++n;
+        if (m == 0 && df2_->prof && ++df2_prof_n_ % 64 == 0) {
+            std::fprintf(stderr, "[df2 cost] bucket %d: draft %.2f (%d) plain %.2f (%d) | check", b, df2_t_[b][0], df2_tn_[b][0], df2_t_[b][1], df2_tn_[b][1]);
+            for (int k = 2; k <= 8; ++k) std::fprintf(stderr, " %d:%.2f(%d)", k, df2_t_[b][k], df2_tn_[b][k]);
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     // One linear chain of up to max_draft tokens. The window follows the expected-tokens-per-cost rule of the CUDA backend: the chain's cumulative confidences are the
     // prefix probabilities, a verify row costs 1 - (15/16)^rows of the MoE share (ratio). Returns the number of draft tokens (0 = a plain step).
     int df2_draft(int slot, int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* out_ids, std::string& err) {
         if (max_draft <= 0 || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
+        if (df2_cost_on_) df2_resolve(slot, anchor_pos);
         if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos) return 0;   // no context ingested up to the anchor yet
         if (static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) { --df2_skip_[slot]; return 0; }
         int32_t ids[7] = {};
         float conf[7] = {};
+        const auto td0 = std::chrono::steady_clock::now();
         if (!df2_->draft(slot, anchor_tok, anchor_pos, ids, conf, err)) return 0;
+        if (df2_cost_on_) df2_note(0, anchor_pos, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count());
         double pref_p[9];
         pref_p[0] = 1.0;
         double cum = 1.0;
@@ -2995,6 +3105,27 @@ public:
             if (rate > best_rate) { best_rate = rate; best_m = mb; }
         }
         int nd = best_m - 1;
+        const double tp = df2_cost_on_ ? df2_plain_ms(anchor_pos) : 0.0;
+        if (tp > 0.0) {
+            // Measured times (df2_note): a window of m rows is worth checking when its expected tokens per millisecond beat a plain step's (the draft is paid
+            // already). The drafter's prefix probabilities are scaled by how many of its drafts were accepted (this request's running value, else the process's).
+            Df2Slot& ss = df2_ss_[slot];
+            const double cal = ss.cal > 0.0 ? ss.cal : df2_cal_;
+            int bm = 1;
+            double best = df2_margin_ / tp, best_s = 0.0;
+            for (int mb = 2; mb <= want; ++mb) {
+                const double sp = pref_p[mb - 1] - 1.0;
+                const double r = (1.0 + cal * sp) / df2_check_ms(anchor_pos, mb, tp);
+                if (r > best) { best = r; bm = mb; best_s = sp; }
+            }
+            nd = bm - 1;
+            ss.pend_pos = anchor_pos;
+            ss.pend_nd = nd;
+            ss.pend_s = best_s;
+            ss.pend_tp = tp;
+            ss.pend_td = df2_t_[df2_bucket(anchor_pos)][0];
+            ss.pend_tc = nd > 0 ? df2_check_ms(anchor_pos, bm, tp) : 0.0;
+        }
         static const int fixed_nd = std::getenv("STRATA_INK_DFLASH2_FIXED") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_FIXED")) : 0;   // measurement: always this many drafts
         if (fixed_nd > 0) nd = std::min(fixed_nd, max_draft);
         if (df2_trace_) {
@@ -3006,7 +3137,8 @@ public:
         }
         for (int i = 0; i < nd; ++i) out_ids[i] = ids[i];
         // after a plain decision the next steps do not draft at all (the draft costs 3.4 ms on a 7900 XT, more on RDNA2): 1, 2, 3, 3 steps for 1, 2, 3, 4+ plain decisions in a row
-        if (static_cast<size_t>(slot) < df2_skip_.size()) {
+        // (with measured times the skips follow what the drafts saved instead: df2_resolve)
+        if (static_cast<size_t>(slot) < df2_skip_.size() && tp <= 0.0) {
             if (nd == 0) { df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 3); df2_skip_[slot] = df2_plain_run_[slot]; }
             else df2_plain_run_[slot] = 0;
         }
@@ -5666,6 +5798,9 @@ private:
             }
         }
         const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0);
+        // a drafter's check on the 780M (check780_): 2-8 rows of one slot on the one-token kernels, with the reads its rows share done once
+        bool check_rows = check780_ && exact_rows_ && rec_slot >= 0 && B >= 2 && B <= 8;
+        for (int b = 1; b < B && check_rows; ++b) check_rows = (batch.slot_ids[b] == batch.slot_ids[0]);
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
@@ -6562,7 +6697,19 @@ private:
             }
 
             pmark(3);
-            if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+            if (check_rows) {
+                // a check: the one-token kernel's partials (same bits per row) with each key read once for 4 rows
+                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                const float* ksc = is_fp8 ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr;
+                const float* vsc = is_fp8 ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr;
+                (is_fp8 ? k3_flash_splitkv_part_gqa_rows<true, 4, 3, 4> : k3_flash_splitkv_part_gqa_rows<false, 4, 3, 4>)
+                    <<<dim3(c_.n_kv, (B + 3) / 4, 4), 256, 0, stream_>>>(
+                    q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
+                    sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+            } else if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
                 if (prompt780_ && is_fp8 && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {
@@ -6829,6 +6976,13 @@ private:
                     r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                } else if (check_rows) {
+                    // several rows (a drafter's check): the one-token kernels with the (row, expert) pairs in expert order, so that rows sharing an
+                    // expert read its weights from L2 (same arithmetic per pair as the one-token step)
+                    k_moe_pairs_by_expert<<<1, 256, 0, stream_>>>(tk_i, reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr), B * c_.top_k);
+                    k_moe_direct_w13_situ_fx<4, 16, true><<<dim3(B * c_.top_k, 1152 / 16), 256, 0, stream_>>>(
+                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb,
+                        reinterpret_cast<const int32_t*>(sc_slotk_bidx_.dev_ptr));
                 } else if (moe_fixed_shape_) {
                     k_moe_direct_w13_situ_fx<4, 16><<<dim3(1152 / 16, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb);
@@ -6843,6 +6997,10 @@ private:
                     r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                         y_part, B, c_.top_k, D, c_.inter);
+                } else if (check_rows) {
+                    const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
+                    k_moe_direct_w2_par<2304, 1152, 4, true><<<dim3(B * c_.top_k, 2304 / 32), 256, 0, stream_>>>(
+                        d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter, reinterpret_cast<const int32_t*>(sc_slotk_bidx_.dev_ptr));
                 } else if (moe_fixed_shape_) {
                     const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
                     k_moe_direct_w2_par<2304, 1152, 4><<<dim3(2304 / 32, B * c_.top_k), 256, 0, stream_>>>(
@@ -10190,6 +10348,7 @@ private:
     int blaslt_moe_min_b_ = 999999;
     bool use_i8_moe_wmma_ = true;
     bool moe_fixed_shape_ = false;
+    bool check780_ = false;            // a drafter's 2-8 row check reads shared weights / keys once (k_moe_pairs_by_expert, k3_flash_splitkv_part_gqa_rows)
     bool unembed_one_row_lds_ = false;
     bool attn_gqa3_ = false;
     bool prompt780_ = false;   // the 780M prompt kernels (STRATA_INK_PROMPT_780M)
@@ -10289,6 +10448,7 @@ private:
     std::vector<int> df2_skip_, df2_plain_run_;              // per slot: steps left without a draft after plain decisions
     bool df2_noskip_ = std::getenv("STRATA_INK_DFLASH2_NOSKIP") != nullptr;
     bool df2_trace_ = std::getenv("STRATA_INK_DFLASH2_TRACE") != nullptr;   // one line per draft: position, window, confidences, ids
+    bool df2_cost_on_ = false;                               // measured-cost DFlash 2 window (780M switch; STRATA_INK_DFLASH2_COST=1 / =0)
     double df2_plain_ = 1.0;                               // > 0: a plain step is allowed when the window does not pay (--draft-plain, STRATA_INK_DFLASH2_PLAIN=0 turns it off)
     int max_slots_ = 1;
     int max_ctx_ = 32768;

@@ -3516,16 +3516,18 @@ __device__ __forceinline__ float w13_row_dot(const GpuExpertDesc& desc, int row,
 // W (waves per SIMD the compiler must leave room for) keeps the unrolled rows from taking all the registers: on the 780M
 // R = 4, W = 16 measured 16.95 ms per token against 19.6 for the one-row kernel (R = 2 / 4 without the cap: 30 ms).
 // Grid: (1152 / (4R), B * top_k), Block: 256.
-template <int R, int W = 10>
+// kPerm: grid swapped to (B * top_k, 1152 / (4R)) and blockIdx.x indexes perm (the (row, expert) pairs sorted by expert),
+// so the blocks that read the same rows of the same expert run one after another and share them in L2 (same arithmetic).
+template <int R, int W = 10, bool kPerm = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(R > 1 ? W : 1))) k_moe_direct_w13_situ_fx(
     const GpuExpertDesc* __restrict__ exps,
     const int32_t* __restrict__ topk_ids,
     const half_t* __restrict__ X_f16,
     half_t* __restrict__ act_out,
-    int B, int top_k, float beta, float lb) {
+    int B, int top_k, float beta, float lb, const int32_t* __restrict__ perm = nullptr) {
     constexpr int D = 2304, inter = 1152;
-    const int slot_k = blockIdx.y;
-    const int bx = blockIdx.x;
+    const int slot_k = kPerm ? perm[blockIdx.x] : static_cast<int>(blockIdx.y);
+    const int bx = kPerm ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
     if (slot_k >= B * top_k) return;
     const int b = slot_k / top_k;
     const int eid = topk_ids[slot_k];
@@ -3604,21 +3606,36 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(R > 1 
     }
 }
 
+// perm[0 .. n_pairs) = the (row, expert) pair indices ordered by expert id, ties by pair index. One block, n_pairs <= 256.
+__global__ void __launch_bounds__(256) k_moe_pairs_by_expert(const int32_t* __restrict__ topk_ids, int32_t* __restrict__ perm,
+                                                             int n_pairs) {
+    const int i = threadIdx.x;
+    if (i >= n_pairs) return;
+    const int e = topk_ids[i];
+    int rank = 0;
+    for (int j = 0; j < n_pairs; ++j) {
+        const int ej = topk_ids[j];
+        rank += (ej < e) || (ej == e && j < i);
+    }
+    perm[rank] = i;
+}
+
 // Stage 2A (Wave-6): Parallel-Expert w2 across all (b, k) active experts -> 8x more blocks (2,304 at B=1!),
 // LDS-cached sA[1024] (2 KB shared by all 8 waves), 1 KB SF4 LUT, zero-switch S2_K/S3_K hot loops!
 // Grid: ((D + 7) / 8, B * top_k), Block: 256
 // KD / KI > 0 fix D / inter at compile time (they must equal the D / inter passed) and KRPW rows per wave: same arithmetic.
-template <int KD = 0, int KI = 0, int KRPW = 1>
+template <int KD = 0, int KI = 0, int KRPW = 1, bool kPerm = false>
 __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     const GpuExpertDesc* __restrict__ exps,   // [128]
     const int32_t* __restrict__ topk_ids,     // [B, top_k]
     const half_t* __restrict__ act_in,        // [B * top_k, inter]
     float* __restrict__ y_part,               // [B * top_k, D] (reuses sc_bucket_y_!)
-    int B, int top_k, int D_rt, int inter_rt) {
+    int B, int top_k, int D_rt, int inter_rt, const int32_t* __restrict__ perm = nullptr) {
+    // kPerm: as k_moe_direct_w13_situ_fx (grid (B * top_k, row blocks), pairs in expert order; same arithmetic)
     const int D = KD > 0 ? KD : D_rt;
     const int inter = KI > 0 ? KI : inter_rt;
-    const int slot_k = blockIdx.y;
-    const int bx = blockIdx.x;
+    const int slot_k = kPerm ? perm[blockIdx.x] : static_cast<int>(blockIdx.y);
+    const int bx = kPerm ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
     if (slot_k >= B * top_k) return;
     const int eid = topk_ids[slot_k];
     const int tid = threadIdx.x;

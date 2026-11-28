@@ -2181,6 +2181,158 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa(
     }
 }
 
+// k3_flash_splitkv_part_gqa for R rows of one slot (a drafter's check) with each key read once for the R rows, and every row's partials the same bits
+// as the one-token kernel's: in split sp, row m's wave a takes keys sp_beg(m) + a, + 8, ... For a block that walks keys from U = min sp_beg(m) with
+// wave w taking U + w, + 8, ..., a key is wave a = (U + w - sp_beg(m)) mod 8 of row m, so wave w keeps row m's state a (the same keys in the same
+// order), and the merge reads row m's states a = 0..7 from waves (a + sp_beg(m) - U) mod 8. Grid (n_kv_heads, ceil(M / R), KSPLITS), Block 256.
+template <bool FP8_KV, int KSPLITS, int G, int R>
+__global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa_rows(
+    const float* __restrict__ Q, const float* __restrict__ rel_bias, const float* __restrict__ sink_logit,
+    const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos, const int32_t* __restrict__ page_table,
+    int max_pages_per_slot, const void* __restrict__ k_pool, const void* __restrict__ v_pool,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
+    float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kvh = blockIdx.x;
+    const int m0 = blockIdx.y * R;
+    const int sp = blockIdx.z;
+    const int mc = min(R, M - m0);
+    if (kvh >= n_kv_heads || mc <= 0 || sp >= KSPLITS) return;
+
+    const int d0 = lane * 4;
+    const float scale = rsqrtf(128.0f);
+    int cur[R], beg[R], end[R];
+    int ub = 0x7FFFFFFF, ue = -1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int m = m0 + min(r, mc - 1);
+        const int cur_pos = pos[m];
+        const int k_start = (swa_window > 0 && cur_pos >= swa_window) ? (cur_pos - swa_window + 1) : 0;
+        const int total_kv = cur_pos - k_start + 1;
+        const int chunk = (total_kv + KSPLITS - 1) / KSPLITS;
+        cur[r] = cur_pos;
+        beg[r] = k_start + sp * chunk;
+        end[r] = min(cur_pos + 1, beg[r] + chunk);
+        if (r < mc && beg[r] < end[r]) { ub = min(ub, beg[r]); ue = max(ue, end[r]); }
+    }
+    if (ue < 0) ub = ue = 0;
+
+    float q0[R][G], q1[R][G], q2[R][G], q3[R][G], max_l[R][G], sum_exp[R][G], o0[R][G], o1[R][G], o2[R][G], o3[R][G];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int m = m0 + min(r, mc - 1);
+        // this wave keeps row r's state a = (ub + wave - beg) mod 8; the sink starts state 0 of split 0
+        const int a = (((ub + wave - beg[r]) % 8) + 8) % 8;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int qh = kvh * G + g;
+            const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
+            q0[r][g] = qv.x * scale; q1[r][g] = qv.y * scale; q2[r][g] = qv.z * scale; q3[r][g] = qv.w * scale;
+            const bool snk = (sp == 0 && a == 0 && sink_logit);
+            max_l[r][g] = snk ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
+            sum_exp[r][g] = snk ? 1.0f : 0.0f;
+            o0[r][g] = 0.0f; o1[r][g] = 0.0f; o2[r][g] = 0.0f; o3[r][g] = 0.0f;
+        }
+    }
+
+    const int elems = n_kv_heads * 128;
+    const int kv_off = kvh * 128 + d0;
+    const int32_t* pt_row = page_table + slot_ids[m0] * max_pages_per_slot;
+
+    for (int kp = ub + wave; kp < ue; kp += 8) {
+        const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
+        const int phys = pt_row[ring_p >> 6];
+        const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
+        const size_t base = tok_base * elems + kv_off;
+
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if constexpr (FP8_KV) {
+            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
+            const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
+            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
+            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
+            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
+            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
+            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
+            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
+            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
+            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+        } else {
+            const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
+            const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
+            h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
+            h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= mc || kp < beg[r] || kp >= end[r]) continue;
+            const int m = m0 + r;
+            const int dist = cur[r] - kp;
+            const float* rb_row = rel_bias ? (rel_bias + static_cast<size_t>(m) * n_q_heads * max_rel) : nullptr;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const int qh = kvh * G + g;
+                float sc = wave32_sum(fmaf(q0[r][g], k0, fmaf(q1[r][g], k1, fmaf(q2[r][g], k2, q3[r][g] * k3))));
+                if (rb_row && dist < max_rel) sc += rb_row[qh * max_rel + dist];
+
+                const float new_max = fmaxf(max_l[r][g], sc);
+                const float alpha = __expf(max_l[r][g] - new_max);
+                const float beta = __expf(sc - new_max);
+                o0[r][g] = fmaf(o0[r][g], alpha, beta * v0);
+                o1[r][g] = fmaf(o1[r][g], alpha, beta * v1);
+                o2[r][g] = fmaf(o2[r][g], alpha, beta * v2);
+                o3[r][g] = fmaf(o3[r][g], alpha, beta * v3);
+                sum_exp[r][g] = fmaf(sum_exp[r][g], alpha, beta);
+                max_l[r][g] = new_max;
+            }
+        }
+    }
+
+    __shared__ float s_max[G][8];
+    __shared__ float s_sum[G][8];
+    __shared__ alignas(16) float4 s_o[G][8][32];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= mc) break;
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (lane == 0) { s_max[g][wave] = max_l[r][g]; s_sum[g][wave] = sum_exp[r][g]; }
+            s_o[g][wave][lane] = make_float4(o0[r][g], o1[r][g], o2[r][g], o3[r][g]);
+        }
+        __syncthreads();
+        if (wave < G) {
+            const int g = wave;
+            const int qh = kvh * G + g;
+            const int rot = (((beg[r] - ub) % 8) + 8) % 8;   // row r's state a is in wave (a + rot) mod 8
+            float gmax = -1e30f;
+#pragma unroll
+            for (int a = 0; a < 8; ++a) gmax = fmaxf(gmax, s_max[g][(a + rot) & 7]);
+            float tot_s = 0.0f;
+            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const int w = (a + rot) & 7;
+                if (s_sum[g][w] > 0.0f) {
+                    const float wt = __expf(s_max[g][w] - gmax);
+                    tot_s += wt * s_sum[g][w];
+                    const float4 p = s_o[g][w][lane];
+                    r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                    r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+                }
+            }
+            float* dst = partials + ((static_cast<size_t>(m0 + r) * n_q_heads + qh) * KSPLITS + sp) * 130;
+            *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
+            if (lane == 0) { dst[128] = gmax; dst[129] = tot_s; }
+        }
+    }
+}
+
 // Stage 2: Merges KSPLITS partials + applies sigmoid(gate_attn) (< 5 us!)
 // Grid = (n_q_heads, M), Block = 32 (1 wave = 128 dims!)
 template <int KSPLITS = 4>
