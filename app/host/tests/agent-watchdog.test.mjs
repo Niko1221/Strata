@@ -13,8 +13,10 @@ const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARN
 test('local inference has time for a long prompt, while remote silence and running tools retain their limits', () => {
   const limits = { stallMs: 4 * 60_000, localStallMs: 30 * 60_000, stallToolMs: 20 * 60_000 };
   assert.equal(turnStallLimit({ ...limits, local: true, toolRunning: false }), 30 * 60_000);
+  assert.equal(turnStallLimit({ ...limits, local: false, inklingOs: true, toolRunning: false }), 30 * 60_000);
   assert.equal(turnStallLimit({ ...limits, local: false, toolRunning: false }), 4 * 60_000);
   assert.equal(turnStallLimit({ ...limits, local: true, toolRunning: true }), 20 * 60_000);
+  assert.equal(turnStallLimit({ ...limits, local: false, inklingOs: true, toolRunning: true }), 20 * 60_000);
 });
 
 test('a local reply survives silence beyond the remote stall limit and finishes normally', { skip, timeout: 90_000 }, async t => {

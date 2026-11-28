@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { createLlmProxy } from '../server/agent/llm-shape.mjs';
@@ -33,6 +34,7 @@ test('the named loopback connection uses the resident guard on all Harness model
   const provider = rows.find(row => row.id === 'llm-pi-ai').config.providers[route];
   assert.equal(provider.baseURL, proxyBase + '/' + route + '/v1');
   assert.equal(provider.compat.supportsDeveloperRole, false);
+  assert.equal(provider.streamIdleTimeoutMs, 60 * 60_000);
   assert.deepEqual(provider.models[0].input, ['text']);
   assert.equal(provider.models[0].reasoningEfforts, false);
   assert.deepEqual(profile.shapeTargets[route], { baseUrl: connection.baseUrl, kind: 'inkling-os' });
@@ -100,7 +102,7 @@ test('an OS context refusal keeps the tool definitions and never increases capac
   assert.equal(posts[0].context_length, 4096);
 });
 
-test('the pinned Harness selects a compact Manual session at 4096 without sending standard tool definitions',
+test('the pinned Harness preserves a slow compact Manual turn past the remote stall limit',
   { skip: !process.env.STRATA_HARNESS_DIR || !resolveHarness({ env: process.env }).ok, timeout: 90_000 }, async t => {
     const posts = [];
     const upstream = http.createServer(async (req, res) => {
@@ -110,6 +112,8 @@ test('the pinned Harness selects a compact Manual session at 4096 without sendin
       posts.push(JSON.parse(Buffer.concat(chunks)));
       const chunk = { id: 'fixture', object: 'chat.completion.chunk', model };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      await delay(4000);
       res.end('data: ' + JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: 'assistant', content: '4' }, finish_reason: null }] })
         + '\n\ndata: ' + JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
     });
@@ -126,7 +130,7 @@ test('the pinned Harness selects a compact Manual session at 4096 without sendin
     host.listen(0, '127.0.0.1');
     await once(host, 'listening');
     bridge = createAgentBridge({ dataDir, localInstances: () => [], connections: () => [{ ...connection, baseUrl }],
-      proxyBase: 'http://127.0.0.1:' + host.address().port + '/agent-llm' });
+      proxyBase: 'http://127.0.0.1:' + host.address().port + '/agent-llm', stallMs: 2500, localStallMs: 10_000 });
     t.after(async () => {
       await bridge.close();
       host.close();

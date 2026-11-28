@@ -396,6 +396,8 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       api: protocol,
       baseURL: inklingOs ? `${proxyBase}/${route}/v1` : baseURL,
       ...(conn.apiKey || keyless ? { apiKeyEnv: keyEnv } : {}),
+      // A long resident prefill may send only SSE comments. Do not let the adapter's five-minute idle timer preempt the host watchdog.
+      ...(inklingOs ? { streamIdleTimeoutMs: 60 * 60_000 } : {}),
       ...(inklingOs ? { compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false } } : ownServer ? { compat: THINKING_COMPAT } : openRouter ? { compat: { thinkingFormat: 'openrouter', ...storeCompat(baseURL) } } : protocol === 'openai-completions' ? { compat: storeCompat(baseURL) } : {}),
       models: conn.models.map(m => ({
         id: m.id, name: m.name || m.id,

@@ -155,8 +155,9 @@ export function localSilenceLimit(value, fallback) {
 }
 
 /** A local model can spend several minutes reading a prompt before its first reply. Keep a finite silence guard. */
-export function turnStallLimit({ local, toolRunning, stallMs, localStallMs, stallToolMs }) {
-  return toolRunning ? stallToolMs : local ? localStallMs : stallMs;
+export function turnStallLimit({ local, inklingOs, toolRunning, stallMs, localStallMs, stallToolMs }) {
+  if (toolRunning) return stallToolMs;
+  return local || inklingOs ? localStallMs : stallMs;
 }
 
 /**
@@ -715,7 +716,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         return;
       }
       const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
-      const limit = turnStallLimit({ local: turn.route?.kind === 'local', toolRunning, stallMs, localStallMs, stallToolMs });
+      const limit = turnStallLimit({ local: turn.route?.kind === 'local', inklingOs: turn.route?.inklingOs, toolRunning, stallMs, localStallMs, stallToolMs });
       // A local engine reading a long prompt sends the Harness nothing for minutes (#3623). Its /metrics progress counts as activity,
       // for at most engineGraceMs after the Harness last spoke: progress for another chat cannot keep a lost turn alive forever.
       // The mark counts every sampled token, a thinking model's hidden ones too, and a busy engine whose mark has not moved yet (one slow prompt chunk) keeps the turn alive for ENGINE_QUIET_MS (#6794).
