@@ -8897,13 +8897,22 @@ private:
                     }
                 }
             } else if (use_halo_fused_attn) {
+                const bool use_swa_chunk_f16 = (is_swa && !is_fp8);
                 if (is_swa) {
-                    // Norm+clip Q, R, K_cv, V_cv in-place (ZERO sc_rel_bias_ write, ZERO premature SWA ring overwrite!)
-                    k2_qrkv_norm_clip_halo<false, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
-                        q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
-                        k_cv, v_cv, nullptr, pos_dev, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
-                        false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
-                        B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    // Norm+clip Q, R, K_cv, V_cv (when !is_fp8, pack K/V directly as FP16 into dead k_raw/v_raw!)
+                    if (use_swa_chunk_f16) {
+                        k2_qrkv_norm_clip_halo<false, false, true><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                            k_cv, v_cv, nullptr, pos_dev, nullptr, 0, k_raw, v_raw, nullptr, nullptr,
+                            false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    } else {
+                        k2_qrkv_norm_clip_halo<false, false, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                            k_cv, v_cv, nullptr, pos_dev, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
+                            false, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    }
                 } else {
                     if (!is_fp8) {
                         k2_qrkv_norm_clip_halo<true, false><<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
@@ -8939,8 +8948,8 @@ private:
                             reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
                             aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.d_rel, c_.rel_extent);
                     } else {
-                        k3_flash_swa_gqa_prefill_wmma_halo<false, true><<<fgrid, 256, 0, stream_>>>(
-                            q, r_raw, rel_proj_p, gatea, sinks, k_cv, v_cv, batch.slot_ids[0], batch.pos[0],
+                        k3_flash_swa_gqa_prefill_wmma_halo<false, true, true><<<fgrid, 256, 0, stream_>>>(
+                            q, r_raw, rel_proj_p, gatea, sinks, k_raw, v_raw, batch.slot_ids[0], batch.pos[0],
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                             aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.d_rel, c_.rel_extent);
@@ -8949,15 +8958,15 @@ private:
                     const int n_tail = std::min(B, swa_r);
                     const int tail_start = B - n_tail;
                     if (is_fp8) {
-                        k3_kv_paged_store_tail_halo<true><<<n_tail, 256, 0, stream_>>>(
+                        k3_kv_paged_store_tail_halo<true, false><<<n_tail, 256, 0, stream_>>>(
                             k_cv, v_cv, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
                             reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
                             c_.n_kv, c_.head_dim, swa_r);
                     } else {
-                        k3_kv_paged_store_tail_halo<false><<<n_tail, 256, 0, stream_>>>(
-                            k_cv, v_cv, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
+                        k3_kv_paged_store_tail_halo<false, true><<<n_tail, 256, 0, stream_>>>(
+                            k_raw, v_raw, batch.slot_ids[0], batch.pos[0], tail_start, n_tail,
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                             c_.n_kv, c_.head_dim, swa_r);

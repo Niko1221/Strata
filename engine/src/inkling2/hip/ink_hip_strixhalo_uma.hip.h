@@ -209,7 +209,7 @@ struct WddmTdrSlicer {
 //       keys directly from k_conv/v_conv and past keys kp < base_pos from swa_pools_!).
 // Grid: (2 * n_head + 2 * n_kv, M), Block: 128
 // =================================================================================================
-template <bool STORE_TO_POOL, bool FP8_KV>
+template <bool STORE_TO_POOL, bool FP8_KV, bool STORE_CHUNK_F16 = false>
 __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
     float* __restrict__ Q,
     const float* __restrict__ q_sc, int q_sc_stride,
@@ -283,7 +283,11 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
         __syncthreads();
         const float out_v = v * s_fac;
         if (tid < head_dim) {
-            xv[tid] = out_v;
+            if constexpr (STORE_CHUNK_F16 && !STORE_TO_POOL) {
+                static_cast<half_t*>(k_pool)[(static_cast<size_t>(m) * n_kv + h) * head_dim + tid] = static_cast<half_t>(out_v);
+            } else {
+                xv[tid] = out_v;
+            }
             if constexpr (STORE_TO_POOL && !FP8_KV) {
                 const int slot = slot_ids[m];
                 const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
@@ -303,7 +307,11 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
         __syncthreads();
         const float out_v = v * s_fac;
         if (tid < head_dim) {
-            xv[tid] = out_v;
+            if constexpr (STORE_CHUNK_F16 && !STORE_TO_POOL) {
+                static_cast<half_t*>(v_pool)[(static_cast<size_t>(m) * n_kv + h) * head_dim + tid] = static_cast<half_t>(out_v);
+            } else {
+                xv[tid] = out_v;
+            }
             if constexpr (STORE_TO_POOL && !FP8_KV) {
                 const int slot = slot_ids[m];
                 const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
@@ -338,15 +346,15 @@ __global__ void __launch_bounds__(256) k_transpose_rel_proj_f16_halo(
                                    : static_cast<half_t>(0.0f);
 }
 
-template <bool FP8_KV, bool INTRA_CHUNK_KV>
+template <bool FP8_KV, bool INTRA_CHUNK_KV, bool CHUNK_F16 = false>
 __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
     const float* __restrict__ Q,            // [M, n_q_heads, 128]
     const float* __restrict__ R_clip,       // [M, n_q_heads, 16] (already L2-clipped + tau-scaled!)
     const half_t* __restrict__ rel_proj_t,  // [max_rel, 16] FP16 (transposed, 32 KB -> 100% L1 hit!)
     const float* __restrict__ gate_attn,    // nullptr or [M, n_q_heads, 128]
     const float* __restrict__ sink_logit,   // nullptr or [M, n_q_heads]
-    const float* __restrict__ K_chunk,      // [M, n_kv_heads, 128] FP32 (used when INTRA_CHUNK_KV && kp >= base_pos)
-    const float* __restrict__ V_chunk,      // [M, n_kv_heads, 128] FP32 (used when INTRA_CHUNK_KV && kp >= base_pos)
+    const void* __restrict__ K_chunk,       // [M, n_kv_heads, 128] FP32 or FP16 (CHUNK_F16)
+    const void* __restrict__ V_chunk,       // [M, n_kv_heads, 128] FP32 or FP16 (CHUNK_F16)
     int slot,
     int base_pos,
     const int32_t* __restrict__ page_table,
@@ -484,11 +492,17 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                 if constexpr (INTRA_CHUNK_KV) {
                     if (kp >= base_pos) {
                         const int lm = kp - base_pos;
-                        const float4 kv4 = *reinterpret_cast<const float4*>(K_chunk + static_cast<size_t>(lm) * elems + kv_off + c4 * 4);
-                        dst[0] = static_cast<half_t>(kv4.x);
-                        dst[1] = static_cast<half_t>(kv4.y);
-                        dst[2] = static_cast<half_t>(kv4.z);
-                        dst[3] = static_cast<half_t>(kv4.w);
+                        if constexpr (CHUNK_F16) {
+                            *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(
+                                static_cast<const half_t*>(K_chunk) + static_cast<size_t>(lm) * elems + kv_off + c4 * 4);
+                        } else {
+                            const float4 kv4 = *reinterpret_cast<const float4*>(
+                                static_cast<const float*>(K_chunk) + static_cast<size_t>(lm) * elems + kv_off + c4 * 4);
+                            dst[0] = static_cast<half_t>(kv4.x);
+                            dst[1] = static_cast<half_t>(kv4.y);
+                            dst[2] = static_cast<half_t>(kv4.z);
+                            dst[3] = static_cast<half_t>(kv4.w);
+                        }
                         continue;
                     }
                 }
@@ -637,11 +651,23 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                 if constexpr (INTRA_CHUNK_KV) {
                     if (kp >= base_pos) {
                         const int lm = kp - base_pos;
-                        const float4 vv4 = *reinterpret_cast<const float4*>(V_chunk + static_cast<size_t>(lm) * elems + kv_off + d0);
-                        kv.sVt[(d0 + 0) * LDV + r] = static_cast<half_t>(vv4.x);
-                        kv.sVt[(d0 + 1) * LDV + r] = static_cast<half_t>(vv4.y);
-                        kv.sVt[(d0 + 2) * LDV + r] = static_cast<half_t>(vv4.z);
-                        kv.sVt[(d0 + 3) * LDV + r] = static_cast<half_t>(vv4.w);
+                        if constexpr (CHUNK_F16) {
+                            const uint2 vw = *reinterpret_cast<const uint2*>(
+                                static_cast<const half_t*>(V_chunk) + static_cast<size_t>(lm) * elems + kv_off + d0);
+                            const hv2 v01 = __builtin_bit_cast(hv2, vw.x);
+                            const hv2 v23 = __builtin_bit_cast(hv2, vw.y);
+                            kv.sVt[(d0 + 0) * LDV + r] = v01[0];
+                            kv.sVt[(d0 + 1) * LDV + r] = v01[1];
+                            kv.sVt[(d0 + 2) * LDV + r] = v23[0];
+                            kv.sVt[(d0 + 3) * LDV + r] = v23[1];
+                        } else {
+                            const float4 vv4 = *reinterpret_cast<const float4*>(
+                                static_cast<const float*>(V_chunk) + static_cast<size_t>(lm) * elems + kv_off + d0);
+                            kv.sVt[(d0 + 0) * LDV + r] = static_cast<half_t>(vv4.x);
+                            kv.sVt[(d0 + 1) * LDV + r] = static_cast<half_t>(vv4.y);
+                            kv.sVt[(d0 + 2) * LDV + r] = static_cast<half_t>(vv4.z);
+                            kv.sVt[(d0 + 3) * LDV + r] = static_cast<half_t>(vv4.w);
+                        }
                         continue;
                     }
                 }
@@ -719,10 +745,10 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
 // Tail SWA ring commit after intra-chunk FlashAttn: writes only the last min(M, swa_ring) tokens
 // from K_chunk / V_chunk into the fixed 1024-entry swa_pools_ ring!
 // Grid: (n_tail,), Block: 256
-template <bool FP8_KV>
+template <bool FP8_KV, bool CHUNK_F16 = false>
 __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
-    const float* __restrict__ K_chunk,
-    const float* __restrict__ V_chunk,
+    const void* __restrict__ K_chunk,
+    const void* __restrict__ V_chunk,
     int slot, int base_pos, int tail_start, int n_tail,
     const int32_t* __restrict__ page_table, int max_pages_per_slot,
     void* __restrict__ k_pool, void* __restrict__ v_pool,
@@ -739,18 +765,29 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
     const int phys = page_table[slot * max_pages_per_slot + (p >> 6)];
     const size_t tok_base = static_cast<size_t>(phys) * 64 + (p & 63);
     const int elems = n_kv * head_dim;
-    const float* ks = K_chunk + static_cast<size_t>(m) * elems;
-    const float* vs = V_chunk + static_cast<size_t>(m) * elems;
     const int tid = threadIdx.x;
 
     if constexpr (!FP8_KV) {
         half_t* kd = static_cast<half_t*>(k_pool) + tok_base * elems;
         half_t* vd = static_cast<half_t*>(v_pool) + tok_base * elems;
-        for (int i = tid; i < elems; i += 256) {
-            kd[i] = static_cast<half_t>(ks[i]);
-            vd[i] = static_cast<half_t>(vs[i]);
+        if constexpr (CHUNK_F16) {
+            const half_t* ks = static_cast<const half_t*>(K_chunk) + static_cast<size_t>(m) * elems;
+            const half_t* vs = static_cast<const half_t*>(V_chunk) + static_cast<size_t>(m) * elems;
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = ks[i];
+                vd[i] = vs[i];
+            }
+        } else {
+            const float* ks = static_cast<const float*>(K_chunk) + static_cast<size_t>(m) * elems;
+            const float* vs = static_cast<const float*>(V_chunk) + static_cast<size_t>(m) * elems;
+            for (int i = tid; i < elems; i += 256) {
+                kd[i] = static_cast<half_t>(ks[i]);
+                vd[i] = static_cast<half_t>(vs[i]);
+            }
         }
     } else {
+        const float* ks = static_cast<const float*>(K_chunk) + static_cast<size_t>(m) * elems;
+        const float* vs = static_cast<const float*>(V_chunk) + static_cast<size_t>(m) * elems;
         const int wave = tid >> 5;
         const int lane = tid & 31;
         __shared__ float s_w[8];
