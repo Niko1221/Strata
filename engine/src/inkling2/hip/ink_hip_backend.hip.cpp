@@ -8992,11 +8992,11 @@ private:
                             reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
                             aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent);
                     } else {
-                        k3_flash_swa_gqa_prefill_wmma_halo<false, false><<<fgrid, 256, 0, stream_>>>(
-                            q, r_raw, rel_proj_p, gatea, sinks, nullptr, nullptr, batch.slot_ids[0], batch.pos[0],
+                        k3_flash_global_gqa_prefill_wmma_halo<<<fgrid, 256, 0, stream_>>>(
+                            q, r_raw, rel_proj_p, gatea, sinks, batch.slot_ids[0], batch.pos[0],
                             reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                            aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent);
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            aout, B, c_.n_head, c_.n_kv, c_.d_rel, c_.rel_extent);
                     }
                 }
             } else if (use_r9700_gqa4_dec) {
