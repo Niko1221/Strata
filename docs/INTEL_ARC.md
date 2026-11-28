@@ -8,6 +8,9 @@ maxfridbe wrote the port in [#423](https://github.com/Niko1221/Strata/pull/423).
 official platform since 0.1.40.2. The maintainers test on an Arc Pro B70 (32 GB), two Arc Pro B65 cards, and an Arc A750 (8 GB);
 results from other cards are community reports. The Mac build has no Intel engine; see [Windows (`strata-inkling`)](#windows) for native Windows builds.
 
+For Qwen3.6-35B-A3B on an Arc B580, follow the [experimental SYCL source-build guide](QWEN36_SYCL.md). The
+instructions below use the released Intel package.
+
 ## Quick start
 
 Install the [Terminal](INSTALL.md#the-terminal), then point `strata launch` at the folder that holds the model's `.gguf` files

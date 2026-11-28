@@ -39,6 +39,8 @@ class CapabilityTable(unittest.TestCase):
         self.assertNotIn("mac", pk)
         self.assertNotIn("intel_linux", pk)
         self.assertIn("nvidia_win", pk)
+        self.assertEqual(fam["cells"]["intel_linux"]["supported"], "source-only")
+        self.assertIn("Experimental source build for Intel Arc on Linux (B580 12 GB)", ct.summary(self.cap, fam))
 
     def test_the_windows_intel_column_exists_and_reads_the_windows_sycl_package(self):
         self.assertIn("intel_win", [c["id"] for c in self.cap["columns"]])
