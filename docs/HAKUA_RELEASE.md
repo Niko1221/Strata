@@ -1,5 +1,11 @@
 # Hakua Windows release qualification
 
+## 0.8.10 Windows release
+
+This patch fixes a Harness crash when a turn stalls. The host cancels that turn, retires its session, and presents a message so the user can send again. The desktop also accepts the full path to a local `.strata` file through preview and preparation, and loads Inkling with its dedicated CUDA engine.
+
+An isolated Windows desktop build containing the patch loaded the complete CHiPS SQv2 pack directly from the file path on an RTX 5060 Ti 16 GB. The Harness returned `4` in the GUI in response to `2 + 2` at a 32,768-token context setting. The 34 focused regressions passed. Other Harness stop and event-recovery tests and two DSpark tests reproduced their v0.8.9 failures or timeout. This result covers the tested chat and leaves full-window inference and general answer quality unqualified. The Windows installer and CUDA archives are unsigned. See the [verification record](../_docs/2026-11-29_strata-v089-chips-gui_Codex.md).
+
 ## 0.8.9 Windows release
 
 This release incorporates the v0.2.23 upstream delta and includes Control 0.6.4. The Hakua Inkling CUDA companion is packaged as 0.8.8 and uses the same strata-inkling 0.1.70 executable as the real CHiPS smoke test. The desktop restores the upstream loopback health check to distinguish its App Host from a model server already using the preferred port. The standard 0.8.5 CUDA component is carried forward for existing profiles. The installer and CUDA components are unsigned. Download names, checksums and preparation are described in the [Windows guide](HAKUA_INSTALL.md).
