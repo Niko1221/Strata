@@ -12,6 +12,9 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { inklingOsCompletion } from '../inkling-os.mjs';
 import { samplingForPolicy } from '../request-sampling.mjs';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
@@ -107,19 +110,20 @@ export function isPrivateHost(url) {
 const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection']);
 
 /**
- * The forwarding endpoint. `targetOf(key)` gives the real base address of a shaped route (or null), `samplingNow()` the Expert fields that
+ * The forwarding endpoint. `targetOf(key)` gives the real base address or the resident Inkling2 route, `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
  */
 export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
-    const base = targetOf(key);
+    const route = targetOf(key);
+    const base = typeof route === 'string' ? route : route?.baseUrl;
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
-    req.on('end', () => {
+    req.on('end', async () => {
       let body = Buffer.concat(chunks);
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingForPolicy(samplingNow(), policyOf(base));
@@ -131,6 +135,38 @@ export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null })
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
+      if (route?.kind === 'inkling-os') {
+        const completion = req.method === 'POST' && /^(?:\/v1)?\/chat\/completions\/?$/.test(rest);
+        const list = req.method === 'GET' && /^(?:\/v1)?\/models\/?$/.test(rest);
+        if (!completion && !list) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unsupported Inkling2 CUDA Engine path.' }));
+          return;
+        }
+        if (completion) {
+          const controller = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+          try {
+            let payload;
+            try { payload = JSON.parse(body.toString('utf8')); } catch { /* rejected by inklingOsCompletion */ }
+            const reply = await inklingOsCompletion(base, payload, {
+              headers: { 'content-type': 'application/json', ...(headers.authorization ? { authorization: headers.authorization } : {}) },
+              signal: controller.signal,
+            });
+            res.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' });
+            if (reply.body) await pipeline(Readable.fromWeb(reply.body), res);
+            else res.end();
+          } catch {
+            if (res.destroyed) return;
+            if (res.headersSent) res.destroy();
+            else {
+              res.writeHead(502, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Strata could not reach the resident Inkling2 CUDA Engine.' }));
+            }
+          }
+          return;
+        }
+      }
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
       const upstream = lib.request(target, { method: req.method, headers }, reply => {

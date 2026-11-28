@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { makePrivate } from './private-file.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
+import { inklingOsCompletion, isInklingOsConnection } from './inkling-os.mjs';
 
 export const PROVIDER_CATALOG = [
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
@@ -160,8 +161,11 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   }
   async function request(connection, path, { signal, ...options } = {}) {
     let res;
+    const residentInkling = path === 'chat/completions' && isInklingOsConnection(connection);
     try {
-      res = await fetchImpl(`${connection.baseUrl}/${path}`, { ...options, headers: headers(connection), redirect: 'error', signal });
+      res = residentInkling
+        ? await inklingOsCompletion(connection.baseUrl, JSON.parse(options.body), { headers: headers(connection), signal, fetcher: fetchImpl })
+        : await fetchImpl(`${connection.baseUrl}/${path}`, { ...options, headers: headers(connection), redirect: 'error', signal });
     } catch (err) {
       if (signal?.aborted) throw signal.reason;
       fail('Could not reach the model API. Check the address and whether the server is running.');
@@ -169,6 +173,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     if (!res.ok) {
       // Provider errors can echo credentials/request bodies. Report status, not their raw body.
       await res.body?.cancel();
+      if (residentInkling && res.status === 409) fail('The selected Inkling2 model must already be resident and ready. Strata left the running model alone.');
       fail(res.status === 401 || res.status === 403 ? 'The model API rejected the credentials. Check the API key.' : res.status === 404 ? 'The model API could not find this endpoint or model. Check the base URL and model ID.' : res.status === 429 ? 'The model API is rate limited or out of credit. Try again later.' : `The model API returned HTTP ${res.status}. Check the connection and try again.`);
     }
     return res;

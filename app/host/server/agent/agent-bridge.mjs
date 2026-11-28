@@ -36,6 +36,7 @@ import { TurnGuard, GoalGuard, guardNote, GUARD_NOTES } from './turn-guard.mjs';
 import { cutNotice, cutNudge, hasCutFileWrite } from './reply-cut.mjs';
 import { MarkerStore, MAX_TOOL_FIXES, FIXING_STATUS, correctionText, endNote } from './tool-fix.mjs';
 import { watchForWake } from './wake-watch.mjs';
+import { INKLING_COMPACT_PRESET, INKLING_COMPACT_WINDOW, readInklingOsResident } from '../inkling-os.mjs';
 
 /**
  * Which provider a turn talks to. A route the app can forward (a local model, or an OpenAI-style server on this computer or network) goes
@@ -202,7 +203,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     return { forbid, exclude };
   }
 
-  /** chatId -> { sessionId, cwd, createdAt } */
+  /** chatId -> { sessionId, cwd, createdAt, agentPreset? } */
   let sessionMap = {};
   if (existsSync(sessionsFile)) {
     try { sessionMap = JSON.parse(readFileSync(sessionsFile, 'utf8')) ?? {}; } catch { sessionMap = {}; }
@@ -406,7 +407,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     }
   }
 
-  async function sessionFor(c, cwd, runtime, { vision, onWait = () => {} } = {}) {
+  async function sessionFor(c, cwd, runtime, { vision, agentPreset, onWait = () => {} } = {}) {
     let known = sessionMap[c.id];
     // The chat's folder changed: the agent's working folder and sandbox are fixed when its session starts, so the chat gets a new session
     // in the new folder (the earlier conversation is carried into its first message, as for any fresh session).
@@ -414,13 +415,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // The model gained picture reading since this session was created: start a fresh Harness session so read_image sees the new image capability
     // (the earlier conversation is carried into its first message, as for any fresh session).
     if (known && known.vision === false && vision === true) { delete sessionMap[c.id]; persist(); known = null; }
+    // The preset is fixed for a session. Keep the chat's messages and reseed them if its model needs another preset.
+    if (known && known.agentPreset !== agentPreset) { delete sessionMap[c.id]; persist(); known = null; }
     if (known) {
       if (typeof vision === 'boolean' && known.vision !== vision) { sessionMap[c.id] = { ...known, vision }; persist(); }
       return { sessionId: known.sessionId, fresh: false };
     }
-    const created = await createSessionWhenReady(() => runtime.gw.rpc('session/create', { request: { cwd } }), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => c.cancelStart });
+    const created = await createSessionWhenReady(() => runtime.gw.rpc('session/create', { request: { cwd, ...(agentPreset ? { agentPreset } : {}) } }), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => c.cancelStart });
     if (!created) return null;
-    sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), createdAt: new Date().toISOString() };
+    sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), ...(agentPreset ? { agentPreset } : {}), createdAt: new Date().toISOString() };
     persist();
     return { sessionId: created.sessionId, fresh: true };
   }
@@ -554,13 +557,24 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
-    const { rt: runtime, route } = await ensureRuntime(choice, signal);
+    let { rt: runtime, route } = await ensureRuntime(choice, signal);
     try { learning?.selectChoice(route.kind === 'api' ? { connectionId: route.connectionId, modelId: route.modelId } : { instanceId: route.instanceId }); } catch { /* optional observer */ }
     c.holding = true;   // this chat now works on `runtime`: a restart of the Harness waits for it (busyChats); cleared when its turn exists or the start ends (runTurn)
-    const made = await sessionFor(c, workspacePath, runtime, { vision: route.vision, onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }) });
+    let agentPreset;
+    if (route.inklingOs) {
+      const connection = connections().find(connection => connection.id === route.connectionId);
+      const headers = connection?.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : undefined;
+      const target = runtime.profile.shapeTargets[route.route];
+      const resident = await readInklingOsResident(target.baseUrl, { headers, signal }).catch(() => null);
+      if (resident?.state === 'ready' && resident.model === route.modelId && Number.isInteger(resident.context_length) && resident.context_length > 0) {
+        route = { ...route, contextWindow: resident.context_length };
+        if (route.contextWindow <= INKLING_COMPACT_WINDOW) agentPreset = INKLING_COMPACT_PRESET;
+      }
+    }
+    const made = await sessionFor(c, workspacePath, runtime, { vision: route.vision, agentPreset, onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }) });
     const { sessionId, fresh } = made ?? {};
     const prepareSkills = text => {
-      const candidates = selectSkillsForTurn({ message: withoutSkillContext(text), workspacePath });
+      const candidates = agentPreset === INKLING_COMPACT_PRESET ? [] : selectSkillsForTurn({ message: withoutSkillContext(text), workspacePath });
       return workflowSkillContext(candidates, route.contextWindow);
     };
     let matchingText = researchTopic ?? goal?.objective ?? planTask?.request ?? message;
