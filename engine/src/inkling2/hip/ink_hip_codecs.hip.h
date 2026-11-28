@@ -4924,19 +4924,28 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8(
             // 2. Direct integer S_K unpack -> sWq[128, 80] + sWs[128] (ZERO FP16 conversions!)
             const int s = k0 >> 8;
             const int g = (k0 >> 6) & 3;
+            auto load_wq = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < N) {
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < N) {
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq(CODE_S3_K, 102);
+            } else {
+                load_wq(code, sb_b);
             }
             sync_lds();
 
@@ -5104,24 +5113,33 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8(
             }
 
             const int sg = k0 >> 6;
+            auto load_wq2 = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < D) {
-                    const int pair = gn >> 1;
-                    const int is_odd = gn & 1;
-                    const int sub_global = is_odd * sub_per_row + sg;
-                    const int s = sub_global >> 2;
-                    const int g = sub_global & 3;
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < D) {
+                        const int pair = gn >> 1;
+                        const int is_odd = gn & 1;
+                        const int sub_global = is_odd * sub_per_row + sg;
+                        const int s = sub_global >> 2;
+                        const int g = sub_global & 3;
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq2(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq2(CODE_S3_K, 102);
+            } else {
+                load_wq2(code, sb_b);
             }
             sync_lds();
 
@@ -5718,19 +5736,28 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
             }
             const int s = k0 >> 8;
             const int g = (k0 >> 6) & 3;
+            auto load_wq = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < N) {
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < N) {
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq(CODE_S3_K, 102);
+            } else {
+                load_wq(code, sb_b);
             }
             sync_lds();
 
@@ -5901,24 +5928,33 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
                     if (q16 == 0) sXd[r] = 0.0f;
                 }
             }
+            auto load_wq2 = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < D) {
-                    const int pair = gn >> 1;
-                    const int is_odd = gn & 1;
-                    const int sub_global = is_odd * sub_per_row + sg;
-                    const int s = sub_global >> 2;
-                    const int g = sub_global & 3;
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < D) {
+                        const int pair = gn >> 1;
+                        const int is_odd = gn & 1;
+                        const int sub_global = is_odd * sub_per_row + sg;
+                        const int s = sub_global >> 2;
+                        const int g = sub_global & 3;
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq2(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq2(CODE_S3_K, 102);
+            } else {
+                load_wq2(code, sb_b);
             }
             sync_lds();
 
