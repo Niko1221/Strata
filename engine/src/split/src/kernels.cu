@@ -744,6 +744,82 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
+// Coalesced float4 P2P attention merge (16-byte peer writes to all NCARD-1 peers simultaneously,
+// 1 unsigned flag per (t, hl) instead of 258 tagged 8-byte words, bit-for-bit identical FP32 merge order).
+// Reuses att_ring.in (already allocated for 258 * 8 = 2064 B/slot; we use SW = 260 * 4 = 1040 B/slot, 16-byte aligned).
+#if !FNX_HIP
+__global__ void __launch_bounds__(HD) k_att_merge_p2p_f4(AttRing r, const float* qg, const float* part, float* out, int T,
+                                                         const unsigned* tagp, int call) {
+    static_assert(HD == 256 && NCARD <= 4, "k_att_merge_p2p_f4 expects HD=256, NCARD<=4");
+    constexpr int W = HD + 2;
+    constexpr int SW = 260;   // 256 floats + m + z + pad + flag (1040 bytes, 16-byte aligned; <= 258*8 = 2064 bytes)
+    static_assert((size_t) SW * sizeof(unsigned) <= (size_t) W * sizeof(unsigned long long), "att_ring slot size");
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
+    const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * SW;
+    const size_t set_off = (size_t) (tag & 1u) * (NCARD - 1) * slot_sz;
+    const size_t row_off = ((size_t) t * ATT_OWN + hl) * SW;
+    auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };
+
+    // Push all NCARD-1 peers in parallel: 64 threads per peer, each writing one 16-byte float4 (64 * 4 = 256 floats)
+    const int p_idx = i >> 6;
+    const int q = i & 63;
+    if (p_idx < NCARD - 1) {
+        const int c = (g + 1 + p_idx) % NCARD;
+        const int sl = slot_of(g, c);
+        float* dst = reinterpret_cast<float*>(r.peer_in[c]) + set_off + (size_t) sl * slot_sz + row_off;
+        const float* sp = part + ((size_t) t * NQH + c * ATT_OWN + hl) * W;
+        const float4 v = make_float4(sp[4 * q], sp[4 * q + 1], sp[4 * q + 2], sp[4 * q + 3]);
+        reinterpret_cast<float4*>(dst)[q] = v;
+        if (q == 0) {
+            dst[HD] = sp[HD];
+            dst[HD + 1] = sp[HD + 1];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (i < NCARD - 1) {
+        const int c = (g + 1 + i) % NCARD;
+        const int sl = slot_of(g, c);
+        unsigned* fl = reinterpret_cast<unsigned*>(r.peer_in[c]) + set_off + (size_t) sl * slot_sz + row_off + 259;
+        *(volatile unsigned*) fl = tag;
+    }
+    __threadfence_system();
+    if (i < NCARD - 1) {
+        const unsigned* my_fl = reinterpret_cast<const unsigned*>(r.in) + set_off + (size_t) i * slot_sz + row_off + 259;
+        const long long t0 = clock64();
+        while (*(const volatile unsigned*) my_fl != tag) {
+            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+        }
+    }
+    __syncthreads();
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    const unsigned* my_in = reinterpret_cast<const unsigned*>(r.in) + set_off;
+    const float* mine_p = part + ((size_t) t * NQH + g * ATT_OWN + hl) * W;
+    float m = 0.f, z = 0.f, a = 0.f;
+#pragma unroll
+    for (int src = 0; src < NCARD; ++src) {
+        float m2, z2, a2;
+        if (src == g) {
+            m2 = mine_p[HD];
+            z2 = mine_p[HD + 1];
+            a2 = mine_p[i];
+        } else {
+            const int sl = slot_of(src, g);
+            const unsigned* p = my_in + (size_t) sl * slot_sz + row_off;
+            m2 = __uint_as_float(__ldcv(p + HD));
+            z2 = __uint_as_float(__ldcv(p + HD + 1));
+            a2 = __uint_as_float(__ldcv(p + i));
+        }
+        if (src == 0) m = m2, z = z2, a = a2;
+        else att_merge(m, z, a, m2, z2, a2);
+    }
+    const int hg = g * ATT_OWN + hl;
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+}
+#endif
+
 __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
                                                      int nq) {
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
@@ -1001,6 +1077,136 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
     }
 }
 
+
+// 2-stage hierarchical uint4 P2P AllReduce for NCARD == 4 (slice-independent blocks, zero grid barrier).
+// Stage 1: pair (c ^ 1) exchange; Stage 2: cross-pair (c ^ 2) exchange. Double-buffered by (tag & 1).
+// Fuses RingMoe weighted expert + shared-expert sum directly in Stage 1.
+#if !FNX_HIP
+__global__ void k_ring_hier_p2p(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int n8 = T * (N / 8);
+    const int nb = gridDim.x, b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    const int e0 = (n8 * b) / nb, e1 = (n8 * (b + 1)) / nb;
+    const size_t slot8 = (size_t) MAXT * (N / 8);
+    const int set = (int) (tag & 1u);
+    const size_t off1 = (size_t) set * 2 * slot8;
+    const size_t off2 = off1 + slot8;
+    const int f0 = set * 16 + b;
+    const int f1 = set * 16 + 8 + b;
+    uint4* mine = reinterpret_cast<uint4*>(r.h_box);
+    uint4* p1 = reinterpret_cast<uint4*>(r.h_p1);
+    uint4* p2 = reinterpret_cast<uint4*>(r.h_p2);
+
+    // Stage 1: compute vectorized float4 RingMoe (or x), pack 8 fp16s into uint4, push to partner1
+    for (int e = e0 + tid; e < e1; e += nt) {
+        const int t = e / (N / 8), col8 = (e % (N / 8)) * 8;
+        float4 a0, a1;
+        if (!m.part) {
+            a0 = reinterpret_cast<const float4*>(x)[2 * e];
+            a1 = reinterpret_cast<const float4*>(x)[2 * e + 1];
+        } else {
+            a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            const float* tw = m.topw + t * TOPK;
+            const float* mp = m.part + (size_t) t * TOPK * N + col8;
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                const float w = tw[k];
+                const float4 p0 = *reinterpret_cast<const float4*>(mp + (size_t) k * N);
+                const float4 p1v = *reinterpret_cast<const float4*>(mp + (size_t) k * N + 4);
+                a0.x = fmaf(w, p0.x, a0.x); a0.y = fmaf(w, p0.y, a0.y);
+                a0.z = fmaf(w, p0.z, a0.z); a0.w = fmaf(w, p0.w, a0.w);
+                a1.x = fmaf(w, p1v.x, a1.x); a1.y = fmaf(w, p1v.y, a1.y);
+                a1.z = fmaf(w, p1v.z, a1.z); a1.w = fmaf(w, p1v.w, a1.w);
+            }
+            const float sg = sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]);
+            const float* sp = m.part + (size_t) (T * TOPK + t) * N + col8;
+            const float4 s0 = *reinterpret_cast<const float4*>(sp);
+            const float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
+            a0.x = fmaf(sg, s0.x, a0.x); a0.y = fmaf(sg, s0.y, a0.y);
+            a0.z = fmaf(sg, s0.z, a0.z); a0.w = fmaf(sg, s0.w, a0.w);
+            a1.x = fmaf(sg, s1.x, a1.x); a1.y = fmaf(sg, s1.y, a1.y);
+            a1.z = fmaf(sg, s1.z, a1.z); a1.w = fmaf(sg, s1.w, a1.w);
+        }
+        const bool bad = !(fabsf(a0.x) <= RING_MAX && fabsf(a0.y) <= RING_MAX && fabsf(a0.z) <= RING_MAX && fabsf(a0.w) <= RING_MAX &&
+                           fabsf(a1.x) <= RING_MAX && fabsf(a1.y) <= RING_MAX && fabsf(a1.z) <= RING_MAX && fabsf(a1.w) <= RING_MAX);
+        if (bad) atomicOr(r.err, 2u);
+        uint4 v;
+        __half2* h = reinterpret_cast<__half2*>(&v);
+        h[0] = __floats2half2_rn(a0.x, a0.y);
+        h[1] = __floats2half2_rn(a0.z, a0.w);
+        h[2] = __floats2half2_rn(a1.x, a1.y);
+        h[3] = __floats2half2_rn(a1.z, a1.w);
+        const float2 r0 = __half22float2(h[0]), r1 = __half22float2(h[1]);
+        const float2 r2 = __half22float2(h[2]), r3 = __half22float2(h[3]);
+        reinterpret_cast<float4*>(x)[2 * e] = make_float4(r0.x, r0.y, r1.x, r1.y);
+        reinterpret_cast<float4*>(x)[2 * e + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
+        p1[off1 + e] = v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile unsigned*) (r.h_p1_fl + f0) = tag;
+        __threadfence_system();
+        const long long t0 = clock64();
+        while (*(const volatile unsigned*) (r.h_fl + f0) != tag) {
+            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+        }
+    }
+    __syncthreads();
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    // Stage 2: reduce with partner1, pack pair-sum, push to partner2
+    for (int e = e0 + tid; e < e1; e += nt) {
+        const float4 a0 = reinterpret_cast<const float4*>(x)[2 * e];
+        const float4 a1 = reinterpret_cast<const float4*>(x)[2 * e + 1];
+        const unsigned* pu = reinterpret_cast<const unsigned*>(mine + off1 + e);
+        uint4 v1;
+        v1.x = __ldcv(pu + 0); v1.y = __ldcv(pu + 1); v1.z = __ldcv(pu + 2); v1.w = __ldcv(pu + 3);
+        const __half2* h1 = reinterpret_cast<const __half2*>(&v1);
+        const float2 f0 = __half22float2(h1[0]), f1 = __half22float2(h1[1]);
+        const float2 f2 = __half22float2(h1[2]), f3 = __half22float2(h1[3]);
+        uint4 v2;
+        __half2* h2 = reinterpret_cast<__half2*>(&v2);
+        h2[0] = __floats2half2_rn(a0.x + f0.x, a0.y + f0.y);
+        h2[1] = __floats2half2_rn(a0.z + f1.x, a0.w + f1.y);
+        h2[2] = __floats2half2_rn(a1.x + f2.x, a1.y + f2.y);
+        h2[3] = __floats2half2_rn(a1.z + f3.x, a1.w + f3.y);
+        const float2 r0 = __half22float2(h2[0]), r1 = __half22float2(h2[1]);
+        const float2 r2 = __half22float2(h2[2]), r3 = __half22float2(h2[3]);
+        reinterpret_cast<float4*>(x)[2 * e] = make_float4(r0.x, r0.y, r1.x, r1.y);
+        reinterpret_cast<float4*>(x)[2 * e + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
+        p2[off2 + e] = v2;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile unsigned*) (r.h_p2_fl + f1) = tag;
+        __threadfence_system();
+        const long long t0 = clock64();
+        while (*(const volatile unsigned*) (r.h_fl + f1) != tag) {
+            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+        }
+    }
+    __syncthreads();
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    // Stage 3: final reduce with partner2
+    for (int e = e0 + tid; e < e1; e += nt) {
+        const float4 a0 = reinterpret_cast<const float4*>(x)[2 * e];
+        const float4 a1 = reinterpret_cast<const float4*>(x)[2 * e + 1];
+        const unsigned* pu = reinterpret_cast<const unsigned*>(mine + off2 + e);
+        uint4 v2;
+        v2.x = __ldcv(pu + 0); v2.y = __ldcv(pu + 1); v2.z = __ldcv(pu + 2); v2.w = __ldcv(pu + 3);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&v2);
+        const float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+        const float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+        reinterpret_cast<float4*>(x)[2 * e] = make_float4(a0.x + f0.x, a0.y + f0.y, a0.z + f1.x, a0.w + f1.y);
+        reinterpret_cast<float4*>(x)[2 * e + 1] = make_float4(a1.x + f2.x, a1.y + f2.y, a1.z + f3.x, a1.w + f3.y);
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- argmax
 // a float's bits made monotone as unsigned (larger float, larger key)
 __device__ __forceinline__ unsigned fkey(float v) {
@@ -1203,6 +1409,14 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
     if (q8) twin_of(q8, N, a.tq, a.td);
     cudaStream_t s = (cudaStream_t) st;
+#if !FNX_HIP && FNX_ARCH >= 80
+    static const int hc_tc_min = (int) env_int("FNX_HC_TC_MIN", 9);
+    if (T >= hc_tc_min) {
+        hc_read_tc_launch(a, scratch, T, s);
+        ck_launch("hc_read_tc");
+        return;
+    }
+#endif
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
     switch (T) {
@@ -1394,6 +1608,11 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+#if !FNX_HIP
+    static const bool att_f4 = env_int("FNX_ATT_F4", 1) != 0;
+    if (ar.onehop && att_f4) k_att_merge_p2p_f4<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    else
+#endif
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
@@ -1416,6 +1635,11 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+#if !FNX_HIP
+    static const bool att_f4 = env_int("FNX_ATT_F4", 1) != 0;
+    if (ar.onehop && att_f4) k_att_merge_p2p_f4<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    else
+#endif
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
@@ -1597,6 +1821,14 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     if (T <= MAXT) {
         static const int g = (int) env_int("FNX_RING_GRID", 0);
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
+    }
+#endif
+#if !FNX_HIP
+    if (r.hier_p2p && T <= MAXT) {
+        const int nb = T <= 8 ? 2 : 4;
+        k_ring_hier_p2p<<<nb, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (hier p2p)");
+        return;
     }
 #endif
     if (r.peer && T <= MAXT) {
