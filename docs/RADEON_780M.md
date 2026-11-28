@@ -200,6 +200,32 @@ launch per codec, 512-thread expert blocks, the prompt attention with K and V in
 tile instead of 4. The 3-head attention kernel is at 256 registers with 6 spilled, so loading the next tile during the
 current one does not fit; a kernel with 32 query rows per block would free them.
 
+**8-bit trunk** (`STRATA_INK_TRUNK_I8=1`, opt-in, off by default). The one-token step reads 8-bit copies of the attention
+projection and output weights (int8 with one fp16 scale per 32 values, made at load: about 0.65 GB more memory). The
+prompt keeps BF16. A drafter's check reads the same copies with the one-token step's arithmetic per row (one pass over a
+matrix for up to 4, 8 or 12 rows), so drafting keeps the 8-bit mode's text. A GGUF that stores these matrices (and its
+unembed) as Q8_0 gives its own blocks unchanged instead of a copy re-quantized from the BF16 expansion. This changes the
+output. Against the BF16 one-token step of SQ-20 v2, the same model fed one token at a time, 3,000 tokens of 4 texts of
+this repository:
+
+| compared with SQ-20 v2, BF16, one token at a time | mean KL | top-1 agreement | perplexity |
+| --- | ---: | ---: | ---: |
+| SQ-20 v2, `STRATA_INK_TRUNK_I8=1` | 0.0028-0.0052 | 96.7-98.6% | -0.14% to +0.07% |
+| the prompt path (512-token batches, BF16), for scale | 0.0021 | 98.2% | +0.03% |
+| SQ-15, `STRATA_INK_TRUNK_I8=1`, for scale | 0.012-0.019 | 94.2-97.0% | -0.26% to +0.68% |
+
+`strata-inkling --bench`, 128 tokens out, two rounds (tok/s):
+
+| prompt | BF16 trunk | `STRATA_INK_TRUNK_I8=1` |
+| ---: | ---: | ---: |
+| 2K | 11.3 / 11.4 | 13.3 / 13.4 |
+| 32K | 9.4 / 9.4 | 10.7 / 10.6 |
+
+With the switch unset the logits are byte-identical to the build without it (prompt and one-token). For a GGUF the gain
+is larger, because the BF16 expansion is what the step reads otherwise: Unsloth UD-Q4_K_XL at a 2K prompt went from
+11.1-11.3 to 14.2-14.3 tok/s with the file's own Q8_0 blocks (13.0-13.1 with re-quantized copies; measured on 0.2.22, 3
+interleaved rounds, mean KL against the BF16 path 0.0031; that file is no longer on this machine).
+
 ## 8. Not tested
 
 - The TheRock-wheel install for gfx1103 (the hand build above is what was measured).

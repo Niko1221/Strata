@@ -1934,6 +1934,296 @@ __global__ void __launch_bounds__(256) k_bf16_gemv1_wo_sconv(
     }
 }
 
+// ---- Opt-in 8-bit trunk for the one-token step (STRATA_INK_TRUNK_I8=1; changes the output) ---------------------------
+// A [rows, K] BF16 matrix as Q8_0-like blocks: int8 q[rows * K] then fp16 d[rows * K / 32], w = q * d per 32 values.
+// k_quant_bf16_q8_32: one wave per 32-value block. Grid: (rows * K / 32 + 7) / 8, Block: 256.
+__global__ void __launch_bounds__(256) k_quant_bf16_q8_32(const uint16_t* __restrict__ W, int8_t* __restrict__ q,
+                                                          half_t* __restrict__ d, size_t n_blocks) {
+    const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk >= n_blocks) return;
+    const float w = bf16_to_f32(W[blk * 32 + lane]);
+    const float amax = wave32_max(fabsf(w));
+    const float dd = amax / 127.0f;
+    const half_t dh = static_cast<half_t>(dd);
+    const float dq = static_cast<float>(dh);
+    const float inv = dq > 0.0f ? 1.0f / dq : 0.0f;
+    q[blk * 32 + lane] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(w * inv))));
+    if (lane == 0) d[blk] = dh;
+}
+
+// 8 weights of row wr at column k (k % 8 == 0) of a Q8 matrix: w[i] = q[i] * d[k / 32]
+__device__ __forceinline__ void q8_ld8(const int8_t* __restrict__ qr, const half_t* __restrict__ dr, int k, float (&w)[8]) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(qr + k);
+    const float dd = static_cast<float>(dr[k >> 5]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = static_cast<float>(static_cast<int8_t>((raw.x >> (8 * i)) & 0xFFu)) * dd;
+        w[4 + i] = static_cast<float>(static_cast<int8_t>((raw.y >> (8 * i)) & 0xFFu)) * dd;
+    }
+}
+
+// one row of a one-token Q8 GEMV against X in LDS (K % 8 == 0): 8 weights per lane per step
+__device__ __forceinline__ float q8_row_dot(const int8_t* __restrict__ qr, const half_t* __restrict__ dr,
+                                            const float* __restrict__ sX, int K, int lane) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int k = lane * 8;
+    for (; k + 256 < K; k += 512) {
+        float wa[8], wb[8];
+        q8_ld8(qr, dr, k, wa);
+        q8_ld8(qr, dr, k + 256, wb);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { acc0 = fmaf(wa[i], sX[k + i], acc0); acc1 = fmaf(wb[i], sX[k + 256 + i], acc1); }
+    }
+    if (k < K) {
+        float wa[8];
+        q8_ld8(qr, dr, k, wa);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc0 = fmaf(wa[i], sX[k + i], acc0);
+    }
+    return wave32_sum(acc0 + acc1);
+}
+
+// Y[N] = W[N, K] X[K] for one token, W in Q8 (rows of the matrix from row_off on). Grid: (N + 7) / 8, Block: 256.
+__global__ void __launch_bounds__(256) k_q8_gemv1(const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd,
+                                                  int row_off, const float* __restrict__ X, float* __restrict__ Y,
+                                                  int N, int K) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    __shared__ alignas(16) float sX[4096];
+    for (int i = tid; i < (K >> 2); i += 256) reinterpret_cast<float4*>(sX)[i] = reinterpret_cast<const float4*>(X)[i];
+    __syncthreads();
+    if (row >= N) return;
+    const size_t r = static_cast<size_t>(row_off + row);
+    const float sum = q8_row_dot(Wq + r * K, Wd + r * (K >> 5), sX, K, lane);
+    if (lane == 0) Y[row] = sum;
+}
+
+// One-token unembed + softcap from a Q8 table (the opt-in 8-bit trunk; for a GGUF the file's own Q8_0 output.weight):
+// h_norm row into LDS once, R vocab rows per wave. Grid: ((V + 8R - 1) / (8R)), Block: 256.
+template <int R>
+__global__ void __launch_bounds__(256) k_unembed_softcap_one_q8(
+    const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd, const float* __restrict__ h_norm,
+    const int32_t* __restrict__ want_idx, float* __restrict__ logits_out, int V, int D, float softcap) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int v0 = (blockIdx.x * 8 + wave) * R;
+    __shared__ alignas(16) float sX[4096];
+    const float* h = h_norm + static_cast<size_t>(want_idx[0]) * D;
+    for (int i = tid; i < (D >> 2); i += 256) reinterpret_cast<float4*>(sX)[i] = reinterpret_cast<const float4*>(h)[i];
+    __syncthreads();
+    const float inv_cap = 1.0f / softcap;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int v = v0 + r;
+        if (v >= V) return;
+        const float z = q8_row_dot(Wq + static_cast<size_t>(v) * D, Wd + static_cast<size_t>(v) * (D >> 5), sX, D, lane);
+        if (lane == 0) logits_out[v] = softcap * tanhf(z * inv_cap);
+    }
+}
+
+// Y[m, n] = W[row_off + n, :] . X[m, :] for M tokens, each row with the one-token kernels' arithmetic (q8_row_dot), so a
+// drafter's verify row is the one-token step's value (#6671). Grid: ((N + 7) / 8, M), Block: 256.
+__global__ void __launch_bounds__(256) k_q8_gemv_rows(const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd,
+                                                      int row_off, const float* __restrict__ X, float* __restrict__ Y,
+                                                      int N, int K) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int m = blockIdx.y;
+    __shared__ alignas(16) float sX[4096];
+    const float* x = X + static_cast<size_t>(m) * K;
+    for (int i = tid; i < (K >> 2); i += 256) reinterpret_cast<float4*>(sX)[i] = reinterpret_cast<const float4*>(x)[i];
+    __syncthreads();
+    if (row >= N) return;
+    const size_t r = static_cast<size_t>(row_off + row);
+    const float sum = q8_row_dot(Wq + r * K, Wd + r * (K >> 5), sX, K, lane);
+    if (lane == 0) Y[static_cast<size_t>(m) * N + row] = sum;
+}
+
+// k_q8_gemv_rows for up to MT tokens per block with the weights loaded once: per token the same operations in the same order
+// as q8_row_dot (acc0 over k, acc1 over k + 256, the tail into acc0, then wave32_sum(acc0 + acc1)); X is read from global.
+// Grid: ((N + 7) / 8, (M + MT - 1) / MT), Block: 256.
+template <int MT>
+__global__ void __launch_bounds__(256) k_q8_gemv_rows_mt(const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd,
+                                                         int row_off, const float* __restrict__ X, float* __restrict__ Y,
+                                                         int M, int N, int K) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int m0 = blockIdx.y * MT;
+    const int mc = min(MT, M - m0);
+    (void)tid;
+    if (row >= N) return;
+    const float* sX = X + static_cast<size_t>(m0) * K;   // the tokens' rows, read through the caches (small, shared by all blocks)
+    const size_t r = static_cast<size_t>(row_off + row);
+    const int8_t* qr = Wq + r * K;
+    const half_t* dr = Wd + r * (K >> 5);
+    float acc0[MT], acc1[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    int k = lane * 8;
+    for (; k + 256 < K; k += 512) {
+        float wa[8], wb[8];
+        q8_ld8(qr, dr, k, wa);
+        q8_ld8(qr, dr, k + 256, wb);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t < mc) {
+                const float* xs = sX + t * K;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { acc0[t] = fmaf(wa[i], xs[k + i], acc0[t]); acc1[t] = fmaf(wb[i], xs[k + 256 + i], acc1[t]); }
+            }
+        }
+    }
+    if (k < K) {
+        float wa[8];
+        q8_ld8(qr, dr, k, wa);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t < mc) {
+                const float* xs = sX + t * K;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc0[t] = fmaf(wa[i], xs[k + i], acc0[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (t < mc) {
+            const float sum = wave32_sum(acc0[t] + acc1[t]);
+            if (lane == 0) Y[static_cast<size_t>(m0 + t) * N + row] = sum;
+        }
+    }
+}
+
+// The dot products of up to MT tokens' rows (X + row_of(t) * K) with one Q8 table row, weights loaded once: per token the same
+// operations in the same order as q8_row_dot (acc0 over k, acc1 over k + 256, the tail into acc0, then wave32_sum(acc0 + acc1)).
+template <int MT>
+__device__ __forceinline__ void q8_row_dot_mt(const int8_t* __restrict__ qr, const half_t* __restrict__ dr,
+                                              const float* const (&xs)[MT], int mc, int K, int lane, float (&z)[MT]) {
+    float acc0[MT], acc1[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    int k = lane * 8;
+    for (; k + 256 < K; k += 512) {
+        float wa[8], wb[8];
+        q8_ld8(qr, dr, k, wa);
+        q8_ld8(qr, dr, k + 256, wb);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t < mc) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { acc0[t] = fmaf(wa[i], xs[t][k + i], acc0[t]); acc1[t] = fmaf(wb[i], xs[t][k + 256 + i], acc1[t]); }
+            }
+        }
+    }
+    if (k < K) {
+        float wa[8];
+        q8_ld8(qr, dr, k, wa);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t < mc) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc0[t] = fmaf(wa[i], xs[t][k + i], acc0[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) z[t] = (t < mc) ? wave32_sum(acc0[t] + acc1[t]) : 0.0f;
+}
+
+// Several tokens' unembed + softcap from the Q8 table with k_unembed_softcap_one_q8's value per token (a drafter's check with
+// the 8-bit trunk, so a verify row is the one-token step's logits). Token t of the tile is h_norm row want_idx[m0 + t]; logits row m0 + t.
+// Grid: ((V + 7) / 8, (n_want + MT - 1) / MT), Block: 256 (one vocab row per wave).
+template <int MT>
+__global__ void __launch_bounds__(256) k_unembed_softcap_rows_q8(
+    const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd, const float* __restrict__ h_norm,
+    const int32_t* __restrict__ want_idx, float* __restrict__ logits_out, int n_want, int V, int D, float softcap) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int v = blockIdx.x * 8 + wave;
+    const int m0 = blockIdx.y * MT;
+    const int mc = min(MT, n_want - m0);
+    if (v >= V || mc <= 0) return;
+    const float* xs[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) xs[t] = h_norm + static_cast<size_t>(want_idx[m0 + min(t, mc - 1)]) * D;
+    float z[MT];
+    q8_row_dot_mt<MT>(Wq + static_cast<size_t>(v) * D, Wd + static_cast<size_t>(v) * (D >> 5), xs, mc, D, lane, z);
+    const float inv_cap = 1.0f / softcap;
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < MT; ++t)
+            if (t < mc) logits_out[static_cast<size_t>(m0 + t) * V + v] = softcap * tanhf(z[t] * inv_cap);
+    }
+}
+
+// k_bf16_gemv1_qkvrg with the [q; r; gate; k; v] matrix in Q8 (the F32 sink rows as before). Grid: ((tot_n + n_sink + 7) / 8).
+__global__ void __launch_bounds__(256) k_q8_gemv1_qkvrg(
+    const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd, const float* __restrict__ X,
+    float* __restrict__ Q, float* __restrict__ R, float* __restrict__ G, float* __restrict__ K_out, float* __restrict__ V_out,
+    const float* __restrict__ W_sink, float* __restrict__ Sinks_out, int q_dim, int r_dim, int kv_dim, int tot_n, int n_sink, int K) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    __shared__ alignas(16) float sX[4096];
+    const int k4 = K >> 2;
+    const float4* sx4 = reinterpret_cast<const float4*>(sX);
+    for (int i = tid; i < k4; i += 256) reinterpret_cast<float4*>(sX)[i] = reinterpret_cast<const float4*>(X)[i];
+    __syncthreads();
+    if (row >= tot_n + n_sink) return;
+    if (row >= tot_n) {
+        const int sr = row - tot_n;
+        const float4* w4 = reinterpret_cast<const float4*>(W_sink + static_cast<size_t>(sr) * K);
+        float acc = 0.0f;
+        for (int i = lane; i < k4; i += 32) {
+            const float4 wv = w4[i];
+            const float4 xv = sx4[i];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+        }
+        const float sum = wave32_sum(acc);
+        if (lane == 0) Sinks_out[sr] = sum;
+        return;
+    }
+    const float sum = q8_row_dot(Wq + static_cast<size_t>(row) * K, Wd + static_cast<size_t>(row) * (K >> 5), sX, K, lane);
+    if (lane == 0) {
+        if (row < q_dim) Q[row] = sum;
+        else if (row < q_dim + r_dim) R[row - q_dim] = sum;
+        else if (row < 2 * q_dim + r_dim) G[row - (q_dim + r_dim)] = sum;
+        else if (K_out && row < 2 * q_dim + r_dim + kv_dim) K_out[row - (2 * q_dim + r_dim)] = sum;
+        else if (V_out) V_out[row - (2 * q_dim + r_dim + kv_dim)] = sum;
+    }
+}
+
+// k_bf16_gemv1_wo_sconv with wo in Q8 (same ShortConv / residual epilogue). Grid: ((D + 7) / 8), Block: 256.
+__global__ void __launch_bounds__(256) k_q8_gemv1_wo_sconv(
+    const int8_t* __restrict__ Wq, const half_t* __restrict__ Wd, const float* __restrict__ X,
+    const float* __restrict__ static_w, const int32_t* __restrict__ slot_ids, uint16_t* __restrict__ hist_pool,
+    float* __restrict__ cur, float* __restrict__ blk_save, int D, int K) {
+#pragma clang fp contract(off)
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    __shared__ alignas(16) float sX[4096];
+    for (int i = tid; i < (K >> 2); i += 256) reinterpret_cast<float4*>(sX)[i] = reinterpret_cast<const float4*>(X)[i];
+    __syncthreads();
+    if (row >= D) return;
+    const float x0 = q8_row_dot(Wq + static_cast<size_t>(row) * K, Wd + static_cast<size_t>(row) * (K >> 5), sX, K, lane);
+    if (lane == 0) {
+        const int slot = slot_ids[0];
+        uint16_t* h_slot = hist_pool + static_cast<size_t>(slot) * 3 * D;
+        const float h0 = bf16_to_f32(h_slot[0 * D + row]);
+        const float h1 = bf16_to_f32(h_slot[1 * D + row]);
+        const float h2 = bf16_to_f32(h_slot[2 * D + row]);
+        const float4 sw = *reinterpret_cast<const float4*>(static_w + static_cast<size_t>(row) * 4);
+        const float y = (x0 + sw.x * h0 + sw.y * h1 + sw.z * h2 + sw.w * x0) * 0.44721359549995793f;
+        h_slot[0 * D + row] = h_slot[1 * D + row];
+        h_slot[1 * D + row] = h_slot[2 * D + row];
+        h_slot[2 * D + row] = f32_to_bf16(x0);
+        if (blk_save != nullptr) {
+            blk_save[row] = cur[row];
+            cur[row] = y;
+        } else {
+            cur[row] += y;
+        }
+    }
+}
+
 // Wave-6C High-Occupancy Small-N FP32 GEMV (1 block of 256 threads per output row -> 128 blocks for router, 24 for sink!)
 // Saturates ALL 40-64 CUs on R9700 & Strix Halo (8x higher occupancy than 16-block k_f32_gemv!)
 // Grid: (N, M), Block: 256
