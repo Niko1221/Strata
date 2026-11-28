@@ -104,6 +104,15 @@ uint64_t fnv1a64_floats(const float* values, size_t count) {
     return hash;
 }
 
+uint64_t fnv1a64_bytes(const void* values, size_t count, uint64_t hash = 1469598103934665603ULL) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+    for (size_t i = 0; i < count; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 constexpr int kThreads = 256;
 constexpr int kChunkCells = 256;   // attention split-K chunk; the kernel's block must stay == HD (qs/pacc are indexed by tid)
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
@@ -3130,6 +3139,17 @@ struct Engine {
         const int32_t* prow = nullptr;
         const bool route_measure = route_trace && !use_mmq && T > kGemmT;
         int route_id = -1;
+        const bool trace_layer0 = divergence_trace && !graph_mode && li == 0;
+        std::vector<float> input_host;
+        std::vector<int32_t> ids_host;
+        if (trace_layer0) {
+            const int sample = std::min(64, N);
+            input_host.resize((size_t) sample);
+            ids_host.resize((size_t) n_ent);
+            CK(cudaMemcpyAsync(input_host.data(), h + (size_t) (T - 1) * N,
+                               (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(ids_host.data(), ids, ids_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        }
         if (route_measure) CK(cudaEventRecord(route_ev0, st));
         if (hy_rows) {
             route_id = 3;
@@ -3267,6 +3287,91 @@ struct Engine {
                          "strata-q36: divergence stage=down layer=%zu p0=%lld T=%d route=%d row=%d fnv1a64=%016llx\n",
                          li, (long long) p0, T, route_id, first_row, (unsigned long long) hash);
         }
+        if (trace_layer0) {
+            CK(cudaStreamSynchronize(st));
+            const uint64_t input_hash = fnv1a64_floats(input_host.data(), input_host.size());
+            std::fprintf(stderr,
+                         "strata-q36: divergence stage=input layer=0 p0=%lld T=%d route=%d fnv1a64=%016llx\n",
+                         (long long) p0, T, route_id, (unsigned long long) input_hash);
+            auto hash_entry_meta = [&](uint64_t& hash, int64_t e) {
+                const int32_t token = (int32_t) (e / Kp);
+                const int32_t pick = (int32_t) (e % Kp);
+                const int32_t expert = ids_host[(size_t) e];
+                hash = fnv1a64_bytes(&token, sizeof(token), hash);
+                hash = fnv1a64_bytes(&pick, sizeof(pick), hash);
+                hash = fnv1a64_bytes(&expert, sizeof(expert), hash);
+            };
+            if (route_id == 0 || route_id == 1) {
+                const int blocks = FF / 32;
+                const size_t row_bytes = route_id == 0 ? (size_t) (FF / 64) * 80 : (size_t) blocks * 36;
+                std::vector<uint8_t> image_host((size_t) n_ent * row_bytes);
+                std::vector<int32_t> slot_host;
+                std::vector<int32_t> ent_dst_host;
+                std::vector<int32_t> original_to_group;
+                if (route_id == 0) {
+                    slot_host.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(image_host.data(), fha, image_host.size(), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(slot_host.data(), fslot, slot_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                } else {
+                    ent_dst_host.resize((size_t) n_ent);
+                    original_to_group.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(image_host.data(), i8scr, image_host.size(), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(ent_dst_host.data(), ent_dst, ent_dst_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                }
+                CK(cudaStreamSynchronize(st));
+                uint64_t image_hash = 1469598103934665603ULL;
+                if (route_id == 0) {
+                    for (int64_t e = 0; e < n_ent; ++e) {
+                        hash_entry_meta(image_hash, e);
+                        const uint8_t* row = image_host.data() + (size_t) slot_host[(size_t) e] * row_bytes;
+                        for (int blk = 0; blk < FF / 64; ++blk) {
+                            const uint8_t* ab = row + (size_t) blk * 80;
+                            for (int half = 0; half < 2; ++half) {
+                                image_hash = fnv1a64_bytes(ab + 64 + 4 * half, 4, image_hash);
+                                image_hash = fnv1a64_bytes(ab + 32 * half, 32, image_hash);
+                            }
+                        }
+                    }
+                } else {
+                    for (int64_t p = 0; p < n_ent; ++p)
+                        original_to_group[(size_t) ent_dst_host[(size_t) p]] = (int32_t) p;
+                    for (int64_t e = 0; e < n_ent; ++e) {
+                        hash_entry_meta(image_hash, e);
+                        const uint8_t* row = image_host.data() + (size_t) original_to_group[(size_t) e] * row_bytes;
+                        for (int blk = 0; blk < blocks; ++blk) {
+                            const uint8_t* q81 = row + (size_t) blk * 36;
+                            image_hash = fnv1a64_bytes(q81, 4, image_hash);
+                            image_hash = fnv1a64_bytes(q81 + 4, 32, image_hash);
+                        }
+                    }
+                }
+                std::fprintf(stderr,
+                             "strata-q36: divergence stage=himage layer=0 p0=%lld T=%d route=%d layout=%s entries=%lld blocks=%d fnv1a64=%016llx\n",
+                             (long long) p0, T, route_id, route_id == 0 ? "fused" : "i8",
+                             (long long) n_ent, blocks, (unsigned long long) image_hash);
+            }
+            if (route_id == 0 || route_id == 1) {
+                std::vector<float> routed_host((size_t) n_ent * (size_t) N);
+                std::vector<int32_t> routed_slot;
+                if (route_id == 0) {
+                    routed_slot.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(routed_slot.data(), fslot, routed_slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                }
+                CK(cudaMemcpyAsync(routed_host.data(), eparts, routed_host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                uint64_t routed_hash = 1469598103934665603ULL;
+                for (int64_t e = 0; e < n_ent; ++e) {
+                    hash_entry_meta(routed_hash, e);
+                    const size_t row = route_id == 0 ? (size_t) routed_slot[(size_t) e] : (size_t) e;
+                    routed_hash = fnv1a64_bytes(routed_host.data() + row * (size_t) N,
+                                                (size_t) N * sizeof(float), routed_hash);
+                }
+                std::fprintf(stderr,
+                             "strata-q36: divergence stage=routed layer=0 p0=%lld T=%d route=%d layout=%s entries=%lld features=%d fnv1a64=%016llx\n",
+                             (long long) p0, T, route_id, route_id == 0 ? "fused" : "i8",
+                             (long long) n_ent, N, (unsigned long long) routed_hash);
+            }
+        }
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
         if (T <= kGemmT) {
@@ -3284,6 +3389,17 @@ struct Engine {
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (trace_layer0) {
+            const int sample = std::min(64, N);
+            std::vector<float> host((size_t) sample);
+            CK(cudaMemcpyAsync(host.data(), sy + (size_t) (T - 1) * N,
+                               (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            const uint64_t hash = fnv1a64_floats(host.data(), host.size());
+            std::fprintf(stderr,
+                         "strata-q36: divergence stage=shared layer=0 p0=%lld T=%d route=%d fnv1a64=%016llx\n",
+                         (long long) p0, T, route_id, (unsigned long long) hash);
+        }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
         if (divergence_trace && !graph_mode &&
