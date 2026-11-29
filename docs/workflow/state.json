@@ -621,6 +621,207 @@
       },
       "createdAt": "2026-11-25T19:01:59+00:00",
       "updatedAt": "2026-11-25T19:01:59+00:00"
+    },
+    "ADAPTER-EXTRACTION": {
+      "taskId": "ADAPTER-EXTRACTION",
+      "gate": "UPSTREAM_PR_CHECK",
+      "baseSha": "2b74ad1c7cfc31deecd4121f101753d3facd959b",
+      "branch": "task/ADAPTER-EXTRACTION",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "ee38ff634468a3aabea11c174eb4c2f491dcc0aa75f9067d2230833f08d5e367",
+          "status": null,
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea.json",
+          "author": "A",
+          "sha256": "317ac1e60d98741a0b721076a572fa86c2b446dbf90886183156b346883f6d89",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea-flow.mmd",
+          "author": "A",
+          "sha256": "5687e9ca0ed3902af9e94bf4bbe4cf032b12a21d0aca074b585699e4892d838a",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "410d3f6df92d2801623bba5ca437137655bde65472e774d890f17d443212c4ba",
+          "status": null,
+          "recordedAt": "2026-11-29T03:49:08+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm.json",
+          "author": "H",
+          "sha256": "fb3bf9ab6a5fdcc4e0b3963e052af392d67f6e80ae127ff9948bba15e0b992ae",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:49:10+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "0801d3fee3f78da2d648aaca592927ef5994aca00f682e263b85518408d55546",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:49:10+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/PATCH.diff",
+          "author": "H",
+          "sha256": "ecce0f83ac161b9a48a30a705b043d7147f5b6b399aa84539f1f06002e7013c9",
+          "status": null,
+          "recordedAt": "2026-11-29T05:02:54+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "41d1d5aa678027d569e5667b5dc0a696aa47830db1cf2022389d5af76fc4513a",
+          "status": null,
+          "recordedAt": "2026-11-29T05:02:54+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "d676ff63c121190c90fed507607bb7ec72e9299568af44fd158902a1ce697979",
+          "status": null,
+          "recordedAt": "2026-11-29T05:13:19+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "1229a3252db97dbf003f138ac5d5a513b23b4c3348c8aa76ab7c4673987c4ec3",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T05:26:35+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "1434e32bf4411fb3c2025b7acb4050470836efcbb1ee0220dc078f29fc60696c",
+          "status": null,
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "04e94de75c48290445a2cc3f39ddd6261ed10ae79884833cb05dd8352ab362e7",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "63bdce38c459b74d52f5e1d0868a28c57f0f1060a4f5a11e682f679de9dea0f2",
+          "status": "pass",
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1480.8,
+              "tg": 22.8,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            },
+            {
+              "window": "32k",
+              "pp": 1469.3,
+              "tg": 22.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            },
+            {
+              "window": "32k",
+              "pp": 1466.5,
+              "tg": 23.0,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 931.6,
+              "tg": 16.2,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 763.5,
+              "tg": 12.9,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-EXTRACTION/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T05:27:13+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T03:42:21+00:00",
+      "updatedAt": "2026-11-29T05:27:13+00:00"
     }
   }
 }

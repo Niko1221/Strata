@@ -56,3 +56,22 @@
 {"time": "2026-11-25T19:01:59+00:00", "taskId": "Q35-PREFIX-CACHE", "event": "init", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "baseSha": "5fb5f913dd7f63b6b09b5ef9a3e1db9c8414833a", "branch": "task/Q35-PREFIX-CACHE"}
 {"time": "2026-11-25T19:01:59+00:00", "taskId": "Q35-PREFIX-CACHE", "event": "artifact", "actor": "A", "name": "TASK_IDEA", "path": "docs/workflow/tasks/Q35-PREFIX-CACHE/TASK_IDEA.md", "status": null}
 {"time": "2026-11-25T19:01:59+00:00", "taskId": "Q35-PREFIX-CACHE", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G0", "to": "G1"}
+{"time": "2026-11-29T03:42:21+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "init", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "baseSha": "2b74ad1c7cfc31deecd4121f101753d3facd959b", "branch": "task/ADAPTER-EXTRACTION"}
+{"time": "2026-11-29T03:45:03+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "A", "name": "TASK_IDEA", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/TASK_IDEA.md", "status": null}
+{"time": "2026-11-29T03:45:03+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "diagram", "actor": "A", "kind": "idea", "spec": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea.json", "output": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea-flow.mmd", "artifacts": ["IDEA", "IDEA_DIAGRAM"]}
+{"time": "2026-11-29T03:45:03+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G0", "to": "G1"}
+{"time": "2026-11-29T03:49:08+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "H", "name": "IMPL_PLAN", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/IMPL_PLAN.md", "status": null}
+{"time": "2026-11-29T03:49:10+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "diagram", "actor": "H", "kind": "algorithm", "spec": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm.json", "output": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm-flow.mmd", "artifacts": ["ALGORITHM", "ALGORITHM_DIAGRAM"]}
+{"time": "2026-11-29T03:55:59+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G1", "to": "G2"}
+{"time": "2026-11-29T05:02:54+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "H", "name": "PATCH", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/PATCH.diff", "status": null}
+{"time": "2026-11-29T05:02:54+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "H", "name": "DOC_IMPL", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/DOC_IMPL.md", "status": null}
+{"time": "2026-11-29T05:02:54+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G2", "to": "G3"}
+{"time": "2026-11-29T05:13:19+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "A", "name": "FAST_RUN_REPORT", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FAST_RUN_REPORT.md", "status": null}
+{"time": "2026-11-29T05:13:19+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "metrics", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "file": "docs\\workflow\\tasks\\ADAPTER-EXTRACTION\\metrics.json"}
+{"time": "2026-11-29T05:13:19+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G3", "to": "G4"}
+{"time": "2026-11-29T05:26:35+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "review", "actor": "9ba7a8a6-9973-4bce-8a66-93acde030932", "verdict": "CODE_APPROVED", "failedCriterion": null}
+{"time": "2026-11-29T05:26:36+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G4", "to": "G5"}
+{"time": "2026-11-29T05:27:13+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "A", "name": "FULL_RUN_REPORT", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FULL_RUN_REPORT.md", "status": null}
+{"time": "2026-11-29T05:27:13+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "A", "name": "INTEGRATION_REPORT", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/INTEGRATION_REPORT.md", "status": "INTEGRATION_APPROVED"}
+{"time": "2026-11-29T05:27:13+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "artifact", "actor": "A", "name": "UPSTREAM_PR_CHECK", "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/UPSTREAM_PR_CHECK.md", "status": "pass"}
+{"time": "2026-11-29T05:27:13+00:00", "taskId": "ADAPTER-EXTRACTION", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G5", "to": "UPSTREAM_PR_CHECK"}
