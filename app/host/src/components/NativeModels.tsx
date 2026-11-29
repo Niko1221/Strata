@@ -14,6 +14,7 @@ import { useKept } from '../lib/kept-state';
 import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { EngineUpdateCard } from './EngineUpdateCard';
+import { EngineUpdateDialog } from './EngineUpdateDialog';
 import { sizeGb } from '../lib/format';
 import { NativeDeleteDialog } from './NativeDelete';
 import { plainFailureText } from '../lib/plain-errors';
@@ -264,6 +265,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      </> : null)}
      <EngineWarning native={native} family={selectedFamily?.family} onSetup={() => go('setup')}/>
      <EngineUpdateCard native={native} busy={!!active}/>
+     <EngineUpdateDialog open={false} onClose={() => {}}/>
      {tr(active ? <NativeProgress job={active} label={jobLabel(active)}/> : null)}
      {tr(active && drafterGb ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr(nowDrafter === 'mtp' ? (splitCards && drafting === 'auto' ? "Auto uses the all-cards split engine with the MTP draft layer: about {0} GB to download, once." : "Choosing MTP downloads its drafter: about {0} GB, once.") : "Choosing DFlash2 downloads its drafter: about {0} GB, once.", [drafterGb])}</p> : null)}
      {tr(job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}

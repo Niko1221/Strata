@@ -3,6 +3,7 @@ import { tr } from '../lib/i18n';
 import { cancelQueued, planEdit, planReject, queuedWhen, stepsDone, usePlan, useQueue, type Plan, type QueuedMessage } from '../lib/plan';
 import { approvePlan, pushToast, startPlanGoal, useStore } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
+import { useImeKeys } from '../lib/ime-keys';
 import { Btn, Icon, IconBtn } from './ui';
 
 const STEP_WORDS = { done: 'done', running: 'working on it', failed: 'failed', skipped: 'skipped', pending: 'waiting' } as const;
@@ -32,6 +33,7 @@ export function PlanCard({ chatId, planId }: { chatId: string | null | undefined
   const plan = usePlan(chatId);
   const streaming = useStore(s => s.streaming);
   const [editing, setEditing] = useState(false), [draft, setDraft] = useState<string[]>([]), [busy, setBusy] = useState(false);
+  const ime = useImeKeys();
   useEffect(() => { setEditing(false); }, [chatId, plan?.id]);
   if (!chatId || !plan || plan.id !== planId) return null;
   const run = async (fn: () => Promise<unknown>) => {
@@ -46,7 +48,8 @@ export function PlanCard({ chatId, planId }: { chatId: string | null | undefined
     <div className="plan__edit">
       {draft.map((text, i) => <div className="plan__row" key={i}>
         <span className="plan__no" aria-hidden="true">{i + 1}</span>
-        <input className="st-input plan__input" value={text} aria-label={tr("Step {0}", [i + 1])} onChange={e => setDraft(d => d.map((t, j) => j === i ? e.target.value : t))} onKeyDown={e => {
+        <input className="st-input plan__input" value={text} aria-label={tr("Step {0}", [i + 1])} onChange={e => setDraft(d => d.map((t, j) => j === i ? e.target.value : t))} {...ime.events} onKeyDown={e => {
+          if (ime.owns(e)) return;
           if (e.key === 'Enter' && !e.shiftKey && draft.some(t => t.trim()) && !busy) { e.preventDefault(); void run(async () => { await planEdit(chatId, plan, draft.map(t => t.trim()).filter(Boolean)); setEditing(false); }); }
           else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); }
         }}/>

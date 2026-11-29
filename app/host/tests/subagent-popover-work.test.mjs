@@ -29,7 +29,7 @@ test('#6516 Popover outside-click check ignores clicks inside a portaled modal d
       name: 'stub',
       setup(b) {
         b.onResolve({ filter: /^(\.\/ui|\.\.\/lib\/i18n|\.\.\/lib\/overlay-place)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-        b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const tr = x => x; export const IconBtn = () => null; export const measureFrame = () => ({ scale: 1, viewport: { width: 1280, height: 800 } });', loader: 'js' }));
+        b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const tr = x => x; export const IconBtn = () => null; export const measureFrame = () => ({ scale: 1, viewport: { width: 1280, height: 800 } }); export const placeAnchored = () => ({ left: 16, top: 64, maxHeight: 600 });', loader: 'js' }));
       },
     }],
   });
