@@ -16,7 +16,8 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
     const [description, setDescription] = useState(''), [suggestion, setSuggestion] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState('');
     const library = useStore(s => s.library);
     const native = useNative();
-    const canDraft = !!library?.loaded || !!native?.instances.some(i => i.status === 'ready');
+    const nativeReady = !!native?.instances.some(i => i.status === 'ready');
+    const canDraft = !!library?.loaded || nativeReady;
     const valid = !!editor.title.trim() && !!editor.prompt.trim();
     async function action(fn: () => Promise<unknown>) { setPending(true); setError(''); try {
         await fn();
@@ -52,7 +53,7 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
             }>('/api/tasks/draft', { description, timeZone: editor.timeZone }); setEditor({ ...editor, ...draft.draft }); setSuggestion(true); })}>{tr(pending ? 'Drafting…' : 'Suggest a task')}</Btn></div> : <>
           <label className="input-field"><span>{tr("Name")}</span><input className="st-input" maxLength={120} disabled={pending} value={editor.title} onChange={e => setEditor({ ...editor, title: e.target.value })}/></label>
           <label className="input-field"><span>{tr("Instructions")}</span><textarea className="st-input task-instructions" rows={5} maxLength={12000} placeholder={tr("Example: Review this project and summarize what changed.")} disabled={pending} value={editor.prompt} onChange={e => setEditor({ ...editor, prompt: e.target.value })}/></label>
-          {tr(ai ? <p className="xs muted">{tr(library?.mode === 'simulated' ? 'Example suggestion. ' : '')}{tr("Review the instructions, then choose a schedule.")}</p> : null)}
+          {tr(ai ? <p className="xs muted">{tr(library?.mode === 'simulated' && !nativeReady ? 'Example suggestion. ' : '')}{tr("Review the instructions, then choose a schedule.")}</p> : null)}
         </>)}
       </> : <>
         <div className="task-schedule-summary"><strong>{editor.title}</strong><p className="small muted">{editor.prompt}</p></div>

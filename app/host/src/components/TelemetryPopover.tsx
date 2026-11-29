@@ -83,3 +83,92 @@ export function ChatTelemetry({ session }: {
     {tr(hasSystemMetrics ? <Chip icon="activity" label={tr("CPU {0} · GPU {1} · VRAM {2} · RAM {3}", [cpuChip, gpuChip, vramChip, ramChip])} title={tr("System load")}><Row label={tr("CPU load")} value={cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}/><Row label={tr("GPU load")} value={gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}/><Row label={tr("VRAM used")} value={vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}/><Row label={tr("System RAM")} value={ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>{tr(gpuTempC !== null ? <Row label={tr("GPU temperature")} value={`${Math.round(gpuTempC)}°C`}/> : null)}</Chip> : null)}
   </div>;
 }
+
+export function HeaderContextMeter({ session }: { session: Session | null }) {
+    const [open, setOpen] = useState(false);
+    const ref = useRef<HTMLButtonElement>(null);
+    const monitor = useStore(s => s.monitor);
+    const hardware = useStore(s => s.hardware);
+    const engine = useStore(s => s.engine);
+    const native = useNative();
+    const running = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
+    const runningContext = running ? Number(running.metrics?.engine?.max_context) || running.context || undefined : undefined;
+    const [now, setNow] = useState(() => Date.now());
+    const working = !!session?.messages.some(x => x.streaming);
+    useEffect(() => { if (!working) return; setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [working]);
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
+    const [compaction, setCompaction] = useState<CompactionModel | null>(null);
+    useEffect(() => {
+        let alive = true;
+        api.get<{ model?: CompactionModel | null }>('/api/agent/compaction').then(v => { if (alive) setCompaction(v?.model ?? null); }).catch(() => { if (alive) setCompaction(null); });
+        return () => { alive = false; };
+    }, [m.max]);
+    const remoteChat = session?.messages.filter(x => x.role === 'assistant').at(-1)?.remoteModel === true;
+    const room = roomBeforeSummary(m.used, m.max, remoteChat ? null : compaction);
+    if (m.max === null && !m.hasReplies)
+        return null;
+    const int = (n: number) => String(Math.round(n));
+    const dur = (n: number) => elapsed(n);
+    const fmtCompact = (n: number | null) => n === null ? '0' : compactTokens(n).toLowerCase();
+    const usedVal = m.used ?? m.total ?? 0;
+    const pct = m.max ? Math.min(100, Math.max(0, (100 * usedVal) / m.max)) : 0;
+    const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'good';
+    const readout = m.max ? `${fmtCompact(usedVal)} / ${fmtCompact(m.max)}` : fmtCompact(usedVal);
+    const hw = monitor?.hardware;
+    const cpuLoad = hw?.cpuLoad ?? null;
+    const gpuLoad = hw?.gpuLoad ?? null;
+    const vramUsedGb = hw?.vramUsedGb ?? null;
+    const vramTotalGb = hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
+    const ramUsedGb = hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
+    const ramTotalGb = hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
+    const gpuTempC = hw?.gpuTempC ?? null;
+    return <>
+      <button
+        ref={ref}
+        type="button"
+        className="header-context-meter"
+        data-tone={tone}
+        aria-label={tr("{0} \u2014 show details", [tr("Context length")])}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={tr("Context length")}
+        onClick={() => setOpen(v => !v)}
+      >
+        <span className="header-context-meter__nums">{readout}</span>
+        {m.max ? (
+          <span className="header-context-meter__track" aria-hidden="true">
+            <i style={{ width: `${usedVal > 0 ? Math.max(14, pct) : 14}%` }} data-empty={usedVal === 0 || undefined}/>
+          </span>
+        ) : null}
+      </button>
+      {tr(open ? (
+        <Popover anchor={ref.current} title={tr("Context length")} width={340} onClose={() => setOpen(false)}>
+          <Row label={tr("Context used")} value={m.pct === null ? (m.max ? `${Math.round(pct)}%` : tr('Not reported')) : <><Num value={m.pct} format={int}/>%</>}/>
+          <div className="context-meter" role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+            <span style={{ width: `${pct}%` }}/>
+          </div>
+          <Row label={tr("Current context")} value={<Num value={usedVal} format={compactTokens}/>}/>
+          <Row label={tr("Context limit")} value={<Num value={m.max} format={compactTokens}/>}/>
+          <Row label={tr("Space remaining")} value={m.max !== null ? <Num value={Math.max(0, m.max - usedVal)} format={compactTokens}/> : tr('—')}/>
+          {tr(room !== null ? <Row label={tr("Room left before older messages are summarized")} value={<Num value={room} format={compactTokens}/>}/> : null)}
+          {tr(m.hasReplies ? (
+            <div className="telepop__group">
+              <div className="telepop__subhead">{tr("Session statistics")}</div>
+              <Row label={tr("Latest response speed")} value={m.speed === null ? tr('Not reported') : <><Num value={m.speed} format={int}/>{tr(' tokens/s')}</>}/>
+              <Row label={tr("Total in this chat")} value={<Num value={m.total} format={compactTokens}/>}/>
+              <Row label={tr("Thinking time")} value={<Num value={m.thinkMs} format={dur}/>}/>
+              <Row label={tr("Writing time")} value={<Num value={m.writeMs} format={dur}/>}/>
+            </div>
+          ) : null)}
+          <div className="telepop__group">
+            <div className="telepop__subhead">{tr("System load")}</div>
+            <Row label={tr("CPU load")} value={cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}/>
+            <Row label={tr("GPU load")} value={gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}/>
+            <Row label={tr("VRAM used")} value={vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>
+            <Row label={tr("System RAM")} value={ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>
+            {tr(gpuTempC !== null ? <Row label={tr("GPU temperature")} value={`${Math.round(gpuTempC)}°C`}/> : null)}
+          </div>
+        </Popover>
+      ) : null)}
+    </>;
+}

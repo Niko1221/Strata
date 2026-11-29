@@ -301,21 +301,30 @@ test('Work log coalesces spammy progressive status frames into clean timed timel
   assert.equal(liveSummary.steps.at(-1).live, true);
 });
 
-test('Preview sidebar subbar, HTML Preview/Code toggle, reopen badge, resize grip, and responsive split threshold hold', () => {
+test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, unseen preview cue, and responsive split threshold hold', () => {
   const panel = read('src/components/ArtifactPanel.tsx');
   const toolbar = read('src/components/ChatToolbar.tsx');
+  const telemetry = read('src/components/TelemetryPopover.tsx');
   const resize = read('src/components/PreviewResizeHandle.tsx');
   const deliver = read('src/components/Deliverables.tsx');
   const chat = read('src/screens/Chat.tsx');
+  const tasks = read('src/screens/Tasks.tsx');
 
   assert.match(panel, /className="artifact-subbar"/);
   assert.match(panel, /className="artifact-kind-badge"/);
   assert.match(panel, /label:\s*'Preview'[\s\S]*?label:\s*'Code'/);
   assert.match(panel, /label:\s*'Read'[\s\S]*?label:\s*'Source'/);
-  assert.match(toolbar, /className="chat-preview-toggle"/);
+  assert.match(toolbar, /<HeaderContextMeter session=\{session\}\/>/);
+  assert.match(toolbar, /className="st-btn st-btn--icon chat-preview-toggle"/);
+  assert.match(toolbar, /data-unseen=\{unseenPreview \|\| undefined\}/);
+  assert.doesNotMatch(toolbar, /chat-preview-toggle__label/, 'preview toggle uses clean icon without text');
+  assert.match(telemetry, /export function HeaderContextMeter/);
+  assert.match(telemetry, /className="header-context-meter"/);
   assert.match(resize, /className="preview-resize-handle__grip"/);
   assert.match(deliver, /className="fcard__preview"/);
   assert.match(chat, /splitWidth >= \(selectedRun \|\| planShown \? 760 : 840\)/);
+  assert.doesNotMatch(chat, /<ChatTelemetry\b/, 'bottom telemetry strip moved to header');
+  assert.match(tasks, /className="task-cadence-badge"/);
 });
 
 

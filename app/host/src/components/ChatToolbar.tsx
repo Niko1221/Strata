@@ -9,6 +9,9 @@ import { SamplingDrawer } from '../app/SamplingDrawer';
 import { downloadSessionLog } from '../lib/session-log';
 import { SubagentRow } from './SubagentRow';
 import { ChatModelPicker } from './ChatModelPicker';
+import { HeaderContextMeter } from './TelemetryPopover';
+import { allCodePreviews } from '../lib/code-preview';
+import { previewVersion } from '../lib/preview-merge';
 import { agentCounts } from '../lib/agents';
 import { dismissAgent, useStore } from '../lib/store';
 import { recordOf, updateHelperRecords, useHelperRecords } from '../lib/helper-records';
@@ -81,6 +84,31 @@ export function ChatToolbar({ onPauseForUpdate, onResumeAfterUpdate, session, it
       onOpenWork={() => setOpenHelperId(a.id)}
       onRemove={sessionId ? () => dismissAgent(sessionId, a.id) : undefined}/>;
     const previews = !!selected && inline;
+    const [, setSeenRev] = useState(0);
+    const seenRef = useRef<{ sessionKey: string; seen: Set<string> }>({ sessionKey: '', seen: new Set() });
+    const sessionKey = session?.id ?? '__new__';
+    if (seenRef.current.sessionKey !== sessionKey) {
+        const initial = new Set<string>();
+        for (const msg of session?.messages ?? []) {
+            for (const a of msg.artifacts ?? []) initial.add(`${a.id}:${previewVersion(a)}`);
+            if (msg.role === 'assistant' && !msg.streaming && msg.content) {
+                for (const a of allCodePreviews(msg.id, msg.content)) initial.add(`${a.id}:${previewVersion(a)}`);
+            }
+        }
+        for (const t of extraTabs) initial.add(`${t.id}:extra`);
+        seenRef.current = { sessionKey, seen: initial };
+    }
+    const tabSigs = [
+        ...items.map(a => ({ id: a.id, sig: `${a.id}:${previewVersion(a)}` })),
+        ...extraTabs.map(t => ({ id: t.id, sig: `${t.id}:extra` })),
+    ];
+    if (selected) {
+        for (const t of tabSigs) {
+            if (t.id === selected) seenRef.current.seen.add(t.sig);
+        }
+    }
+    const unseenTab = !selected ? [...tabSigs].reverse().find(t => !seenRef.current.seen.has(t.sig)) : undefined;
+    const unseenPreview = !!unseenTab;
     const title = session ? sessionTitle(session) : tr('New chat');
     const workingNames = workingList.slice(0, 4).map(a => a.name).join(', ') + (workingList.length > 4 ? ` (+${workingList.length - 4})` : '');
     const agentsTitle = count
@@ -97,7 +125,8 @@ export function ChatToolbar({ onPauseForUpdate, onResumeAfterUpdate, session, it
           else if (await onPauseForUpdate()) setPaused(true);
         } finally { setPausing(false); }
       }}>{tr(paused ? 'Resume agents' : 'Pause for update')}</Btn>}
-      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>{tr(!selected && (items.length || extraTabs.length) ? <button type="button" className="chat-preview-toggle" title={tr("Open previews")} aria-label={tr("Open previews")} onClick={() => onSelect(extraTabs.at(-1)?.id ?? items.at(-1)?.id ?? items[0].id)}><Icon name="panel" size={15}/><span className="chat-preview-toggle__label">{tr("Preview")}</span><span className="chat-preview-toggle__count">{items.length + extraTabs.length}</span></button> : null)}</div>
+      <HeaderContextMeter session={session}/>
+      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>{tr(!selected && (items.length || extraTabs.length) ? <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} title={tr("Open previews")} aria-label={tr("Open previews")} onClick={() => { for (const t of tabSigs) seenRef.current.seen.add(t.sig); setSeenRev(v => v + 1); onSelect(unseenTab?.id ?? extraTabs.at(-1)?.id ?? items.at(-1)?.id ?? items[0].id); }}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button> : null)}</div>
     {tr(previews ? <div className="chat-toolbar__previews"><ArtifactTabs extraTabs={extraTabs} onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/><div className="preview-window-actions"><IconBtn name={expanded ? 'contract' : 'expand'} title={tr(expanded ? 'Exit full screen preview' : 'Full screen preview')} onClick={onExpand}/><IconBtn name="panel" title={tr("Collapse preview sidebar")} onClick={onClose}/></div></div> : null)}
     {agents && <Popover anchor={agentsRef.current} title={visible.length || archived.length ? "Subagents" : "No subagents recorded"}
       detail={visible.length ? <>{count}{tr(" working · ")}{notWorking}{tr(" not working · ")}{visible.length}{tr(" total")}</> : undefined}

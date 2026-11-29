@@ -241,5 +241,26 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `luminance.mjs` (**9/9 routes `ok`**, zero nested glass) & `contrast.mjs` (**100% WCAG AA PASS** across Light & Dark).
   - Live `Inkling-2-Mini` `SQ-20` verification on `http://127.0.0.1:18791` across Light & Dark modes (`0` console/page errors, clean 2-line split-screen telemetry mask).
 
+## 12. Sidebar Motion, Softened Light Mode, Header Context Meter, Unseen Preview Cue & Tasks Polish (`owner/app`)
+
+- **Lag-Free Sidebar Collapse & Seamless Preview Tab Chips (`app/host/src/app/Sidebar.tsx`, `app/host/src/styles/liquid.css`)**:
+  - Removed `background-attachment: fixed` on `body`, switched `.nav` to `contain: layout paint; transform: translateZ(0)` with a transient `data-rail-animating="true"` compositor guard during `.nav__collapse` toggles so collapsing/expanding the left sidebar glides at 60fps without backdrop-blur lag, and pared `[data-leaving]` on `.artifact-panel` down to a clean hairline exit without leaving a semi-opaque curtain over expanded chat content.
+  - Overrode `.artifact-tabs .artifact-tab__select[aria-selected='true']` background so `.artifact-tab` pills (`Markdown preview ×`, `HTML preview ×`) render as a single seamless capsule without a seam between the label and close button.
+- **Softened Light Mode Palette, Light Studio Code Blocks & Blended Settings Modal (`liquid.css`)**:
+  - Replaced glaring `#fafbfd` / `#ffffff` Light surfaces with a low-glare porcelain palette (`--st-bg: #e5ebf2`, `--st-stage-bg: #f0f3f7`, `--st-surface: #f7f9fc`, `--st-surface-2: #e7ecf3`; `7.05:1` primary CTA contrast) while keeping Dark mode completely unchanged.
+  - Converted Light-mode `.st-code` blocks and preview source panes to a balanced light Studio editor (`--st-code-bg: #e8edf4`, `--st-code-head-bg: #dfe6ef`, light syntax tokens) and harmonized Light-mode `.dialog-surface` / `.settings-dialog` inner cards, search pill, tabs, and dropdowns so Settings blends seamlessly.
+- **Squircle Checkboxes, Top-Right Context Meter & Animated Unseen Preview Icon (`TelemetryPopover.tsx`, `ChatToolbar.tsx`, `Chat.tsx`, `code-preview.ts`, `liquid.css`)**:
+  - Upgraded `input[type='checkbox']:not([role='switch'])` to tactile `20×20` rounded checkboxes with animated checkmark scale-in and refined `.st-toggle` switches.
+  - Added `HeaderContextMeter` (`3.5k / 131.1k` + rounded emerald/warn/danger progress bar + rich `Context length` / `Session statistics` / `System load` popover) in the top-right corner of `.chat-toolbar__conversation` and removed the bottom `.telemetry` strip from under `.st-composer`.
+  - Simplified `.chat-preview-toggle` to a clean icon-only button (`[◫]`) with per-session unseen preview tracking (`allCodePreviews` + `data-unseen="true"` emerald pulse & corner dot when new previewable blocks/files arrive, clearing back to standard once opened).
+- **Tasks Area Polish (`Tasks.tsx`, `TaskBoard.tsx`, `TaskEditor.tsx`, `TaskTree.tsx`, `liquid.css`)**:
+  - Upgraded `.task-row` schedule items into Studio cards with clickable titles (`TaskDetail`), `.task-cadence-badge` pills, and stateful `.task-icon` tiles; added `Scheduled tasks` and `Task board` links with icons in `TaskTree`; polished 4-column `TaskBoard` lanes/cards; unwrapped JSON error payloads in `TaskBoard` `ReasonText`; and suppressed false `"Example model · sample answers."` copy when a native GPU model is ready.
+- **Verification**:
+  - `npm.cmd run audit` (`ui audit: clean`), `npm.cmd run typecheck`, `npm.cmd run build`: exit `0`.
+  - `contrast.mjs` (**100% WCAG AA PASS** in Light & Dark) & `luminance.mjs` (**9/9 routes `ok`**, zero nested glass).
+  - `npm.cmd test`: exit `0` — **2455 tests | 2307 passed | 0 failed | 148 skipped**.
+  - Live `Inkling-2-Mini` `SQ-20` end-to-end verification on `http://127.0.0.1:18791` across Chat, Preview, Settings, Checkboxes, and Tasks (`Run now` + `TaskDetail` + `Task board`, `0` console/page errors).
+
+
 
 

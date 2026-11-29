@@ -73,16 +73,28 @@ export function cardTime(card: BoardCard, now: number): string {
   }
 }
 
+function unwrapJsonError(detail: string): string {
+  const trimmed = detail.trim();
+  if (!trimmed.startsWith('{')) return detail;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+  } catch { }
+  return detail;
+}
+
 function ReasonText({ reason }: { reason: BoardReason }) {
   let text = '', raw: string | undefined;
   switch (reason.kind) {
     case 'task-failed': case 'chat-failed': {
-      const plain = plainFailure(reason.detail ?? '');
+      const cleaned = unwrapJsonError(reason.detail ?? '');
+      const plain = plainFailure(cleaned);
       const known = plain.kind !== 'plain';
-      text = known ? tr(plain.message) : tr(userError(String(reason.detail ?? '').slice(0, 240)) || 'It did not finish.');
+      text = known ? tr(plain.message) : tr(userError(String(cleaned).slice(0, 240)) || 'It did not finish.');
       // The words a person reads are the sentence; the original text stays one click away for experts.
-      raw = known ? (plain.detail ?? reason.detail) : undefined;
-      if (!known && !reason.detail) text = tr('It did not finish.');
+      raw = known ? (plain.detail ?? cleaned) : undefined;
+      if (!known && !cleaned) text = tr('It did not finish.');
       break;
     }
     case 'task-stopped': text = tr('This run was stopped before it finished.'); break;

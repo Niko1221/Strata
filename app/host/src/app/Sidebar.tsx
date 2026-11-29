@@ -68,6 +68,24 @@ export function Sidebar({ containerRef }: {
     const [deleteDamagedId, setDeleteDamagedId] = useState<string | null>(null);
     const [folders, setFolders] = useState<Record<string, boolean>>({});
     const menuTrigger = useRef<HTMLElement | null>(null);
+    const railTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => () => {
+        if (railTimer.current) clearTimeout(railTimer.current);
+        document.documentElement.removeAttribute('data-rail-animating');
+    }, []);
+    function handleToggleSidebar() {
+        if (compact) {
+            setNavOpen(!navOpen);
+            return;
+        }
+        document.documentElement.setAttribute('data-rail-animating', 'true');
+        if (railTimer.current) clearTimeout(railTimer.current);
+        railTimer.current = setTimeout(() => {
+            railTimer.current = null;
+            document.documentElement.removeAttribute('data-rail-animating');
+        }, 200);
+        toggleRail();
+    }
     const current = library?.variants.find(v => v.id === library.loaded);
     const native = useNative(), nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
     // A model picked from an API connection (chat header) is a model to chat with: the chip names it and its connection while no local model is loaded.
@@ -92,7 +110,7 @@ export function Sidebar({ containerRef }: {
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
     return <>
     <aside className="nav" ref={containerRef} aria-label={tr("Main navigation")} aria-modal={navOpen && compact ? true : undefined} role={navOpen && compact ? 'dialog' : undefined} tabIndex={-1}>
-      <div className="nav__top">{tr(!collapsed ? <a className="nav__brand" href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative className="nav__brand-lockup"/></a> : null)}<button type="button" className="nav__collapse" aria-label={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} title={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} onClick={() => compact ? setNavOpen(!navOpen) : toggleRail()}><Icon name="panel" size={20}/></button></div>
+      <div className="nav__top">{tr(!collapsed ? <a className="nav__brand" href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative className="nav__brand-lockup"/></a> : null)}<button type="button" className="nav__collapse" aria-label={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} title={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} onClick={handleToggleSidebar}><Icon name="panel" size={20}/></button></div>
       <div className="nav__scroll">
         <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}><Icon name="new-chat" size={18}/><span className="nav__rail-hide">{tr("New chat")}</span></button>
         {tr(collapsed ? <a className="navitem nav__tasks-rail" href={href('tasks')} aria-current={location.route === 'tasks' ? 'page' : undefined} title={tr("Tasks")} aria-label={tr("Tasks")}><Icon name="clock"/></a> : null)}
