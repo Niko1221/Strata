@@ -8591,6 +8591,11 @@ private:
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
             const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
+            static const bool q8_qkv_pf_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_Q8_QKV_PF", true);
+            const bool use_halo_q8_qkv_pf = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && !use_halo_q8_qkv && q8_qkv_pf_on &&
+                                             halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B >= 64 &&
+                                             (D & 63) == 0 && ip < static_cast<int>(halo_->q8_qkvrg.size()) &&
+                                             halo_->q8_qkvrg[ip].ready);
             if (use_r9700_q8_qkv) {
                 launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
                                       q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
@@ -8614,6 +8619,31 @@ private:
                     q, r_raw, gatea, k_raw, v_raw, sinks,
                     B, q_dim, r_dim, kv_dim, c_.n_head, D);
                 if (sink_is_f32) sink_done = true;
+            } else if (use_halo_q8_qkv_pf) {
+                const auto& qm = halo_->q8_qkvrg[ip];
+                const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+                const half_t* w_sc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+                const int ng_d = D >> 5;
+                float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
+                if (!has_msgs && is_swa) {
+                    const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                    launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, tot_n, D);
+                    k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                        cat_out, q, r_raw, gatea, k_raw, v_raw, B, q_dim, r_dim, kv_dim, tot_n);
+                } else {
+                    const int qrg_n = 2 * q_dim + r_dim;
+                    launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, qrg_n, D);
+                    k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                        cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
+                    launch_halo_q8_gemm_prefill(
+                        w_q8 + static_cast<size_t>(qrg_n) * D,
+                        w_sc + static_cast<size_t>(qrg_n) * ng_d,
+                        k_in, k_raw, B, kv_dim, D);
+                    launch_halo_q8_gemm_prefill(
+                        w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                        w_sc + static_cast<size_t>(qrg_n + kv_dim) * ng_d,
+                        v_in, v_raw, B, kv_dim, D);
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -10603,19 +10633,24 @@ private:
                         // Cold/avg experts (m_e <= 128) exit z>=1 on instruction #1 -> 1.0x W reads;
                         // Hot Zipfian experts (m_e=500..1000) fan out across 8 parallel CTAs sharing W in L2/MALL (ZERO tail stragglers!)
                         const int m_tiles_128 = (B >= 1024) ? 8 : ((B >= 256) ? 4 : 2);
+                        const int m_tiles_64  = (B >= 1024) ? 16 : ((B >= 256) ? 8 : 4);
                         const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, m_tiles_128);
                         const dim3 g2((D + 127) / 128, c_.n_experts, m_tiles_128);
-                        const dim3 g13_gguf(m_tiles_128, (2 * c_.inter + 127) / 128, c_.n_experts);
-                        const dim3 g2_gguf(m_tiles_128, (D + 127) / 128, c_.n_experts);
+                        const dim3 g13_halo128(m_tiles_128, (2 * c_.inter + 127) / 128, c_.n_experts);
+                        const dim3 g2_halo128(m_tiles_128, (D + 127) / 128, c_.n_experts);
+                        const dim3 g13_halo64(m_tiles_64, (2 * c_.inter + 127) / 128, c_.n_experts);
+                        const dim3 g2_halo64(m_tiles_64, (D + 127) / 128, c_.n_experts);
                         int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                         float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                         int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
                         float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
 
+                        const bool halo_moe_pf = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
+                                                  mem_info_.gen == AmdGen::Rdna35 && (D & 63) == 0 && (c_.inter & 63) == 0);
+                        static const bool moe_bm64_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_MOE_64", true);
                         const bool use_i8_sk = use_i8_moe_wmma_ ||
                             (halo_ && !halo_->cfg.exact_mode && mem_info_.gen == AmdGen::Rdna35 && !std::getenv("STRATA_HIP_MOE_I8"));
-                        const bool halo_gguf_i8 = (halo_ && !halo_->cfg.exact_mode && !exact_rows_ &&
-                                                   mem_info_.gen == AmdGen::Rdna35 && (D & 63) == 0 && (c_.inter & 63) == 0);
+                        const bool halo_gguf_i8 = halo_moe_pf;
                         const uint32_t gu_gt = layer_gu_gguf_type_[ip];
                         const uint32_t dn_gt = layer_dn_gguf_type_[ip];
                         auto dispatch_gguf_w13 = [&](uint32_t gt) {
@@ -10628,8 +10663,13 @@ private:
                                     const int nb32 = B * (D >> 5);
                                     k_quant_f32_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(mlpin, xq, xd, nb32);
                                 }
-                                k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13_gguf, 256, 0, stream_>>>(
-                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                if (moe_bm64_on) {
+                                    k_halo_moe_w13_situ_wmma_gguf_i8_64x128<kGt><<<g13_halo64, 256, 0, stream_>>>(
+                                        d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                } else {
+                                    k_halo_moe_w13_situ_wmma_gguf_i8_128<kGt><<<g13_halo128, 256, 0, stream_>>>(
+                                        d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                                }
                             };
                             switch (gt) {
                                 case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
@@ -10653,8 +10693,13 @@ private:
                                     const int nb32 = tot_pairs * (c_.inter >> 5);
                                     k_quant_f16_to_q8_32<<<(nb32 + 31) / 32, 256, 0, stream_>>>(d_act, aq, ad, nb32);
                                 }
-                                k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2_gguf, 256, 0, stream_>>>(
-                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                if (moe_bm64_on) {
+                                    k_halo_moe_w2_wmma_gguf_i8_64x128<kGt><<<g2_halo64, 256, 0, stream_>>>(
+                                        d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                } else {
+                                    k_halo_moe_w2_wmma_gguf_i8_128<kGt><<<g2_halo128, 256, 0, stream_>>>(
+                                        d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                                }
                             };
                             switch (gt) {
                                 case 16u: run(std::integral_constant<uint32_t, 16u>{}); break;
@@ -10674,8 +10719,13 @@ private:
                         } else if (use_i8_sk && layer_gu_class_[ip] == 0) {
                             const int nb64 = B * (D >> 6);
                             k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
-                            k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            if (halo_moe_pf) {
+                                k_halo_moe_w13_situ_wmma_sk_i8_64x128<<<g13_halo64, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else {
+                                k_moe_grouped_w13_situ_wmma_sk_i8_128<<<g13, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
                         } else if (use_i8_moe_wmma_ && layer_gu_class_[ip] == 1) {
                             const int nb16 = B * (D >> 4);
                             k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
@@ -10709,8 +10759,13 @@ private:
                         } else if (use_i8_sk && layer_dn_class_[ip] == 0) {
                             const int nb64 = tot_pairs * (c_.inter >> 6);
                             k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
-                            k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
-                                d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            if (halo_moe_pf) {
+                                k_halo_moe_w2_wmma_sk_i8_64x128<<<g2_halo64, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else {
+                                k_moe_grouped_w2_wmma_sk_i8_128<<<g2, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            }
                         } else if (use_i8_moe_wmma_ && layer_dn_class_[ip] == 1) {
                             const int nb16 = tot_pairs * (c_.inter >> 4);
                             k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
@@ -12178,6 +12233,11 @@ private:
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
             const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
+            static const bool q8_qkv_pf_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_STRIXHALO_Q8_QKV_PF", true);
+            const bool use_halo_q8_qkv_pf = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && !use_halo_q8_qkv && q8_qkv_pf_on &&
+                                             halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B >= 64 &&
+                                             (D & 63) == 0 && ip < static_cast<int>(halo_->q8_qkvrg.size()) &&
+                                             halo_->q8_qkvrg[ip].ready);
             if (use_r9700_q8_qkv) {
                 launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
                                       q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
@@ -12201,6 +12261,31 @@ private:
                     q, r_raw, gatea, k_raw, v_raw, sinks,
                     B, q_dim, r_dim, kv_dim, c_.n_head, D);
                 if (sink_is_f32) sink_done = true;
+            } else if (use_halo_q8_qkv_pf) {
+                const auto& qm = halo_->q8_qkvrg[ip];
+                const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+                const half_t* w_sc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+                const int ng_d = D >> 5;
+                float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
+                if (!has_msgs && is_swa) {
+                    const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+                    launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, tot_n, D);
+                    k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                        cat_out, q, r_raw, gatea, k_raw, v_raw, B, q_dim, r_dim, kv_dim, tot_n);
+                } else {
+                    const int qrg_n = 2 * q_dim + r_dim;
+                    launch_halo_q8_gemm_prefill(w_q8, w_sc, q_in, cat_out, B, qrg_n, D);
+                    k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
+                        cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
+                    launch_halo_q8_gemm_prefill(
+                        w_q8 + static_cast<size_t>(qrg_n) * D,
+                        w_sc + static_cast<size_t>(qrg_n) * ng_d,
+                        k_in, k_raw, B, kv_dim, D);
+                    launch_halo_q8_gemm_prefill(
+                        w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
+                        w_sc + static_cast<size_t>(qrg_n + kv_dim) * ng_d,
+                        v_in, v_raw, B, kv_dim, D);
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -13254,7 +13339,7 @@ private:
         float*  xd = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
         const int ng_tot = M * (K >> 5);
         k_quant_f32_to_q8_32<<<(ng_tot + 31) / 32, 256, 0, stream_>>>(X, xq, xd, ng_tot);
-        const dim3 grid((N + 127) / 128, (M + 127) / 128);
+        const dim3 grid((N + 127) / 128, (M + 63) / 64);
         k_q8_g32_gemm_wmma_halo<<<grid, 256, 0, stream_>>>(W_q8, W_sc, xq, xd, Y, M, N, K);
     }
 
