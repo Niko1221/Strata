@@ -208,3 +208,21 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `contrast.mjs` (**PASS**, Light focus `5.12–5.35`, Dark focus `9.11–9.86`, Light primary `5.48`/`5.08`, Dark primary `6.02`), `measure.mjs` (**6/6 PASS**, `46–68 chars/line`), `luminance.mjs` (**9/9 routes `ok`**, zero nested glass).
   - Visually verified on `preview:ui` (`1440×900` Light/Dark + `390×844` mobile) and live sandboxed RTX 5070 + `Inkling-2-Mini` `SQ-20` (`http://127.0.0.1:18791`: `27.3–27.6 tok/s`, live capsule `.caret`, collapsed `Work log`, frosted `.jumplatest`, Dark `Settings`/sidebar scrollbars with zero `▲`/`▼` arrows, clean `Unload`, `0` uncaught JS console errors).
 
+## 10. True Architectural Liquid Glass, Layered Palette, Reasoning & Studio Code Pass (`owner/app`)
+
+- **True Architectural Glassmorphism & Inset Stage (`app/host/src/styles/liquid.css`, `app/host/src/screens/Chat.tsx`, `app/host/scripts/audit-ui.mjs`)**:
+  - Upgraded `body`'s fixed ambient depth mesh (`22%` emerald, `15%` sky, `9%` indigo pools in Light; `18%` emerald, `13%` sapphire, `9%` indigo over `#070a0e` obsidian in Dark) paired with a `52%`/`48%` frosted `.nav` sidebar (`saturate(205%) blur(44px)`) and a desktop `20px` rounded inset `.main` stage (`#fafbfd` Light / `#0d1218` Dark) so the sidebar visibly refracts ambient light like ChatGPT Desktop / macOS Liquid Glass.
+  - Restructured `.chatcol` so `.main__body.chat` runs full height underneath both the floating frosted `.chat-toolbar` (top) and the floating frosted `.composer .st-composer` + `.folderchip` capsules (bottom), dynamically tracking composer height via `ResizeObserver` (`--st-composer-clearance`) and applying a bottom `mask-image` dissolve so messages and dark code blocks visibly refract through both glass bars without ever overlapping `.telemetry`.
+  - Upgraded `.dialog-surface` (Settings & modals), `.modal` (`⌘K`), `.slashmenu`, `.select__pop`, `.menu`, `.telepop`, `.quote-selection`, and compact slide-over `.nav` to translucent frosted glass (`74%–78%` tint + `backdrop-filter` + specular rims) while maintaining **zero nested `backdrop-filter`** (`luminance.mjs`).
+- **Colour Hierarchy & Chat Choreography (`liquid.css`)**:
+  - Refined 4-plane Light (`#eef2f7` → frosted `.nav` → `#fafbfd` stage → `#ffffff` cards) and Dark (`#070a0e` → smoked `.nav` → `#0d1218` stage → `#141b23` cards) palettes, deep slate/cool-white 4-tier ink contrast, emerald glass primary CTAs (`6.14:1` Light / `6.47:1` Dark AA contrast), sculpted user bubbles, compact inline `Work log` capsule, smooth `st-stream-in` streaming block entrance, and haloed emerald capsule `.caret`.
+- **Interactive Glass Reasoning & Studio Code Blocks (`ReasoningBlock.tsx`, `Markdown.tsx`, `SyntaxCode.tsx`, `CopyBtn.tsx`, `code-language.ts`)**:
+  - Upgraded `ReasoningBlock` with a frosted/tinted summary pill, live ticking elapsed timer badge (`.rz__time`) + icon pulse & label shimmer while thinking, and a rounded glass disclosure panel (`.rz__panel`) with paragraph splitting, top/bottom scroll-edge masks, and floating glass `Jump to latest` pill.
+  - Upgraded fenced code blocks (`CodeFenceBlock` in `Markdown.tsx`) with an elevated `#0d1117` / `#090d13` obsidian glass panel, sticky header bar, human-readable language badge (`Python`, `TypeScript`, `Shell`, etc.) + emerald dot + line count, per-block **Wrap lines** toggle, automatic subtle line-number gutter on `≥ 6`-line snippets, labelled **Copy code / Copied** capsule (`CopyBtn` `showLabel`), and a 10-token Studio syntax palette.
+- **Verification**:
+  - `npm.cmd run audit`, `npm.cmd run typecheck`, `npm.cmd run build`: exit `0` (`ui audit: clean`, 23 approved materials, 31 floating surfaces).
+  - `npm.cmd test`: exit `0` — **2453 tests | 2305 passed | 0 failed | 148 skipped**.
+  - `luminance.mjs` (**9/9 routes `ok`**, zero nested glass) & `contrast.mjs` (**100% WCAG AA PASS** across Light & Dark).
+  - Live browser & `Inkling-2-Mini` `SQ-20` streaming verification on `http://127.0.0.1:18791` across Light & Dark modes (`0` console/page errors).
+
+

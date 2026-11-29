@@ -211,3 +211,42 @@ test('NativeModels.tsx, Serving.tsx, and Skills.tsx wire dismissible errors and 
   const skillsDismisses = skills.match(/<ErrorNotice message=\{error\}[^\n]*onDismiss=\{\(\) => setError\(''\)\}\/>/g) ?? [];
   assert.equal(skillsDismisses.length, 2, 'both ErrorNotice instances in Skills.tsx support dismiss');
 });
+
+test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and Studio CodeFenceBlock contracts hold', () => {
+  const css = read('src/styles/liquid.css');
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const chat = read('src/screens/Chat.tsx');
+  const rz = read('src/components/ReasoningBlock.tsx');
+  const md = read('src/components/Markdown.tsx');
+  const copy = read('src/components/CopyBtn.tsx');
+  const lang = read('src/lib/code-language.ts');
+
+  for (const token of ['--st-stage-bg', '--st-nav-material', '--st-glass-bar', '--st-glass-composer', '--st-glass-sheet']) {
+    assert.match(stripped, new RegExp(`${token}\\s*:`), `${token} glass material token exists`);
+  }
+
+  // Composer wrapper resets backdrop-filter so only the floating .st-composer capsule blurs (zero nested glass)
+  const composerBodies = ruleBodiesFor(css, '.composer');
+  assert.ok(composerBodies.some((b) => /backdrop-filter:\s*none/.test(b)), '.composer wrapper resets backdrop-filter');
+  const capsuleBodies = ruleBodiesFor(css, '.composer .st-composer');
+  assert.ok(capsuleBodies.some((b) => /backdrop-filter:\s*var\(--st-material-regular\)/.test(b)), '.st-composer capsule applies frosted glass');
+  const toolbarBodies = ruleBodiesFor(css, '.chat-toolbar');
+  assert.ok(toolbarBodies.some((b) => /backdrop-filter:\s*var\(--st-material-regular\)/.test(b)), '.chat-toolbar applies frosted glass');
+
+  // Chat tracks floating composer height into --st-composer-clearance
+  assert.match(chat, /--st-composer-clearance/);
+
+  // Interactive glass ReasoningBlock
+  assert.match(rz, /className="rz__icon"/);
+  assert.match(rz, /className="rz__time"/);
+  assert.match(rz, /className="rz__panel"/);
+  assert.match(rz, /className="rz__para"/);
+
+  // Studio CodeFenceBlock with human language badge, wrap toggle, line numbers, and labelled CopyBtn
+  assert.match(lang, /export function codeLanguageLabel/);
+  assert.match(md, /className="st-code__lang"/);
+  assert.match(md, /st-code__wrap/);
+  assert.match(md, /<CopyBtn[^>]*\bshowLabel\b/);
+  assert.match(copy, /showLabel\s*\?\s*'st-code__copy'\s*:\s*'st-btn--icon'/);
+});
+

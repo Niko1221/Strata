@@ -1,11 +1,13 @@
 import { tr } from '../lib/i18n';
 import { CopyBtn } from './CopyBtn';
 /** Safe, dependency-free rendering of the Markdown structures used in answers. */
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { CodePreviewBtn } from './CodePreviewBtn';
 import { codePreview } from '../lib/code-preview';
+import { codeLanguageLabel } from '../lib/code-language';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { SyntaxCode } from './SyntaxCode';
+import { Icon } from './ui';
 import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
@@ -93,6 +95,35 @@ export function continuesParagraph(lines: string[], at: number): boolean {
         return false;
     return !displayBlock(lines, at);
 }
+function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
+    language: string;
+    code: string;
+    lineCount: number;
+    preview: PreviewArtifact | null;
+    onPreview?: (a: PreviewArtifact) => void;
+    onClosePreview?: (id: string) => void;
+}) {
+    const [wrap, setWrap] = useState(false);
+    const displayLang = codeLanguageLabel(language) || tr('code');
+    const multiLine = lineCount >= 6;
+    return (<div className="st-code" data-wrapped={wrap || undefined}>
+      <div className="st-code__head">
+        <span className="st-code__lang">
+          <i className="st-code__dot" aria-hidden="true"/>
+          <span className="st-code__name">{displayLang}</span>
+          {lineCount >= 4 ? <small className="st-code__lines">{tr('{0} lines', [lineCount])}</small> : null}
+        </span>
+        <span className="st-code__actions">
+          {lineCount >= 2 ? (<button type="button" className={`st-btn st-btn--icon st-code__wrap${wrap ? ' is-on' : ''}`} data-open={wrap || undefined} aria-pressed={wrap} aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'} title={wrap ? 'Unwrap lines' : 'Wrap lines'} onClick={() => setWrap(v => !v)}>
+              <Icon name={wrap ? 'contract' : 'expand'} size={15}/>
+            </button>) : null}
+          {tr(preview && onPreview ? <CodePreviewBtn artifact={preview} onPreview={onPreview} onClose={onClosePreview}/> : null)}
+          <CopyBtn text={code} label="Code" title="Copy code" size={14} showLabel/>
+        </span>
+      </div>
+      <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
+    </div>);
+}
 export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession }: {
     text: string;
     onOpenLink?: (url: string) => void;
@@ -122,7 +153,7 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
             i++;
             const code = body.join('\n');
             const preview = previewId && onPreview ? codePreview(previewId, language, code) : null;
-            nodes.push(<div className="st-code" key={key}><div className="st-code__head"><span>{language || tr('code')}</span><span className="st-code__actions">{tr(preview && onPreview ? <CodePreviewBtn artifact={preview} onPreview={onPreview} onClose={onClosePreview}/> : null)}<CopyBtn text={code} label="Code" title="Copy code"/></span></div><SyntaxCode text={code} language={language}/></div>);
+            nodes.push(<CodeFenceBlock key={key} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
             continue;
         }
         const call = failedCall(lines, i);

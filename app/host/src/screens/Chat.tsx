@@ -275,9 +275,11 @@ export function ChatScreen() {
             return null;
         const vr = el.getBoundingClientRect();
         const mr = last.getBoundingClientRect();
-        if (mr.bottom < vr.top + 24)
+        const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
+        const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
+        if (mr.bottom < vr.top + topPad + 20)
             return 'up';
-        if (mr.top > vr.bottom - 24)
+        if (mr.top > vr.bottom - botClearance)
             return 'down';
         return null;
     };
@@ -329,7 +331,8 @@ export function ChatScreen() {
         pinned.current = false;
         const vr = el.getBoundingClientRect();
         const mr = last.getBoundingClientRect();
-        el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - 16), behavior: scrollBehavior() });
+        const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
+        el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16), behavior: scrollBehavior() });
     }, []);
     /**
      * Keeps a pinned transcript pinned.
@@ -826,7 +829,23 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     useEffect(() => {
         setCursor(0);
     }, [slashQuery]);
-    return (<div className="composerwrap">
+    const wrapRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        const el = wrapRef.current;
+        const host = el?.closest<HTMLElement>('.chatcol');
+        if (!el || !host || typeof ResizeObserver === 'undefined')
+            return undefined;
+        const syncClearance = () => {
+            const h = Math.ceil(el.getBoundingClientRect().height);
+            if (h > 0)
+                host.style.setProperty('--st-composer-clearance', `${h + 28}px`);
+        };
+        syncClearance();
+        const ro = new ResizeObserver(syncClearance);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, []);
+    return (<div className="composerwrap" ref={wrapRef}>
       <div className="composer">
         <div className="composer__inner">
           <ApprovalDock sessionId={session?.id}/>
@@ -835,7 +854,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
           <GoalBar chatId={session?.id}/>
           {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
           {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
-          <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined} style={{ boxShadow: 'var(--st-sh-bar)' }}>
+          <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined}>
           {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== a.id))}/></div>))}</div> : null)}
           {tr(photos.length ? <ChatPhotos photos={photos} onRemove={id => removeChatPhoto(id, session?.id)}/> : null)}
           <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => ime.current.reset()} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
