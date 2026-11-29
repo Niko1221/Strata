@@ -276,6 +276,7 @@ struct InkCudaModel {
     void*    h_embed_raw = nullptr;      // opt-in mapped pinned host RAM for model.llm.embed.weight (0 MiB VRAM!)
     uint8_t* d_embed_mapped = nullptr;   // GPU device pointer to h_embed_raw
     bool     all_sf4_vram = false;       // true when opt-in 100%-VRAM compact mode placed all 3,072 experts as SF4 in GDDR7
+    bool     compact_trunk_built = false;   // load() built the compact trunk (embed in mapped host RAM, compact attention / unembed), also COMPACT_HYBRID on a non-SF4 pack; not set by the GGUF path
     opt5060::Ink5060TiFp8Trunk fp8_trunk; // opt-in in-place FP8_E4M3 attention & controller descriptors inside d_trunk (0 MiB dup!)
     uint8_t* d_sec4  = nullptr;
     uint8_t* d_sec4_peer = nullptr;
@@ -731,6 +732,7 @@ struct InkCudaModel {
                 unembed_screen.borrowed = true;
                 unembed_screen.ready    = true;
             }
+            compact_trunk_built = true;   // only once the whole compact trunk is on the card
         } else {
             // 1. Load Section 1 (Contiguous GPU Trunk + DSpark) in one DMA transfer
             INK_CK(cudaMalloc(&d_trunk, trunk_bytes));
@@ -2457,6 +2459,7 @@ struct InkCudaModel {
         if (h_embed_raw) { cudaFreeHost(h_embed_raw); h_embed_raw = nullptr; d_embed_mapped = nullptr; }
         fp8_trunk.free_all();
         all_sf4_vram = false;
+        compact_trunk_built = false;
         if (d_trunk) { cudaFree(d_trunk); d_trunk = nullptr; }
     }
 };
@@ -2936,9 +2939,20 @@ struct InkCudaRunner {
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
             const size_t df2_extra = df2_replaces_dspark(m.path) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
                                                                                                                : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots) + 180) << 20)) : 0ull;
+            // COMPACT_HYBRID that still placed every expert on the card (a non-SF4 pack such as SQ-15 on a 16 GB card): the compact trunk is built, but every
+            // workspace after the K/V keeps its non-all_sf4_vram size (moe_ws, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab),
+            // so it takes its own reserve (strata/core/ink_kv_reserve.hpp) plus the card's rtx_extra_res, and the 128 MiB floor below. Gated to the one case it was measured
+            // on: 1 slot, an FP8-size K/V (checked on kv_dtype: COMPACT_HYBRID turns COMPACT_KV off unless it is named, while --kv fp8 still gives an FP8 K/V),
+            // --kv-offload auto, no elastic 1M plan, and no drafter that allocates after the K/V (DSpark, DFlash 2).
+            // Without this the shipped reserve (640 + 160 + WDDM/2 = 1376 MiB on Windows) exceeded what was free and every global K/V position went to host RAM.
+            const bool compact_resident = opt5060_r.compact_vram && !m.all_sf4_vram && m.compact_trunk_built && m.n_host_experts == 0 &&
+                                          !m.ls_active && !m.ep2_active && max_slots == 1 && kv_dtype != InkKvDtype::FP16 && kv_offload_mode == 0 &&
+                                          !ink_elastic_1m_enabled(m.primary_gpu) && !df2_replaces_dspark(m.path) && !(m.man.has_dspark && df2_dspark_selected());
             const size_t ws_reserve = df2_extra + ((opt5060_r.compact_vram && opt5060_r.compact_kv && m.all_sf4_vram)
                 ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
-                : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res));
+                : compact_resident
+                    ? (strata::core::ink_compact_resident_ws_reserve_bytes(max_batch) + rtx_extra_res)
+                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res));
             swa_in_host = (opt5060_r.compact_vram && max_slots >= 16 && !m.ls_active);
             std::memset(swa_pinned, 0, sizeof(swa_pinned));
             n_swa_pinned = 0;
@@ -2950,8 +2964,9 @@ struct InkCudaRunner {
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
-            if (m.all_sf4_vram) {
-                std::fprintf(stderr, "[Ink5060Ti] compact sizing: free %.0f MiB, swa %.1f MiB, sconv %.1f MiB, ws reserve %.1f MiB, %zu B per global position, device KV that fits %d tokens\n",
+            if (m.all_sf4_vram || compact_resident) {
+                std::fprintf(stderr, "[Ink5060Ti] compact sizing%s: free %.0f MiB, swa %.1f MiB, sconv %.1f MiB, ws reserve %.1f MiB, %zu B per global position, device KV that fits %d tokens\n",
+                             compact_resident ? " (compact trunk, all experts resident)" : "",
                              (double)vfree / 1048576.0, (double)eff_swa_vram / 1048576.0, (double)sconv_bytes / 1048576.0, (double)ws_reserve / 1048576.0, per_pos_glob, vram_fit_ctx);
             }
             const int c1_init_dev_cap = m.all_sf4_vram ? 10240 : 8192;
@@ -2971,7 +2986,7 @@ struct InkCudaRunner {
             // K/V of the floor above would leave less, the K/V that does not fit goes to mapped host memory (the Auto Host KV Offload below). An RTX 5080 (driver 595, CUDA 13.0) ended with
             // 104 MiB free after the floor's 7680 device tokens and its engine died at the first top-k (ink_cuda_backend.cu:995, "Tree CUDA Graph capture unavailable (err=2)"); an RTX 5070 Ti
             // with 149 MiB free and the 5060 Ti (140 MiB) ran. 128 MiB gives a margin over the card that failed by 24 MiB and keeps all of the K/V on cards that have the room.
-            if (m.all_sf4_vram && max_slots == 1 && kv_offload_mode == 0 && host_fit_ctx >= 256) {
+            if ((m.all_sf4_vram || compact_resident) && max_slots == 1 && kv_offload_mode == 0 && host_fit_ctx >= 256) {
                 const double keep = 128.0 * 1048576.0;
                 const double room = (double)vfree - (double)eff_swa_vram - (double)sconv_bytes - (double)ws_reserve - keep;
                 const int safe_dev = room > 0.0 ? ((int)std::min<double>((double)(1 << 20), room / (double)std::max<size_t>(1, per_pos_glob)) & ~63) : 0;
