@@ -1478,6 +1478,106 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16(
     }
 }
 
+// k_ink_gemv_multi_bf16<4, *> on the V100 (decode / verify projections): the same lanes take the same K items in the same order
+// (bit-identical sums) and X is staged in the same 512-column tiles, but each lane's 4 weight words of a tile are loaded BEFORE the
+// tile's X is staged (the DRAM latency overlaps the X copy and its barrier), and the next tile's 4 words are loaded while this tile's
+// FMAs run. STRATA_INK_GEMV_MLP=0 keeps k_ink_gemv_multi_bf16.
+template <int MAX_M, bool IS_FP16>
+__global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16_mlp(
+    InkMultiProj mp,
+    const float* __restrict__ X,     // [M, K] F32
+    int M, int K) {
+    static_assert(MAX_M > 1 && MAX_M <= 8, "the 512-column tile");
+    INK_PDL_WAIT();
+    const int tid  = threadIdx.x;
+    const int sub  = tid >> 4;
+    const int lg   = tid & 15;
+    const int grow = blockIdx.x * 8 + sub;
+
+    const uint8_t* Wp = nullptr;
+    float* Yp = nullptr;
+    int Np = 0, lrow = 0;
+    const bool valid = ink_resolve_multi_proj(mp, grow, Wp, Yp, Np, lrow);
+    const uint4* wr = valid ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(Wp) + (size_t)lrow * K) : nullptr;
+    float acc[MAX_M] = {};
+
+    constexpr int KT = 512;               // as k_ink_gemv_multi_bf16 (#6671: a multiple of 128)
+    constexpr int U  = KT / 128;          // a lane's words per tile
+    __shared__ alignas(16) float s_x[MAX_M][KT];
+    uint4 wv[U];
+    auto wload = [&](int k0) {
+        const int kl8 = min(KT, K - k0) >> 3;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int k8 = lg + 16 * u;
+            wv[u] = (valid && k8 < kl8) ? wr[(k0 >> 3) + k8] : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    wload(0);
+    for (int k0 = 0; k0 < K; k0 += KT) {
+        const int kl = min(KT, K - k0);
+        const int kl4 = kl >> 2;
+        const int kl8 = kl >> 3;
+        for (int m = 0; m < M; ++m) {
+            const float4* sx = reinterpret_cast<const float4*>(X + (size_t)m * K + k0);
+            float4* dx = reinterpret_cast<float4*>(s_x[m]);
+            for (int i = tid; i < kl4; i += 128) dx[i] = sx[i];
+        }
+        __syncthreads();
+        uint4 cw[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) cw[u] = wv[u];
+        if (k0 + KT < K) wload(k0 + KT);
+        if (valid) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int k8 = lg + 16 * u;
+                if (k8 < kl8) {
+                    float2 w0, w1, w2, w3;
+                    if constexpr (IS_FP16) {
+                        w0 = __half22float2(*reinterpret_cast<const __half2*>(&cw[u].x));
+                        w1 = __half22float2(*reinterpret_cast<const __half2*>(&cw[u].y));
+                        w2 = __half22float2(*reinterpret_cast<const __half2*>(&cw[u].z));
+                        w3 = __half22float2(*reinterpret_cast<const __half2*>(&cw[u].w));
+                    } else {
+                        w0 = bf16x2_to_f32x2(cw[u].x);
+                        w1 = bf16x2_to_f32x2(cw[u].y);
+                        w2 = bf16x2_to_f32x2(cw[u].z);
+                        w3 = bf16x2_to_f32x2(cw[u].w);
+                    }
+#pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < M) {
+                            const float4 x0 = reinterpret_cast<const float4*>(s_x[m])[k8 * 2];
+                            const float4 x1 = reinterpret_cast<const float4*>(s_x[m])[k8 * 2 + 1];
+                            acc[m] = fmaf(w0.x, x0.x, acc[m]); acc[m] = fmaf(w0.y, x0.y, acc[m]);
+                            acc[m] = fmaf(w1.x, x0.z, acc[m]); acc[m] = fmaf(w1.y, x0.w, acc[m]);
+                            acc[m] = fmaf(w2.x, x1.x, acc[m]); acc[m] = fmaf(w2.y, x1.y, acc[m]);
+                            acc[m] = fmaf(w3.x, x1.z, acc[m]); acc[m] = fmaf(w3.y, x1.w, acc[m]);
+                        }
+                    }
+                }
+            }
+        }
+        if (k0 + KT < K) __syncthreads();
+    }
+    if (!valid) return;
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+#pragma unroll
+            for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+            if (lg == 0) Yp[(size_t)m * Np + lrow] = v;
+        }
+    }
+}
+
+inline bool ink_gemv_mlp_on(int cc) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_INK_GEMV_MLP"); return !(e && e[0] == '0'); }();
+    return on && cc == 70;   // measured on the V100 only
+}
+
 // GGUF Q8_0 dense matrices on the int8 tensor cores, one kernel for every batch size (decode 1..64 slots and prefill chunks).
 //
 // Weights (format FMT_Q8_0F), a matrix [N rows][K cols] with N % 16 == 0 and K % 32 == 0, nKB = K/32:

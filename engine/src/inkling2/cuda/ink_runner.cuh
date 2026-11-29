@@ -4213,7 +4213,9 @@ struct InkCudaRunner {
                 return;
             }
             if (ti0.fmt == FMT_BF16) {
-                if (is_fp16) {
+                if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
+                    k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
@@ -4268,7 +4270,9 @@ struct InkCudaRunner {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
-                if (is_fp16) {
+                if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
+                    k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
