@@ -82,7 +82,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const engineVendor = native?.hardware?.engine_vendor ?? null, roleCards: RoleCard[] = roleRows(native?.hardware?.gpus as RoleCard[] | undefined, engineVendor);
     const pcGpus = (native?.hardware?.gpus ?? []).filter(g => g.usable !== false), pcGpu = [...pcGpus].sort((x, y) => y.vram_gb - x.vram_gb)[0] ?? null;
     const pcRam = native?.hardware?.ram_gb || hardware?.memory.totalGb || null, pcVram = pcGpu?.vram_gb ?? 0;
-    const macMemoryAvailable = native?.platform === 'darwin' && native?.arch === 'arm64' && Number(pcRam ?? 0) >= 16;
+    const macMemoryAvailable = native?.platform === 'darwin' && native?.arch === 'arm64' && Number(pcRam ?? 0) >= 16 && !isHy4Selected;
     // What the models that stay loaded (Run multiple models) already take: the fit figures are for what is left.
     const sizeOf = (id: string) => allSizes.find(s => s.id === id);
     const keptModels = expert && multiple ? (native?.instances ?? []).filter(i => i.status !== 'error' && i.model !== selectedSize?.id) : [];

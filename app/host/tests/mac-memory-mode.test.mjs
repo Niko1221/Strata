@@ -32,9 +32,8 @@ test('applying the plan is a launch copy and keeps the saved args untouched', ()
   assert.equal(out.ui_mac_memory.at, '2026-11-29T00:00:00.000Z');
 });
 
-test('a config without a plan launches with identical args and env', () => {
-  const cfg = { args: ['--mmap-experts'], env: { A: '1' } };
-  assert.deepEqual(cfg, { args: ['--mmap-experts'], env: { A: '1' } });
+test('a Mac under 16 GB is not offered the mode', () => {
+  assert.equal(supportsMacMemory({ platform: 'darwin', arch: 'arm64', ramGb: 15.5 }), false);
 });
 
 test('the safe plan carries its own target and floor', () => {
