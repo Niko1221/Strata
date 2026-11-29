@@ -187,3 +187,24 @@ Completed and verified across commits `396946a54` through `12885eebd` on local b
 - **Live Sandboxed RTX 5070 + `SQ-20` & Preview Visual Audit (`http://127.0.0.1:18791`)**:
   - Verified Light/Dark `390×844` & desktop responsive layouts, loaded `Inkling-2-Mini SQ-20`, ran multi-turn chats (`27.7–28.2 tok/s`), verified syntax highlighting, inline `Copy`, `Activity` heatmap, `FolderChip` visibility (`Chat only` vs `Ask first`), live `Monitor` `Overview | Detailed` + `Save snapshot`, `Settings` search filter, `Serving` + `Tasks` create/detail/delete, Dark slashmenu and mobile nav drawer without bleed-through, zero uncaught console errors, clean model unload, and clean daemon shutdown.
 
+## 9. Liquid Glass × Unsloth Studio Enterprise Design Overhaul (`owner/app`)
+
+Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed across 4 parallel Neon workers plus coordinator visual polish:
+
+- **Material Language, Concentric Radii, Borders, Shadows & Scrollbars (`app/host/src/styles/liquid.css`, `app/host/scripts/audit-ui.mjs`)**:
+  - Replaced heavy `#dee5ee` / `#2a3036` card & table borders with whisper-quiet `--st-card-edge` hairlines (`7%` light / `10%` dark ink) and top specular rims (`inset 0 1px 0 var(--st-specular-soft)`).
+  - Applied concentric corner radii (`24px` `--st-r-xl` on `.composer .st-composer`, `.dialog-surface`, `.modal`, `.setupmodal__surface`; `20px` `--st-r-lg` on `.select__pop`, `.menu`, `.telepop`, `.slashmenu`, `.st-toast--toned` with `6px` padding around `14px` `--st-r-md` items).
+  - Differentiated **buttons** from **value pickers**: secondary buttons use soft translucent neutral fills (`--st-btn-wash` / `--st-btn-wash-hover`) with specular top rims instead of wireframe outlines, primary buttons (including Dark-mode composer `Send`) carry crisp emerald Liquid Glass tints (`6.02:1` dark / `5.48:1` light AA contrast, `0.05` dark luminance), active Dark-mode segmented tabs lift cleanly above recessed tracks, and value pickers (`.select__trigger`, `.family-trigger`, `.version-trigger`) carry `--st-picker-edge`.
+  - Fixed Chromium Windows native scrollbar stepper arrows (`▲`/`▼`) across Light & Dark modes (`scrollbar-width: unset !important; scrollbar-color: unset !important` under `@supports selector(::-webkit-scrollbar)` + `::-webkit-scrollbar-button { display: none }`), leaving sleek `6px` pill thumbs and a bottom edge fade on `.nav__scroll`.
+- **Fluid Chat Animations & Progressive Information Hierarchy (`Chat.tsx`, `UsageDashboard.tsx`, `ReasoningBlock.tsx`, `liquid.css`)**:
+  - Replaced the `7×15px` step-blinking block `.caret` with a `2px × 1.1em` rounded emerald capsule caret (`st-blink` `var(--st-ease-in-out)`), emerald `.typing` dots, and frosted Liquid Glass `.jumplatest` floating scroll pills (`backdrop-filter: var(--st-material-thin)`).
+  - Applied Unsloth Studio-inspired `--st-trace-ink` hierarchy to `ReasoningBlock` (`.rz`), `ActivityLine` (`.act`), and `activity-history` (`Work log`, now collapsed by default during streaming so answers stay anchored), paired with a compact `.live-status` pill, `24px` `.telemetry` whisper bar, actionable `"Models"` button on the no-model hint, and rounded glass `.first-chat-starter` tiles with circular `.first-chat-starter__icon` discs.
+- **Calm Error Hygiene & Enterprise Screen Fluency (`App.tsx`, `ui.tsx`, `store.ts`, `Models.tsx`, `NativeModels.tsx`, `Serving.tsx`, `Skills.tsx`, `tests/liquid-studio-overhaul.test.mjs`)**:
+  - Added an `1800ms` grace window on `ConnectionBar` (`connecting` state) to eliminate startup/reconnect banner flashes while keeping `offline` immediate; deduplicated identical active toasts in `pushToast` (`store.ts`); upgraded `ErrorNotice` (`ui.tsx`) with 1-click `Copy` inside `Details` and optional `onDismiss`; replaced the `!hardware` red alert in `Models.tsx` with a calm `.status-notice` card; unwrapped `"Connect an API model"` in `NativeModels.tsx` into a clean `.native-api-link` ghost row and wired `onDismiss` across transient screen errors.
+- **Verification**:
+  - `python scripts/fr_sync.py check`: exit `0`.
+  - `npm.cmd run audit`, `npm.cmd run typecheck`, `npm.cmd run build`: exit `0` (`ui audit: clean`).
+  - `npm.cmd test`: exit `0` — **2452 tests | 2304 passed | 0 failed | 148 skipped** (includes 6/6 in `tests/liquid-studio-overhaul.test.mjs`).
+  - `contrast.mjs` (**PASS**, Light focus `5.12–5.35`, Dark focus `9.11–9.86`, Light primary `5.48`/`5.08`, Dark primary `6.02`), `measure.mjs` (**6/6 PASS**, `46–68 chars/line`), `luminance.mjs` (**9/9 routes `ok`**, zero nested glass).
+  - Visually verified on `preview:ui` (`1440×900` Light/Dark + `390×844` mobile) and live sandboxed RTX 5070 + `Inkling-2-Mini` `SQ-20` (`http://127.0.0.1:18791`: `27.3–27.6 tok/s`, live capsule `.caret`, collapsed `Work log`, frosted `.jumplatest`, Dark `Settings`/sidebar scrollbars with zero `▲`/`▼` arrows, clean `Unload`, `0` uncaught JS console errors).
+

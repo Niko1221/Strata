@@ -76,6 +76,7 @@ const BLUR_ALLOWED = new Set([
   '.mobile-bar', // compact navigation controls
   '.st-toast--toned',
   '.nav', // the navigation layer over the ambient depth layer
+  '.jumplatest', // floating scroll control over moving transcript
 ]);
 
 /**
@@ -89,6 +90,10 @@ const ELEVATION_ALLOWED = new Set([
   '.message-overflow[open] > div', // floating message menu
   '.app[data-nav-open=\'true\'] > .nav', // dismissible navigation sheet
   '.st-tab[aria-checked=\'true\']', // selected segmented control
+  '.st-tab[aria-selected=\'true\']', // selected segmented tab
+  '.editor-tabs button[aria-selected=\'true\']', // selected editor tab
+  '.composer .st-composer', // floating composer input bar
+  '.composer .st-composer:focus-within', // focused floating composer input bar
   '.nav-new', // primary action affordance
   '.nav-new.st-btn--primary', // the same affordance, with its accent recipe
   '.st-drawer.sheet',

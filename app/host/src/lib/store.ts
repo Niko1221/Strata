@@ -531,6 +531,15 @@ const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const TOAST_MS = 5200;
 
 export function pushToast(tone: Toast['tone'], title: string, body?: string, action?: Toast['action']): string {
+  const existing = !action
+    ? state.toasts.find((t) => !t.leaving && t.tone === tone && t.title === title && (t.body ?? '') === (body ?? '') && !t.action)
+    : undefined;
+  if (existing) {
+    const prev = toastTimers.get(existing.id);
+    if (prev) clearTimeout(prev);
+    toastTimers.set(existing.id, setTimeout(() => dismissToast(existing.id), TOAST_MS));
+    return existing.id;
+  }
   const id = uid('toast');
   // Cap the stack: past three, the oldest collapses rather than pushing the
   // rest off-screen. A toast nobody can read is not a notification.

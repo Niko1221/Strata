@@ -131,8 +131,17 @@ function ConnectionBar() {
     const connection = useStore((s) => s.connection);
     const [retrying, setRetrying] = useState(false);
     const [failedRetries, setFailedRetries] = useState(0);
+    const [connectingElapsed, setConnectingElapsed] = useState(false);
     useEffect(() => { if (connection === 'live') setFailedRetries(0); }, [connection]);
-    if (connection === 'live')
+    useEffect(() => {
+        if (connection !== 'connecting') {
+            setConnectingElapsed(false);
+            return;
+        }
+        const timer = setTimeout(() => setConnectingElapsed(true), 1800);
+        return () => clearTimeout(timer);
+    }, [connection]);
+    if (connection === 'live' || (connection === 'connecting' && !connectingElapsed))
         return null;
     const offline = connection === 'offline';
     return (<div className="connbar" data-state={connection} role="status">

@@ -60,7 +60,7 @@ export function UsageDashboard({ loaded, onPickPrompt }: {
           <span className="first-chat-mark"><Brand variant="mark" height={38} decorative/>{canChat ? <span className="first-chat-status"><Icon name="check" size={11}/></span> : null}</span>
           <h2>{tr("Hello, I\u2019m Strata.")}</h2>
           <p>{tr(canChat ? "Say hello, or jump straight in." : "Choose or load a model to start chatting.")}</p>
-          {tr(onPickPrompt ? <div className="first-chat-starters">{tr(STARTERS.map(s => <button key={s.label} type="button" className="first-chat-starter" onClick={() => onPickPrompt(tr(s.prompt))}><Icon name={s.icon} size={16}/><span>{tr(s.label)}</span></button>))}</div> : null)}
+          {tr(onPickPrompt ? <div className="first-chat-starters">{tr(STARTERS.map(s => <button key={s.label} type="button" className="first-chat-starter" onClick={() => onPickPrompt(tr(s.prompt))}><span className="first-chat-starter__icon"><Icon name={s.icon} size={16}/></span><span>{tr(s.label)}</span></button>))}</div> : null)}
           <div className="first-chat-actions">
             {tr(!canChat ? <Btn variant="primary" size="sm" onClick={() => go('models')}>{tr("Choose a model")}</Btn> : null)}
             {tr(!firstChat ? <Btn variant="ghost" size="sm" icon="activity" onClick={() => setShowActivity(true)}>{tr("Activity")}</Btn> : null)}

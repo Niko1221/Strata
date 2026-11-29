@@ -280,23 +280,45 @@ body {
 .main__head {
   border-bottom-color: var(--st-hairline);
 }
+@supports selector(::-webkit-scrollbar) {
+  *,
+  [data-theme='dark'] *,
+  .rz__body,
+  .tsc-files,
+  .tsc-stage {
+    scrollbar-width: unset !important;
+    scrollbar-color: unset !important;
+  }
+}
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--st-ink) 20%, transparent) transparent;
+  }
+  [data-theme='dark'] * {
+    scrollbar-color: color-mix(in srgb, var(--st-ink) 22%, transparent) transparent;
+  }
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
 *::-webkit-scrollbar-thumb {
-  background-color: color-mix(in srgb, var(--st-ink) 14%, transparent);
-  border: 3px solid transparent;
+  background-color: color-mix(in srgb, var(--st-ink) 15%, transparent);
+  border-radius: var(--st-r-pill);
+  border: 1px solid transparent;
   background-clip: padding-box;
-  border-radius: 12px;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background-color: color-mix(in srgb, var(--st-ink) 26%, transparent);
-}
-* {
-  scrollbar-color: color-mix(in srgb, var(--st-ink) 20%, transparent) transparent;
-}
-[data-theme='dark'] *::-webkit-scrollbar-thumb {
-  background-color: color-mix(in srgb, var(--st-ink) 16%, transparent);
-}
-[data-theme='dark'] * {
-  scrollbar-color: color-mix(in srgb, var(--st-ink) 22%, transparent) transparent;
+  background-color: color-mix(in srgb, var(--st-ink) 28%, transparent);
 }
 
 /* ------------------------------------------------ 9. selection controls ----
@@ -2133,4 +2155,381 @@ button.composer-att__btn:hover {
     white-space: nowrap;
     font-size: var(--st-fs-lg);
   }
+}
+
+/* === 40. Liquid Glass × Studio Design Language Overhaul === */
+
+/* 1. Whisper hairlines & surface depth tokens */
+:root {
+  --st-card-edge: color-mix(in srgb, var(--st-ink) 7%, transparent);
+  --st-picker-edge: color-mix(in srgb, var(--st-ink) 12%, transparent);
+  --st-btn-wash: color-mix(in srgb, var(--st-ink) 5.5%, var(--st-surface));
+  --st-btn-wash-hover: color-mix(in srgb, var(--st-ink) 9%, var(--st-surface));
+  --st-trace-ink: color-mix(in srgb, var(--st-ink-muted) 88%, var(--st-bg));
+}
+[data-theme='dark'] {
+  --st-card-edge: color-mix(in srgb, var(--st-ink) 10%, transparent);
+  --st-picker-edge: color-mix(in srgb, var(--st-ink) 15%, transparent);
+  --st-btn-wash: color-mix(in srgb, var(--st-ink) 9%, var(--st-surface));
+  --st-btn-wash-hover: color-mix(in srgb, var(--st-ink) 14%, var(--st-surface));
+}
+
+.st-card,
+.st-tablewrap,
+.skill-row,
+.usage-card,
+.fcard,
+.edited,
+.fsum,
+.plan {
+  border-color: var(--st-card-edge);
+}
+.st-card__head,
+.summary-list > div,
+.st-table th,
+.st-table td {
+  border-bottom-color: var(--st-hairline);
+}
+
+/* 2. Concentric corner radii (outer = inner + inset) */
+.composer .st-composer,
+.dialog-surface,
+.modal,
+.setupmodal__surface {
+  border-radius: var(--st-r-xl);
+}
+.select__pop,
+.menu,
+.telepop,
+.slashmenu,
+.st-toast--toned {
+  border-radius: var(--st-r-lg);
+}
+.select__pop,
+.menu {
+  padding: 6px;
+}
+.select__opt,
+.menu__item {
+  border-radius: var(--st-r-md);
+}
+
+/* 3. Liquid Glass × Studio buttons vs. value pickers */
+.st-btn {
+  font-weight: 600;
+  border-radius: var(--st-r-pill);
+}
+.st-btn--secondary {
+  background: var(--st-btn-wash);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 7%, transparent);
+  color: var(--st-ink);
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+.st-btn--secondary:hover:not(:disabled) {
+  background: var(--st-btn-wash-hover);
+  border-color: color-mix(in srgb, var(--st-ink) 12%, transparent);
+}
+.st-btn--primary {
+  background: var(--st-accent-surface);
+  border: 1px solid var(--st-accent-surface-edge);
+  color: var(--st-accent-surface-ink);
+  box-shadow: var(--st-sh-card), inset 0 1px 0 var(--st-specular);
+}
+.st-btn--primary:hover:not(:disabled) {
+  background: var(--st-accent-surface-hover);
+  border-color: color-mix(in srgb, var(--st-accent) 44%, transparent);
+}
+.nav-new.st-btn--primary {
+  background: var(--st-accent-surface);
+  border: 1px solid var(--st-accent-surface-edge);
+  color: var(--st-accent-surface-ink);
+  box-shadow: var(--st-sh-card), inset 0 1px 0 var(--st-specular);
+}
+.nav-new.st-btn--primary:hover:not(:disabled) {
+  background: var(--st-accent-surface-hover);
+  border-color: color-mix(in srgb, var(--st-accent) 44%, transparent);
+}
+[data-theme='dark'] .st-btn--primary,
+[data-theme='dark'] .st-composer__bar > .st-btn--primary {
+  background: color-mix(in srgb, var(--st-accent) 24%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 38%, transparent);
+  color: var(--st-accent-surface-ink);
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+[data-theme='dark'] .st-btn--primary:hover:not(:disabled),
+[data-theme='dark'] .st-composer__bar > .st-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-accent) 32%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 48%, transparent);
+}
+.st-composer__bar > .st-btn--primary:disabled,
+[data-theme='dark'] .st-composer__bar > .st-btn--primary:disabled {
+  background: var(--st-btn-wash);
+  border-color: var(--st-card-edge);
+  color: var(--st-ink-muted);
+  box-shadow: none;
+  opacity: 0.55;
+}
+[data-theme='dark'] .nav-new.st-btn--primary {
+  background: color-mix(in srgb, var(--st-accent) 24%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 38%, transparent);
+  color: var(--st-accent-surface-ink);
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+[data-theme='dark'] .nav-new.st-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-accent) 32%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 48%, transparent);
+}
+.nav-new {
+  min-height: calc(38px * var(--st-ui-scale));
+  height: calc(38px * var(--st-ui-scale));
+}
+.st-btn--danger {
+  background: color-mix(in srgb, var(--st-danger) 10%, var(--st-surface));
+  border: 1px solid color-mix(in srgb, var(--st-danger) 20%, transparent);
+  color: var(--st-danger-text);
+}
+.select__trigger,
+.family-trigger,
+.version-trigger {
+  background: var(--st-surface);
+  border: 1px solid var(--st-picker-edge);
+}
+.select__trigger:hover:not(:disabled),
+.family-trigger:hover:not(:disabled),
+.version-trigger:hover:not(:disabled) {
+  background: var(--st-surface-2);
+  border-color: color-mix(in srgb, var(--st-ink) 20%, var(--st-line));
+}
+
+/* 4. Sidebar scroll edge fade */
+.nav__scroll {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+}
+
+/* 5. Fluid chat animations, caret, trace hierarchy & sibling UI classes */
+@keyframes st-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.22;
+  }
+}
+@keyframes st-typing {
+  0%,
+  100% {
+    opacity: 0.28;
+    transform: translateY(0) scale(0.88);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1);
+  }
+}
+.caret {
+  width: 2px;
+  height: 1.1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  border-radius: var(--st-r-pill);
+  background: var(--st-accent);
+  animation: st-blink 1.1s var(--st-ease-in-out) infinite;
+}
+.typing i {
+  background: var(--st-accent);
+}
+.rz,
+.act,
+.activity-history {
+  color: var(--st-trace-ink);
+}
+.rz > summary:hover,
+.rz[data-live] .rz__label,
+.act[data-live] .act__line {
+  color: var(--st-ink);
+}
+.rz[open] .rz__body {
+  border-left: 2px solid color-mix(in srgb, var(--st-accent) 32%, var(--st-hairline));
+}
+.activity-history {
+  background: color-mix(in srgb, var(--st-ink) 3.5%, transparent);
+  border: 1px solid var(--st-hairline);
+  border-radius: var(--st-r-md);
+  padding: 6px 12px;
+  font-size: var(--st-fs-xs);
+}
+.live-status {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--st-r-pill);
+  background: color-mix(in srgb, var(--st-accent) 7%, transparent);
+}
+.telemetry {
+  gap: 4px;
+  margin-top: 6px;
+}
+.telemetry__chip {
+  height: 24px;
+  padding: 0 8px;
+}
+.tasks-note {
+  opacity: 0.72;
+  font-size: var(--st-fs-xs);
+  align-items: center;
+}
+
+/* Required classes for sibling workers */
+.first-chat-starter__icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--st-r-pill);
+  background: color-mix(in srgb, var(--st-accent) 10%, var(--st-surface));
+  color: var(--st-accent-text);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.first-chat-starter__icon svg {
+  color: inherit;
+}
+.composer__hint-action {
+  border: 0;
+  border-radius: var(--st-r-pill);
+  padding: 2px 8px;
+  margin-left: 6px;
+  background: color-mix(in srgb, var(--st-accent) 12%, transparent);
+  color: var(--st-accent-text);
+  font: 600 var(--st-fs-xs) var(--st-font);
+  cursor: pointer;
+  transition: background-color var(--st-t-micro) var(--st-ease-standard);
+}
+.composer__hint-action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-accent) 20%, transparent);
+}
+.error-notice__dismiss {
+  flex: none;
+  margin: -4px -4px -4px auto;
+  color: var(--st-ink-muted);
+}
+.error-notice__dismiss:hover:not(:disabled) {
+  color: var(--st-ink);
+}
+.error-detail__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+.error-detail__copy {
+  border: 0;
+  border-radius: var(--st-r-pill);
+  padding: 2px 8px;
+  background: var(--st-btn-wash);
+  color: var(--st-ink-muted);
+  font: 500 var(--st-fs-xs) var(--st-font);
+  cursor: pointer;
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard);
+}
+.error-detail__copy:hover:not(:disabled) {
+  background: var(--st-btn-wash-hover);
+  color: var(--st-ink);
+}
+.status-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--st-r-lg);
+  border: 1px solid var(--st-card-edge);
+  background: var(--st-surface);
+  font-size: var(--st-fs-sm);
+  color: var(--st-ink-soft);
+}
+.status-notice > svg {
+  flex: none;
+  color: var(--st-ink-muted);
+}
+.status-notice__body {
+  flex: 1;
+  min-width: 0;
+}
+.native-api-link {
+  display: flex;
+  align-items: center;
+  padding: 2px 4px;
+}
+.connbar {
+  border-bottom-color: var(--st-hairline);
+  padding: 8px 28px;
+}
+
+/* 6. Optical specular rims, dark segmented elevation, starter tiles & floating jump glass */
+.st-card,
+.fcard,
+.edited,
+.fsum,
+.plan {
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+.composer .st-composer {
+  box-shadow: var(--st-sh-bar), inset 0 1px 0 var(--st-specular);
+  transition:
+    border-color var(--st-t-control) var(--st-ease-standard),
+    box-shadow var(--st-t-control) var(--st-ease-standard);
+}
+.composer .st-composer:focus-within {
+  box-shadow:
+    var(--st-sh-bar),
+    inset 0 1px 0 var(--st-specular),
+    0 0 0 3px color-mix(in srgb, var(--st-accent) 11%, transparent);
+}
+.st-tabs,
+.editor-tabs,
+.family-switch,
+.native-choice__col .native-resource-choice {
+  background: color-mix(in srgb, var(--st-ink) 5%, var(--st-surface));
+  border: 1px solid var(--st-card-edge);
+}
+[data-theme='dark'] .st-tabs,
+[data-theme='dark'] .editor-tabs,
+[data-theme='dark'] .family-switch,
+[data-theme='dark'] .native-choice__col .native-resource-choice {
+  background: color-mix(in srgb, var(--st-bg) 72%, var(--st-surface));
+}
+[data-theme='dark'] .st-tab[aria-selected='true'],
+[data-theme='dark'] .st-tab[aria-checked='true'],
+[data-theme='dark'] .editor-tabs button[aria-selected='true'],
+[data-theme='dark'] .family-switch button[aria-selected='true'],
+[data-theme='dark'] .native-choice__col .native-resource-choice button[data-selected='true'] {
+  background: color-mix(in srgb, var(--st-ink) 12%, var(--st-surface));
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+.first-chat-starters {
+  gap: 10px;
+  max-width: 580px;
+}
+.first-chat-starter {
+  padding: 10px 14px;
+  border-radius: var(--st-r-lg);
+  border: 1px solid var(--st-card-edge);
+  background: var(--st-surface);
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+.first-chat-starter:hover {
+  background: color-mix(in srgb, var(--st-ink) 3%, var(--st-surface));
+  border-color: var(--st-picker-edge);
+}
+.jumplatest {
+  background: var(--st-material-tint-strong);
+  -webkit-backdrop-filter: var(--st-material-thin);
+  backdrop-filter: var(--st-material-thin);
+  border: 1px solid var(--st-picker-edge);
+  box-shadow: var(--st-sh-pop), inset 0 1px 0 var(--st-specular);
 }
