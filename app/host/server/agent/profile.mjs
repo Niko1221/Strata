@@ -18,6 +18,8 @@
  * the profile file, a prompt, or a log.
  */
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { standardPreset } from './preset.mjs';
 import { validMcpName } from '../mcp-names.mjs';
@@ -310,6 +312,22 @@ const THINKING_COMPAT = { supportsStore: false, thinkingFormat: 'chat-template',
 // the same request hides the missing answer and can take six model calls to report it.
 const AGENT_RETRY_POLICY = { mode: 'normal', retryableCodes: ['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'], backoff: {} };
 
+function hasEnabledSkills(skillsDir) {
+  if (!skillsDir || !existsSync(skillsDir)) return true;
+  try {
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const skillMd = join(skillsDir, entry.name, 'SKILL.md');
+      if (!existsSync(skillMd)) continue;
+      const head = readFileSync(skillMd, 'utf8').slice(0, 600);
+      if (!/^disable-model-invocation:\s*true\b/mi.test(head)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null }) {
   const providers = {};
   const env = {};
@@ -469,7 +487,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     ...(mcp.length || ownRows.length ? [{ insert: [...mcp, ...ownRows] }] : []),
     ...webRows,
     // The reminder tools would be a second scheduler beside the app's Tasks. The tool groups the person switched off in Settings -> Tools are left out.
-    { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: tools.off, search: searchOn, skillsDir, compaction, modelNames: subagentRoutes.length > 0 }) },
+    { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: tools.off, search: searchOn, skillsDir, compaction, modelNames: subagentRoutes.length > 0, skillTool: process.env.STRATA_AGENT_ALL_TOOLS === '1' || hasEnabledSkills(skillsDir) }) },
     // Strata names its chats itself; the Harness's own title request would be an extra model call on
     // every first prompt (and, for an API route, an unrequested one).
     { id: 'session-title-llm', disabled: true },

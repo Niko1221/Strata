@@ -1099,6 +1099,7 @@ async function api(req, res, path, method, url) {
       if (id && method === 'DELETE') {
         const removed = await trackChatSave(() => chatStore.remove(id));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
+        try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });
         return json(res, 200, removed);
       }
@@ -2309,8 +2310,9 @@ async function api(req, res, path, method, url) {
     /* Agent turn, when the component is there and this request can use it. A client that disappears
        detaches from the turn (it keeps running in the Harness); Stop is its own request. */
     const chatId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : null;
+    const chatOnlyMode = body.mode === 'chat';
     const agentSkip = process.env.STRATA_AGENT === 'off' ? 'The agent is turned off (STRATA_AGENT=off).'
-      : body.agent === false || body.tools === false ? 'This chat runs without the agent.'
+      : body.agent === false || body.tools === false || chatOnlyMode ? 'This chat runs without the agent.'
       : !chatId ? 'This request did not name a chat.'
       : !(body.remoteModel || native.hasLive()) ? 'The agent needs a loaded Strata model or an API model.'
       : null;
@@ -2324,7 +2326,7 @@ async function api(req, res, path, method, url) {
         return undefined;
       }
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
-    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && process.env.STRATA_AGENT !== 'off') {
+    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }
 

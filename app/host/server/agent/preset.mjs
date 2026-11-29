@@ -75,7 +75,7 @@ export function agentPromptFor(platform = process.platform, { modelNames = false
  * @param {{platform?: string, search?: boolean}} [options]
  * @returns {object} the `config` of the `preset-standard` row
  */
-export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir = null, compaction = [], modelNames = false } = {}) {
+export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir = null, skillTool = true, compaction = [], modelNames = false } = {}) {
   const windows = platform === 'win32';
   const plugins = [
     { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: agentPromptFor(platform, { modelNames }), complete: true, includeRuntimeContext: false } },
@@ -89,7 +89,7 @@ export function standardPreset({ platform = process.platform, search = false, of
     { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs' },
     // The skills of the Skills page, written out as folders the Harness scans (and watches: a skill saved in the app is there at once).
     { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', ...(skillsDir ? { config: { customSkillDirs: [skillsDir] } } : {}) },
-    { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
+    ...(skillTool ? [{ id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' }] : []),
     { id: 'command-goal', name: '@deepseek-ai/dsh-command-goal' },
     { id: 'tool-goal', name: '@deepseek-ai/dsh-tool-goal' },
     {

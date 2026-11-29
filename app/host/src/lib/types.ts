@@ -464,7 +464,7 @@ export interface SessionAgent {
   replies?: SessionAgentReply[];
 }
 
-export type ChatMode = 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
+export type ChatMode = 'chat' | 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
 
 /**
  * What the board needs to know about a /loop after the window closes: loops live in memory, so the chat keeps a small record of the

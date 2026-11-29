@@ -224,7 +224,7 @@ export interface ChatDefaults {
   thinkingBudget: number;
 }
 
-export const CHAT_MODE_CHOICES: ChatMode[] = ['manual', 'plan', 'bypass'];
+export const CHAT_MODE_CHOICES: ChatMode[] = ['chat', 'manual', 'plan', 'bypass'];
 export const CHAT_EFFORT_CHOICES = ['Off', 'Low', 'Medium', 'High', 'Max'];
 export const CHAT_BUDGET_CHOICES: number[] = [0, 2048, 8192, 32768];
 

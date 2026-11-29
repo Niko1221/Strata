@@ -2,6 +2,7 @@ import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Btn, Dialog, Icon } from './ui';
+import { api } from '../lib/client';
 import { useStore } from '../lib/store';
 import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
@@ -91,11 +92,17 @@ export function SettingsUpdates() {
   </>;
 }
 
-/** "Strata 0.2.23 · Engine 0.1.70": the app's own version first, the engine's beside it (About). */
+/** "Strata 0.2.23 · Engine 0.1.70 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
     const native = useNative();
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const engineVersion = useStore(s => s.engine?.engine.version);
     const engine = shownEngineVersion(native, engineVersion);
-    return <p className="settings-about-version"><strong>{tr("Strata")} {app ?? ''}</strong>{engine ? <span className="muted"> · {tr("Engine")} {engine}</span> : null}</p>;
+    const [harnessVersion, setHarnessVersion] = useState<string | null>(null);
+    useEffect(() => {
+        let alive = true;
+        api.get<{ harness?: { version?: string | null } }>('/api/agent/status').then(s => { if (alive) setHarnessVersion(s.harness?.version ?? null); }).catch(() => undefined);
+        return () => { alive = false; };
+    }, []);
+    return <p className="settings-about-version"><strong>{tr("Strata")} {app ?? ''}</strong>{engine ? <span className="muted"> · {tr("Engine")} {engine}</span> : null}{harnessVersion ? <span className="muted"> · {tr("Harness")} {harnessVersion}</span> : null}</p>;
 }

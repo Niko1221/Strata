@@ -4,9 +4,10 @@ import { CHAT_BUDGET_CHOICES, CHAT_EFFORT_CHOICES, setChatDefaults, useStore } f
 
 /** The composer's own names, so a default and the chat's own menu never show two words for one thing. */
 const MODES: { value: string; label: string }[] = [
-  { value: 'manual', label: 'Manual' },
-  { value: 'plan', label: 'Plan' },
-  { value: 'bypass', label: 'Bypass permissions' },
+  { value: 'chat', label: 'Chat only' },
+  { value: 'manual', label: 'Ask first' },
+  { value: 'plan', label: 'Read only' },
+  { value: 'bypass', label: 'Auto' },
 ];
 const BUDGET_LABELS: Record<number, string> = { 0: 'No limit', 2048: '2K', 8192: '8K', 32768: '32K' };
 
