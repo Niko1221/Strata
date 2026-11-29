@@ -5,6 +5,7 @@ import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './m
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { defaultModelDirectory } from './model-directory-default.mjs';
+import { importExisting, mergeShared, readShared, sharedOverlay, sharedPatchFromApp, sharedSettingsFile } from './shared-settings.mjs';
 
 /**
  * Prefer ~/.strata, the way the packaged app stores its data. Sandboxes and
@@ -30,6 +31,10 @@ function resolveHome() {
 export const HOME = resolveHome();
 export const DATA_DIR = join(HOME, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
+const SHARED_FILE = sharedSettingsFile();
+// Move the old app-only serving/setup blocks into the cross-front-end file
+// once. importExisting is idempotent and allow-lists keys, so chats never move.
+try { importExisting({ appFile: SHARED_FILE, stateFile: STATE_FILE }); } catch (error) { console.warn(`[strata] could not import shared settings: ${error.message}`); }
 
 const DEFAULTS = {
   version: 1,
@@ -51,11 +56,11 @@ const DEFAULTS = {
 
 function read() {
   try {
-    if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
+    if (!existsSync(STATE_FILE)) return sharedOverlay(structuredClone(DEFAULTS), readShared(SHARED_FILE));
     const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
+    return sharedOverlay({ ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) }, readShared(SHARED_FILE));
   } catch {
-    return structuredClone(DEFAULTS);
+    return sharedOverlay(structuredClone(DEFAULTS), readShared(SHARED_FILE));
   }
 }
 
@@ -154,7 +159,12 @@ export function save() {
 }
 
 export function update(patch) {
-  state = { ...state, ...patch };
+  const shared = sharedPatchFromApp(patch);
+  if (Object.keys(shared).length) {
+    try { mergeShared(SHARED_FILE, shared, 'gui'); }
+    catch (error) { console.warn(`[strata] could not write shared settings: ${error.message}`); }
+  }
+  state = sharedOverlay({ ...state, ...patch }, readShared(SHARED_FILE));
   save();
   return state;
 }
