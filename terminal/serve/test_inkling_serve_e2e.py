@@ -246,7 +246,14 @@ class TestInklingServeE2E(unittest.TestCase):
             "<|message_model|><|content_thinking|>Anthropic check.<|end_message|>"
             "<|message_model|><|content_text|>Anthropic OK.<|end_message|><|content_model_end_sampling|>",
         ]
-        with tempfile.TemporaryDirectory() as td:
+        # __exit__ terminate()/kill()s serve (TerminateProcess); serve's kill-on-close job (serve/winjob.py)
+        # then ends the engine tree - the python mock that holds the --record file
+        # (tools/inkling_mock_engine.py:81 opens it at start and never closes) - after serve dies (tree-death
+        # timeline per the hy4 twin commit ahead on this branch),
+        # but TemporaryDirectory's rmtree starts the instant __exit__ returns and loses that kernel
+        # handle-close race on Windows (WinError 32 on recorded_gen.log). The repo's existing 20+ ignore_cleanup_errors sites are
+        # the precedent (same class): ignore_cleanup_errors on a throwaway temp dir, no assertion touched.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with _MockServerHarness(Path(td), scripts, parallel=1) as h:
                 base = f"http://127.0.0.1:{h.port}"
 
@@ -316,7 +323,8 @@ class TestInklingServeE2E(unittest.TestCase):
             "<|message_model|><|content_thinking|>Parallel slot.<|end_message|>"
             "<|message_model|><|content_text|>Batch OK.<|end_message|><|content_model_end_sampling|>"
         )
-        with tempfile.TemporaryDirectory() as td:
+        # same WinError 32 cleanup class as the harness above (recorded_gen.log held by the mock engine).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with _MockServerHarness(Path(td), [script], parallel=64, delay=0.001) as h:
                 base = f"http://127.0.0.1:{h.port}"
                 for conc in (4, 8, 32, 64):
