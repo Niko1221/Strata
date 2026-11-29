@@ -27,7 +27,15 @@ The first run omitted `--ctx`. The engine therefore retained its large default c
 
 The host expert arena was 11.86 GB while only 7.3 GB of RAM was available. The pinning policy correctly declined to pin the full arena and selected pageable RAM plus a pinned bounce ring. Consequently the exact cold-expert lane cannot use its pinned-arena CUDA Graph staging and falls back to eager transfer. Do not force `STRATA_INK_PIN_GB` high enough to pin the entire arena on a 14 GiB machine.
 
-The automatic cold-lane probe measured the CPU lane at 1,021.7 ms/token and the GPU copy-in lane at 839.7 ms/token, so it selected exact GPU copy-in. That is a short placement-specific probe, not proof that the same lane wins for every prompt.
+The initial short launch probe measured the CPU lane at 1,021.7 ms/token and the GPU copy-in lane at 839.7 ms/token, so it selected exact GPU copy-in. That probe did not predict end-to-end performance for the pageable-bounce workload. A subsequent controlled A/B on the same predecessor branch (ctx=256, prompt=8, gen=8, workers=8, KV FP16) measured:
+
+| Lane | Prefill | Decode | Decode time |
+|---|---:|---:|---:|
+| GPU exact, pageable/bounce | 0.4 ppts | 0.3 tok/s | 29.24 s |
+| CPU cold, pageable/bounce | 0.8 ppts | 1.1 tok/s | 7.51 s |
+| Automatic CPU, pageable/bounce | 0.7 ppts | 0.9 tok/s | 9.31 s |
+
+The controlled run showed CPU cold at about 3.7x the decode throughput of exact GPU copy-in for this specific pageable-bounce setup. The automatic run selected CPU and completed successfully. This is the evidence behind the pageable-arena heuristic; it does not establish that CPU wins for pinned arenas or other hardware. All these measurements are historical predecessor-branch evidence, not validation of the current PR head.
 
 ## Controlled MSI A/B sweep
 
