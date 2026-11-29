@@ -2375,6 +2375,11 @@ def main(argv: list[str] | None = None) -> int:
         private_files.adopt_user_defaults()      # what this process creates belongs to the user even when it runs as administrator
     except ImportError:                          # a thin bundle ships without strata_control
         pass
+    try:
+        from strata_control import shared
+        shared.import_existing()                 # one-time merge of the app's old settings; idempotent
+    except Exception:                            # a thin bundle ships without strata_control
+        pass
     ap = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     a, extras = ap.parse_known_args(_install_argv(raw))
