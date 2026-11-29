@@ -1310,13 +1310,16 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     }
 }
 
-// Issue #7295 / STRATA_UNSAFE_SCALAR_EXPERTS: the one place a single `ExpertJob` turns into a kernel call, so
-// the test-only scalar fallback (no AVX-512 kernel available) has exactly one branch to go through, not one
-// per call site. `expert_scalar_fallback_enabled()` is cached after its first read, so this costs one atomic
-// load per job on the fast (non-fallback) path.
+// Issue #7295: the one place a single `ExpertJob` turns into a kernel call, so every tier below
+// AVX-512 - the real AVX2 kernel (expert_avx2.cpp) and the test-only scalar oracle
+// (STRATA_UNSAFE_SCALAR_EXPERTS, expert_scalar.cpp) - has exactly one branch to go through, not one
+// per call site. `cpu_avx512_ok()` is cached after its first CPUID read (a static local in
+// expert_layout.cpp), so this costs one cached-bool check per job on the fast (AVX-512) path, same
+// as before.
 static inline void run_one_expert(const ExpertJob& j, ExpertScratch& scratch) {
     if (expert_scalar_fallback_enabled()) s2_expert_scalar_q(j.blob, *j.act, j.out);
-    else s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
+    else if (cpu_avx512_ok()) s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
+    else s2_expert_avx2_q(j.blob, *j.act, j.out, scratch);
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
@@ -1508,9 +1511,11 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
     if (n <= 0) return;
-    // The scalar fallback has no row-range kernel (`s2_expert_gu_rows`/`_down_rows` are AVX-512, same as the
-    // whole-blob one): route through `run()` -> `run_one_expert()`, exactly like the oracle contract does.
-    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled()) {
+    // Neither the scalar fallback nor the AVX2 tier (issue #7295) has a row-range kernel
+    // (`s2_expert_gu_rows`/`_down_rows` are AVX-512, same as the whole-blob one): route through
+    // `run()` -> `run_one_expert()`, exactly like the oracle contract does.
+    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled() ||
+        !cpu_avx512_ok()) {
         run(jobs, n);
         return;
     }
@@ -1533,9 +1538,9 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
-    if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled()) {
-        // one token at a time through the single-token path (the oracle contract, and the scalar fallback,
-        // have no multi kernel)
+    if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled() || expert_scalar_fallback_enabled() || !cpu_avx512_ok()) {
+        // one token at a time through the single-token path (the oracle contract, the scalar fallback,
+        // and the AVX2 tier - issue #7295 - have no multi kernel)
         std::vector<ExpertJob> single;
         for (int e = 0; e < n; ++e)
             for (int t = 0; t < jobs[e].nt; ++t) {

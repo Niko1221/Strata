@@ -5595,17 +5595,22 @@ int main(int argc, char** argv) {
         const char* e = std::getenv("STRATA_PCIE_BALANCE");
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
+    // the canonical Q2_0 pack's CPU kernels need at least AVX2 (issue #7295), AVX-512-VNNI/VBMI for the
+    // fast path; a native pack runs on AVX2 CPUs as well
     if (!native_pack) {
         // #2347: an NVFP4 / i-quant / Unsloth pack IS a native pack and runs on an AVX2 CPU (its rows have AVX2
         // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
         // native_experts.txt - a hand-written config pointing --pack at the wrong folder reads as "this CPU is too
         // old".  Say so before the refusal, and where the file is when it sits one level down (a pack/ subfolder).
-        if (!strata::kernels::cpu::cpu_features().usable()) {
+        // Only when cpu_require_expert_support() is actually about to exit (issue #7295: AVX2 and the scalar
+        // flag each get their OWN, accurate message there) - otherwise this "wrong folder?" hint would print
+        // on a perfectly fine AVX2 machine that is about to decode normally, just slower than AVX-512.
+        if (!strata::kernels::cpu::cpu_features().usable() && !strata::kernels::cpu::cpu_avx2_ok() &&
+            !strata::kernels::cpu::expert_scalar_fallback_enabled()) {
             std::error_code ec;
             const std::filesystem::path pk(o.pack);
             std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
-                                 "pack, whose CPU kernel needs AVX-512.\n"
+                                 "pack, whose CPU kernel needs AVX2 at least.\n"
                                  "        An NVFP4, i-quant or Unsloth pack has that file in the folder given as --pack "
                                  "and runs on an AVX2 CPU as well;\n",
                          o.pack.c_str());

@@ -150,6 +150,11 @@ void s2_expert_vnni(const uint8_t* blob, const float* x, float* out, ExpertScrat
 /// is the entry point that matches it.
 void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws);
 
+/// The same, for a CPU with AVX2 + FMA + F16C but no AVX-512VNNI/VBMI (`cpu_avx2_ok()`, issue #7295) -
+/// a REAL kernel, not the scalar oracle: expert_avx2.cpp, same blob layout and activation contract as
+/// `s2_expert_vnni_q`, with AVX2's two-uop maddubs+madd in place of AVX-512-VNNI's one-uop dpbusd.
+void s2_expert_avx2_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws);
+
 /// Plan v0.3 P6: ONE expert applied to up to MAXT tokens that were all routed to it (a speculative verify
 /// window routes ~1.5 tokens to each distinct expert). The 1.38 MB blob is read and its 2-bit codes unpacked
 /// ONCE per block for all tokens; only the VNNI dot and the accumulation run per token. Every token's output

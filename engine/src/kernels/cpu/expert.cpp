@@ -392,6 +392,16 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
         act_quant_q8_1_scalar_fallback(x, n, a);
         return;
     }
+    // issue #7295: a REAL (not test-only) tier below AVX-512 - a CPU with AVX2+FMA+F16C but no
+    // AVX-512VNNI/VBMI (`cpu_avx512_ok()`, expert_layout.cpp, cached after its first CPUID read, same
+    // F/BW/VL/VNNI/VBMI set as `CpuFeatures::usable()`) gets the genuinely-AVX2 quantizer
+    // (q2_avx2.cpp), not the scalar oracle. `cpu_require_expert_support()` already refused to start
+    // unless the flag above, this branch, or the AVX-512 code past it applies - same contract as
+    // before, just with one more real option in the middle.
+    if (!cpu_avx512_ok()) {
+        act_quant_q8_1_avx2(x, n, a);
+        return;
+    }
     if (expert_oracle_q8_0_enabled()) {
         quantize_oracle_q8_0(x, n, a);
         return;
