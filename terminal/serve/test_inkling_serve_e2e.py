@@ -347,7 +347,9 @@ class TestInklingServeE2E(unittest.TestCase):
     def test_quoted_channel_tags_as_ordinary_tokens_e2e_6675(self):
         """#6675 E2E: ordinary BPE tokens spelling <|message_model|> and <|end_message|> inside thinking
         and visible text must preserve the visible answer verbatim and never leak hidden thinking."""
-        with tempfile.TemporaryDirectory() as td:
+        # same WinError 32 cleanup class as the harnesses above (recorded_gen.log held by the mock engine's
+        # kernel handle after close); the repo's existing ignore_cleanup_errors sites are the precedent - cleanup tolerance only, no assertion touched.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             h = _MockServerHarness(Path(td), ["placeholder"], parallel=1)
             # Build exact token sequence: real special channel tags + ordinary (parse_special=False) quoted tags
             ids = (
