@@ -376,7 +376,12 @@ class TimeSkipRun:
         p = Path(root) / run_id / "run.json"
         if not p.exists():
             raise TimeSkipError(f"no Time-skip run {run_id}")
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        version = data.get("schema_version")
+        if version != SCHEMA_VERSION:
+            raise TimeSkipError(f"this Time-skip run was written with schema version {version}, "
+                                f"this Control reads {SCHEMA_VERSION}")
+        return data
 
     # ---- cancellation ----------------------------------------------------
 
