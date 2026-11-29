@@ -17,6 +17,9 @@ enum : int {
 };
 
 const char* type_name(int t);
+// True when t is a block type this tree can size (block_elems/block_bytes will not abort).
+// gguf_lite skips tensors of unknown types instead of dividing by zero or aborting.
+bool block_known(int t);
 int block_elems(int t);
 int block_bytes(int t);
 inline size_t row_bytes(int t, int n) { return (size_t)n / block_elems(t) * block_bytes(t); }

@@ -79,12 +79,48 @@ bool File::open(const std::string& p, std::string& err) {
         else if (t == 9) {
             const uint32_t et = r.get<uint32_t>();
             const uint64_t n = r.get<uint64_t>();
-            if (et == 8) for (uint64_t k = 0; k < n && r.ok; ++k) r.str();
-            else r.p += n * scalar_size(et);
+            // Only the two Gemma4 geometry arrays are materialized; every other array
+            // (notably tokenizer.ggml.tokens) is skipped without being instantiated.
+            const bool want = r.ok && (key == "gemma4.attention.head_count_kv" ||
+                                       key == "gemma4.attention.sliding_window_pattern");
+            if (!r.ok) {
+                // The outer loop condition ends parsing; nothing further to skip.
+            } else if (et == 8) {
+                if (want) dropped.push_back(key);  // string elements are not numeric
+                for (uint64_t k = 0; k < n && r.ok; ++k) r.str();
+            } else {
+                const size_t sz = scalar_size(et);
+                // Bool arrays are numeric (0/1): the sliding-window pattern arrives
+                // that way.  Only nested arrays (et 9) are not numeric.
+                const bool numeric = (et != 9 && sz > 0);
+                uint64_t total = 0;
+                bool fits = (sz > 0) && (n <= UINT64_MAX / (uint64_t)sz);
+                if (fits) {
+                    total = n * (uint64_t)sz;
+                    fits = total <= (uint64_t)(r.end - r.p);
+                }
+                if (!fits) {
+                    // The declared length disagrees with the remaining bytes (or the
+                    // element count overflows): the payload cannot be skipped safely,
+                    // so the header ends here.  No out-of-bounds read is attempted.
+                    r.ok = false;
+                } else if (!numeric) {
+                    // Nested-array element type: not numeric, treated as absent.
+                    if (want) dropped.push_back(key);
+                    r.p += (size_t)total;
+                } else if (want) {
+                    std::vector<double> v;
+                    for (uint64_t k = 0; k < n; ++k) v.push_back(scalar_num(r, et));
+                    if (r.ok) meta_num_vec[key] = std::move(v);
+                    else dropped.push_back(key);
+                } else {
+                    r.p += (size_t)total;
+                }
+            }
         } else {
             const double v = scalar_num(r, t);
             meta_num[key] = v;
-            if (key == "general.alignment") align = (uint64_t)v;
+            if (key == "general.alignment") align = (uint64_t)v == 0 ? 32 : (uint64_t)v;
         }
     }
     std::vector<Tensor> ts;
@@ -101,10 +137,28 @@ bool File::open(const std::string& p, std::string& err) {
     const uint64_t pos = (uint64_t)(r.p - (const uint8_t*)map);
     const uint64_t data = (pos + align - 1) / align * align;
     for (Tensor& t : ts) {
-        t.offset += data;
+        // Checked element count: a malformed shape must not overflow the product.
         uint64_t n = 1;
-        for (uint64_t d : t.shape) n *= d;
-        t.bytes = n / ref::block_elems(t.type) * ref::block_bytes(t.type);
+        bool ok = true;
+        for (uint64_t d : t.shape) {
+            if (d != 0 && n > UINT64_MAX / d) { ok = false; break; }
+            n *= d;
+        }
+        // Unknown block types carry no size: skip the tensor so lookups get nullptr
+        // (callers already check for nullptr).  Never divide by zero, never abort.
+        const int be = ok ? ref::block_elems(t.type) : 0;
+        if (!ok || be <= 0 || !ref::block_known(t.type)) { dropped.push_back(t.name); continue; }
+        if (n % (uint64_t)be != 0) { dropped.push_back(t.name); continue; }  // partial block: unsizable
+        const uint64_t bb = (uint64_t)ref::block_bytes(t.type);
+        if (n / (uint64_t)be > UINT64_MAX / bb) { dropped.push_back(t.name); continue; }
+        const uint64_t nb = n / (uint64_t)be * bb;
+        // Tensor offsets are relative to the data section; anything landing outside
+        // the file is malformed and skipped, so no consumer can read out of bounds.
+        if (t.offset > UINT64_MAX - data) { dropped.push_back(t.name); continue; }
+        const uint64_t off = t.offset + data;
+        if (off > file_bytes || nb > (uint64_t)file_bytes - off) { dropped.push_back(t.name); continue; }
+        t.offset = off;
+        t.bytes = nb;
         tensors[t.name] = t;
     }
     return true;

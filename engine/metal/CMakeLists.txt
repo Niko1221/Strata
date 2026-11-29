@@ -41,7 +41,10 @@ target_compile_definitions(mtl_rt PRIVATE
 target_link_libraries(mtl_rt PUBLIC "-framework Metal" "-framework Foundation")
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
-list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_prompt_gemm_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_mtp_test.cpp)
+# gemma4_oracle.cpp is excluded from the glob: it is a validation tool built by hand against the
+# installed Homebrew libllama C API, not an mtl_rt-only test; libllama is not a product dependency.
+# gemma4_ops_test.cpp is excluded too: it links the Gemma4 layout library below, not just mtl_rt.
+list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_prompt_gemm_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_mtp_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemma4_oracle.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemma4_ops_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -233,3 +236,25 @@ add_test(NAME q36_prompt_gemm_test COMMAND q36_prompt_gemm_test)
 add_executable(q36_mtp_test tests/q36_mtp_test.cpp)
 target_link_libraries(q36_mtp_test PRIVATE strata_q36_metal mtl_rt)
 add_test(NAME q36_mtp_test COMMAND q36_mtp_test)
+
+# Gemma4 layout (Task 2): CPU-side GGUF geometry + per-expert byte layout, no device.
+# The Metal engine (Task 3) consumes strata_gemma4_layout; gemma4_ops_test is its unit test.
+add_library(strata_gemma4_layout STATIC src/gemma4/gemma4_layout.cpp)
+target_include_directories(strata_gemma4_layout PUBLIC src)
+target_link_libraries(strata_gemma4_layout PUBLIC mtl_rt)
+add_library(strata_gemma4_profile STATIC src/gemma4/gemma4_profile.cpp)
+target_include_directories(strata_gemma4_profile PUBLIC src)
+
+add_executable(gemma4_ops_test tests/gemma4_ops_test.cpp)
+target_link_libraries(gemma4_ops_test PRIVATE strata_gemma4_layout mtl_rt)
+add_test(NAME gemma4_ops_test COMMAND gemma4_ops_test)
+
+# Gemma4 Metal engine (Task 3): resident GGUF + SSD expert arena forward, and its CLI.
+# gemma4_oracle.cpp stays out of the glob above: it is hand-built against Homebrew
+# libllama as the numeric reference tool; libllama is not a product dependency.
+add_library(strata_gemma4_metal STATIC src/gemma4/gemma4_metal.cpp)
+target_include_directories(strata_gemma4_metal PUBLIC src)
+target_link_libraries(strata_gemma4_metal PUBLIC strata_gemma4_layout strata_gemma4_profile strata_metal_stream mtl_rt)
+
+add_executable(strata-gemma4-metal src/gemma4/gemma4_metal_main.cpp)
+target_link_libraries(strata-gemma4-metal PRIVATE strata_gemma4_metal)

@@ -35,6 +35,11 @@ and pass `--family` and `--model` when you want a particular provider.
 Figures are the model's weights in RAM plus VRAM. Leave memory for the OS and other apps. Unified memory counts once.
 They are estimates; a given context may still not fit.
 
+**Gemma 4 26B-A4B-IT (engineering preview; not released).** The `UD-Q4_K_S` Metal path is under development on
+Apple Silicon. It is **not ready for use**: numerical parity is still under validation, so it is not offered by
+`strata launch`. The model file is 16.49 GB. The 64 GB test Mac recorded a 4 GiB SSD expert arena; this is not a
+general memory-fit guarantee. See [Gemma 4 status and measurements](GEMMA4.md).
+
 **Qwen3.8-Flash-Next, ISTA-DASLab original packs**
 
 | Size | RAM + VRAM for the model | Speed | Quality |

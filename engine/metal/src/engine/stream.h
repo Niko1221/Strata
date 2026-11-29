@@ -58,8 +58,8 @@ public:
     // the arena's buffers (at most 4, each within the device's maxBufferLength): chunk(i) for i >= count is chunk 0
     const mtl::Buffer& chunk(int i) const { return chunks_[(size_t) i < chunks_.size() ? (size_t) i : 0]; }
     const mtl::Buffer& smap() const { return smap_; }
-    uint64_t up_in_slot(int l) const { return lay_[(size_t) l].gs; }
-    uint64_t down_in_slot(int l) const { return lay_[(size_t) l].gs + lay_[(size_t) l].us; }
+    uint64_t up_in_slot(int l) const { return lay_[(size_t) l].gsize; }
+    uint64_t down_in_slot(int l) const { return lay_[(size_t) l].gsize + lay_[(size_t) l].usize; }
     // The host's turn at layer l: ids = the window's T x topk routed ids; pred = T x 512 router logits of layer l + 1
     // computed from this layer's FFN input (nullptr: no read-ahead).
     // pred2: layer l + 2's, from the same input (STRATA_METAL_PREFETCH2 = its top-k, 0 = off)
@@ -86,7 +86,13 @@ public:
 
 private:
     uint64_t shrink_to_ = 0;
-    struct Lay { uint64_t g, gs, u, us, d, ds; int cls; };
+    // One layer's routed-expert source sections: file offset of expert 0's slice (base), one expert's bytes
+    // (size), and the file distance from one expert's slice to the next (stride).  Split sources (Qwen:
+    // ffn_gate_exps / ffn_up_exps / ffn_down_exps) store each expert's bytes contiguously, so stride == size
+    // and behavior is unchanged.  Fused sources (Gemma: ffn_gate_up_exps, shape [n_embd, 2*n_ff_exp, n_expert])
+    // interleave gate and up: gate base = A, up base = A + gsize, both strides = gsize + usize.  The slot keeps
+    // gate | up | down contiguously, so the GPU side is unchanged.
+    struct Lay { uint64_t gbase, gsize, gstride, ubase, usize, ustride, dbase, dsize, dstride; int cls; };
     struct Slot { int16_t layer = -1; int16_t e = -1; int prev = -1, next = -1; bool pre = false; int left = 0; uint64_t pin = 0; std::atomic<int> state{0}; };  // 0 idle, 1 queued, 2 reading
     struct Cls { uint64_t pages = 0; int n = 0; int base = 0; int head = -1, tail = -1; };  // slot range [base, base+n)
     struct Job { int slot; int layer, e, part; };   // part: slice * split_ + piece

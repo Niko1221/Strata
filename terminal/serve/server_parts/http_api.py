@@ -639,6 +639,9 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Gemma 4 26B-A4B-IT: the model card's sampling (temperature 1.0, top_p 0.95, top_k 64)
+    "gemma4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+               "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}},
 }
 
 

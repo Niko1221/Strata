@@ -26,6 +26,16 @@ struct File {
     std::map<std::string, Tensor> tensors;
     std::map<std::string, std::string> meta_str;
     std::map<std::string, double> meta_num;
+    // Retained numeric arrays (Gemma4 geometry only): key -> values.  Only
+    // "gemma4.attention.head_count_kv" and "gemma4.attention.sliding_window_pattern"
+    // are materialized; every other array (notably tokenizer.ggml.tokens) is skipped.
+    // A key listed here but stored with a non-numeric element type is treated as absent.
+    std::map<std::string, std::vector<double>> meta_num_vec;
+    // Keys (or tensor names) skipped because their header content was malformed
+    // (bad array type/length, overflowing element counts, out-of-file offsets, unknown
+    // block types).  Treated as absent; recorded here for diagnostics.  Well-formed
+    // files leave this empty.
+    std::vector<std::string> dropped;
     bool open(const std::string& path, std::string& err);
     const Tensor* find(const std::string& name) const {
         auto it = tensors.find(name);

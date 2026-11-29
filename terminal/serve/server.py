@@ -334,6 +334,7 @@ from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
+from serve import gemma4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -3630,6 +3631,8 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
+    if gemma4_dialect.is_gemma4(cfg):
+        return None
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
@@ -3648,7 +3651,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg):
+    if gemma4_dialect.is_gemma4(cfg) or hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
         return None
@@ -3668,6 +3671,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    if gemma4_dialect.is_gemma4(cfg):             # the Gemma 4 native engine takes none of the Qwen flags below (serve/gemma4_dialect.py)
+        return list(cfg.get("args") or [])
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
@@ -4291,12 +4296,15 @@ class Service:
         self.stop_ids = end_token_ids(tokenizer)
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
+        self.gemma4 = getattr(tokenizer, "gemma4_family", False) is True  # the Gemma 4 native engine: its end tokens are the file's own (<eos>, <turn|>)
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
         elif self.inkling:
             self.stop_ids |= inkling_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
+        elif self.gemma4:
+            self.stop_ids |= gemma4_dialect.end_ids(tokenizer)
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
@@ -4314,6 +4322,10 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        if family == "gemma4":
+            self.gemma4 = True
+        elif family is not None:
+            self.gemma4 = False
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5520,6 +5532,28 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
+    def _refuse_gemma4(self, images, tools, kwargs, req) -> None:
+        """A request this Gemma text profile cannot run is a 400 with the reason, never a silent difference:
+        no pictures (no image reader), no tools (their calls have no parser on this profile), no structured
+        response_format (no constrained decoding), no thinking (reasoning_effort, enable_thinking, or a
+        thinking budget)."""
+        if images:
+            raise ValueError("gemma4: this engine does not read images; send the text of the picture instead")
+        if tools:
+            raise ValueError("gemma4: this text profile does not support tools; ask without them")
+        if isinstance(req, dict):
+            if req.get("response_format") is not None:
+                raise ValueError("gemma4: this text profile does not support structured response_format; ask without it")
+            for key in ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget",
+                        "thinking_budget_tokens"):
+                if req.get(key) not in (None, 0):
+                    raise ValueError(f"gemma4: this text profile does not think; {key} is not supported")
+        if (kwargs or {}).get("enable_thinking", False) is True:
+            raise ValueError("gemma4: this text profile does not think; ask with enable_thinking false")
+        effort = (kwargs or {}).get("reasoning_effort")
+        if effort is not None and str(effort).strip().lower() not in ("", "none"):
+            raise ValueError(f"gemma4: this text profile does not think; reasoning_effort {effort!r} is not supported")
+
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -5527,7 +5561,8 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
-        # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+        if self.gemma4:
+            self._refuse_gemma4(images_of(messages), tools, kwargs, req)
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
                 source = part.get("source", "") if isinstance(part, dict) else ""
@@ -5704,6 +5739,8 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
+        if self.gemma4:                         # Gemma's text profile never thinks (explicit thinking was refused above)
+            return ids, False, max_new
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -5909,7 +5946,7 @@ class Service:
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
-                                 recover=self.tool_call_recovery, declared_only=declared_only,
+                                 recover=self.tool_call_recovery and not self.gemma4, declared_only=declared_only or self.gemma4,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
@@ -9349,26 +9386,35 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        _ensure_shape_tokenizer(cfg, tpath)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
+    is_gemma4 = a.engine == "strata" and gemma4_dialect.is_gemma4(cfg)
+    if is_gemma4:
+        # Gemma's own tokenizer.json (never the Qwen vocab pack, its
+        # _ensure_shape_tokenizer, or the Qwen template fallback below).
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
-        except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
-            ap.error(f"the model's tokenizer ({tpath}): {e}")
+            tok = gemma4_dialect.Gemma4Tokenizer(tpath)
+        except ValueError as e:
+            ap.error(str(e))
+    else:
+        if a.engine == "strata" and not (tpath / "vocab.json").exists():
+            _ensure_shape_tokenizer(cfg, tpath)
+        if a.engine == "strata" and not (tpath / "vocab.json").exists():
+            ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+        if (tpath / "vocab.json").exists():
+            import strata_tokenizer as ST
+            vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+            tokens = [None] * len(vocab)
+            for t, i in vocab.items():
+                tokens[i] = t
+            merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+            types = json.loads((tpath / "token_type.json").read_text())
+            try:                                            # the pack's pre-tokenizer name and special ids
+                tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            try:
+                tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
+                ap.error(f"the model's tokenizer ({tpath}): {e}")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -9386,6 +9432,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        if is_gemma4:
+            problem = gemma4_dialect.check_config(cfg)
+            if problem is not None:
+                ap.error(problem)
         cfg = apply_vision_defaults(with_component_engine(cfg))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
@@ -9489,8 +9539,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
+    if is_gemma4 and not tpl.exists():
+        ap.error(f"the Gemma chat template is missing ({tpl}); run setup again")
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
-                  model_name=default_model_name(cfg), vision=vision,
+                  model_name=(gemma4_dialect.default_model_name(cfg) if is_gemma4 else default_model_name(cfg)), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
@@ -9499,7 +9551,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "gemma4" if svc.gemma4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
