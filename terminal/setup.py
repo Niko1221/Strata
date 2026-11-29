@@ -9038,7 +9038,9 @@ def unsloth_runtime_mib(gpu: dict) -> int:
 def unsloth_vram_slack_mib(vram_gb: float, ctx: int, kv: str, reserve_mib: int, mtp: bool = True,
                            runtime_mib: int = 0) -> float:
     """MiB left for the expert cache by setup's estimate (negative: the engine would refuse to start)."""
-    session = ctx * 13 * kv_cell_bytes(kv, ctx) / 2 ** 20
+    # the sizes this estimate has always used: fp16 is twice int8 (2112 B), the rest as in UD_FIT_KV_BYTES.
+    # The new arms are not in that table; their size comes from kv_cell_bytes() (the window arms grow with ctx).
+    session = ctx * 13 * (UD_FIT_KV_BYTES.get(kv) or kv_cell_bytes(kv, ctx)) / 2 ** 20
     return vram_gb * 1024 - UD_FIT_FIXED_MIB - (UD_FIT_MTP_MIB if mtp else 0) - session - max(reserve_mib, 0) - runtime_mib
 
 
