@@ -299,6 +299,19 @@ test('Work log coalesces spammy progressive status frames into clean timed timel
   assert.equal(liveSummary.steps.at(-1).title, 'Thinking…');
   assert.equal(liveSummary.steps.at(-1).badge, '1 token');
   assert.equal(liveSummary.steps.at(-1).live, true);
+
+  // Boilerplate chat turns without tools do not surface redundant Work log rows
+  const chatOnly = workLogMod.summarizeWorkLog(
+    [
+      { text: 'Starting...', at: 1000 },
+      { text: 'Read your message', at: 1050 },
+      { text: 'Thinking... 120 tokens', at: 3000 },
+      { text: 'Wrote answer', at: 4000 },
+    ],
+    false,
+  );
+  assert.equal(workLogMod.hasMeaningfulWorkSteps(chatOnly.steps), false);
+  assert.equal(workLogMod.hasMeaningfulWorkSteps(summary.steps), true, 'file/tool step makes Work log meaningful');
 });
 
 test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, unseen preview cue, and responsive split threshold hold', () => {
@@ -320,10 +333,13 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
   assert.doesNotMatch(toolbar, /chat-preview-toggle__label/, 'preview toggle uses clean icon without text');
   assert.match(telemetry, /export function HeaderContextMeter/);
   assert.match(telemetry, /className="header-context-meter"/);
+  assert.match(telemetry, /className="header-speed-group"/);
+  assert.match(telemetry, /ppts/);
   assert.match(resize, /className="preview-resize-handle__grip"/);
   assert.match(deliver, /className="fcard__preview"/);
   assert.match(chat, /splitWidth >= \(selectedRun \|\| planShown \? 760 : 840\)/);
   assert.doesNotMatch(chat, /<ChatTelemetry\b/, 'bottom telemetry strip moved to header');
+  assert.match(chat, /!m\.reasoning && workLog && hasMeaningfulWorkSteps\(workLog\.steps\)/, 'Work log never stacks below ReasoningBlock');
   assert.match(tasks, /className="task-cadence-badge"/);
 });
 

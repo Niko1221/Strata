@@ -248,6 +248,19 @@ export function summarizeWorkLog(
   };
 }
 
+/**
+ * True only when the work log contains real tool, file, search, or subagent work beyond boilerplate turn lifecycle lines.
+ */
+export function hasMeaningfulWorkSteps(steps: readonly WorkLogStep[] | undefined | null): boolean {
+  if (!steps?.length) return false;
+  return steps.some((s) => {
+    if (s.kind === 'start' || s.kind === 'done' || s.kind === 'think') return false;
+    if (s.kind === 'read' && /^(?:read|reading) your message$/i.test(s.title.trim())) return false;
+    if (s.kind === 'write' && /^(?:wrote|writing)(?: the)? answer/i.test(s.title.trim())) return false;
+    return true;
+  });
+}
+
 /** Compact step duration formatter (`0.8s`, `23s`, `1m 12s`). */
 export function formatStepDuration(ms: number | undefined): string {
   if (!ms || !Number.isFinite(ms) || ms < 250) return '';

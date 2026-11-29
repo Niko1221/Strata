@@ -264,3 +264,21 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
 
 
 
+## 13. Chat De-Greening, Unified Antigravity Thought Trace, Live `tok/s` + `ppts` Header Meter & Concentric Switches
+
+- **Chat De-Greening (`liquid.css`)**:
+  - Removed emerald tint/borders/halos from active and welcome-screen `.st-composer:focus-within` (`--st-composer-focus-halo`), `.st-msg--user .st-bubble` (neutral sculpted slate pill in Light & Dark), `.typing`, `.live-status`, `.caret`, `.st-code__dot`, `.rz`, and `.activity-history`, reserving emerald strictly for primary CTAs, active switches/checkboxes, and semantic status indicators.
+- **Single-Row User Bubbles & Left-Aligned Assistant Stats (`liquid.css`)**:
+  - Fixed `.st-msg--user { width: 100%; max-width: 100%; }` + `.st-msg--user .st-bubble { width: fit-content; max-width: min(78%, 560px); }` so `max-width: 78%` resolves against the full chat column instead of shrink-wrapping short single-sentence prompts onto two rows.
+  - Set `.st-msg--assistant .st-msg__meta { justify-content: flex-start; gap: 10px; }` and `.st-msg--assistant .response-stats { margin-left: 0; }` so token/speed stats sit inline beside the assistant's `[Copy] [Retry] [...]` controls instead of invading the right-hand user-prompt lane.
+- **Unified Antigravity-Style Inline Thought & Step Trace (`ReasoningBlock.tsx`, `work-log.ts`, `Chat.tsx`, `liquid.css`)**:
+  - Added `hasMeaningfulWorkSteps` in `work-log.ts` so boilerplate lifecycle steps (`Started`, `Read your message`, `Thought`, `Wrote answer`) never spawn a redundant `Work log` disclosure on plain chat turns.
+  - Folded meaningful tool/work steps (`○ N steps`) directly into `ReasoningBlock` when reasoning is present, rendering a single borderless inline row (`Thinking… · Ns ›` while live; `Thought for Ns ›` or `Thought for Ns ›  ○ N steps` when complete) with a quiet left-hairline disclosure panel.
+- **Live `tok/s` + `ppts` Header Telemetry & Concentric `42×24` Switches (`TelemetryPopover.tsx`, `liquid.css`)**:
+  - Extended `HeaderContextMeter` to poll `refreshNative()` every `700ms` during active generation and display live generation speed (`tok/s`) and prompt processing speed (`ppts`) alongside context usage (`23.2 tok/s · 152 ppts | 149 / 131.1k`) plus `Prompt reading` in the `Context length` popover.
+  - Rebuilt `.st-toggle` as a zero-border `42×24` capsule (`inset 0 0 0 1px` ring) with an `18×18` circular knob (`top: 3px; left: 3px; translateX(18px)` when checked) so all four sides maintain an exact `3px` concentric margin at every UI zoom scale (`80%`–`125%`).
+- **Verification**:
+  - `npm.cmd run audit` (`ui audit: clean`), `npm.cmd run typecheck`, `npm.cmd run build`: exit `0`.
+  - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
+  - `npm.cmd test`: exit `0` — **2455 tests | 2307 passed | 0 failed | 148 skipped**.
+  - Live `Inkling-2-Mini (SQ-20)` browser verification on `http://127.0.0.1:18791` confirming single-row `"Just curious what is your name"`, zero green focus/streaming chrome, unified `Thought for 2s ›` trace, left-aligned `.response-stats`, live `tok/s · ppts` header readout, and concentric `42×24` `.st-toggle` switches (`0` console/page errors).
