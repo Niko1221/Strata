@@ -79,5 +79,13 @@ export function createShellNotifier({ env = process.env, fetcher = fetch } = {})
       try { reply = await response.json(); } catch { /* no body */ }
       return { shown: response.ok && reply?.shown === true };
     },
+    async setTitle(title) {
+      const clean = String(title ?? '').trim().slice(0, 120);
+      if (!clean) return { updated: false };
+      const response = await fetcher(`${base}/shell/title?title=${encodeURIComponent(clean)}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
+      let reply = null;
+      try { reply = await response.json(); } catch { /* no body */ }
+      return { updated: response.ok && reply?.updated === true };
+    },
   };
 }

@@ -17,6 +17,8 @@ import { Brand } from '../components/Brand';
 import { ChatScreen } from '../screens/Chat';
 import { SubagentRow } from '../components/SubagentRow';
 import { api } from '../lib/client';
+import { appVersionLabel, formatWindowTitle } from '../lib/app-version';
+import { shownEngineVersion } from '../lib/engine-version';
 import { recordOf, useHelperRecords } from '../lib/helper-records';
 import type { SessionAgent } from '../lib/types';
 import { lazyScreen, useLoadedModule } from '../lib/lazy-screen';
@@ -34,6 +36,14 @@ function AppShell() {
     const rail = useStore((s) => s.rail);
     const ready = useStore((s) => s.ready);
     const setup = useStore((s) => s.setup);
+    const native = useNative();
+    const engineVersion = shownEngineVersion(native, useStore((s) => s.engine?.engine.version));
+    const appVersion = appVersionLabel(setup?.app.version, native?.version);
+    const windowTitle = formatWindowTitle(appVersion, engineVersion);
+    useEffect(() => {
+        document.title = windowTitle;
+        void api.post('/api/shell/title', { title: windowTitle }).catch(() => undefined);
+    }, [windowTitle]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
     const firstRunOpen = useStore((s) => s.setupOpen);

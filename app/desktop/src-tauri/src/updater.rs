@@ -430,6 +430,15 @@ fn handle(mut stream: TcpStream, app: &AppHandle, token: &str, host_port: u16, p
                 Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
             }
         }
+        ("POST", p) if p.starts_with("/shell/title") => {
+            let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);
+            let updated = if !title.is_empty() {
+                tauri::Manager::get_webview_window(app, "main").map(|w| w.set_title(&title).is_ok()).unwrap_or(false)
+            } else {
+                false
+            };
+            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated }))
+        }
         // The host asks for a desktop notification (an approval is waiting): title and body are in the query, bounded and cleaned here.
         ("POST", p) if p.starts_with("/shell/notify") => {
             let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);

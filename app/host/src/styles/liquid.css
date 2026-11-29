@@ -185,7 +185,7 @@ body {
    row, so the pair sat three pixels out of line. It matches the row now, and the
    two icon-only window controls at either end of the sidebar take the same
    shape — the kit makes a control a capsule, and at 36×36 that is a circle. */
-.nav__bottom .theme-switch {
+.nav__bottom .nav__settings-btn {
   width: 36px;
   height: 36px;
 }
