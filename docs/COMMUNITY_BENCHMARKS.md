@@ -73,6 +73,8 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-11-29: 2x Tesla V100-SXM2-16GB, Xeon E5-2699 v4, 125 GiB RAM — quality, not speed](bench-results/2026-11-29-community-2x-tesla-v100-sxm2-16gb-quality-hy4-flash-vs-qwen/README.md):
+  Hy4-Flash SQ-64 (native packs) vs Qwen3.8-Flash-Next IQ3_S on four quality tracks: official `standard-v1` sanity 12/12 for both; a 19-task agent suite, 15/15 machine-scored for both (the Hy4 thinking-ON scorer trap is documented in the raw data); a 23-item reasoning ladder over thinking budgets — Qwen reaches 20/23 at 16,384 for 426 s wall while Hy4 plateaus at 20/23 by 8,192 and slightly regresses at 16,384 for 3,537 s; a 30-case document benchmark with verbatim citation grounding — Hy4 30/30 with 75/76 quotes traceable to source vs Qwen 29/30 with 57/70, at about 15x wall time and 5x completion tokens. The document corpus is private (not redistributed; file hashes and the full gold manifest included), so that track is audit-ready but not byte-reproducible; harnesses, fixtures and per-request data are in the folder.
 
 ## Run the standard benchmark
 
