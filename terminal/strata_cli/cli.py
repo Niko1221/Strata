@@ -1027,16 +1027,14 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
-    # The server reads the run config as it is on disk, so the paths an update removed are repointed here, as runtime.start does.
+    # The server reads the served profile's run config as it is on disk, so the paths an update removed are repointed here, as runtime.start does.
     from strata_control import cfg_paths
-    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    notes, problems = cfg_paths.repair([plan["source_config"]])
     if a.output == "human" and not a.quiet:
         for note in notes:
             print(note, file=sys.stderr, flush=True)
-    own = Path(plan["source_config"]).name + ":"
-    for problem in problems:
-        if problem.startswith(own):
-            return _serve_error(a, problem, 6)
+    if problems:
+        return _serve_error(a, "\n".join(problems), 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
