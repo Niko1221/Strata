@@ -695,7 +695,7 @@ kernel void dspark_build_meff_q8(
     device float* meff_sc       [[buffer(2)]],  // [V]
     device char* meff_q         [[buffer(3)]],  // [V, 256]
     constant int& V             [[buffer(4)]],
-    constant int& V_padded      [[buffer(5)]],
+    constant int& V_padded      [[buffer(5)]],  // rows the unembed tensor stores (a Q8_ROW unembed has that many scales before its int8 plane)
     constant int& unemb_fmt     [[buffer(6)]],
     uint tg   [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],

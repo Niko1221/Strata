@@ -314,7 +314,7 @@ struct InkMetalDFlash2 {
                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
                           mtl::Arg::V(V), mtl::Arg::V(kHidden)};
             } else if (ui.fmt == FMT_Q8ROW) {
-                const int Vp = m.man.c.vocab_padded;
+                const int Vp = (int)ui.rows();   // the scales of the rows the tensor STORES precede the int8 plane
                 d.p = &p_copy_q8_unemb;
                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
                           mtl::Arg::V(V), mtl::Arg::V(Vp), mtl::Arg::V(kHidden)};

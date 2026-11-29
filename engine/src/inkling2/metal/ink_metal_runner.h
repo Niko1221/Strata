@@ -732,7 +732,7 @@ struct InkMetalRunner {
                 dm.tg[0] = 256;
                 dm.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(w_hout_t),
                            mtl::Arg::B(bd_meff_sc), mtl::Arg::B(bd_meff_q),
-                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V(c.vocab_padded), mtl::Arg::V(ufmt)};
+                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V((int)uti.rows()), mtl::Arg::V(ufmt)};   // stored rows of a Q8_ROW unembed
                 std::vector<mtl::Dispatch> one; one.push_back(std::move(dm));
                 cx->run_graph(one);
                 use_dspark_meff = true;
@@ -1205,6 +1205,9 @@ struct InkMetalRunner {
             exit(2);
         }
         d.args = {w_arg, x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
+        // Q8_ROW is [rows float32 scales][rows * K int8]: the int8 plane starts after the scales of every STORED row, and a
+        // caller may ask for fewer rows than are stored (the unembed: 200,058 of 201,024).
+        if (ti.fmt == FMT_Q8ROW) d.args.push_back(mtl::Arg::V((int)ti.rows()));
         ds.push_back(std::move(d));
     }
 
@@ -2648,6 +2651,7 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), h_arg,
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
@@ -2752,6 +2756,7 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
@@ -2768,6 +2773,7 @@ struct InkMetalRunner {
                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::V(V), mtl::Arg::V(D), mtl::Arg::V(n_lg), mtl::Arg::V(nparts)};
+                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
                     ds.push_back(std::move(du));
                     mtl::Dispatch dr;
                     dr.p = &p_argmax_part_m; dr.grid[0] = (uint32_t)n_lg; dr.tg[0] = 256;
