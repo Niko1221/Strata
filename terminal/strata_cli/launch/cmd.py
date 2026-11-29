@@ -242,10 +242,8 @@ def shared_api_key() -> str | None:
 def apply_shared_defaults(s: S.LaunchSettings, a: argparse.Namespace, catalog=None, serving: dict | None = None) -> S.LaunchSettings:
     """Fill choices neither a flag nor a preset made from the shared serving section.
     Explicit flags still win; a model path and a preset keep their own model; this writes nothing."""
-    if a.preset:
-        return s
     serving = read_shared_serving() if serving is None else serving
-    if not a.model and not a.model_path and not a.family and serving.get("last_model") and catalog is not None:
+    if not a.model and not a.model_path and not a.family and not s.model and not s.model_path and serving.get("last_model") and catalog is not None:
         s.family, s.model = catalog.resolve(str(serving["last_model"]), None)
     elif a.model and catalog is not None:
         s.family, s.model = catalog.resolve(a.model, a.family)

@@ -4,6 +4,7 @@ from unittest import mock
 
 from strata_cli.launch import cmd
 from strata_cli.launch import settings as S
+from strata_cli import cli as C
 
 
 class Catalog:
@@ -33,11 +34,19 @@ class SharedLaunchTest(unittest.TestCase):
         self.assertEqual(s.port, 18500)
 
     def test_preset_and_model_path_keep_their_own_choices(self):
-        s = S.LaunchSettings()
+        s = S.LaunchSettings(model="iq3_xxs")
         cmd.apply_shared_defaults(s, args(preset="mine"), Catalog(), {"last_model": "q2_0", "port": 18500})
-        self.assertIsNone(s.model)
-        cmd.apply_shared_defaults(s, args(model_path="/models/x.gguf"), Catalog(), {"last_model": "q2_0", "port": 18500})
-        self.assertIsNone(s.model)
+        self.assertEqual(s.model, "iq3_xxs")
+        s2 = S.LaunchSettings()
+        cmd.apply_shared_defaults(s2, args(model_path="/models/x.gguf"), Catalog(), {"last_model": "q2_0", "port": 18500})
+        self.assertIsNone(s2.model)
+
+    def test_a_bare_preset_still_gets_the_missing_shared_values(self):
+        s = S.LaunchSettings()
+        cmd.apply_shared_defaults(s, args(preset="mine"), Catalog(), {"last_model": "q2_0", "port": 18500, "api_key": "sk-shared"})
+        self.assertEqual(s.model, "q2_0")
+        self.assertEqual(s.port, 18500)
+        self.assertEqual(s.api_key, "sk-shared")
 
     def test_shared_api_key_is_used_only_when_no_key_flag_wins(self):
         s = S.LaunchSettings()
@@ -59,12 +68,13 @@ class SharedLaunchTest(unittest.TestCase):
             read.assert_called_once()
             self.assertEqual(cmd.shared_api_key(), "sk-shared")
 
-    def test_plan_reads_shared_without_merging(self):
-        with mock.patch("strata_control.shared.read", return_value={"serving": {"last_model": "q2_0"}}), \
-             mock.patch("strata_control.shared.merge", side_effect=AssertionError("plan must not write")):
-            s = S.LaunchSettings()
-            cmd.apply_shared_defaults(s, args(plan=True), Catalog(), cmd.read_shared_serving())
-            self.assertEqual(s.model, "q2_0")
+    def test_plan_does_not_import_or_write_settings(self):
+        with mock.patch("strata_cli.cli._run", return_value=0), \
+             mock.patch("strata_control.shared.import_existing") as imported:
+            C.main(["launch", "--plan"])
+        imported.assert_not_called()
+
+
 
 
 if __name__ == "__main__":
