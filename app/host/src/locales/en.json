@@ -3663,5 +3663,18 @@
   "s9186": "Remove \"{0}\" from your library? A backup copy is kept in skills-removed.",
   "s9187": "A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.",
   "s9188": "Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.",
-  "s9189": "Set up & load"
+  "s9189": "Set up & load",
+  "s9190": "Preview {0}",
+  "s9191": "Auto-run Strata at startup",
+  "s9192": "Check for updates automatically",
+  "s9193": "Auto-load last used model",
+  "s9194": "Auto-generate short chat titles",
+  "s9195": "CPU {0} · GPU {1} · VRAM {2} · RAM {3}",
+  "s9196": "System load",
+  "s9197": "VRAM used",
+  "s9198": "Jump to your last prompt",
+  "s9199": "Starts Strata automatically when you sign in to your computer.",
+  "s9200": "Loads the model you used last automatically when Strata starts, if it is ready on disk.",
+  "s9201": "Uses the active model to name a new conversation with a short title after the first reply.",
+  "s9202": "Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything."
 }

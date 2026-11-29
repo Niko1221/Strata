@@ -3663,5 +3663,18 @@
   "s9186": "Remover «{0}» da sua biblioteca? Uma cópia de segurança é mantida em skills-removed.",
   "s9187": "Um modelo iniciado com strata launch está a usar a porta {0}, pelo que o Strata abriu na porta {1}. A página do Terminal na porta {0} pede a sua própria chave API, e esta aplicação não usa essa página. Para carregar um modelo aqui, pare primeiro o do Terminal (strata launch --stop). As suas conversas permanecem no disco; apenas as preferências da janela dependem da porta.",
   "s9188": "A porta {0} está a ser usada por outro programa, pelo que o Strata iniciou na porta {1}. As suas conversas permanecem no disco; feche o outro programa e reinicie o Strata para voltar à porta {0}.",
-  "s9189": "Configurar e carregar"
+  "s9189": "Configurar e carregar",
+  "s9190": "Pré-visualizar {0}",
+  "s9191": "Iniciar o Strata automaticamente no arranque",
+  "s9192": "Procurar atualizações automaticamente",
+  "s9193": "Carregar automaticamente o último modelo utilizado",
+  "s9194": "Gerar automaticamente títulos curtos para conversas",
+  "s9195": "CPU {0} · GPU {1} · VRAM {2} · RAM {3}",
+  "s9196": "Carga do sistema",
+  "s9197": "VRAM utilizada",
+  "s9198": "Ir para o seu último pedido",
+  "s9199": "Inicia o Strata automaticamente quando inicia sessão no computador.",
+  "s9200": "Carrega automaticamente o último modelo usado quando o Strata inicia, se estiver pronto no disco.",
+  "s9201": "Utiliza o modelo ativo para dar um título curto a uma nova conversa após a primeira resposta.",
+  "s9202": "Verifica discretamente uma vez por dia ao iniciar se existe uma nova versão do Strata, sem transferir nada."
 }
