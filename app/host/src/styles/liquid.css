@@ -1678,17 +1678,12 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
   z-index: var(--layer-toast);
 }
 
-/* Collapsed rail shape & compact overlay animation */
+/* Collapsed rail shape */
 .app[data-rail='true'] .nav__settings-btn {
   width: 36px;
   min-width: 36px;
   height: 36px;
   border-radius: var(--st-r-pill);
-}
-.app[data-nav-open='true'] > .nav {
-  --st-from-x: calc(-1 * var(--st-panel-shift));
-  --st-from-y: 0px;
-  animation: st-enter var(--st-t-local) var(--st-ease-enter);
 }
 
 /* ======================================================== 35. phase 2 chat ==
@@ -2111,8 +2106,12 @@ button.composer-att__btn:hover {
 .chatcol:has(.first-chat-start) .composerwrap .slashmenu {
   max-width: 740px;
 }
+.slashmenu-host {
+  z-index: var(--layer-popover);
+}
 .composerwrap .slashmenu {
-  background: color-mix(in srgb, var(--st-surface) 96%, transparent);
+  background: var(--st-surface);
+  animation: none;
 }
 .st-toasts {
   top: 68px;
@@ -2120,7 +2119,7 @@ button.composer-att__btn:hover {
   bottom: auto;
 }
 .app[data-nav-open='true'] > .nav {
-  background: color-mix(in srgb, var(--st-surface) 96%, transparent);
+  background: var(--st-surface);
 }
 @media (max-width: 767px) {
   .skills-header-search.st-input {
