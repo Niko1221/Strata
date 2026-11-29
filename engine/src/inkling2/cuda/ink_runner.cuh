@@ -7229,7 +7229,17 @@ struct InkCudaRunner {
                 const int mc = std::min(screen_cap, M - m0);
                 const float* hm = d_h_norm + (size_t)m0 * kInkHidden;
                 k_ink_row_l2norm<<<mc, 256, 0, st>>>(hm, d_h_norm2, d_max_lb, d_cand_cnt, mc);
-                if (mc == 1) {
+                // sm_70: k_ink_screen_pass1_multiM_h (bit-identical, h staged once per CTA, conflict-free shared reads); STRATA_INK_SCREEN_H=0
+                // keeps the old kernel
+                static const bool screen_h = [] { const char* e = std::getenv("STRATA_INK_SCREEN_H"); return !(e && e[0] == '0'); }();
+                const int cur_cc_s = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
+                if (screen_h && cur_cc_s == 70 && mc <= 4) {
+                    static int n_sm = 0;
+                    if (n_sm == 0) { int dv = 0; cudaGetDevice(&dv); cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dv); if (n_sm <= 0) n_sm = 80; }
+                    const unsigned gs = (unsigned)std::min(g1, n_sm * 4);
+                    if (mc == 1) k_ink_screen_pass1_multiM_h<1><<<gs, 256, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+                    else         k_ink_screen_pass1_multiM_h<4><<<gs, 256, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+                } else if (mc == 1) {
                     k_ink_screen_pass1_multiM<1><<<g1, 256, 0, st>>>(
                         m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps,
                         hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);

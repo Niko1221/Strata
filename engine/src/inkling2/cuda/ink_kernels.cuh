@@ -2233,6 +2233,100 @@ __global__ void __launch_bounds__(256) k_ink_screen_pass1_multiM(
     }
 }
 
+// k_ink_screen_pass1_multiM_h<MAX_M> (MAX_M = 1 or 4): k_ink_screen_pass1_multiM<MAX_M> with h staged ONCE per CTA and the CTAs
+// walking the rows grid-stride (the old kernel staged the whole h for every 8 rows: 25,000 CTAs x 37 KB of L2 reads for a 460 MB
+// pass), and a lane's 16-byte weight words of a row loaded together before its FMAs. Bit-identical: each row is still one warp,
+// a lane takes the same words in the same order (the old KT tiling, i = lane, lane + 32, ... per tile), the same FMAs into the same
+// accumulators and the same warp_sum. STRATA_INK_SCREEN_H=0 keeps the old kernel.
+template <int MAX_M>
+__global__ void __launch_bounds__(256) k_ink_screen_pass1_multiM_h(
+    const int8_t* __restrict__ q8,      // [V, 2304]
+    const float* __restrict__ sc,       // [V]
+    const float* __restrict__ eps,      // [V]
+    const float* __restrict__ h,        // [M, 2304]
+    const float* __restrict__ h_norm,   // [M]
+    float* __restrict__ dot_hat,        // [M, V]
+    int* __restrict__ max_lb_bits,      // [M] (nullable)
+    int M, int V) {
+    static_assert(MAX_M == 1 || MAX_M == 4, "MAX_M 1 or 4 (the whole h fits the static shared memory)");
+    constexpr int KT = (MAX_M == 1) ? 2304 : 1152;         // the old kernel's tile: it fixes each lane's word order
+    constexpr int NT = kInkHidden / KT;                     // tiles
+    constexpr int WPT = KT / 16;                            // 16-byte words per row and tile (144 or 72)
+    constexpr int UPT = (WPT + 31) / 32;                    // a lane's words per tile (5 or 3)
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    // h in shared memory word-major: the float4 g = t * KT/4 + i * 4 + q (word i of tile t, its quarter q) sits at t * KT/4 + q * WPT + i,
+    // so the 32 lanes (consecutive i) read 32 consecutive float4s: 4 wavefronts per LDS.128 instead of 16 (the old layout put the lanes
+    // 64 bytes apart: 4-way bank conflicts). Same values, same order.
+    __shared__ alignas(16) float s_h[MAX_M][kInkHidden];
+    for (int m = 0; m < M; ++m) {
+        const float4* src4 = reinterpret_cast<const float4*>(h + (size_t)m * kInkHidden);
+        float4* dst4 = reinterpret_cast<float4*>(s_h[m]);
+        for (int g = tid; g < kInkHidden / 4; g += 256) {
+            const int t = g / (KT / 4), r = g - t * (KT / 4);
+            dst4[t * (KT / 4) + (r & 3) * WPT + (r >> 2)] = src4[g];
+        }
+    }
+    __syncthreads();
+    for (int row = blockIdx.x * 8 + warp; row < V; row += gridDim.x * 8) {
+        const uint4* q16 = reinterpret_cast<const uint4*>(q8 + (size_t)row * kInkHidden);
+        uint4 v[NT][UPT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int u = 0; u < UPT; ++u) {
+                const int i = lane + 32 * u;
+                v[t][u] = (i < WPT) ? __ldg(q16 + t * WPT + i) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        float acc[MAX_M] = {};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int u = 0; u < UPT; ++u) {
+                const int i = lane + 32 * u;
+                if (i < WPT) {
+                    const uint32_t uu[4] = {v[t][u].x, v[t][u].y, v[t][u].z, v[t][u].w};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t p = uu[q];
+                        const float f0 = (float)(int8_t)(p & 0xFFu);
+                        const float f1 = (float)(int8_t)((p >> 8) & 0xFFu);
+                        const float f2 = (float)(int8_t)((p >> 16) & 0xFFu);
+                        const float f3 = (float)(int8_t)(p >> 24);
+                        const int idx4 = (t * KT) / 4 + q * WPT + i;
+#pragma unroll
+                        for (int m = 0; m < MAX_M; ++m) {
+                            if (m < M) {
+                                const float4 xv = reinterpret_cast<const float4*>(s_h[m])[idx4];
+                                acc[m] = fmaf(f0, xv.x, acc[m]); acc[m] = fmaf(f1, xv.y, acc[m]);
+                                acc[m] = fmaf(f2, xv.z, acc[m]); acc[m] = fmaf(f3, xv.w, acc[m]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const float sc_r = sc[row];
+        const float eps_r = eps[row];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const float d = warp_sum(acc[m]) * sc_r;
+                if (lane == 0) {
+                    dot_hat[(size_t)m * V + row] = d;
+                    if (max_lb_bits) {
+                        const float lb = d - eps_r * h_norm[m];
+                        uint32_t b = __float_as_uint(lb);
+                        int ord = (int)(b ^ ((b >> 31) ? 0x7FFFFFFFu : 0u));
+                        atomicMax(&max_lb_bits[m], ord);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Keep single-M signature wrapper for ink_kernel_test compatibility
 __global__ void __launch_bounds__(256) k_ink_screen_pass1(
     const int8_t* __restrict__ q8,
