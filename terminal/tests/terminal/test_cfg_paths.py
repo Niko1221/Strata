@@ -7,6 +7,8 @@ older engine packages); the starts are real `runtime.start` calls with a fake en
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -270,6 +272,23 @@ class StaleConfigPaths(UpdaterCase):
         with mock.patch.object(serve_server, "main", side_effect=fake_server):
             self.assertEqual(cli.main(["serve", "--profile", "serve"]), 0)
         self.assertEqual(seen["cwd"], str(self.control / "0.1.46"))
+
+    def test_serve_of_a_healthy_profile_leaves_another_stale_profile_and_its_output_alone(self):
+        from serve import server as serve_server
+        from strata_cli import cli
+        other = self.qwen_config("other")
+        self.two_updates()
+        served = self.root / "run" / "serve.json"
+        current, _, _ = cfg_paths.resolve_config(self.cfg_of(other))   # the same config with the folders of the current version
+        served.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        profiles.create("serve", str(served))
+        served_before, other_before = served.read_bytes(), other.read_bytes()
+        err = io.StringIO()
+        with mock.patch.object(serve_server, "main", return_value=0), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["serve", "--profile", "serve"]), 0)
+        self.assertEqual(served.read_bytes(), served_before)
+        self.assertEqual(other.read_bytes(), other_before, "serve repairs the profile it serves, not the other saved ones")
+        self.assertEqual(err.getvalue(), "")
 
     # ------------------------------------------------------------------ a file that is nowhere
 
