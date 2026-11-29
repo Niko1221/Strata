@@ -53,6 +53,7 @@ test('markLocalFilesOnDisk recognizes Inkling-2-Mini-SQv2-20.strata in Models/in
     const sq20Partial = markedPartial.families[0].sizes.find((s) => s.model === 'SQ-20');
     const sq15Partial = markedPartial.families[0].sizes.find((s) => s.model === 'SQ-15');
     assert.equal(sq20Partial.files_on_disk, true);
+    assert.equal(sq20Partial.local_files_path.toLowerCase(), join(inkDir, 'Inkling-2-Mini-SQv2-20.strata').toLowerCase());
     assert.equal(sq20Partial.remaining_download_gb, 0.6);
     assert.equal(sq15Partial.files_on_disk, undefined);
 
@@ -60,6 +61,7 @@ test('markLocalFilesOnDisk recognizes Inkling-2-Mini-SQv2-20.strata in Models/in
     const markedFull = markLocalFilesOnDisk(catalog, dir);
     const sq20Full = markedFull.families[0].sizes.find((s) => s.model === 'SQ-20');
     assert.equal(sq20Full.files_on_disk, true);
+    assert.equal(sq20Full.local_files_path.toLowerCase(), join(inkDir, 'Inkling-2-Mini-SQv2-20.strata').toLowerCase());
     assert.equal(sq20Full.remaining_download_gb, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -72,4 +74,10 @@ test('Models UI labels On disk and Set up & load exist in VersionPicker and Nati
   assert.match(vp, /"On disk"|'On disk'/);
   assert.match(nm, /"Model files on disk"|'Model files on disk'/);
   assert.match(nm, /"Set up & load"|'Set up & load'/);
+});
+
+test('installArgs wires local_files_path into gguf_dir when setting up unregistered on-disk files', () => {
+  const nc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(nc, /size\?\.local_files_path\s*&&\s*existsSync\(size\.local_files_path\)/);
+  assert.match(nc, /gguf_dir:\s*size\.local_files_path/);
 });
