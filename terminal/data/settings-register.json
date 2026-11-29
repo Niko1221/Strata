@@ -17106,6 +17106,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_CMP",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda.cuh",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_sm120_cfg.cuh",
+     "line": 275,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, compute capability 8.0 only: =1 turns on the sm_80 paths tuned on the CMP 170HX (tensor-core expert, projection and head-screen kernels, tensor-core decode and prefill attention, GQA-shared prefill attention, register-resident small kernels, DFlash 2 int8 screen and top-16 merge). Unset: the release path. Other cards are not affected.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_CPU_PROF",
    "backends": [
     "cuda-hip"

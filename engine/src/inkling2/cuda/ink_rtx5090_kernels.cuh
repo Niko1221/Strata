@@ -293,8 +293,8 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_sm120(
                     const uint8_t* p = is_k ? (use_host ? kv.h_k_f8 : kv.k_f8) : (use_host ? kv.h_v_f8 : kv.v_f8);
                     const float sc = (is_k ? (use_host ? kv.h_k_sc : kv.k_sc) : (use_host ? kv.h_v_sc : kv.v_sc))[hbase];
                     const uint32_t u = *reinterpret_cast<const uint32_t*>(p + base);
-                    const float2 f0 = e4m3x2_to_f32x2((uint16_t)(u & 0xFFFFu));
-                    const float2 f1 = e4m3x2_to_f32x2((uint16_t)(u >> 16));
+                    const float2 f0 = e4m3x2_to_f32x2_cmp((uint16_t)(u & 0xFFFFu));
+                    const float2 f1 = e4m3x2_to_f32x2_cmp((uint16_t)(u >> 16));
                     dptr[0] = pack_fp16x2_rn(f0.x * sc, f0.y * sc);
                     dptr[1] = pack_fp16x2_rn(f1.x * sc, f1.y * sc);
                 } else if (kv.kv_fmt == 2 || is_k) {
@@ -345,8 +345,8 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_sm120(
             uint32_t w[8];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 f0 = e4m3x2_to_f32x2((uint16_t)(u[i] & 0xFFFFu));
-                const float2 f1 = e4m3x2_to_f32x2((uint16_t)(u[i] >> 16));
+                const float2 f0 = e4m3x2_to_f32x2_cmp((uint16_t)(u[i] & 0xFFFFu));
+                const float2 f1 = e4m3x2_to_f32x2_cmp((uint16_t)(u[i] >> 16));
                 w[2 * i] = pack_fp16x2_rn(f0.x * sc, f0.y * sc);
                 w[2 * i + 1] = pack_fp16x2_rn(f1.x * sc, f1.y * sc);
             }

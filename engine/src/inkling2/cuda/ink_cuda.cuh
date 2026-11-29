@@ -54,6 +54,13 @@
 
 namespace strata::ink {
 
+// STRATA_INK_CMP=1: opt-in sm_80 kernels tuned on the CMP 170HX (tensor-core expert / projection / screen paths, register-resident small
+// kernels, GQA-shared prefill attention, DFlash 2 screen). Off by default: the default path is the release's.
+inline bool ink_cmp_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_INK_CMP"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
 inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -373,6 +380,23 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t pair) {
     return __half22float2(__half2(hr));
 #else
     return make_float2(e4m3_to_f32((uint8_t)(pair & 0xFFu)), e4m3_to_f32((uint8_t)(pair >> 8)));
+#endif
+}
+
+// STRATA_INK_CMP: the same values as e4m3x2_to_f32x2, with integer ops on sm_80 (no FP8 convert instruction there). Used only by kernels
+// that run on sm_80 when STRATA_INK_CMP=1 (the tensor-core prefill attention); every other arch, and every default path, uses the function above.
+__device__ __forceinline__ float2 e4m3x2_to_f32x2_cmp(uint16_t pair) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    // sm_80 (CMP 170HX / A100: no FP8 convert instruction): eeeemmm -> fp16 bits 7..13, sign -> bit 15, then x 2^8 (exact, subnormals included);
+    // magnitude 0x7F (NaN) -> +0
+    const uint32_t u = pair;
+    uint32_t r = ((u & 0x7Fu) << 7) | ((u & 0x80u) << 8) | ((u & 0x7F00u) << 15) | ((u & 0x8000u) << 16);
+    if ((u & 0x7Fu) == 0x7Fu) r &= 0xFFFF0000u;
+    if ((u & 0x7F00u) == 0x7F00u) r &= 0x0000FFFFu;
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&r), __half2half2(__ushort_as_half((unsigned short)0x5C00u)));
+    return __half22float2(h);
+#else
+    return e4m3x2_to_f32x2(pair);
 #endif
 }
 

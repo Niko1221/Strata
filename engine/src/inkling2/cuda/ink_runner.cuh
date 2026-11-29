@@ -15,9 +15,14 @@
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
 #include "ink_kernels.cuh"
+#include "ink_cmp_resmix.cuh"
+#include "ink_cmp_rescat.cuh"
+#include "ink_cmp_ctrl.cuh"
+#include "ink_cmp_apply.cuh"
 #include "ink_manifest.hpp"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_kernels.cuh"
+#include "ink_cmp_pf_gqa3.cuh"
 #include "ink_rtx5090_fp8.cuh"
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
@@ -2557,6 +2562,7 @@ struct InkCudaRunner {
     int      logits_cap = 0;
     int      screen_cap = 8;          // 8 baseline, 24 when STRATA_INK_RTX5090=1 (single-pass M<=24!)
     float   *d_dot_hat = nullptr;     // [screen_cap, 200058] for screened argmax
+    __half  *d_hs_split = nullptr;    // [2, screen_cap(<=32), 2304] h split into 2 fp16 terms (STRATA_INK_CMP tensor-core screen)
     float   *d_h_norm2 = nullptr;     // [screen_cap]
     int     *d_max_lb = nullptr;      // [screen_cap]
     int32_t *d_cand_ids = nullptr;    // [screen_cap, 4096]
@@ -2928,7 +2934,7 @@ struct InkCudaRunner {
             const size_t rtx_extra_res =
                 ((s120_r.fp8_cache && !m.ls_active) ? ((size_t)s120_r.ws_extra_fp8_mib << 20) : 0ull) +
                 ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && m.man.has_dspark) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
-                (s120_r.tc_attn ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
+                ((s120_r.tc_attn || ink_cmp_tc_on(m.sm_cc)) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
             // RTX 5060 Ti row ("compact"): the all-VRAM expert set sizes the workspaces after the K/V itself, so its own, smaller reserve is used.
             // Every other case, with every switch off included, keeps the shipped reserve (the 5060 Ti hand-over applied the smaller one to every
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
@@ -3151,7 +3157,7 @@ struct InkCudaRunner {
 
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
-                                               sm120_cfg(m.primary_gpu).tc_attn ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
+                                               (sm120_cfg(m.primary_gpu).tc_attn || ink_cmp_tc_on(m.sm_cc)) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
@@ -3234,6 +3240,7 @@ struct InkCudaRunner {
             if (!skip_bf16_screen) {
                 const size_t dot_cols = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? (size_t)rtx5090::kBspecV8 : (size_t)kInkVocabUnpad;
                 al(d_dot_hat, (size_t)screen_cap * dot_cols);
+                if (ink_cmp_tc_on(m.sm_cc)) al(d_hs_split, (size_t)2 * 32 * kInkHidden);   // STRATA_INK_CMP tensor-core screen
                 al(d_h_norm2, (size_t)screen_cap);
                 al(d_max_lb, (size_t)screen_cap);
                 al(d_cand_ids, (size_t)screen_cap * 4096);
@@ -3725,17 +3732,17 @@ struct InkCudaRunner {
             if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
         } else if (M <= 16) {
             if (M == 1) {
-                k_ink_ctrl_down_smallM<1><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<1><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+                if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 1, d_ctrl_cat, w_down, nullptr, nullptr, d_ctrl_gate, M, D2))) k_ink_ctrl_down_smallM<1><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
+                if (!(M >= 2 && ink_cmp_tc_on(m.sm_cc) && cmpapply::apply(st, cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D))) k_ink_ctrl_apply_smallM<1><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
             } else if (M <= 4) {
-                k_ink_ctrl_down_smallM<4><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<4><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+                if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 1, d_ctrl_cat, w_down, nullptr, nullptr, d_ctrl_gate, M, D2))) k_ink_ctrl_down_smallM<4><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
+                if (!(M >= 2 && ink_cmp_tc_on(m.sm_cc) && cmpapply::apply(st, cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D))) k_ink_ctrl_apply_smallM<4><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
             } else if (M <= 8) {
-                k_ink_ctrl_down_smallM<8><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<8><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+                if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 1, d_ctrl_cat, w_down, nullptr, nullptr, d_ctrl_gate, M, D2))) k_ink_ctrl_down_smallM<8><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
+                if (!(M >= 2 && ink_cmp_tc_on(m.sm_cc) && cmpapply::apply(st, cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D))) k_ink_ctrl_apply_smallM<8><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
             } else {
-                k_ink_ctrl_down_smallM<16><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<16><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+                if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 1, d_ctrl_cat, w_down, nullptr, nullptr, d_ctrl_gate, M, D2))) k_ink_ctrl_down_smallM<16><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
+                if (!(M >= 2 && ink_cmp_tc_on(m.sm_cc) && cmpapply::apply(st, cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D))) k_ink_ctrl_apply_smallM<16><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
             }
             if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
         } else if (rtx5090::dense_opt_on() && w_gf_f32) {
@@ -4021,7 +4028,8 @@ struct InkCudaRunner {
         const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
         const bool is_fp16 = cur_attn_fp16 && (names[0].find(".attn.") != std::string::npos);
-        const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+        const bool cmp_tc = !is_fp16 && ink_cmp_tc_on(cur_cc) && (K % 32) == 0 && M >= 2 && M <= 16;
+        const int bf16_gemv_max = cmp_tc ? 16 : (is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7));
         bool can_fuse = (count <= 5) && ((ti0.fmt == FMT_BF16 && M <= bf16_gemv_max) || (ti0.fmt == FMT_Q8ROW && M <= 16) ||
                                          (ti0.fmt == FMT_SF4 && M <= 16) || (ti0.fmt == FMT_Q8_0F && q8f_ok(M, K)));
         InkMultiProj mp{};
@@ -4051,6 +4059,12 @@ struct InkCudaRunner {
                 return;
             }
             if (ti0.fmt == FMT_BF16) {
+                if (cmp_tc) {
+                    const int g16 = (mp.cumN[count] + 15) / 16;
+                    if (M <= 8) k_ink_gemv_multi_bf16_tcx<1, 4, 2, 32><<<g16, 128, 0, st>>>(mp, X, M, K);
+                    else        k_ink_gemv_multi_bf16_tcx<2, 4, 2, 32><<<g16, 128, 0, st>>>(mp, X, M, K);
+                    return;
+                }
                 if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
@@ -4101,12 +4115,17 @@ struct InkCudaRunner {
 
         if (ti.fmt == FMT_BF16) {
             const bool is_fp16 = cur_attn_fp16 && (tname.find(".attn.") != std::string::npos);
-            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+            const bool cmp_tc = !is_fp16 && ink_cmp_tc_on(cur_cc) && (K % 32) == 0 && M >= 2 && M <= 16;
+            const int bf16_gemv_max = cmp_tc ? 16 : (is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7));
             if (M <= bf16_gemv_max) {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
-                if (is_fp16) {
+                if (cmp_tc) {
+                    const int g16 = (N + 15) / 16;
+                    if (M <= 8) k_ink_gemv_multi_bf16_tcx<1, 4, 2, 32><<<g16, 128, 0, st>>>(mp, X, M, K);
+                    else        k_ink_gemv_multi_bf16_tcx<2, 4, 2, 32><<<g16, 128, 0, st>>>(mp, X, M, K);
+                } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
@@ -4136,7 +4155,12 @@ struct InkCudaRunner {
                 gemm_bf16_compat(reinterpret_cast<const __nv_bfloat16*>(W), X, Y, M, N, K, N, reuse_x_bf16, false);
             }
         } else if (ti.fmt == FMT_F32) {
-            if (M <= 16) {
+            if (M <= 16 && N <= 256 && (K % 4) == 0 && ink_cmp_tc_on(cur_cc)) {
+                if (M == 1)      k_ink_gemv_f32_rowcta<1><<<N, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
+                else if (M <= 4) k_ink_gemv_f32_rowcta<4><<<N, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
+                else if (M <= 8) k_ink_gemv_f32_rowcta<8><<<N, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
+                else             k_ink_gemv_f32_rowcta<16><<<N, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
+            } else if (M <= 16) {
                 const int grid = (N + 7) / 8;
                 if (M == 1)      k_ink_gemv_f32<1><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
                 else if (M <= 4) k_ink_gemv_f32<4><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
@@ -4389,7 +4413,7 @@ struct InkCudaRunner {
                     }
                     has_pre_amax = true;
                 } else {
-                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v);
+                    if (!(ink_cmp_tc_on(m.sm_cc) && attn_res_mix_cmp_s(st, stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v))) k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v);
                 }
                 in_q = d_mixed;
                 in_k = is_swa ? d_mixed : (d_mixed + 1 * n_hid);
@@ -4439,7 +4463,9 @@ struct InkCudaRunner {
                 }
                 in_q = d_inp0; in_k = d_inp1; in_v = d_inp2;
             } else if (ink_rtx5060ti_cfg(m.primary_gpu).enabled) {
-                k_ink_attn_res_3x_cat_rms<<<dim3(M, 4), 256, 0, st>>>(
+                if (!(ink_cmp_tc_on(m.sm_cc) && cmpres::res_3x(st,
+                    stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ip - m.man.c.core_start],
+                    d_mixed, d_msgs, (M <= 16) ? d_ctrl_cat : nullptr, M, kInkHidden))) k_ink_attn_res_3x_cat_rms<<<dim3(M, 4), 256, 0, st>>>(
                     stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ip - m.man.c.core_start],
                     d_mixed, d_msgs, (M <= 16) ? d_ctrl_cat : nullptr, M, kInkHidden);
                 const float* src0 = d_mixed;
@@ -4504,17 +4530,17 @@ struct InkCudaRunner {
                     if (M <= 16) {
                         constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
                         if (M == 1) {
-                            k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                            k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                         } else if (M <= 4) {
-                            k_ink_ctrl_3x_down_smallM<4><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                            k_ink_ctrl_3x_apply_smallM<4><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<4><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<4><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                         } else if (M <= 8) {
-                            k_ink_ctrl_3x_down_smallM<8><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                            k_ink_ctrl_3x_apply_smallM<8><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<8><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<8><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                         } else {
-                            k_ink_ctrl_3x_down_smallM<16><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                            k_ink_ctrl_3x_apply_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<16><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                            if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                         }
                         k_ink_rms_norm_3x<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
                     } else {
@@ -4545,7 +4571,9 @@ struct InkCudaRunner {
                         stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ci],
                         d_mixed, d_msgs, need_cat3 ? d_ctrl_cat : nullptr, M, kInkHidden);
                 } else {
-                    k_ink_attn_res_3x_cat_rms<<<dim3(M, 4), 256, 0, st>>>(
+                    if (!(ink_cmp_tc_on(m.sm_cc) && cmpres::res_3x(st,
+                        stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ci],
+                        d_mixed, d_msgs, need_cat3 ? d_ctrl_cat : nullptr, M, kInkHidden))) k_ink_attn_res_3x_cat_rms<<<dim3(M, 4), 256, 0, st>>>(
                         stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ci],
                         d_mixed, d_msgs, need_cat3 ? d_ctrl_cat : nullptr, M, kInkHidden);
                 }
@@ -4604,17 +4632,17 @@ struct InkCudaRunner {
                 } else if (M <= 16) {
                     constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
                     if (M == 1) {
-                        k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                        k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     } else if (M <= 4) {
-                        k_ink_ctrl_3x_down_smallM<4><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                        k_ink_ctrl_3x_apply_smallM<4><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<4><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<4><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     } else if (M <= 8) {
-                        k_ink_ctrl_3x_down_smallM<8><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                        k_ink_ctrl_3x_apply_smallM<8><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<8><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<8><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     } else {
-                        k_ink_ctrl_3x_down_smallM<16><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
-                        k_ink_ctrl_3x_apply_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpctrl::down(st, 3, d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2))) k_ink_ctrl_3x_down_smallM<16><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::apply3(st, src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D))) k_ink_ctrl_3x_apply_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     }
                     k_ink_rms_norm_3x<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
                 } else {
@@ -5022,7 +5050,7 @@ struct InkCudaRunner {
             const bool mc_bspec = (mode == 3 && d_bspec_k && d_bspec_v && d_bspec_sconv);
             if (!use_rtx_pf_attn && !use_fp16_flash && !use_mc_fp8rel) {
                 const int rel_md = (mode == 3 && !mc_bspec) ? std::min(kInkRelExtent, cur_max_pos + 1) : kInkRelExtent;
-                if (rel_md == kInkRelExtent) k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
+                if (rel_md == kInkRelExtent) { const float* rp_ = (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"); if (!(ink_cmp_tc_on(m.sm_cc) && cmpapply::rel_table(st, d_r, rp_, d_rel_table, M))) k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, rp_, d_rel_table, M); }
                 else                         k_ink_rel_table_md<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M, rel_md);
             }
             if (use_fp16_flash) {
@@ -5135,7 +5163,7 @@ struct InkCudaRunner {
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
-                if (!is_swa && !dpol_short_kv && sm120_cfg(m.primary_gpu).tc_attn && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
+                if (!is_swa && !dpol_short_kv && (sm120_cfg(m.primary_gpu).tc_attn || ink_cmp_tc_on(cur_cc_attn())) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                     tc_done = tcattn::launch(st, d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
                                              (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
@@ -5191,9 +5219,13 @@ struct InkCudaRunner {
                 const dim3 gpf(kInkHeads, (M + 63) / 64);
                 if (qkv_bf16_io) {
                     if (is_swa) rtx5090::k_ink_flash_gqa_pf_sm120<32, true><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
+                    else if (ink_cmp_tc_on(m.sm_cc)) { rtx5090::pf_g3_prepare<64, true>();
+                        rtx5090::k_ink_flash_gqa_pf_g3<64, true><<<dim3(kInkKVHeads, (M + 63) / 64), 384, rtx5090::pf_g3_smem<64>(), st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr); }
                     else        rtx5090::k_ink_flash_gqa_pf_sm120<64, true><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
                 } else {
                     if (is_swa) rtx5090::k_ink_flash_gqa_pf_sm120<32, false><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
+                    else if (ink_cmp_tc_on(m.sm_cc)) { rtx5090::pf_g3_prepare<64, false>();
+                        rtx5090::k_ink_flash_gqa_pf_g3<64, false><<<dim3(kInkKVHeads, (M + 63) / 64), 384, rtx5090::pf_g3_smem<64>(), st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr); }
                     else        rtx5090::k_ink_flash_gqa_pf_sm120<64, false><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
                 }
             } else if (mode == 0 && M >= 64 && cur_cc >= 80 && m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm && !t2_attn) {
@@ -5413,7 +5445,7 @@ struct InkCudaRunner {
                     constexpr int D = kInkHidden;
                     if (M <= 16) {
                         const auto* tr = fp8_sm.tr;
-                        k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, D);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpres::mlp_res(st, stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, D))) k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, D);
                         if (M == 1) {
                             opt5060::k_ctrl_1x_down_fp8<1><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, tr->w_ctrl_dn[ci][3], tr->sc_ctrl_dn[ci][3], d_ctrl_gate, M);
                             opt5060::k_ctrl_1x_apply_fp8<1><<<D / 16, 256, 0, st>>>(d_moe_in, d_msgs + 3 * n_hid, d_ctrl_gate, tr->w_ctrl_gf[ci][3], tr->sc_ctrl_gf[ci][3], d_moe_in, M);
@@ -5435,7 +5467,7 @@ struct InkCudaRunner {
                     }
                 } else if (m.tinfo(p + ".controllers.mlp.down_weight").fmt == FMT_Q8ROW) {
                     if (M <= 16) {
-                        k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && cmpres::mlp_res(st, stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden))) k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden);
                         run_loop_control_q8_norm(
                             d_moe_in, d_msgs + 3 * n_hid,
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.down_weight"),
@@ -5443,7 +5475,7 @@ struct InkCudaRunner {
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.forget_weight"),
                             mlp_nw, d_moe_in, M, /*cat_ready=*/true);
                     } else {
-                        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden);
+                        if (!(ink_cmp_tc_on(m.sm_cc) && attn_res_mix_cmp_s(st, stp, q_mlp, d_moe_in, 1, M, kInkHidden))) k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden);
                         run_loop_control_q8_norm(
                             d_moe_in, d_msgs + 3 * n_hid,
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.down_weight"),
@@ -5469,7 +5501,7 @@ struct InkCudaRunner {
                             stp, q_mlp, d_msgs + 3 * msg_stride, d_moe_in, fp8_eng.d_x_fp8, M, M_pad_m, kInkHidden);
                     }
                 } else {
-                    k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden);
+                    if (!(ink_cmp_tc_on(m.sm_cc) && cmpres::mlp_res(st, stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden))) k_ink_mlp_res_cat_rms<<<M, 256, 0, st>>>(stp, q_mlp, d_msgs + 3 * n_hid, d_moe_in, d_ctrl_cat, M, kInkHidden);
                 }
                 run_loop_control_norm(
                     d_moe_in, d_msgs + 3 * msg_stride,
@@ -5484,7 +5516,7 @@ struct InkCudaRunner {
                     if (pf_bf16_res) rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                     else             rtx5090::k_ink_attn_res_mix_1pass<false><<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                 } else {
-                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
+                    if (!(ink_cmp_tc_on(m.sm_cc) && attn_res_mix_cmp_s(st, stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw))) k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                 }
             }
         }
@@ -5770,7 +5802,7 @@ struct InkCudaRunner {
                 rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(
                     stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
             } else {
-                k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+                if (!(ink_cmp_tc_on(m.sm_cc) && attn_res_mix_cmp_s(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden))) k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
             }
             k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
             if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
@@ -5877,7 +5909,7 @@ struct InkCudaRunner {
         for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
         stp.p[n_blocks] = d_cur;
         stp.count = n_blocks + 1;
-        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+        if (!(ink_cmp_tc_on(m.sm_cc) && attn_res_mix_cmp_s(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden))) k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
         k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
         if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
     }
@@ -7063,7 +7095,8 @@ struct InkCudaRunner {
                 const int mc = std::min(screen_cap, M - m0);
                 const float* hm = d_h_norm + (size_t)m0 * kInkHidden;
                 k_ink_row_l2norm<<<mc, 256, 0, st>>>(hm, d_h_norm2, d_max_lb, d_cand_cnt, mc);
-                if (mc == 1) {
+                if (screen_pass1_cmp_tc(hm, mc, V)) {
+                } else if (mc == 1) {
                     k_ink_screen_pass1_multiM<1><<<g1, 256, 0, st>>>(
                         m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps,
                         hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
@@ -7108,6 +7141,21 @@ struct InkCudaRunner {
         INK_CK(cudaStreamSynchronize(st));
     }
 
+    int cur_cc_attn() const { return m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc; }
+    // screen pass 1: tensor cores with STRATA_INK_CMP on sm_80, else the original kernel
+    bool screen_pass1_cmp_tc(const float* hm, int mc, int V) {
+        const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
+        if (!ink_cmp_tc_on(cur_cc) || d_hs_split == nullptr || mc > 32) return false;
+        const int n = mc * kInkHidden;
+        k_ink_split2_f16<<<std::min(256, (n + 255) / 256), 256, 0, st>>>(hm, d_hs_split, n);
+        const int g16 = (V + 15) / 16;
+        if (mc <= 8)       k_ink_screen_pass1_tc2<1><<<g16, 128, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, d_hs_split, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+        else if (mc <= 16) k_ink_screen_pass1_tc2<2><<<g16, 128, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, d_hs_split, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+        else if (mc <= 24) k_ink_screen_pass1_tc2<3><<<g16, 128, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, d_hs_split, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+        else               k_ink_screen_pass1_tc2<4><<<g16, 128, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, d_hs_split, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+        return true;
+    }
+
     // Opt-in Batched Exact Screened Argmax for M up to max_batch (e.g. C64 x 8 = 512 rows, ZERO 400 MiB d_logits!)
     void head_argmax_exact_batch(int M, int32_t* h_out_ids) {
         const auto& ui = m.tinfo("model.llm.unembed.weight");
@@ -7119,7 +7167,8 @@ struct InkCudaRunner {
                 const int mc = std::min(8, M - m0);
                 const float* hm = d_h_norm + (size_t)m0 * kInkHidden;
                 k_ink_row_l2norm<<<mc, 256, 0, st>>>(hm, d_h_norm2, d_max_lb, d_cand_cnt, mc);
-                if (mc == 1) {
+                if (screen_pass1_cmp_tc(hm, mc, V)) {
+                } else if (mc == 1) {
                     k_ink_screen_pass1_multiM<1><<<g1, 256, 0, st>>>(
                         m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps,
                         hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
