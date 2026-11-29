@@ -201,8 +201,11 @@ test('#6516 idle-parent follow-up tracks helper replies and supports per-helper 
   // Verify through real bridge messageHelper + stopHelper when rt is active:
   const bridgeSrc = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
   assert.match(bridgeSrc, /function watchIdleHelper\(c, runtime, parentSessionId, helperId\)/);
+  assert.match(bridgeSrc, /runtime\.gw\.openStream\('session\/follow'/);
   assert.match(bridgeSrc, /await interruptChild\(rt, idle\.parentSessionId, id\)/);
   assert.match(bridgeSrc, /subagents\/interruptByParent/);
+  const rowSrc = readFileSync(new URL('../src/components/SubagentRow.tsx', import.meta.url), 'utf8');
+  assert.match(rowSrc, /<p>\{tr\(a\.description\)\}<\/p>/);
   // Also verify helper-idle when no runtime is alive (parent idle & Harness stopped) gives actionable explanation
   await assert.rejects(
     () => bridge.messageHelper({ chatId: 'chat-idle', helperId: 'child-9', text: 'Follow up' }),

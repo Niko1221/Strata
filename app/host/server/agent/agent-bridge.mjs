@@ -383,8 +383,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const turn = chatId ? chats.get(chatId)?.turn : null;
       const helper = turn?.children.get(r.strataHelperId ?? value.agentId);
       const items = parseQuestions(r.questions);
-      // A goal or a plan step runs without anyone there: a question would stall it, so it is declined at once (the model reads "could not be answered" and goes on).
-      if (!turn || turn.finished || turn.stopping || turn.goalRun || turn.plan || !turn.announceQuestion || !items.length) {
+      // An unattended plan step cannot answer a UI question; interactive chats and /goal runs route questions to the user (#7265).
+      if (!turn || turn.finished || turn.stopping || turn.plan || !turn.announceQuestion || !items.length) {
         void runtime.gw.answerEvent({ clientId: runtime.clientId, eventId: value.eventId, outcome: 'next' }).catch(() => {});
       } else {
         const id = String(r.wait?.callId ?? value.eventId);
@@ -912,6 +912,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     function loseChild(child, message) {
       child.follow?.close();
+      child.follow = null;
       if (turn.finished || child.done) return;
       child.noticed = true; // The lost stream can no longer confirm a report.
       if (!child.stopTask) void interruptChild(runtime, sessionId, child.id).catch(() => {});
@@ -934,9 +935,23 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     function openChild(d) {
       const id = d.childId;
-      if (!id || turn.children.has(id)) return;
+      if (!id) return;
+      const existing = turn.children.get(id);
+      if (existing) {
+        if ((d.mode ?? existing.mode) === 'continuable' && existing.done) {
+          existing.done = false;
+          existing.confirmedEnd = false;
+          existing.cp.status = 'queued';
+          existing.cp.endedAt = null;
+          existing.guard.newInstruction();
+          emitRow(existing, true);
+          if (!existing.follow) existing.reattach?.();
+        }
+        return;
+      }
+      const mode = d.mode ?? 'unknown';
       const cp = new ChildProjector({ id, name: d.label || 'Helper' });
-      const child = { id, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1 };
+      const child = { id, mode, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1, emitRow: null, reattach: null };
       turn.children.set(id, child);
       emitRow(child, true);
       const fold = (item, replay = false) => {
@@ -970,16 +985,22 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         }
         if (row) emitRow(child);
       };
-      child.follow = runtime.gw.openStream('session/follow', {
-        request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: d.mode ?? 'unknown' }, assistantStream: true },
-      }, {
-        onItem: item => {
-          if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
-          fold(item);
-        },
-        onEnd: () => loseChild(child, 'Lost contact with this helper.'),
-        onError: e => { log(`agent · helper stream ended: ${e.message}`); loseChild(child, 'Lost contact with this helper.'); },
-      });
+      const attachFollow = () => {
+        child.follow?.close();
+        child.follow = runtime.gw.openStream('session/follow', {
+          request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: child.mode }, assistantStream: true },
+        }, {
+          onItem: item => {
+            if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
+            fold(item);
+          },
+          onEnd: () => loseChild(child, 'Lost contact with this helper.'),
+          onError: e => { log(`agent · helper stream ended: ${e.message}`); loseChild(child, 'Lost contact with this helper.'); },
+        });
+      };
+      child.emitRow = (force = false) => emitRow(child, force);
+      child.reattach = attachFollow;
+      attachFollow();
       // A late reader still gets the final row: flush any row held back by the throttle.
       child.flush = after(500, function tick() { if (turn.finished) return; if (child.rowPending) emitRow(child, true); child.flush = after(500, tick); });
     }
@@ -1670,7 +1691,9 @@ ${note.text}
     const cp = new ChildProjector({ id: helperId, name: prev?.name ?? 'Helper', task: prev?.description ?? '' });
     if (Array.isArray(prev?.steps)) cp.steps = prev.steps.slice(-20);
     if (Array.isArray(prev?.replies)) cp.replies = prev.replies.slice(-50);
-    const entry = { id: helperId, parentSessionId, cp, done: false, close: null };
+    cp.status = 'queued';
+    cp.endedAt = null;
+    const entry = { id: helperId, parentSessionId, cp, done: false, sawLiveEvent: false, close: null };
     c.idleHelpers.set(helperId, entry);
     const syncLast = () => {
       const snap = cp.agent();
@@ -1680,11 +1703,28 @@ ${note.text}
         c.last.agents = at >= 0 ? list.map((a, i) => i === at ? snap : a) : [...list, snap];
       }
     };
-    const stream = runtime.gw.follow(helperId, item => {
+    syncLast();
+    const handleItem = (item, replay = false) => {
+      if (item.type === 'snapshot') {
+        for (const r of item.records ?? []) if (r.type === 'event') handleItem({ type: 'event', event: r.event }, true);
+        return;
+      }
+      if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && ['turn/start', 'step/start', 'tool/call'].includes(item.event?.type)))) {
+        entry.sawLiveEvent = true;
+      }
       cp.consume(item);
       syncLast();
-      if (cp.finished) { entry.done = true; stream?.close?.(); }
-    }, () => { entry.done = true; });
+      if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); }
+    };
+    const stream = typeof runtime.gw.openStream === 'function'
+      ? runtime.gw.openStream('session/follow', {
+          request: { address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true },
+        }, {
+          onItem: item => handleItem(item),
+          onEnd: () => { entry.done = true; },
+          onError: () => { entry.done = true; },
+        })
+      : runtime.gw.follow?.(helperId, item => handleItem(item), () => { entry.done = true; });
     entry.close = () => { entry.done = true; stream?.close?.(); };
     return entry;
   }
@@ -1700,8 +1740,19 @@ ${note.text}
       const receipt = await rt.gw.rpc('subagents/prompt', { request: { requestId: `helper-${randomUUID()}`, parentSessionId: parent, childSessionId: String(helperId), mode: 'continuable', delivery: delivery === 'steer' ? 'steer' : 'queue', content: [{ type: 'text', text: clean }] } });
       const c = chat(chatId);
       const liveChild = c.turn?.children.get(String(helperId));
-      if (liveChild) liveChild.guard.newInstruction();
-      else if (typeof rt.gw.follow === 'function') watchIdleHelper(c, rt, parent, String(helperId));
+      if (liveChild) {
+        liveChild.guard.newInstruction();
+        if (liveChild.done) {
+          liveChild.done = false;
+          liveChild.confirmedEnd = false;
+          liveChild.cp.status = 'queued';
+          liveChild.cp.endedAt = null;
+          liveChild.emitRow?.(true);
+          if (!liveChild.follow) liveChild.reattach?.();
+        }
+      } else if (typeof rt.gw.openStream === 'function' || typeof rt.gw.follow === 'function') {
+        watchIdleHelper(c, rt, parent, String(helperId));
+      }
       return { ok: true, messageId: receipt?.messageId ?? null, delivery: delivery === 'steer' ? 'steer' : 'queue' };
     } catch (e) {
       log(`agent · message for a helper refused: ${String(e?.message ?? e).slice(0, 200)}`);

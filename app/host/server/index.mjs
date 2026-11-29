@@ -15,7 +15,7 @@ import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
@@ -1006,7 +1006,7 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
-const guard = createRequestGuard({ port: PORT, bind: HOST });
+const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
 const server = http.createServer(async (req, res) => {
   const url = requestUrl(req);
   if (!url) return badRequest(res);   // #4397: a bad Host or request target is a 400, never an unhandled rejection
@@ -1778,8 +1778,20 @@ async function api(req, res, path, method, url) {
   if (skillDelete && method === 'DELETE') {
     const skill = skillState.find(s => s.id === decodeURIComponent(skillDelete[1]));
     if (!skill) return error(res, 404, 'Skill not found.');
-    if (skill.source !== 'created') return error(res, 400, 'Only a skill you wrote here can be removed from this page.');
-    rmSync(join(CREATED_SKILLS, skill.id.replace(/^my-/, '')), { recursive: true, force: true });
+    if (skill.source === 'bundled') return error(res, 400, 'Built-in skills cannot be deleted. You can turn them off instead.');
+    const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
+    if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
+    const slug = skill.id.replace(/^(?:my|ws)-/, '');
+    const targetDir = slug ? resolve(baseDir, slug) : '';
+    const allowedRoot = resolve(baseDir);
+    if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
+    if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+    const saved = store.get();
+    const nextPrefs = { ...(saved.skillPreferences ?? {}) };
+    delete nextPrefs[skill.id];
+    const nextEdits = { ...(saved.skillEdits ?? {}) };
+    delete nextEdits[skill.id];
+    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits });
     skillState = skillState.filter(s => s.id !== skill.id);
     syncAgentSkills();
     hub.send('skills', skillState);

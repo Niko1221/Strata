@@ -7,7 +7,7 @@
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
@@ -178,17 +178,23 @@ function isForeign(root, name, manifest) {
   return !(manifest === null && looksWritten(root, name));
 }
 
-/** Move a folder Strata wrote out of the scanned folder into `skills-removed/<name>-<time>`, so a skill whose source went missing for a moment can be put back. */
-function moveAside(root, name) {
-  const from = join(root, name), bin = join(dirname(root), SKILLS_REMOVED);
-  mkdirSync(bin, { recursive: true });
-  const to = join(bin, `${name}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
-  try { renameSync(from, to); } catch {
-    cpSync(from, to, { recursive: true });                  // a rename can fail on Windows while a watcher holds the folder
-    rmSync(from, { recursive: true, force: true });
+/** Move a user-created or workspace skill folder into `skills-removed/<name>-<time>` (#7209). */
+export function archiveSkillFolder(sourceDir, removedRoot) {
+  const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
+  mkdirSync(removedRoot, { recursive: true });
+  const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
+  try { renameSync(sourceDir, to); } catch {
+    cpSync(sourceDir, to, { recursive: true });
+    rmSync(sourceDir, { recursive: true, force: true });
   }
   try {
-    const old = readdirSync(bin, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
-    for (const gone of old.slice(0, Math.max(0, old.length - KEEP_REMOVED))) rmSync(join(bin, gone), { recursive: true, force: true });
+    const old = readdirSync(removedRoot, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+    for (const gone of old.slice(0, Math.max(0, old.length - KEEP_REMOVED))) rmSync(join(removedRoot, gone), { recursive: true, force: true });
   } catch { /* the backups are a convenience */ }
+  return to;
+}
+
+/** Move a folder Strata wrote out of the scanned folder into `skills-removed/<name>-<time>`, so a skill whose source went missing for a moment can be put back. */
+function moveAside(root, name) {
+  archiveSkillFolder(join(root, name), join(dirname(root), SKILLS_REMOVED));
 }
