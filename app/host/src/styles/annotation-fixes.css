@@ -1,11 +1,11 @@
 /* Review annotations, 9 October 2026. */
 :root, [data-theme='dark'] {
-  --st-focus: var(--st-accent);
+  --st-focus: var(--st-accent-text);
   --st-dialog-height: min(680px, calc(100dvh - 48px));
   --st-chart-decode: #10b981;
   --st-chart-prefill: #0a7854;
 }
-[data-theme='dark'] { --st-chart-decode: #34d399; --st-chart-prefill: #228963; }
+[data-theme='dark'] { --st-focus: var(--st-accent); --st-chart-decode: #34d399; --st-chart-prefill: #228963; }
 /* Crisp keyboard focus rings across buttons, links, inputs, and composer without disturbing mouse clicks. */
 :focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
