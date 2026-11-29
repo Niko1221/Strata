@@ -89,6 +89,8 @@ struct InkMoeWorkspace {
     InkQ8_1_G64* hq_sk = nullptr;   // [P, 18]
     InkQ8_1_G32* xq_g32 = nullptr;  // [M, 72] (native GGUF DP4A activation reuse)
     InkQ8_1_G32* hq_g32 = nullptr;  // [P, 36]
+    __half*  x_f16    = nullptr;    // [M, 2304] (sm_70/75 bn128: clamped FP16 gate/up input)
+    __half*  h_f16    = nullptr;    // [P, 1152] (sm_70/75 bn128: clamped FP16 down input)
     void*    raw_buf  = nullptr;
     size_t   raw_bytes = 0;
     int      cap_M    = 0;
@@ -131,6 +133,8 @@ struct InkMoeWorkspace {
         const size_t o_hqsk    = bump(compact_sf4_only ? 256u : (P * (kInkInter / 64) * sizeof(InkQ8_1_G64)));
         const size_t o_xqg32   = bump(compact_sf4_only ? 256u : (M * (kInkHidden / 32) * sizeof(InkQ8_1_G32)));
         const size_t o_hqg32   = bump(compact_sf4_only ? 256u : (P * (kInkInter / 32) * sizeof(InkQ8_1_G32)));
+        const size_t o_xf16    = bump(compact_sf4_only ? 0u : (M * kInkHidden * sizeof(__half)));
+        const size_t o_hf16    = bump(compact_sf4_only ? 0u : (P * kInkInter * sizeof(__half)));
 
         raw_bytes = off;
         {
@@ -161,6 +165,8 @@ struct InkMoeWorkspace {
         hq_sk      = (InkQ8_1_G64*)(base + o_hqsk);
         xq_g32     = (InkQ8_1_G32*)(base + o_xqg32);
         hq_g32     = (InkQ8_1_G32*)(base + o_hqg32);
+        x_f16      = compact_sf4_only ? nullptr : (__half*)(base + o_xf16);   // no FP16 copies in the compact layout: the kernels
+        h_f16      = compact_sf4_only ? nullptr : (__half*)(base + o_hf16);   // that read them are not launched then
     }
 
     void free_all() {
@@ -2887,6 +2893,19 @@ inline bool ink_has_wmma_f16() {
     });
 }
 
+// sm_70 (V100, Titan V) and sm_75 (T4, RTX 20): the cards on which k_ink_moe_wmma_f16_bn128 was measured faster than the kernel it
+// replaces. Other compute capability 7.x parts (sm_72) keep the older kernel.
+inline bool ink_is_sm70_or_sm75() {
+    static strata::core::PerDeviceFlag flag;
+    const int dev = ink_cap_device();
+    return flag.get(dev, [dev] {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        const int cc = p.major * 10 + p.minor;
+        return cc == 70 || cc == 75;
+    });
+}
+
 // Persistent Coalesced 256-Thread INT8 Tensor Core S_K MoE Kernel (sm_80..sm_121: GU=true -> Gate+Up+SITU, GU=false -> Paired-2-Row Down)
 // All 256 threads cooperate (8 coalesced lanes/row x 32 rows/wave x 4 waves = 128 rows) with compile-time FMT dispatch!
 template <bool GU, int TR, int FMT>
@@ -4147,6 +4166,269 @@ __global__ void __launch_bounds__(256, 4) k_ink_moe_wmma_f16_bk64(
     (void)sec4_base; (void)experts; (void)tb; (void)act_f32; (void)topk_w; (void)out_buf;
 #endif
 }
+
+// FP32 -> FP16 with the clamp k_ink_moe_wmma_f16_bk64 applies to its activations (the same values, made once)
+__global__ void __launch_bounds__(256) k_ink_f32_to_f16_clamp(const float* __restrict__ x, __half* __restrict__ y, size_t n4) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+        const float4 v = reinterpret_cast<const float4*>(x)[i];
+        __half2 h[2];
+        h[0] = __floats2half2_rn(fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+        h[1] = __floats2half2_rn(fminf(fmaxf(v.z, -65504.0f), 65504.0f), fminf(fmaxf(v.w, -65504.0f), 65504.0f));
+        reinterpret_cast<uint2*>(y)[i] = *reinterpret_cast<const uint2*>(h);
+    }
+}
+
+// SF4, 16 weights (8 bytes, low nibble first): h[i] = (w[2i], w[2i+1]) * hsc exactly as __hmul2(s_e2m1[byte], hsc). The E2M1 nibble's
+// 3 magnitude bits placed at FP16 bits 9..11 (and its sign at bit 15) are the FP16 number e2m1 * 2^-14, so e2m1 * hsc is that number
+// times hsc * 2^14, which is exact (a power of two) while |hsc| < 4; one rounding of the same product either way. Larger scales use the table.
+__device__ __forceinline__ void ink_wmma_dec_sf4x16(uint4 pw, __half hsc, const __half2* s_e2m1, __half2 (&h)[8]) {
+    const uint32_t wd[2] = {pw.x, pw.y};
+    if (__habs(hsc) < __float2half_rn(4.0f)) {
+        const __half2 s2 = __half2half2(__hmul(hsc, __float2half_rn(16384.0f)));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t byte = (wd[j] >> (8 * i)) & 0xFFu;
+                const uint32_t x = (byte & 0xFu) | ((byte & 0xF0u) << 12);          // nibbles at bits 0..3 and 16..19
+                const uint32_t bits = ((x & 0x00070007u) << 9) | ((x & 0x00080008u) << 12);
+                h[j * 4 + i] = __hmul2(*reinterpret_cast<const __half2*>(&bits), s2);
+            }
+        }
+    } else {
+        const __half2 hsc2 = __half2half2(hsc);
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) h[j * 4 + i] = __hmul2(s_e2m1[(wd[j] >> (8 * i)) & 0xFFu], hsc2);
+    }
+}
+// MX8, 16 E4M3 weights and their UE8M0 scale byte: h = RN_fp16(e4m3 * 2^(e - 127)), the value bk64 makes as an FP32 product rounded to FP16.
+// The 7 magnitude bits of an E4M3 byte at FP16 bits 7..13 (sign at 15) are the FP16 number e4m3 * 2^-8 (normals and subnormals alike), so the
+// product is that number times 2^(e - 119), one FP16 multiply, exact up to its one rounding while 2^(e - 119) is an FP16 number
+// (e - 119 in -24..15). NaN bytes (0x7F / 0xFF, read as 0 by e4m3_to_f32_compute), other scales: the FP32 path.
+__device__ __forceinline__ void ink_wmma_dec_mx8x16(uint4 pw, uint32_t psc, const float* s_e4, __half2 (&h)[8]) {
+    const uint32_t wu[4] = {pw.x, pw.y, pw.z, pw.w};
+    const int k3 = (int)psc - 119;
+    uint32_t nan_any = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) nan_any |= ((wu[i] & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+    if (psc != 255u && psc != 0u && k3 >= -24 && k3 <= 15 && nan_any == 0u) {
+        const unsigned short sb = (k3 >= -14) ? (unsigned short)((k3 + 15) << 10) : (unsigned short)(1u << (k3 + 24));
+        const __half2 sc2 = __half2half2(__ushort_as_half(sb));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = wu[i];
+            const uint32_t x0 = (u & 0xFFu) | ((u & 0xFF00u) << 8);              // bytes 0, 1 at bits 0..7 and 16..23
+            const uint32_t x1 = ((u >> 16) & 0xFFu) | ((u >> 8) & 0x00FF0000u);  // bytes 2, 3
+            const uint32_t b0 = ((x0 & 0x007F007Fu) << 7) | ((x0 & 0x00800080u) << 8);
+            const uint32_t b1 = ((x1 & 0x007F007Fu) << 7) | ((x1 & 0x00800080u) << 8);
+            h[2 * i + 0] = __hmul2(*reinterpret_cast<const __half2*>(&b0), sc2);
+            h[2 * i + 1] = __hmul2(*reinterpret_cast<const __half2*>(&b1), sc2);
+        }
+    } else {
+        const float sc = ue8m0_to_f32((uint8_t)psc);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = wu[i];
+            h[2 * i + 0] = __floats2half2_rn(s_e4[u & 0xFFu] * sc, s_e4[(u >> 8) & 0xFFu] * sc);
+            h[2 * i + 1] = __floats2half2_rn(s_e4[(u >> 16) & 0xFFu] * sc, s_e4[(u >> 24) & 0xFFu] * sc);
+        }
+    }
+}
+
+// k_ink_moe_wmma_f16_bn128: k_ink_moe_wmma_f16_bk64<GU, false> (SF4 / MX8 experts, sm_70 / sm_75) rearranged for shared memory, its
+// limit on the V100 (Nsight Compute: L1/shared pipe 92% busy, tensor pipe 24%). Same per-element weight and activation values and the
+// same WMMA order over K for every 16 x 16 output block: the outputs are bit-identical to bk64.
+//  - Activations come in as FP16, clamped to +-65504 and rounded to nearest ONCE (k_ink_f32_to_f16_clamp for the gate/up input, the
+//    gate/up epilogue for the down input) instead of inside each of the 36 weight-row blocks.
+//  - Weights are decoded with integer ops and one FP16 multiply (ink_wmma_dec_*) instead of shared-memory lookup tables (4.4-way bank
+//    conflicts), and stored with 16-byte stores that do not conflict (the 4-byte stores were 3.2-way).
+//  - The next K step's activation and weight words are loaded into registers while the tensor cores run.
+//  - A 64-token x 128-row tile with 32 x 32 warp tiles (2 x 2 accumulators): a fragment loaded from shared memory feeds two MMAs.
+// 128 registers, 30 KB shared, 2 CTAs / SM. STRATA_INK_WMMA_BN128=0 keeps bk64.
+template <bool GU>
+__global__ void __launch_bounds__(256, 2) k_ink_moe_wmma_f16_bn128(
+    const uint8_t* __restrict__ sec4_base,
+    const InkExpertDev* __restrict__ experts,
+    InkMoeTables tb,
+    const __half* __restrict__ act_f16,
+    const float* __restrict__ topk_w,
+    float* __restrict__ out_f32,
+    __half* __restrict__ out_f16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    constexpr int TR     = 64;
+    constexpr int BN     = 128;
+    constexpr int K      = GU ? kInkHidden : kInkInter;
+    constexpr int ROWS_N = GU ? (2 * kInkInter) : kInkHidden;
+    constexpr int NFB    = ROWS_N / BN;                         // 18
+    constexpr int N64    = K / 64;
+
+    __shared__ alignas(16) __half s_a[TR][72];
+    __shared__ alignas(16) union {
+        __half w[BN][72];
+        float  o[16][BN];
+    } s_u;
+    __shared__ float   s_e4[256];
+    __shared__ __half2 s_e2m1[256];
+    __shared__ int32_t s_row[TR];
+    __shared__ float   s_rw[TR];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int wm   = warp >> 2;  // 0..1: 32 token rows
+    const int wn   = warp & 3;   // 0..3: 32 weight rows
+    s_e4[tid] = e4m3_to_f32_compute((uint8_t)tid);
+    {
+        const float2 e2 = e2m1x2_byte_to_f32x2((uint8_t)tid);
+        s_e2m1[tid] = __floats2half2_rn(e2.x, e2.y);
+    }
+    __syncthreads();
+
+    const int a_r0  = tid >> 3;
+    const int a_q   = (tid & 7) * 8;
+    const int r_loc = tid >> 1;  // 0..127
+    const int hk    = tid & 1;   // K half of the 64-wide step: 32 weights
+
+    const int nt = *tb.n_tiles;
+    const int total_jobs = nt * NFB;
+    for (int job = blockIdx.x; job < total_jobs; job += gridDim.x) {
+        const int t_idx = job / NFB;
+        const int fb    = job - t_idx * NFB;
+        const int2 tl   = tb.tiles[t_idx];
+        const int e     = tl.x;
+        const int row0  = tl.y;
+        const int nrows = min(TR, tb.off[e + 1] - row0);
+        if (nrows <= 0) continue;
+
+        const InkExpertDev ex = experts[e];
+        const int fmt = GU ? (int)ex.gu_code : (int)ex.dn_code;
+        if (ex.tier > 1) continue;
+        if (fmt != FMT_SF4 && fmt != FMT_MX8) continue;
+        const bool is_sf4 = (fmt == FMT_SF4);
+
+        if (tid < nrows) {
+            s_row[tid] = GU ? tb.tok_idx[row0 + tid] : (row0 + tid);
+            if constexpr (!GU) s_rw[tid] = topk_w[tb.pairs[row0 + tid]];
+        }
+        __syncthreads();
+
+        const uint8_t* body = sec4_base + ex.body_off;
+        float w_outer = 1.0f;
+        const uint8_t* bp;
+        const uint8_t* bs;
+        if (is_sf4) {
+            const float* hdr = reinterpret_cast<const float*>(body);
+            w_outer = GU ? (hdr[0] / hdr[1]) : (hdr[2] / hdr[3]);
+            bp = GU ? (body + 16) : (body + ex.dn_off);
+            bs = bp + (size_t)ROWS_N * (K / 2);
+        } else {
+            bp = GU ? body : (body + ex.dn_off);
+            bs = bp + (size_t)ROWS_N * K;
+        }
+        const int phys_row = fb * BN + r_loc;
+        const __half* a_p0 = (a_r0      < nrows) ? act_f16 + (size_t)s_row[a_r0]      * K + a_q : nullptr;
+        const __half* a_p1 = (a_r0 + 32 < nrows) ? act_f16 + (size_t)s_row[a_r0 + 32] * K + a_q : nullptr;
+        // SF4: 16 bytes (32 weights) at k64 * 32 + hk * 16, scales k64 * 4 + hk * 2 + {0, 1}; MX8: 32 bytes at k64 * 64 + hk * 32, scale k64 * 2 + hk
+        const uint8_t* w_p  = is_sf4 ? (bp + (size_t)phys_row * (K / 2) + hk * 16) : (bp + (size_t)phys_row * K + hk * 32);
+        const uint8_t* sc_p = is_sf4 ? (bs + (size_t)phys_row * (K / 16) + hk * 2) : (bs + (size_t)phys_row * (K / 32) + hk);
+
+        uint4 pa0, pa1, pw0, pw1;
+        uint32_t psc0, psc1;
+        auto gload = [&](int k64) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            pa0 = a_p0 ? *reinterpret_cast<const uint4*>(a_p0 + k64 * 64) : z;
+            pa1 = a_p1 ? *reinterpret_cast<const uint4*>(a_p1 + k64 * 64) : z;
+            if (is_sf4) {
+                const uint4 p16 = *reinterpret_cast<const uint4*>(w_p + k64 * 32);
+                pw0 = make_uint4(p16.x, p16.y, 0u, 0u);
+                pw1 = make_uint4(p16.z, p16.w, 0u, 0u);
+                psc0 = sc_p[k64 * 4];
+                psc1 = sc_p[k64 * 4 + 1];
+            } else {
+                pw0 = *reinterpret_cast<const uint4*>(w_p + k64 * 64);
+                pw1 = *reinterpret_cast<const uint4*>(w_p + k64 * 64 + 16);
+                psc0 = psc1 = sc_p[k64 * 2];
+            }
+        };
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc[2][2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) nvcuda::wmma::fill_fragment(fc[i][j], 0.0f);
+
+        gload(0);
+        for (int k64 = 0; k64 < N64; ++k64) {
+            *reinterpret_cast<uint4*>(&s_a[a_r0][a_q])      = pa0;
+            *reinterpret_cast<uint4*>(&s_a[a_r0 + 32][a_q]) = pa1;
+            {
+                __half2 h[8];
+                uint4* d4 = reinterpret_cast<uint4*>(&s_u.w[r_loc][hk * 32]);
+                if (is_sf4) ink_wmma_dec_sf4x16(pw0, __float2half_rn(s_e4[psc0] * w_outer), s_e2m1, h);
+                else        ink_wmma_dec_mx8x16(pw0, psc0, s_e4, h);
+                d4[0] = *reinterpret_cast<const uint4*>(&h[0]);
+                d4[1] = *reinterpret_cast<const uint4*>(&h[4]);
+                if (is_sf4) ink_wmma_dec_sf4x16(pw1, __float2half_rn(s_e4[psc1] * w_outer), s_e2m1, h);
+                else        ink_wmma_dec_mx8x16(pw1, psc1, s_e4, h);
+                d4[2] = *reinterpret_cast<const uint4*>(&h[0]);
+                d4[3] = *reinterpret_cast<const uint4*>(&h[4]);
+            }
+            __syncthreads();
+            if (k64 + 1 < N64) gload(k64 + 1);
+#pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> fa0, fa1;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> fbm;
+                nvcuda::wmma::load_matrix_sync(fa0, &s_a[wm * 32 +  0][kk], 72);
+                nvcuda::wmma::load_matrix_sync(fa1, &s_a[wm * 32 + 16][kk], 72);
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    nvcuda::wmma::load_matrix_sync(fbm, &s_u.w[wn * 32 + ni * 16][kk], 72);
+                    nvcuda::wmma::mma_sync(fc[0][ni], fa0, fbm, fc[0][ni]);
+                    nvcuda::wmma::mma_sync(fc[1][ni], fa1, fbm, fc[1][ni]);
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mb = 0; mb < 4; ++mb) {
+            const int r_base = mb * 16;
+            if (r_base >= nrows) break;       // nrows is the CTA's: uniform
+            if (wm == (mb >> 1)) {            // mb is a constant after the unroll: no local-memory copy of fc
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni)
+                    nvcuda::wmma::store_matrix_sync(&s_u.o[0][wn * 32 + ni * 16], fc[mb & 1][ni], BN, nvcuda::wmma::mem_row_major);
+            }
+            __syncthreads();
+            const int nr = min(16, nrows - r_base);
+            if constexpr (GU) {
+                const int fbase = fb * 64;
+                for (int idx = tid; idx < nr * 64; idx += 256) {
+                    const int r = idx >> 6;
+                    const int f = idx & 63;
+                    const float v = situ_f32(s_u.o[r][2 * f], s_u.o[r][2 * f + 1]);
+                    const size_t o = (size_t)(row0 + r_base + r) * kInkInter + fbase + f;
+                    out_f16[o] = __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+                    if (out_f32) out_f32[o] = v;
+                }
+            } else {
+                const int rbase = fb * BN;
+                for (int idx = tid; idx < nr * BN; idx += 256) {
+                    const int r = idx >> 7;
+                    const int c = idx & 127;
+                    out_f32[(size_t)tb.pairs[row0 + r_base + r] * kInkHidden + rbase + c] = s_u.o[r][c] * s_rw[r_base + r];
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)sec4_base; (void)experts; (void)tb; (void)act_f16; (void)topk_w; (void)out_f32; (void)out_f16;
+#endif
+}
+
 #endif  // __CUDACC__
 
 // ============================================================================
@@ -4400,7 +4682,16 @@ inline void launch_ink_moe_dispatch_only(
                 s_carveout_set[cdev] = true;
             }
             const unsigned grid = (unsigned)std::min(std::max(1, mt * 36), 4096);
-            if (info.has_sf4 || info.has_mx8) {
+            // bn128: bit-identical to bk64 for SF4 / MX8 experts, measured faster on sm_70 (V100) and sm_75 (T4); STRATA_INK_WMMA_BN128=0
+            // keeps bk64
+            static const bool bn128_on = [] { const char* e = std::getenv("STRATA_INK_WMMA_BN128"); return !(e && e[0] == '0'); }();
+            if ((info.has_sf4 || info.has_mx8) && bn128_on && ws.x_f16 && ws.h_f16 && ink_is_sm70_or_sm75()) {
+                const size_t n4 = (size_t)M * kInkHidden / 4;
+                const unsigned grid2 = (unsigned)std::min(std::max(1, mt * 18), 4096);
+                k_ink_f32_to_f16_clamp<<<(unsigned)std::min<size_t>((n4 + 255) / 256, 2048), 256, 0, st>>>(x_f32, ws.x_f16, n4);
+                k_ink_moe_wmma_f16_bn128<true ><<<grid2, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.x_f16, nullptr, nullptr, ws.h_f16);
+                k_ink_moe_wmma_f16_bn128<false><<<grid2, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f16, ws.topk_w, ws.y_pair, nullptr);
+            } else if (info.has_sf4 || info.has_mx8) {
                 k_ink_moe_wmma_f16_bk64<true,  false><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, x_f32, nullptr, ws.h_f32);
                 k_ink_moe_wmma_f16_bk64<false, false><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
             }
