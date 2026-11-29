@@ -11,6 +11,7 @@ from pathlib import Path
 
 from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import pick_row
+from strata_control import shared
 
 EXAMPLES = """\
 examples:
@@ -160,6 +161,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     o.add_argument("--no-tui", action="store_true", help="no screens: serve, print the address and return")
     o.add_argument("--open", action="store_true", help="open the server's web page in your browser once it is serving (nothing opens a browser without this)")
     o.add_argument("--yes", action="store_true", help="do not ask questions (for one: whether to download the model on a computer with no engine yet)")
+    o.add_argument("--force", action="store_true", help="start even when Serving is paused in the desktop app")
     o.add_argument("--plan", action="store_true", help="show what would happen and exit; nothing is changed")
     o.add_argument("--feed", metavar="URL|DIR", help="where the signed update feed (engine downloads) is; default: STRATA_UPDATE_FEED or the project's")
     o.add_argument("--output", choices=("human", "json"), default="human")
@@ -223,11 +225,60 @@ def _gpus(text: str | None) -> list[int] | None:
         raise ValueError(f"'{text}' is not a list of graphics card numbers. Use 0 or 0,1.") from None
 
 
+def read_shared_serving() -> dict:
+    """The shared serving section, or an empty dict when neither front end has written one."""
+    try:
+        value = shared.read().get("serving")
+    except Exception:                                    # noqa: BLE001 - a settings file that cannot be read is not a start failure
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def shared_api_key() -> str | None:
+    key = read_shared_serving().get("api_key")
+    return str(key) if isinstance(key, str) and key.strip() else None
+
+
+def apply_shared_defaults(s: S.LaunchSettings, a: argparse.Namespace, catalog=None, serving: dict | None = None) -> S.LaunchSettings:
+    """Fill choices neither a flag nor a preset made from the shared serving section.
+    Explicit flags still win; a model path and a preset keep their own model; this writes nothing."""
+    if a.preset:
+        return s
+    serving = read_shared_serving() if serving is None else serving
+    if not a.model and not a.model_path and not a.family and serving.get("last_model") and catalog is not None:
+        s.family, s.model = catalog.resolve(str(serving["last_model"]), None)
+    elif a.model and catalog is not None:
+        s.family, s.model = catalog.resolve(a.model, a.family)
+    if a.port is not None:
+        s.port = a.port
+    elif serving.get("port") and s.port == S.DEFAULT_PORT:
+        s.port = int(serving["port"])
+    if not (a.api_key or a.api_key_env or a.no_api_key or s.api_key):
+        if shared_api_key_from(serving):
+            s.api_key, s.no_key = shared_api_key_from(serving), False
+    return s
+
+
+def shared_api_key_from(serving: dict) -> str | None:
+    key = serving.get("api_key")
+    return str(key) if isinstance(key, str) and key.strip() else None
+
+
+def pause_refusal(a: argparse.Namespace, serving: dict) -> str | None:
+    """A start is refused while the desktop app's Serving switch is paused, unless --force (or a read-only --plan)."""
+    if a.plan or getattr(a, "force", False):
+        return None
+    if serving.get("pause_serving"):
+        return "Serving is paused in the desktop app. Resume it there, or add --force to start anyway."
+    return None
+
+
 def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSettings, list[str]]:
     """The preset (if named) with the flags on top; model names resolved against the catalog. Returns (settings, warnings)."""
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    s = apply_shared_defaults(s, a, catalog)
     if a.preset:
         s.name = s.name or a.preset
     if a.model_path:
@@ -849,6 +900,10 @@ def run_launch(a: argparse.Namespace) -> int:
                     return fail("Several models set up by setup.py have an API key: " + ", ".join(f[0] for f in found) + ". Name one with --model NAME.", 5)
                 if getattr(a, "model", None):
                     return fail(f"No model set up by setup.py matches '{a.model}' and has an API key, and no launch is running.", 5)
+                key = shared_api_key()
+                if key:
+                    _say(key)
+                    return 0
             return fail("There is no API key for that launch." + ("" if a.preset else " Name a preset with --preset NAME, or a model set up by setup.py with --model NAME."), 5)
 
         backend_note = None
@@ -879,6 +934,9 @@ def run_launch(a: argparse.Namespace) -> int:
             if a.model or a.model_path:
                 return fail(str(e), 5)
         s, notices = settings_from_args(a, catalog)
+        paused = pause_refusal(a, read_shared_serving())
+        if paused:
+            return fail(paused, 2)
         if backend_note:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
