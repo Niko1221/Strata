@@ -32,9 +32,10 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>, failed: string) => { setMenu(false); try { await fn(); } catch (e) { problem(failed, e); } };
   const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
+  const dir = dirOf(file.path);
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
-    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{fileSize(file.size)}</span></span>
+    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{fileSize(file.size)}</span></span>
     {tr(file.kind !== 'other' ? <button type="button" className="fcard__preview" title={tr("Open in sidebar")} aria-label={tr("Open {0} in sidebar", [file.name])} onClick={() => void showOf(file, sessionId, onPreview, file.kind)}><Icon name="panel" size={14}/><span>{tr("Preview")}</span></button> : null)}
     <span className="fcard__split">
       <button type="button" className="fcard__open" disabled={busy} onClick={openInApp}>{tr("Open")}</button>
@@ -58,7 +59,7 @@ export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverabl
   const added = textual.reduce((n, f) => n + f.added, 0), removed = textual.reduce((n, f) => n + f.removed, 0);
   return <div className="edited">
     <div className="edited__head"><b>{tr('Edited {0} files', [textual.length])}</b></div>
-    {shown.map(f => <button type="button" className="edited__row" key={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span>{f.name}</span><Plusminus added={f.added} removed={f.removed}/></button>)}
+    {shown.map(f => { const dir = dirOf(f.path); return <button type="button" className="edited__row" key={f.path} title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span className="edited__fname">{f.name}</span>{dir ? <span className="edited__fdir">{dir}</span> : null}<Plusminus added={f.added} removed={f.removed}/></button>; })}
     {textual.length > 3 || all ? <button type="button" className="edited__row edited__row--all" onClick={() => setAll(v => !v)}><span>{tr(all ? 'Show fewer' : 'See all')}</span><Plusminus added={added} removed={removed}/></button> : null}
   </div>;
 }
@@ -124,7 +125,7 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
     </button>
     {picture ? <img className="act__thumb" src={rawUrlOf(sessionId, picture.path)} alt="" loading="lazy" onClick={() => void showOf(picture, sessionId, onPreview)}/> : null}
-    {open ? <ul className="act__files">{group.files.map(f => <li key={f.path}><button type="button" onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/>{f.name}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>)}</ul> : null}
+    {open ? <ul className="act__files">{group.files.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
   </div>
     {live && group.live?.output ? <p className="act__output" title={group.live.output}>{group.live.output}</p> : null}
     {live && group.live?.tail !== undefined ? <div className="act__tail" aria-hidden="true">{group.live.tail.split('\n').filter(Boolean).map((line, i) => <span key={i}>{line}</span>)}</div> : null}

@@ -43,7 +43,7 @@ import { composeNumbered, composeQuoted, parseQuoted, rememberQuoteSources, type
 /** Chat — talk to the one loaded model. */
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
-import { Btn, Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
+import { Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
@@ -872,7 +872,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         <div className="composer__inner">
           <ApprovalDock sessionId={session?.id}/>
           {tr(fileError ? <ErrorNotice message={fileError} action={tr("Dismiss")} onRetry={() => setFileError('')}/> : null)}
-          {tr(chatMode !== 'chat' ? <FolderChip chatId={session?.id} disabled={streaming}/> : null)}
+          {tr(chatMode !== 'chat' ? <FolderChip chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/> : null)}
           <GoalBar chatId={session?.id}/>
           {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
           {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
@@ -934,9 +934,9 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
           <div className="st-composer__bar">
             <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), name, kind: 'text', content: text }]); requestAnimationFrame(() => textareaRef.current?.focus()); }} onAttachFile={(file) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), ...file }]); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
             {streaming ? <>
-              {whileBusy !== 'wait' && (!!draft.trim() || !!attachedFiles.length) && <Btn variant="primary" size="sm" icon="send" onClick={handleSend}>{tr('Send')}</Btn>}
-              <Btn variant="secondary" size="sm" icon="stop" onClick={stopStreaming}>{tr('Stop')}</Btn>
-            </> : <Btn variant="primary" size="sm" icon="send" disabled={(!draft.trim() && !photos.length && !attachedFiles.length) || draft.trim() === '/' || (!canChat && timeSkipPrompt(draft) === null)} onClick={handleSend}>{tr('Send')}</Btn>}
+              {whileBusy !== 'wait' && (!!draft.trim() || !!attachedFiles.length) && <button type="button" className="composer-send" aria-label={tr("Send")} title={tr("Send")} onClick={handleSend}><Icon name="arrow-up" size={17}/></button>}
+              <button type="button" className="composer-stop" aria-label={tr("Stop")} title={tr("Stop")} onClick={stopStreaming}><Icon name="stop" size={14}/></button>
+            </> : ((!!draft.trim() && draft.trim() !== '/') || photos.length > 0 || attachedFiles.length > 0) ? <button type="button" className="composer-send" aria-label={tr("Send")} title={tr("Send")} disabled={(!canChat && timeSkipPrompt(draft) === null)} onClick={handleSend}><Icon name="arrow-up" size={17}/></button> : null}
           </div>
         </div>
         {tr(streaming && draft.trim() && whileBusy !== 'wait' ? <p className="xs muted composer__busy-hint" role="status">{tr(whileBusy === 'queue' ? "Enter sends it when the answer is done." : "Enter sends it at the next step, or after the answer if needed.")}</p> : null)}

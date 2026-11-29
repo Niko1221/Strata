@@ -343,4 +343,32 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
   assert.match(tasks, /className="task-cadence-badge"/);
 });
 
+test('Markdown file/path split coloring, nested step lists, hidden FolderChip after initial choice, and minimal composer controls hold', async () => {
+  const mdSrc = read('src/components/Markdown.tsx');
+  const folderSrc = read('src/components/FolderChip.tsx');
+  const controlsSrc = read('src/components/ComposerControls.tsx');
+  const chatSrc = read('src/screens/Chat.tsx');
+
+  assert.match(mdSrc, /export function parseInlineFileRef/);
+  assert.match(mdSrc, /className="md-code md-code--file"/);
+  assert.match(mdSrc, /className="md-file__dir"/);
+  assert.match(mdSrc, /className="md-file__name"/);
+  assert.match(mdSrc, /className="md-file__loc"/);
+  assert.match(mdSrc, /function parseList\(/);
+
+  // FolderChip hides once a folder is chosen, initially chosen, or messages exist unless missing
+  assert.match(folderSrc, /if \(!missing && \(folder \|\| initiallyChosen \|\| hasMessages\)\) return null;/);
+  assert.match(controlsSrc, /chooseChatFolder\(session\.id\)/);
+
+  // Composer order: + -> thinking effort -> mode -> spacer -> DictationControl, and conditional icon-only Send
+  const addIdx = controlsSrc.indexOf('className="composer-add"');
+  const effortIdx = controlsSrc.indexOf('className="composer-choice composer-effort"');
+  const modeIdx = controlsSrc.indexOf('className="composer-choice composer-mode"');
+  const micIdx = controlsSrc.indexOf('<DictationControl');
+  assert.ok(addIdx > 0 && effortIdx > addIdx && modeIdx > effortIdx && micIdx > modeIdx, 'composer controls follow + -> thinking -> mode -> mic');
+  assert.match(chatSrc, /className="composer-send"/);
+  assert.match(chatSrc, /className="composer-stop"/);
+});
+
+
 

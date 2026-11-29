@@ -282,3 +282,21 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
   - `npm.cmd test`: exit `0` — **2455 tests | 2307 passed | 0 failed | 148 skipped**.
   - Live `Inkling-2-Mini (SQ-20)` browser verification on `http://127.0.0.1:18791` confirming single-row `"Just curious what is your name"`, zero green focus/streaming chrome, unified `Thought for 2s ›` trace, left-aligned `.response-stats`, live `tok/s · ppts` header readout, and concentric `42×24` `.st-toggle` switches (`0` console/page errors).
+
+## 14. Antigravity-Style Markdown Hierarchy, File/Location Split Pills, Auto-Hidden `Select a folder` & Minimal Composer
+
+- **Structured Markdown Hierarchy, Nested Step Lists & File/Location Split Coloring (`Markdown.tsx`, `Deliverables.tsx`, `liquid.css`)**:
+  - Upgraded `Markdown.tsx` list parsing (`parseList`) so numbered steps (`1.`, `2.`, `3.`) containing indented sub-bullets (`  - ...`), nested ordered lists, continuation lines, and `- [x]` / `- [ ]` task checkboxes render inside a single continuous `<ol>` / `<ul>` without resetting step numbering back to `1.`.
+  - Added `parseInlineFileRef` + `.md-code--file` in `Markdown.tsx` and `liquid.css` (`--st-file-*` tokens in Light & Dark modes) so inline file paths (`` `src/screens/Chat.tsx:42` ``, `` `app/host/src/styles/liquid.css` ``, and `[file](file:///...)` links) render with a language/type micro-badge (`TS`, `JS`, `{}`, `PY`, `MD`), muted slate-steel directory location (`.md-file__dir`), crisp cobalt/sky-blue filename (`.md-file__name`), and warm amber line anchor (`.md-file__loc`), while general inline code (`.md-code`) renders as an intact cool slate-indigo pill (`--st-inline-code-*`).
+  - Extended split filename + directory coloring across `FileCard` (`.fcard__dir`), `EditedFiles` (`.edited__fname` + `.edited__fdir`), `ActivityLine` (`.act__fname` + `.act__fdir`), `FilesSummary`, and `.tool-summary__target`.
+- **Auto-Hidden `"Select a folder"` Pill (`FolderChip.tsx`, `chat-folder.ts`, `ComposerControls.tsx`)**:
+  - Persisted initial folder selection (`strata.folder.initially-chosen`) and hid `FolderChip` above the composer once a folder has been initially chosen or a conversation has messages (unless a configured folder path is missing), while adding `Select a folder` / `Project folder: {0}. Change it.` + `Use the default folder` directly inside the `+` (`Add or open`) menu.
+- **Minimal Composer Bar: Bare `+` / Mic Icons, Swapped Thinking & Voice Positions & Conditional Circular `Send` (`ComposerControls.tsx`, `Chat.tsx`, `liquid.css`)**:
+  - Removed button circles/outlines from `.composer-add` (`+`) and `.composer-mic` (microphone) so both sit as clean bare icons with subtle hover feedback.
+  - Swapped Thinking effort (`composer-effort`) to the left beside `+` (where voice-to-text sat) and moved `DictationControl` (`composer-mic`) to the right (where Thinking effort sat).
+  - Replaced the text `Send` pill with a `32×32` circular icon-only `.composer-send` (`arrow-up`) button that appears only when sendable text or attachments exist (and `.composer-stop` while streaming).
+- **Verification**:
+  - `npm.cmd run audit` (`ui audit: clean`), `npm.cmd run typecheck`, `npm.cmd run build`: exit `0`.
+  - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
+  - `npm.cmd test`: **2456 tests | 2308 passed | 0 failed | 148 skipped**.
+  - Live `Inkling-2-Mini (SQ-20)` Light & Dark verification on `http://127.0.0.1:18791` confirming continuous numbered step lists with nested bullets, intact `.md-code` pills, split-color `.md-code--file` badges/paths/filenames/lines, hidden `.folderchip` + `+` menu folder access, bare `+` & mic icons, swapped Thinking/mic positions, and conditional circular `Send` / `Stop` buttons (`0` console/page errors).

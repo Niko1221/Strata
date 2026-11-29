@@ -12,6 +12,58 @@ import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
 import { splitLinks } from '../lib/autolink';
+const FILE_BADGES: Record<string, string> = {
+    ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
+    js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
+    css: '{}', scss: '{}', less: '{}',
+    json: '{}', jsonc: '{}', jsonl: '{}',
+    html: '<>', htm: '<>', vue: '<>', svelte: '<>',
+    md: 'MD', mdx: 'MD', txt: 'TXT', rst: 'MD',
+    py: 'PY', pyi: 'PY', ipynb: 'PY',
+    rs: 'RS', go: 'GO',
+    c: 'C', cc: 'C++', cpp: 'C++', cxx: 'C++', cu: 'CU', cuh: 'CU', h: 'H', hpp: 'C++',
+    sh: 'SH', bash: 'SH', zsh: 'SH', ps1: 'PS', bat: 'BAT', cmd: 'CMD',
+    yaml: 'YML', yml: 'YML', toml: 'CFG', ini: 'CFG', xml: 'XML', sql: 'SQL',
+    pdf: 'PDF', png: 'IMG', jpg: 'IMG', jpeg: 'IMG', webp: 'IMG', gif: 'IMG', svg: 'SVG',
+    strata: 'MDL', gguf: 'MDL', safetensors: 'MDL',
+};
+const NON_FILE_WORDS = /^(node|next|nuxt|vue|react|solid|three|chart|d3|p5|nw|express|bun|deno)\.js$/i;
+export interface InlineFileRef {
+    badge: string;
+    dir: string;
+    name: string;
+    loc: string;
+}
+export function parseInlineFileRef(raw: string): InlineFileRef | null {
+    if (!raw || raw.length > 260 || /\s/.test(raw) || /^[a-z]{2,}[a-z0-9+.-]*:\/\//i.test(raw))
+        return null;
+    const locMatch = raw.match(/^(.*?)(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i);
+    const pathPart = locMatch ? locMatch[1] : raw;
+    const loc = locMatch ? locMatch[2] : '';
+    const slash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'));
+    const dir = slash >= 0 ? pathPart.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? pathPart.slice(slash + 1) : pathPart;
+    if (!name || (!dir && NON_FILE_WORDS.test(name)))
+        return null;
+    if (/^(Dockerfile|Makefile|CMakeLists\.txt)$/i.test(name))
+        return { badge: 'CFG', dir, name, loc };
+    if (name.startsWith('.') && !dir)
+        return null;
+    const extMatch = name.match(/^[A-Za-z0-9_.-]+\.([A-Za-z0-9]+)$/);
+    if (!extMatch)
+        return null;
+    const badge = FILE_BADGES[extMatch[1].toLowerCase()];
+    if (!badge)
+        return null;
+    return { badge, dir, name, loc };
+}
+function renderFileSpan(info: InlineFileRef, key: number | string, title?: string): ReactNode {
+    return (<code key={key} className="md-code md-code--file" data-badge={info.badge} title={title}>
+      {info.dir ? <span className="md-file__dir">{info.dir}</span> : null}
+      <span className="md-file__name">{info.name}</span>
+      {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
+    </code>);
+}
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null): ReactNode {
     return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
@@ -26,13 +78,28 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
                 } }}>{image[1] || plan.href}</a>;
             return <Fragment key={i}>{image[1] || part}</Fragment>;
         }
-        if (part.startsWith('`') && part.endsWith('`'))
-            return <code key={i} className="md-code">{part.slice(1, -1)}</code>;
+        if (part.startsWith('`') && part.endsWith('`')) {
+            const inner = part.slice(1, -1);
+            const fileRef = parseInlineFileRef(inner);
+            if (fileRef)
+                return renderFileSpan(fileRef, i, fileRef.dir ? inner : undefined);
+            return <code key={i} className="md-code">{inner}</code>;
+        }
         if (part.startsWith('**') && part.endsWith('**'))
             return <strong key={i}>{part.slice(2, -2)}</strong>;
         if (part.startsWith('*') && part.endsWith('*'))
             return <em key={i}>{part.slice(1, -1)}</em>;
         const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+        if (link && /^file:\/\/\/?/i.test(link[2])) {
+            let decoded = link[2].replace(/^file:\/\/\/?/i, '');
+            try { decoded = decodeURIComponent(decoded); } catch { /* keep raw */ }
+            const labelRef = parseInlineFileRef(link[1]) ?? parseInlineFileRef(decoded);
+            if (labelRef) {
+                const shown = parseInlineFileRef(link[1]) ?? { ...labelRef, dir: '', name: link[1] };
+                return renderFileSpan(shown, i, decoded);
+            }
+            return <code key={i} className="md-code md-code--file" title={decoded}><span className="md-file__name">{link[1]}</span></code>;
+        }
         if (link && /^(https?:\/\/|mailto:|#)/i.test(link[2]))
             return <a key={i} href={link[2]} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink && /^https?:/i.test(link[2])) {
                 e.preventDefault();
@@ -124,6 +191,67 @@ function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClose
       <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
     </div>);
 }
+function listIndent(line: string): number {
+    let n = 0;
+    for (let k = 0; k < line.length; k++) {
+        if (line[k] === ' ') n += 1;
+        else if (line[k] === '\t') n += 2;
+        else break;
+    }
+    return n;
+}
+function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null): { node: ReactNode; next: number } | null {
+    const first = lines[startAt];
+    const baseIndent = listIndent(first);
+    const ordered = /^\s*\d+[.)]\s+\S/.test(first);
+    const re = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
+    const items: ReactNode[] = [];
+    const key = startAt;
+    let i = startAt;
+    while (i < lines.length) {
+        const cur = lines[i];
+        if (!cur.trim())
+            break;
+        const ind = listIndent(cur);
+        if (ind < baseIndent || ind > baseIndent + 1 || !re.test(cur))
+            break;
+        const itemKey = i;
+        const rawBody = cur.replace(re, '$1');
+        const taskMatch = !ordered ? rawBody.match(/^\[([ xX])\]\s+(.+)$/) : null;
+        const parts: ReactNode[] = [];
+        if (taskMatch) {
+            const checked = taskMatch[1].toLowerCase() === 'x';
+            parts.push(<span key="task" className="md-task-box" data-checked={checked ? 'true' : undefined} aria-hidden="true">{checked ? '✓' : ''}</span>);
+            parts.push(<Fragment key="body">{tr(inline(taskMatch[2], onOpenLink, imageSession))}</Fragment>);
+        }
+        else {
+            parts.push(<Fragment key="body">{tr(inline(rawBody, onOpenLink, imageSession))}</Fragment>);
+        }
+        i++;
+        while (i < lines.length && lines[i].trim()) {
+            const subIndent = listIndent(lines[i]);
+            if (subIndent < baseIndent + 2)
+                break;
+            if (/^\s*([-*+]|\d+[.)])\s+\S/.test(lines[i])) {
+                const sub = parseList(lines, i, onOpenLink, imageSession);
+                if (!sub || sub.next <= i)
+                    break;
+                parts.push(sub.node);
+                i = sub.next;
+                continue;
+            }
+            if (!continuesParagraph(lines, i))
+                break;
+            parts.push(' ');
+            parts.push(<Fragment key={`c${i}`}>{tr(inline(lines[i].trim(), onOpenLink, imageSession))}</Fragment>);
+            i++;
+        }
+        items.push(<li key={itemKey}>{tr(parts)}</li>);
+    }
+    if (i === key)
+        return null;
+    return { node: ordered ? <ol key={key}>{tr(items)}</ol> : <ul key={key}>{tr(items)}</ul>, next: i };
+}
 export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession }: {
     text: string;
     onOpenLink?: (url: string) => void;
@@ -181,20 +309,14 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
             continue;
         }
         if (/^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line)) {
-            const ordered = /^\s*\d+[.)]/.test(line);
-            const items: ReactNode[] = [];
-            const key = i;
-            const re = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
-            while (i < lines.length && re.test(lines[i])) {
-                items.push(<li key={i}>{tr(inline(lines[i].replace(re, '$1'), onOpenLink))}</li>);
-                i++;
-            }
-            if (i === key) {              // never stand still: a line the list start accepted but the item pattern did not is shown as text and passed
-                nodes.push(<p key={key}>{line}</p>);
+            const parsed = parseList(lines, i, onOpenLink, imageSession);
+            if (!parsed) {
+                nodes.push(<p key={i}>{line}</p>);
                 i++;
                 continue;
             }
-            nodes.push(ordered ? <ol key={key}>{tr(items)}</ol> : <ul key={key}>{tr(items)}</ul>);
+            nodes.push(parsed.node);
+            i = parsed.next;
             continue;
         }
         if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1])) {

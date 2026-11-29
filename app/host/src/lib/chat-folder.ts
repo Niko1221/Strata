@@ -8,6 +8,25 @@ const folders = new Map<string, ChatFolder | null>();
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
 const emit = () => listeners.forEach(fn => fn());
+const INITIAL_FOLDER_KEY = 'strata.folder.initially-chosen';
+
+export function hasInitiallyChosenFolder(): boolean {
+  try { return typeof localStorage !== 'undefined' && localStorage.getItem(INITIAL_FOLDER_KEY) === '1'; }
+  catch { return false; }
+}
+
+function markFolderInitiallyChosen() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(INITIAL_FOLDER_KEY) !== '1') {
+      localStorage.setItem(INITIAL_FOLDER_KEY, '1');
+      emit();
+    }
+  } catch { /* ignore storage quota/privacy errors */ }
+}
+
+export function useFolderInitiallyChosen(): boolean {
+  return useSyncExternalStore(subscribe, hasInitiallyChosenFolder, () => false);
+}
 
 export function readFolder(raw: unknown): ChatFolder | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -17,6 +36,7 @@ export function readFolder(raw: unknown): ChatFolder | null {
 }
 
 function put(chatId: string, folder: ChatFolder | null) {
+  if (folder) markFolderInitiallyChosen();
   if (JSON.stringify(folders.get(chatId) ?? null) === JSON.stringify(folder) && folders.has(chatId)) return;
   folders.set(chatId, folder); emit();
 }

@@ -2586,6 +2586,23 @@ button.composer-att__btn:hover {
   --st-toggle-knob: #ffffff;
   --st-toggle-knob-on: #ffffff;
 
+  --st-inline-code-bg: #e7eef8;
+  --st-inline-code-ink: #1e3f6e;
+  --st-inline-code-edge: rgba(30, 63, 110, 0.12);
+  --st-file-bg: #e8f0fc;
+  --st-file-edge: rgba(21, 94, 239, 0.16);
+  --st-file-ink: #155eef;
+  --st-file-dir: #5a6b82;
+  --st-file-loc: #b45309;
+  --st-file-badge-bg: rgba(21, 94, 239, 0.11);
+  --st-file-badge-ink: #175cd3;
+
+  --st-send-bg: #111827;
+  --st-send-bg-hover: #1f2937;
+  --st-send-ink: #ffffff;
+  --st-stop-bg: #111827;
+  --st-stop-ink: #ffffff;
+
   --st-code-bg: #e8edf4;
   --st-code-head-bg: #dfe6ef;
   --st-code-ink: #16202e;
@@ -2629,6 +2646,23 @@ button.composer-att__btn:hover {
   --st-composer-focus-halo: rgba(255, 255, 255, 0.06);
   --st-toggle-knob: #e2e8f0;
   --st-toggle-knob-on: #ffffff;
+
+  --st-inline-code-bg: rgba(114, 162, 235, 0.14);
+  --st-inline-code-ink: #96c0fa;
+  --st-inline-code-edge: rgba(138, 180, 248, 0.16);
+  --st-file-bg: rgba(88, 156, 255, 0.13);
+  --st-file-edge: rgba(108, 182, 255, 0.22);
+  --st-file-ink: #75b8ff;
+  --st-file-dir: #8d9eb5;
+  --st-file-loc: #fbbf24;
+  --st-file-badge-bg: rgba(108, 182, 255, 0.16);
+  --st-file-badge-ink: #8ec5ff;
+
+  --st-send-bg: #eef2f7;
+  --st-send-bg-hover: #ffffff;
+  --st-send-ink: #0b1017;
+  --st-stop-bg: #eef2f7;
+  --st-stop-ink: #0b1017;
 
   --st-code-bg: #090d13;
   --st-code-head-bg: rgba(255, 255, 255, 0.04);
@@ -4489,10 +4523,320 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   .st-toggle,
   .task-row,
   .bcard,
-  .task-icon[data-state='running'] {
+  .task-icon[data-state='running'],
+  .composer-send,
+  .composer-stop {
     transition: none;
     animation: none;
   }
+}
+
+/* ============================================================================
+   Antigravity-Style Markdown Hierarchy, File/Location Pills & Minimal Composer
+   ============================================================================ */
+
+/* 1. Scannable Typography, Step Breakdowns, Nested Lists & Task Checklists */
+.st-msg--assistant .st-bubble {
+  line-height: 1.64;
+  color: var(--st-ink-soft);
+}
+.st-msg--assistant .st-bubble p {
+  margin: 0 0 12px;
+}
+.st-msg--assistant .st-bubble p:last-child {
+  margin-bottom: 0;
+}
+.st-msg--assistant .st-bubble strong {
+  color: var(--st-ink);
+  font-weight: 640;
+}
+.st-msg--assistant .st-bubble h2 {
+  font-size: 18px;
+  font-weight: 660;
+  letter-spacing: -0.018em;
+  line-height: 1.32;
+  margin: 22px 0 10px;
+  color: var(--st-ink);
+}
+.st-msg--assistant .st-bubble h3 {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.014em;
+  line-height: 1.36;
+  margin: 18px 0 8px;
+  color: var(--st-ink);
+}
+.st-msg--assistant .st-bubble h4 {
+  font-size: 15px;
+  font-weight: 630;
+  letter-spacing: -0.01em;
+  line-height: 1.4;
+  margin: 14px 0 6px;
+  color: var(--st-ink);
+}
+.st-msg--assistant .st-bubble :is(h2, h3, h4):first-child {
+  margin-top: 2px;
+}
+.st-msg--assistant .st-bubble :is(ul, ol) {
+  margin: 0 0 14px;
+  padding-left: 22px;
+  display: grid;
+  gap: 7px;
+}
+.st-msg--assistant .st-bubble :is(ul, ol):last-child {
+  margin-bottom: 0;
+}
+.st-msg--assistant .st-bubble li > :is(ul, ol) {
+  margin: 6px 0 2px;
+  padding-left: 20px;
+  gap: 5px;
+}
+.st-msg--assistant .st-bubble ol > li::marker {
+  color: var(--st-ink);
+  font-weight: 640;
+  font-variant-numeric: tabular-nums;
+}
+.st-msg--assistant .st-bubble ul > li::marker {
+  color: var(--st-ink-muted);
+}
+.st-msg--assistant .st-bubble a:not(.fcard__link) {
+  color: var(--st-file-ink);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--st-file-ink) 34%, transparent);
+  text-underline-offset: 2.5px;
+  font-weight: 500;
+  transition: color var(--st-t-micro) var(--st-ease-standard);
+}
+.st-msg--assistant .st-bubble a:not(.fcard__link):hover {
+  text-decoration-color: var(--st-file-ink);
+}
+
+/* Inline task list checkmarks (- [x] / - [ ]) */
+.md-task-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-right: 7px;
+  vertical-align: -2px;
+  border-radius: var(--st-r-pill);
+  border: 1.5px solid var(--st-ink-muted);
+  color: transparent;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.md-task-box[data-checked='true'] {
+  border-color: color-mix(in srgb, var(--st-ink) 45%, transparent);
+  background: color-mix(in srgb, var(--st-ink) 10%, transparent);
+  color: var(--st-ink);
+}
+
+/* 2. Semantic Inline Code Spans & Split-Color File / Location Pills */
+.md-code,
+[data-theme='dark'] .md-code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 6px 1.5px;
+  border-radius: 6px;
+  border: 1px solid var(--st-inline-code-edge);
+  background: var(--st-inline-code-bg);
+  color: var(--st-inline-code-ink);
+  font-size: var(--st-fs-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+.md-code--file,
+[data-theme='dark'] .md-code--file {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  max-width: 100%;
+  padding: 1px 6.5px 1.5px;
+  border-radius: 6px;
+  border: 1px solid var(--st-file-edge);
+  background: var(--st-file-bg);
+  color: var(--st-file-ink);
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+.md-code--file[data-badge]::before {
+  content: attr(data-badge);
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 3.5px;
+  border-radius: 2px;
+  background: var(--st-file-badge-bg);
+  color: var(--st-file-badge-ink);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.45;
+  vertical-align: 0.06em;
+}
+.md-file__dir {
+  color: var(--st-file-dir);
+  font-weight: 450;
+}
+.md-file__name {
+  color: var(--st-file-ink);
+  font-weight: 600;
+}
+.md-file__loc {
+  margin-left: 1px;
+  color: var(--st-file-loc);
+  font-weight: 560;
+}
+
+/* 3. Deliverables, Edited Files, Activity Lines, Tool Rows & Plan Step Cards */
+.fcard__link strong,
+.edited__fname,
+.fsum__fname,
+.act__fname {
+  color: var(--st-file-ink);
+  font-weight: 600;
+}
+.fcard__dir,
+.edited__fdir,
+.fsum__dir,
+.act__fdir {
+  font-style: normal;
+  font-family: var(--st-font-mono);
+  font-size: var(--st-fs-xs);
+  color: var(--st-file-dir);
+}
+.edited__fdir,
+.act__fdir {
+  margin-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-summary__target {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--st-file-bg);
+  border: 1px solid var(--st-file-edge);
+  color: var(--st-file-ink);
+  font-family: var(--st-font-mono);
+  font-size: var(--st-fs-xs);
+}
+.plan {
+  border-radius: 14px;
+  border: 1px solid var(--st-card-edge);
+  background: color-mix(in srgb, var(--st-surface) 92%, var(--st-stage-bg));
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+.plan__step[data-state='done'] .plan__text {
+  color: var(--st-ink-muted);
+}
+.plan__step[data-state='running'] .plan__text {
+  color: var(--st-ink);
+  font-weight: 600;
+}
+
+/* 4. Bare-Icon Composer Controls & Conditional Circular Send / Stop Buttons */
+.composer .st-composer__bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+}
+.composer .st-composer__bar > .composer-add,
+.composer .st-composer__bar > .composer-mic,
+.composer-add,
+.composer-mic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--st-r-pill);
+  background: transparent;
+  box-shadow: none;
+  color: var(--st-ink-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard),
+    transform var(--st-t-micro) var(--st-ease-standard);
+}
+.composer .st-composer__bar > .composer-add:hover:not(:disabled),
+.composer .st-composer__bar > .composer-mic:hover:not(:disabled),
+.composer-add:hover:not(:disabled),
+.composer-add[aria-expanded='true'],
+.composer-mic:hover:not(:disabled) {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}
+.composer .st-composer__bar > .composer-mic[aria-pressed='true'],
+.composer-mic[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--st-accent) 14%, transparent);
+  color: var(--st-accent-text);
+}
+.composer-choice {
+  height: 32px;
+  padding: 4px 8px;
+  gap: 5px;
+  border: 0;
+  border-radius: var(--st-r-pill);
+  background: transparent;
+  box-shadow: none;
+  color: var(--st-ink-soft);
+  font-size: var(--st-fs-sm);
+  font-weight: 500;
+}
+.composer-choice:hover:not(:disabled),
+.composer-choice[aria-expanded='true'] {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}
+.composer-send,
+.composer-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--st-r-pill);
+  background: var(--st-send-bg);
+  color: var(--st-send-ink);
+  cursor: pointer;
+  animation: st-enter var(--st-t-micro) var(--st-ease-enter) both;
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    transform var(--st-t-micro) var(--st-ease-standard),
+    opacity var(--st-t-micro) var(--st-ease-standard);
+}
+.composer-stop {
+  background: var(--st-stop-bg);
+  color: var(--st-stop-ink);
+}
+.composer-send:hover:not(:disabled),
+.composer-stop:hover:not(:disabled) {
+  background: var(--st-send-bg-hover);
+}
+.composer-send:active:not(:disabled),
+.composer-stop:active:not(:disabled) {
+  transform: scale(0.92);
+}
+.composer-send:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+.composer-send:focus-visible,
+.composer-stop:focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 2px;
 }
 
 
