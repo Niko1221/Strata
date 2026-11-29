@@ -751,7 +751,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
     // A command that runs at once (/compact, /website) clears only the "/..." the person typed to find it, never a message they were writing
     // when they opened the menu with its button (PR #5092 review).
-    const commands = useSlashCommands(() => { if (/^\/\S*$/.test(draftRef.current)) clearDraft(); }, setDraft);
+    const commands = useSlashCommands(() => { if (/^\/\S*$/.test(draft)) clearDraft(); }, setDraft);
     const [cursor, setCursor] = useState(0);
     const [fileError, setFileError] = useState('');
     const [slashOpen, setSlashOpen] = useState(false);

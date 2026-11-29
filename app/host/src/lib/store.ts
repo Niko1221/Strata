@@ -1568,19 +1568,19 @@ export function newSession(): Session {
 
 export function setChatPreferences(id: string | undefined, preferences: NonNullable<Session['preferences']>) {
   const sessionId = id ?? newSession().id;
-  patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }));
+  patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }), false);
   // A mode change applies to the very next tool call of a turn that is already running (a goal and its helpers included).
   if (preferences.mode && liveTurns.get(sessionId)?.agent) void api.post('/api/chat/mode', { sessionId, mode: preferences.mode }).catch(() => undefined);
 }
 export function setPreviewTabClosed(sessionId:string|undefined, artifactId:string, closed:boolean, selected:string|null) {
   if(!sessionId)return;
-  patchSession(sessionId,s=>({...s,closedPreviews:closed?[...new Set([...(s.closedPreviews??[]),artifactId])]:(s.closedPreviews??[]).filter(id=>id!==artifactId),previewOpen:selected??undefined}));
+  patchSession(sessionId,s=>({...s,closedPreviews:closed?[...new Set([...(s.closedPreviews??[]),artifactId])]:(s.closedPreviews??[]).filter(id=>id!==artifactId),previewOpen:selected??undefined}),false);
 }
 /** #5548: the preview panel was closed. The chat forgets which preview was open, so the next start does not open the panel again; the tabs
  * stay, and picking one opens and remembers it as before. */
 export function setPreviewPanelClosed(sessionId: string | undefined) {
   if (!sessionId) return;
-  patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined });
+  patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined }, false);
 }
 export function createChatShowcase() {
   const session=newSession();const at=new Date().toISOString();
@@ -1672,14 +1672,14 @@ export function renameSession(id: string, title: string) {
   set({ sessions });
 }
 
-function patchSession(id: string, fn: (s: Session) => Session) {
+function patchSession(id: string, fn: (s: Session) => Session, soon = true) {
   const sessions = state.sessions.map((s) => (s.id === id ? fn(s) : s));
-  persistSessions(sessions, true);
+  persistSessions(sessions, soon);
   set({ sessions });
 }
 
 export function dismissAgent(sessionId: string, agentId: string) {
-  patchSession(sessionId, s => ({ ...s, agents: (s.agents ?? []).filter(a => a.id !== agentId), dismissedAgentIds: [...new Set([...(s.dismissedAgentIds ?? []), agentId])].slice(-200) }));
+  patchSession(sessionId, s => ({ ...s, agents: (s.agents ?? []).filter(a => a.id !== agentId), dismissedAgentIds: [...new Set([...(s.dismissedAgentIds ?? []), agentId])].slice(-200) }), false);
 }
 
 // The demo clock belongs to the session, so hiding the sidebar or navigating

@@ -3644,7 +3644,7 @@
   "s9167": "Explorar e planear sem alterar ficheiros",
   "s9168": "Automático",
   "s9169": "Executar ferramentas e edições sem perguntar",
-  "s9170": "Isto muda esta conversa para o modo Automático. Servidores: ",
+  "s9170": "Isto muda esta conversa para o modo Automático. Servidores:",
   "s9171": "Limite de tokens",
   "s9172": "As ferramentas executam-se de acordo com o modo de conversa mostrado no compositor.",
   "s9173": "Atividade das ferramentas · ",
@@ -3657,8 +3657,11 @@
   "s9180": "Defina o respetivo URL de base como ",
   "s9181": "Use o ID do modelo ",
   "s9182": "Lista de modelos: ",
-  "s9183": "A partir de contentores Docker, ligue-se a ",
-  "s9184": " (com uma chave API de serviço definida ou inicie o Strata com STRATA_ALLOW_DOCKER_HOST=1).",
+  "s9183": "A partir de contentores Docker, ligue-se a",
+  "s9184": "(com uma chave API de serviço definida ou inicie o Strata com STRATA_ALLOW_DOCKER_HOST=1).",
   "s9185": "Eliminar competência?",
-  "s9186": "Remover «{0}» da sua biblioteca? Uma cópia de segurança é mantida em skills-removed."
+  "s9186": "Remover «{0}» da sua biblioteca? Uma cópia de segurança é mantida em skills-removed.",
+  "s9187": "Um modelo iniciado com strata launch está a usar a porta {0}, pelo que o Strata abriu na porta {1}. A página do Terminal na porta {0} pede a sua própria chave API, e esta aplicação não usa essa página. Para carregar um modelo aqui, pare primeiro o do Terminal (strata launch --stop). As suas conversas permanecem no disco; apenas as preferências da janela dependem da porta.",
+  "s9188": "A porta {0} está a ser usada por outro programa, pelo que o Strata iniciou na porta {1}. As suas conversas permanecem no disco; feche o outro programa e reinicie o Strata para voltar à porta {0}.",
+  "s9189": "Configurar e carregar"
 }

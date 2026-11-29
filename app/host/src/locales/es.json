@@ -3644,7 +3644,7 @@
   "s9167": "Explorar y planificar sin modificar archivos",
   "s9168": "Automático",
   "s9169": "Ejecutar herramientas y ediciones sin preguntar",
-  "s9170": "Esto cambia esta conversación al modo Automático. Servidores: ",
+  "s9170": "Esto cambia esta conversación al modo Automático. Servidores:",
   "s9171": "Límite de tokens",
   "s9172": "Las herramientas se ejecutan según el modo de chat mostrado en el cuadro de entrada.",
   "s9173": "Actividad de herramientas · ",
@@ -3657,8 +3657,11 @@
   "s9180": "Establece su URL base en ",
   "s9181": "Usa el ID de modelo ",
   "s9182": "Lista de modelos: ",
-  "s9183": "Desde contenedores Docker, conéctate a ",
-  "s9184": " (con una clave API de servicio configurada, o inicia Strata con STRATA_ALLOW_DOCKER_HOST=1).",
+  "s9183": "Desde contenedores Docker, conéctate a",
+  "s9184": "(con una clave API de servicio configurada, o inicia Strata con STRATA_ALLOW_DOCKER_HOST=1).",
   "s9185": "¿Eliminar habilidad?",
-  "s9186": "¿Eliminar «{0}» de tu biblioteca? Se conservará una copia de seguridad en skills-removed."
+  "s9186": "¿Eliminar «{0}» de tu biblioteca? Se conservará una copia de seguridad en skills-removed.",
+  "s9187": "Un modelo iniciado con strata launch está usando el puerto {0}, así que Strata se abrió en el puerto {1}. La página del Terminal en el puerto {0} pide su propia clave API, y esta aplicación no usa esa página. Para cargar un modelo aquí, detén primero el del Terminal (strata launch --stop). Tus chats permanecen en el disco; solo las preferencias de la ventana dependen del puerto.",
+  "s9188": "El puerto {0} lo usa otro programa, así que Strata se inició en el puerto {1}. Tus chats permanecen en el disco; cierra el otro programa y reinicia Strata para volver al puerto {0}.",
+  "s9189": "Configurar y cargar"
 }

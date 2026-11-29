@@ -3644,7 +3644,7 @@
   "s9167": "Explorer et planifier sans modifier de fichiers",
   "s9168": "Automatique",
   "s9169": "Exécuter des outils et des modifications sans demander",
-  "s9170": "Cela bascule cette conversation en mode Automatique. Serveurs : ",
+  "s9170": "Cela bascule cette conversation en mode Automatique. Serveurs :",
   "s9171": "Limite de jetons",
   "s9172": "Les outils s’exécutent selon le mode de discussion affiché dans la zone de saisie.",
   "s9173": "Activité des outils · ",
@@ -3657,8 +3657,11 @@
   "s9180": "Définissez son URL de base sur ",
   "s9181": "Utiliser l’identifiant de modèle ",
   "s9182": "Liste des modèles : ",
-  "s9183": "Depuis les conteneurs Docker, connectez-vous à ",
-  "s9184": " (avec une clé API de service définie, ou démarrez Strata avec STRATA_ALLOW_DOCKER_HOST=1).",
+  "s9183": "Depuis les conteneurs Docker, connectez-vous à",
+  "s9184": "(avec une clé API de service définie, ou démarrez Strata avec STRATA_ALLOW_DOCKER_HOST=1).",
   "s9185": "Supprimer la compétence ?",
-  "s9186": "Supprimer « {0} » de votre bibliothèque ? Une copie de sauvegarde est conservée dans skills-removed."
+  "s9186": "Supprimer « {0} » de votre bibliothèque ? Une copie de sauvegarde est conservée dans skills-removed.",
+  "s9187": "Un modèle lancé avec strata launch utilise le port {0}, donc Strata s’est ouvert sur le port {1}. La page du Terminal sur le port {0} demande sa propre clé API, et cette application ne l’utilise pas. Pour charger un modèle ici, arrêtez d’abord celui du Terminal (strata launch --stop). Vos conversations restent sur le disque ; seules les préférences de la fenêtre dépendent du port.",
+  "s9188": "Le port {0} est utilisé par un autre programme, donc Strata a démarré sur le port {1}. Vos conversations restent sur le disque ; fermez l’autre programme et relancez Strata pour revenir sur le port {0}.",
+  "s9189": "Configurer et charger"
 }

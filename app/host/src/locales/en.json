@@ -3644,7 +3644,7 @@
   "s9167": "Explore and plan without changing files",
   "s9168": "Auto",
   "s9169": "Run tools and edits without asking",
-  "s9170": "This switches this conversation to Auto mode. Servers: ",
+  "s9170": "This switches this conversation to Auto mode. Servers:",
   "s9171": "Token limit",
   "s9172": "Tools run according to the chat mode shown in the composer.",
   "s9173": "Tool activity · ",
@@ -3657,8 +3657,11 @@
   "s9180": "Set its base URL to ",
   "s9181": "Use model ID ",
   "s9182": "Model list: ",
-  "s9183": "From Docker containers, connect to ",
-  "s9184": " with a Serving API key set (or start Strata with STRATA_ALLOW_DOCKER_HOST=1).",
+  "s9183": "From Docker containers, connect to",
+  "s9184": "with a Serving API key set (or start Strata with STRATA_ALLOW_DOCKER_HOST=1).",
   "s9185": "Delete skill?",
-  "s9186": "Remove \"{0}\" from your library? A backup copy is kept in skills-removed."
+  "s9186": "Remove \"{0}\" from your library? A backup copy is kept in skills-removed.",
+  "s9187": "A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.",
+  "s9188": "Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.",
+  "s9189": "Set up & load"
 }
