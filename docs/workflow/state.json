@@ -1241,7 +1241,7 @@
     },
     "DIVERGENCE-TRACE": {
       "taskId": "DIVERGENCE-TRACE",
-      "gate": "UPSTREAM_PR_CHECK",
+      "gate": "CLEANUP",
       "baseSha": "ffac21ce7a61a9df02cc91687620c19d3b9936c6",
       "branch": "task/DIVERGENCE-TRACE",
       "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
@@ -1298,16 +1298,16 @@
         "PATCH": {
           "path": "docs/workflow/tasks/DIVERGENCE-TRACE/PATCH.diff",
           "author": "H",
-          "sha256": "abf0d4f8213d40cc579b7c5ff71ad9213b68c6a7fcfeecce35af79c5946e5e3f",
+          "sha256": "354dd27ea3f9d0bfddf0ff53ac42d08a16aac85fffae9dbd8425567a4fa1bcf0",
           "status": null,
-          "recordedAt": "2026-11-29T20:11:12+00:00"
+          "recordedAt": "2026-11-29T20:52:36+00:00"
         },
         "REVIEW_REPORT": {
           "path": "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md",
           "author": "N",
-          "sha256": "216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1",
+          "sha256": "3ac92f1a0410f570755f14c540d8af286869621179a8daf9837c566a51fa36ac",
           "status": "CODE_APPROVED",
-          "recordedAt": "2026-11-29T20:19:35+00:00"
+          "recordedAt": "2026-11-29T20:52:36+00:00"
         },
         "INTEGRATION_REPORT": {
           "path": "docs/workflow/tasks/DIVERGENCE-TRACE/INTEGRATION_REPORT.md",
@@ -1322,6 +1322,13 @@
           "sha256": "7f110e2f38673f06c2aec8fa595bf9cd10ff187c6337dde567cfc0c728188c89",
           "status": "pass",
           "recordedAt": "2026-11-29T20:19:50+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "ec3a696a4ad4d504b78e211ec30b9f7c0515ca2b5270400c0727a116cebd19b8",
+          "status": "PASS",
+          "recordedAt": "2026-11-29T20:52:36+00:00"
         }
       },
       "metrics": {},
@@ -1351,7 +1358,7 @@
       },
       "workflowNote": "#68 DIVERGENCE-TRACE — diagnostic feature. N scope требует один real AB-pair и default-off smoke; optimization metrics 32k/160k/200k и improvement speed gate не применяются. Final acceptance основан на build rc=0, CTest 6/6, default-off exact parity 2/2 с JSONL 0/0 и real AB 2200/2200 records / 440 groups с payload parity без route/layout. Optimization metrics не fabricate. Refs: N-final-runtime-review.md SHA 216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1; runtime-proof-68.json SHA a9244a10e1b2061c060c69880b51d0c91efec6211638d69f1cfb1a0eedcd9c0a; raw bundle real-ab-layout-fix-2026-11-29.",
       "createdAt": "2026-11-29T13:17:21+00:00",
-      "updatedAt": "2026-11-29T20:20:01+00:00"
+      "updatedAt": "2026-11-29T20:52:36+00:00"
     }
   }
 }
