@@ -51,7 +51,7 @@ class SharedSettingsTest(unittest.TestCase):
     def test_import_is_idempotent_and_keeps_a_backup(self):
         app = self.dir / "app-settings.json"
         state = self.dir / "state.json"
-        app.write_text(json.dumps({"serving": {"port": 18500, "updated_at": 40.0, "writer": "gui"}}))
+        app.write_text(json.dumps({}))
         state.write_text(json.dumps({"serving": {"apiKey": "sk-gui"}}))
         first = shared.import_existing(app_file=app, terminal_file=self.dir / "none", state_file=state, now=41.0)
         again = shared.import_existing(app_file=app, terminal_file=self.dir / "none", state_file=state, now=42.0)

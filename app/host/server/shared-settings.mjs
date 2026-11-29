@@ -171,11 +171,13 @@ function legacyPatch(state) {
     if ('otherDevices' in state.serving) serving.other_devices = !!state.serving.otherDevices;
     if ('lastModel' in state.serving) serving.last_model = state.serving.lastModel;
     if ('lastProfile' in state.serving) serving.last_profile = state.serving.lastProfile;
+    if ('updated_at' in state.serving) serving.updated_at = state.serving.updated_at;
   }
   const setup = {};
   if (state?.setup && typeof state.setup === 'object') {
     for (const key of ['complete', 'step']) if (key in state.setup) setup[key] = state.setup[key];
     if ('flowVersion' in state.setup) setup.flow_version = state.setup.flowVersion;
+    if ('updated_at' in state.setup) setup.updated_at = state.setup.updated_at;
   }
   if (state?.beginner && typeof state.beginner === 'object') {
     for (const key of ['priority', 'contextLength', 'readImages', 'gpuIdle']) {
@@ -204,7 +206,13 @@ export function importExisting({ appFile = sharedSettingsFile(), terminalFile = 
   for (const name of ['serving', 'setup']) {
     const existing = app[name] && typeof app[name] === 'object' ? app[name] : {};
     const candidates = [];
-    if (legacy[name]) candidates.push({ from: 'gui', at: legacyAt, value: legacy[name] });
+    if (legacy[name]) {
+      // The old app state has no per-section time. Once the shared file has a
+      // timestamped section, unrelated later state writes (chats, tasks) must
+      // not make that stale block win.
+      const when = sectionTime(legacy[name]) || (sectionTime(existing) ? 0 : legacyAt);
+      candidates.push({ from: 'gui', at: when, value: legacy[name] });
+    }
     if (terminal[name] && typeof terminal[name] === 'object') candidates.push({ from: 'cli', at: sectionTime(terminal[name]), value: terminal[name] });
     if (!candidates.length) continue;
     candidates.sort((a, b) => b.at - a.at);

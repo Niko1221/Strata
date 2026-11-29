@@ -22,6 +22,9 @@ SHARED_SECTIONS = ("serving", "setup", "install_sync")
 
 
 def app_settings_file() -> Path:
+    override = os.environ.get("STRATA_SETTINGS_FILE")
+    if override:
+        return Path(override)
     return discovery.app_settings_file()
 
 
@@ -59,7 +62,9 @@ def _section_time(section) -> float:
 def _write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, indent=2) + "\n")
     try:
         os.chmod(temp, 0o600)
     except OSError:
@@ -111,6 +116,8 @@ def _legacy_patch(state: dict) -> tuple[dict, dict]:
             serving["last_model"] = old_serving["lastModel"]
         if "lastProfile" in old_serving:
             serving["last_profile"] = old_serving["lastProfile"]
+        if "updated_at" in old_serving:
+            serving["updated_at"] = old_serving["updated_at"]
     setup = {}
     old_setup = state.get("setup")
     if isinstance(old_setup, dict):
@@ -119,6 +126,8 @@ def _legacy_patch(state: dict) -> tuple[dict, dict]:
                 setup[key] = old_setup[key]
         if "flowVersion" in old_setup:
             setup["flow_version"] = old_setup["flowVersion"]
+        if "updated_at" in old_setup:
+            setup["updated_at"] = old_setup["updated_at"]
     old_beginner = state.get("beginner")
     if isinstance(old_beginner, dict):
         for key, shared_key in (("priority", "priority"), ("contextLength", "context_length"),
@@ -171,7 +180,11 @@ def import_existing(app_file: Path | str | None = None, terminal_file: Path | st
         existing = app.get(name) if isinstance(app.get(name), dict) else {}
         candidates = []
         if legacy_value:
-            candidates.append(("gui", legacy_at, legacy_value))
+            # The old app state has no per-section time. Once the shared file
+            # has a timestamped section, unrelated later state writes (chats,
+            # tasks) must not make that stale block win.
+            when = _section_time(legacy_value) or (legacy_at if _section_time(existing) == 0 else 0.0)
+            candidates.append(("gui", when, legacy_value))
         value = terminal.get(name)
         if isinstance(value, dict):
             candidates.append(("cli", _section_time(value), value))
