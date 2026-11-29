@@ -55,6 +55,20 @@ int block_bytes(int t) {
     std::exit(2);
 }
 
+bool block_known(int t) {
+    switch (t) {
+        case F32: case F16: case BF16:
+        case Q4_0: case Q5_0: case Q5_1: case Q8_0: case IQ4_NL: case Q2_0: case NVFP4:
+        case Q2_K: case Q3_K: case Q4_K: case Q5_K: case Q6_K:
+        case IQ2_XXS: case IQ2_XS: case IQ2_S: case IQ3_XXS:
+        case IQ3_S: case IQ4_XS: case IQ1_S: case IQ1_M:
+        case TQ2_T: case TQK6: case TQK7:
+        case TQP5: case TQP6: case TQP7:
+            return true;
+    }
+    return false;
+}
+
 float f16_to_f32(uint16_t h) {
     const uint32_t sign = (uint32_t)(h >> 15) & 1u;
     uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;

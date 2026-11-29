@@ -1,0 +1,168 @@
+{
+ "mode": "parity",
+ "model": "/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/gemma-4-26B-A4B-it-UD-Q4_K_S.gguf",
+ "engine": "engine/build-metal/strata-gemma4-metal",
+ "oracle": "/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/gemma4-oracle",
+ "elapsed_s": 342.4,
+ "thresholds": {
+  "vocab": 262144,
+  "cosine_min": 0.999,
+  "kl_max": 0.01,
+  "top1_gap": 0.25,
+  "max_context": 8192
+ },
+ "required_engine_stats": [
+  "timing: load=%.2fs prefill=%zu tok in %.2fs (%.1f tok/s) decode=%d tok in %.2fs (%.1f tok/s)",
+  "stream: dense=%.2f MiB arena=%.2f MiB contig=yes|no hits=%llu misses=%llu (hit=%.1f%%) pre_hits=%llu pre_issued=%llu reads=%llu read_mb=%.2f"
+ ],
+ "results": [
+  {
+   "case": "s3",
+   "kind": "parity",
+   "ok": true,
+   "detail": "cos=1.000000 kl=0.000000 argmax=107",
+   "cosine": 0.9999995620210379,
+   "kl": 4.43310719890831e-07,
+   "argmax_ref": 107,
+   "argmax_nat": 107,
+   "top1_gap_ref": 5.5849809646606445,
+   "oracle_wall_s": 1.55,
+   "native_wall_s": 0.57
+  },
+  {
+   "case": "n32",
+   "kind": "parity",
+   "ok": false,
+   "detail": "cosine 0.995897 < 0.999; kl 0.059809 > 0.010",
+   "cosine": 0.9958974456783426,
+   "kl": 0.05980920272517531,
+   "argmax_ref": 496,
+   "argmax_nat": 496,
+   "top1_gap_ref": 0.6575717926025391,
+   "oracle_wall_s": 1.67,
+   "native_wall_s": 2.13
+  },
+  {
+   "case": "n1023",
+   "kind": "parity",
+   "ok": false,
+   "detail": "cosine 0.998774 < 0.999; kl 0.014200 > 0.010",
+   "cosine": 0.9987736976921648,
+   "kl": 0.014199739473452527,
+   "argmax_ref": 1289,
+   "argmax_nat": 1289,
+   "top1_gap_ref": 4.257082939147949,
+   "oracle_wall_s": 2.7,
+   "native_wall_s": 45.96
+  },
+  {
+   "case": "n1024",
+   "kind": "parity",
+   "ok": false,
+   "detail": "cosine 0.998879 < 0.999",
+   "cosine": 0.9988790402422996,
+   "kl": 0.0022321959937691756,
+   "argmax_ref": 1306,
+   "argmax_nat": 1306,
+   "top1_gap_ref": 3.6702499389648438,
+   "oracle_wall_s": 2.72,
+   "native_wall_s": 46.27
+  },
+  {
+   "case": "n1025",
+   "kind": "parity",
+   "ok": false,
+   "detail": "cosine 0.998839 < 0.999",
+   "cosine": 0.9988385195862811,
+   "kl": 0.009512723573041802,
+   "argmax_ref": 1323,
+   "argmax_nat": 1323,
+   "top1_gap_ref": 0.8689184188842773,
+   "oracle_wall_s": 2.72,
+   "native_wall_s": 46.03
+  },
+  {
+   "case": "n2057",
+   "kind": "parity",
+   "ok": false,
+   "detail": "kl 0.026200 > 0.010",
+   "cosine": 0.9992632992375452,
+   "kl": 0.026199560711876988,
+   "argmax_ref": 1262,
+   "argmax_nat": 1262,
+   "top1_gap_ref": 2.976933002471924,
+   "oracle_wall_s": 4.15,
+   "native_wall_s": 97.33
+  },
+  {
+   "case": "prefixes",
+   "kind": "teacher",
+   "ok": false,
+   "detail": "tokenizer.json not found under artifacts: /Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/harness-run2/tokenizer/tokenizer.json"
+  },
+  {
+   "case": "ssd-bitwise",
+   "kind": "ssd",
+   "ok": true,
+   "detail": "17825792 bytes identical across resident/nocontig/sidecar"
+  },
+  {
+   "case": "ssd-genids",
+   "kind": "ssd",
+   "ok": true,
+   "detail": "greedy ids identical: [653, 1440, 1941, 1941, 1941, 1941, 1941, 1941]"
+  },
+  {
+   "case": "ssd-stats-nocontig",
+   "kind": "ssd",
+   "ok": true,
+   "detail": "reads=28590 read_mb=98058.92 misses=3712 hits=127 contig=False arena=1021.6MiB (single-shot process: counters are the request totals)",
+   "stats": {
+    "dense_mib": 2459.23,
+    "arena_mib": 1021.56,
+    "using_contig": false,
+    "hits": 127,
+    "misses": 3712,
+    "pre_hits": 1,
+    "pre_issued": 0,
+    "reads": 28590,
+    "read_mb": 98058.92
+   }
+  },
+  {
+   "case": "ssd-stats-sidecar",
+   "kind": "ssd",
+   "ok": true,
+   "detail": "reads=21892 read_mb=75106.50 misses=3712 hits=127 contig=True arena=1021.6MiB (single-shot process: counters are the request totals)",
+   "stats": {
+    "dense_mib": 2459.23,
+    "arena_mib": 1021.56,
+    "using_contig": true,
+    "hits": 127,
+    "misses": 3712,
+    "pre_hits": 1,
+    "pre_issued": 0,
+    "reads": 21892,
+    "read_mb": 75106.5
+   }
+  },
+  {
+   "case": "profile-save",
+   "kind": "profile",
+   "ok": true,
+   "detail": "STRP v1 30x128, 3840 pairs"
+  },
+  {
+   "case": "profile-reload",
+   "kind": "profile",
+   "ok": true,
+   "detail": "reload dump matches save dump (1048576 bytes)"
+  },
+  {
+   "case": "profile-qwen-reject",
+   "kind": "profile",
+   "ok": true,
+   "detail": "refused as required: strata-gemma4-metal: profile /Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/harness-run2/tmp/qwen_profile.strp is 40 layers x 256 experts version 1, not 30 layers x 128 experts version 1"
+  }
+ ]
+}

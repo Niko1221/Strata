@@ -1,0 +1,15 @@
+case	kind	ok	detail
+s3	parity	True	cos=1.000000 kl=0.000000 argmax=107
+n32	parity	False	cosine 0.995897 < 0.999; kl 0.059809 > 0.010
+n1023	parity	False	cosine 0.998774 < 0.999; kl 0.014200 > 0.010
+n1024	parity	False	cosine 0.998879 < 0.999
+n1025	parity	False	cosine 0.998839 < 0.999
+n2057	parity	False	kl 0.026200 > 0.010
+prefixes	teacher	False	tokenizer.json not found under artifacts: /Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/harness-run2/tokenizer/tokenizer.json
+ssd-bitwise	ssd	True	17825792 bytes identical across resident/nocontig/sidecar
+ssd-genids	ssd	True	greedy ids identical: [653, 1440, 1941, 1941, 1941, 1941, 1941, 1941]
+ssd-stats-nocontig	ssd	True	reads=28590 read_mb=98058.92 misses=3712 hits=127 contig=False arena=1021.6MiB (single-shot process: counters are the request totals)
+ssd-stats-sidecar	ssd	True	reads=21892 read_mb=75106.50 misses=3712 hits=127 contig=True arena=1021.6MiB (single-shot process: counters are the request totals)
+profile-save	profile	True	STRP v1 30x128, 3840 pairs
+profile-reload	profile	True	reload dump matches save dump (1048576 bytes)
+profile-qwen-reject	profile	True	refused as required: strata-gemma4-metal: profile /Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/harness-run2/tmp/qwen_profile.strp is 40 layers x 256 experts version 1, not 30 layers x 128 experts version 1

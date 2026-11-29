@@ -71,15 +71,35 @@ bool ExpertStream::open(const gguf::File& f, int n_layers, std::string& err) {
     fcntl(fd_, F_NOCACHE, 1);
     fcntl(fd_, F_RDAHEAD, 0);
     lay_.resize(nl_);
-    if (const gguf::Tensor* g0 = f.find("blk.0.ffn_gate_exps.weight"); g0 && g0->shape.size() >= 3 && g0->shape[2] > 0 && g0->shape[2] <= NE)
+    // The expert count comes from the layer-0 routed tensor, split or fused.  smap's stride stays NE (512);
+    // only ne_ experts per layer are valid (128 for Gemma, 256/512 for Qwen).
+    if (const gguf::Tensor* g0 = f.find("blk.0.ffn_gate_up_exps.weight"); g0 && g0->shape.size() >= 3 && g0->shape[2] > 0 && g0->shape[2] <= NE)
         ne_ = (int) g0->shape[2];
+    else if (const gguf::Tensor* g0s = f.find("blk.0.ffn_gate_exps.weight"); g0s && g0s->shape.size() >= 3 && g0s->shape[2] > 0 && g0s->shape[2] <= NE)
+        ne_ = (int) g0s->shape[2];
     for (int l = 0; l < nl_; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
+        if (const gguf::Tensor* fu = f.find(b + "ffn_gate_up_exps.weight")) {
+            // Gemma fused gate/up: shape [n_embd, 2*n_ff_exp, n_expert]; expert e's gate is
+            // A + e*(gs+us) .. +gs, its up A + e*(gs+us) + gs .. +gs+us.  The down slice size is
+            // computed per layer from its own tensor (Q5_0 on layers 0-28, Q8_0 on layer 29).
+            const gguf::Tensor* d = f.find(b + "ffn_down_exps.weight");
+            if (!d) { err = "metal stream: layer " + std::to_string(l) + " has fused " + b + "ffn_gate_up_exps.weight but no " + b + "ffn_down_exps.weight"; return false; }
+            if (fu->shape.size() < 3 || fu->shape[2] != (uint64_t) ne_ || ne_ <= 0) { err = "metal stream: layer " + std::to_string(l) + " fused experts mismatch ne_"; return false; }
+            if (fu->bytes % (uint64_t) ne_ != 0 || (fu->bytes / (uint64_t) ne_) % 2 != 0) { err = "metal stream: layer " + std::to_string(l) + " fused tensor bytes do not split into gate/up"; return false; }
+            if (d->bytes % (uint64_t) ne_ != 0) { err = "metal stream: layer " + std::to_string(l) + " down tensor bytes do not split into " + std::to_string(ne_) + " experts"; return false; }
+            const uint64_t gs = (fu->bytes / (uint64_t) ne_) / 2, us = gs, ds = d->bytes / (uint64_t) ne_;
+            if (gs == 0 || ds == 0) { err = "metal stream: layer " + std::to_string(l) + " has empty fused expert slices"; return false; }
+            lay_[(size_t) l] = {fu->offset, gs, gs + us, fu->offset + gs, us, gs + us, d->offset, ds, ds, -1};
+            continue;
+        }
         const gguf::Tensor* g = f.find(b + "ffn_gate_exps.weight");
         const gguf::Tensor* u = f.find(b + "ffn_up_exps.weight");
         const gguf::Tensor* d = f.find(b + "ffn_down_exps.weight");
-        if (!g || !u || !d) { err = "metal stream: layer " + std::to_string(l) + " has no routed experts"; return false; }
-        lay_[(size_t) l] = {g->offset, g->bytes / ne_, u->offset, u->bytes / ne_, d->offset, d->bytes / ne_, -1};
+        if (!g || !u || !d) { err = "metal stream: layer " + std::to_string(l) + " has no routed experts (neither " + b + "ffn_gate_up_exps.weight nor the " + b + "ffn_gate_exps/ffn_up_exps/ffn_down_exps.weight trio)"; return false; }
+        if (g->bytes % (uint64_t) ne_ != 0 || u->bytes % (uint64_t) ne_ != 0 || d->bytes % (uint64_t) ne_ != 0) { err = "metal stream: layer " + std::to_string(l) + " split tensor bytes do not split into " + std::to_string(ne_) + " experts"; return false; }
+        const uint64_t gs = g->bytes / (uint64_t) ne_, us = u->bytes / (uint64_t) ne_, ds = d->bytes / (uint64_t) ne_;
+        lay_[(size_t) l] = {g->offset, gs, gs, u->offset, us, us, d->offset, ds, ds, -1};
     }
     // the expert-contiguous copy beside the GGUF, when it is this GGUF's (sizes in its header) and its first and
     // last experts match the GGUF's bytes
@@ -101,18 +121,18 @@ bool ExpertStream::open(const gguf::File& f, int n_layers, std::string& err) {
             ok = ok && ver == 1 && nl == (uint32_t) nl_ && ne == (uint32_t) ne_ && src == (uint64_t) st.st_size;
             for (int l = 0; ok && l < nl_; ++l) {
                 const Lay& x = lay_[(size_t) l];
-                ok = t[(size_t) l * 4 + 1] == x.gs && t[(size_t) l * 4 + 2] == x.us && t[(size_t) l * 4 + 3] == x.ds;
+                ok = t[(size_t) l * 4 + 1] == x.gsize && t[(size_t) l * 4 + 2] == x.usize && t[(size_t) l * 4 + 3] == x.dsize;
                 off[(size_t) l] = t[(size_t) l * 4];
             }
             if (ok) {   // spot check: layer 0's first and last layer's last expert, every slice
                 for (const int l : {0, nl_ - 1}) {
                     const Lay& x = lay_[(size_t) l];
                     const int e = l == 0 ? 0 : ne_ - 1;
-                    std::vector<uint8_t> a(x.gs + x.us + x.ds), b(a.size());
+                    std::vector<uint8_t> a(x.gsize + x.usize + x.dsize), b(a.size());
                     ok = ok && ::pread(cfd, a.data(), a.size(), (off_t) (off[(size_t) l] + (uint64_t) e * a.size())) == (ssize_t) a.size() &&
-                         ::pread(fd_, b.data(), x.gs, (off_t) (x.g + (uint64_t) e * x.gs)) == (ssize_t) x.gs &&
-                         ::pread(fd_, b.data() + x.gs, x.us, (off_t) (x.u + (uint64_t) e * x.us)) == (ssize_t) x.us &&
-                         ::pread(fd_, b.data() + x.gs + x.us, x.ds, (off_t) (x.d + (uint64_t) e * x.ds)) == (ssize_t) x.ds &&
+                         ::pread(fd_, b.data(), x.gsize, (off_t) (x.gbase + (uint64_t) e * x.gstride)) == (ssize_t) x.gsize &&
+                         ::pread(fd_, b.data() + x.gsize, x.usize, (off_t) (x.ubase + (uint64_t) e * x.ustride)) == (ssize_t) x.usize &&
+                         ::pread(fd_, b.data() + x.gsize + x.usize, x.dsize, (off_t) (x.dbase + (uint64_t) e * x.dstride)) == (ssize_t) x.dsize &&
                          a == b;
                 }
             }
@@ -140,7 +160,7 @@ bool ExpertStream::open(const gguf::File& f, int n_layers, std::string& err) {
         std::vector<uint64_t> sizes;
         for (int l = 0; l < nl_; ++l) {
             const Lay& x = lay_[(size_t) l];
-            pages_of[(size_t) l] = (x.gs + x.us + x.ds + PAGE - 1) / PAGE;
+            pages_of[(size_t) l] = (x.gsize + x.usize + x.dsize + PAGE - 1) / PAGE;
             sizes.push_back(pages_of[(size_t) l]);
         }
         std::sort(sizes.begin(), sizes.end());
@@ -162,14 +182,22 @@ bool ExpertStream::open(const gguf::File& f, int n_layers, std::string& err) {
     // pairs each): Q2_0 (1.38 MB experts) top 10 at the LRU front 12.2 tok/s vs top 6 at the tail 11.3; the IQ3_XXS
     // mix (1.75 MB, the SSD is the limit) top 6 at the tail 8.06 vs top 10 at the front 7.43.
     uint64_t eb = 0;
-    for (const auto& x : lay_) eb += x.gs + x.us + x.ds;
+    for (const auto& x : lay_) eb += x.gsize + x.usize + x.dsize;
     const bool big = (double) eb / nl_ > 1.5e6;
     pre_k_ = env_int("STRATA_METAL_PREFETCH", big ? 6 : 10);
     pre_k2_ = env_int("STRATA_METAL_PREFETCH2", 0);
     prefetch_ = pre_k_ > 0;
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
-    // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
+    // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read.
+    // Never on the Gemma path: refuse outright so no acceptance run can mistake it for parity.
     fake_ = env_int("STRATA_METAL_STREAM_FAKE", 0) != 0;
+    if (fake_) {
+        const auto ai = f.meta_str.find("general.architecture");
+        if (ai != f.meta_str.end() && ai->second == "gemma4") {
+            err = "metal stream: STRATA_METAL_STREAM_FAKE is refused for gemma4 (timing only, wrong answers)";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -187,12 +215,17 @@ bool ExpertStream::read(void* dst, uint64_t len, uint64_t off) const {
 
 bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector<std::string>& skip, mtl::Buffer& out,
                               std::string& err) {
+    // Call open() before this: open() snapshots the experts' file layout (lay_) from f's offsets, and this
+    // rewrites dense tensors' offsets to their dense-buffer addresses below.
     const double t0 = now_ms();
     std::vector<gguf::Tensor*> ts;
     uint64_t tot = 0;
     for (auto& kv : f.tensors) {
         gguf::Tensor& t = kv.second;
-        if (t.name.find("_exps") != std::string::npos) continue;
+        // Only the routed payloads stream from the SSD.  The suffix match leaves the per-expert scales
+        // (ffn_down_exps.scale, ffn_gate_inp.scale) in dense: an "_exps" substring match would drop them.
+        const std::string& n = t.name;
+        if (n.size() >= 12 && n.compare(n.size() - 12, 12, "_exps.weight") == 0) continue;
         // the n-gram table is read by the host from the SSD, a few rows at a time (src/ngram/ple_reader.cpp).  It is its own shard in
         // the ISTA / Unsloth files; in agentionai's Gyro files it is the first 28.8 GB of the one file, and must not be read in here
         if (t.name == "per_layer_token_embd.weight") continue;
@@ -281,11 +314,12 @@ int ExpertStream::victim(int ci) {
 
 // One piece of an expert: slice part / split_ (gate, up, down), piece part % split_ of it.  The pieces of one expert
 // go to several I/O threads, so a single miss is read with several requests in flight (its latency, not only the
-// SSD's throughput, is what a layer waits for).
+// SSD's throughput, is what a layer waits for).  The GGUF address uses each slice's stride (split sources keep
+// stride == size; fused gate/up stride over each other's bytes); the slot keeps gate | up | down contiguously.
 void ExpertStream::read_part(int s, int l, int e, int part) {
     const Lay& x = lay_[(size_t) l];
     if (cfd_ >= 0) {   // the contiguous copy: the whole expert, piece part of split_ (the slot keeps gate | up | down)
-        const uint64_t len = x.gs + x.us + x.ds, src = coff_[(size_t) l] + (uint64_t) e * len;
+        const uint64_t len = x.gsize + x.usize + x.dsize, src = coff_[(size_t) l] + (uint64_t) e * len;
         const uint64_t a = len * (uint64_t) part / (uint64_t) split_ / 4096 * 4096;
         const uint64_t b = part + 1 == split_ ? len : len * (uint64_t) (part + 1) / (uint64_t) split_ / 4096 * 4096;
         uint8_t* p = host_[(size_t) s] + a;
@@ -302,9 +336,10 @@ void ExpertStream::read_part(int s, int l, int e, int part) {
         return;
     }
     const int k = part / split_, p = part % split_;
-    const uint64_t len = k == 0 ? x.gs : (k == 1 ? x.us : x.ds);
-    const uint64_t src = (k == 0 ? x.g : (k == 1 ? x.u : x.d)) + (uint64_t) e * len;
-    const uint64_t dst = k == 0 ? 0 : (k == 1 ? x.gs : x.gs + x.us);
+    const uint64_t len = k == 0 ? x.gsize : (k == 1 ? x.usize : x.dsize);
+    const uint64_t stride = k == 0 ? x.gstride : (k == 1 ? x.ustride : x.dstride);
+    const uint64_t src = (k == 0 ? x.gbase : (k == 1 ? x.ubase : x.dbase)) + (uint64_t) e * stride;
+    const uint64_t dst = k == 0 ? 0 : (k == 1 ? x.gsize : x.gsize + x.usize);
     const uint64_t a = len * (uint64_t) p / (uint64_t) split_ / 4096 * 4096;
     const uint64_t b = p + 1 == split_ ? len : len * (uint64_t) (p + 1) / (uint64_t) split_ / 4096 * 4096;
     if (b > a && !read(host_[(size_t) s] + dst + a, b - a, src + a)) {
@@ -408,6 +443,20 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     for (int e = 0; e < ne_; ++e)
         for (int l = 0; l < nl_; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
+    // Each size class must hold a single token's top-8 (all of one layer's picks land in its class) plus the
+    // prefill union: refuse a budget that cannot hold the minimums instead of silently overcommitting it.
+    {
+        const int need = std::max(min_slots, 8);
+        uint64_t req = 0;
+        for (const auto& k : cls_) req += (uint64_t) need * k.pages * PAGE;
+        if (budget < req) {
+            char msg[256];
+            std::snprintf(msg, sizeof msg, "metal stream: arena budget %llu bytes cannot hold one token's top-8 (%d slots in each of %zu size classes need %llu bytes)",
+                          (unsigned long long) budget, need, cls_.size(), (unsigned long long) req);
+            err = msg;
+            return false;
+        }
+    }
     // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to 512 at once), then the
     // top-ranked pairs that fit in the budget
     uint64_t used = 0;
@@ -505,8 +554,8 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         if (grow && !grow(sb)) { stopped = true; break; }
         std::vector<std::pair<int, int>> order(fill.begin() + (long) done, fill.begin() + (long) j);
         std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
-            return lay_[(size_t) a.first].g + (uint64_t) a.second * lay_[(size_t) a.first].gs <
-                   lay_[(size_t) b.first].g + (uint64_t) b.second * lay_[(size_t) b.first].gs;
+            return lay_[(size_t) a.first].gbase + (uint64_t) a.second * lay_[(size_t) a.first].gstride <
+                   lay_[(size_t) b.first].gbase + (uint64_t) b.second * lay_[(size_t) b.first].gstride;
         });
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -634,7 +683,8 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     int nw = 0;
     for (int i = 0; i < T * topk; ++i) {
         const int e = ids[i];
-        if (e < 0 || e >= NE || used[e]) continue;
+        // Router range: only the layer's ne_ experts are valid (128 for Gemma; smap/where_ stay NE-strided).
+        if (e < 0 || e >= ne_ || used[e]) continue;
         used[e] = true;
         want[nw++] = e;
     }

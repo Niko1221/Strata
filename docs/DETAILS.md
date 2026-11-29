@@ -5,6 +5,10 @@ This page is the technical reference for the Qwen engine and its server: measure
 an installation or connect their own software. It describes the current release. Dated measurements are in
 [History / older measurements](#history--older-measurements) at the end.
 
+The Gemma 4 26B-A4B-IT Metal path is a branch-only engineering preview, not a released or launcher-supported model.
+Its current validation status, memory figures and measured performance are in [GEMMA4.md](GEMMA4.md); parity is not yet
+closed.
+
 New here? Start with the [README](../README.md). Installing is in [INSTALL.md](INSTALL.md), the models are in
 [MODELS.md](MODELS.md), common problems are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 

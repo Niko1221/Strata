@@ -65,6 +65,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        self._is_gemma4 = "<start_of_turn>" in self.source or "<|turn>" in self.source
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -83,6 +84,10 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
+        elif self._is_gemma4:
+            # Gemma's template opens with {{ bos_token }} (the file's own
+            # prompt start); the caller never passes another one.
+            kwargs.setdefault("bos_token", "<bos>")
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -187,7 +192,7 @@ _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, Inkling-2-Mini, or Gemma 4."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -198,6 +203,12 @@ def use_family(family: str | None) -> None:
     if family == "inkling2":
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
+        return
+    if family == "gemma4":
+        # Gemma's text profile has no thinking levels: the Qwen words, where
+        # none (and enable_thinking false) turns thinking off, and anything
+        # else is refused in Service.prepare, never silently mapped.
+        EFFORT.update(_EFFORT_QWEN)
         return
     EFFORT.update(_EFFORT_QWEN)
 
