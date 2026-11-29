@@ -217,6 +217,11 @@ class TestInklingDialect(unittest.TestCase):
         got_setup = inkling_kind.engine_args(cfg_setup, announce=False)
         self.assertEqual(got_setup[got_setup.index("--gpus") + 1], "1,0")
 
+        single = dict(cfg_setup, gpu_roles={"0": "main", "1": "off"}, args=base + ["--gpus", "2", "--layer-split", "auto"])
+        got_single = inkling_kind.engine_args(single, announce=False)
+        self.assertNotIn("--gpus", got_single)
+        self.assertNotIn("--layer-split", got_single)
+
         # Explicit user_args --gpus / --vram-experts-gb are respected verbatim
         cfg_user = {
             "arch": "inkling2_loop",

@@ -290,6 +290,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_flag(args, "--vram-experts-gb")
         if "--ram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--ram-experts-gb")
+    elif n_gpus == 1 and ("gpu" in cfg or "gpu_roles" in cfg):
+        # A saved two-card installation can be loaded on just its Main card.
+        for flag in ("--gpus", "--devices", "--layer-split", "--ep-split"):
+            if flag not in mine_flags:
+                args = _strip_flag(args, flag)
     # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", but setup used to write 0.00 for a plan with every
     # expert on the card: drop that 0 (unless the person set it, or the plan streams from the SSD) so experts that do not fit go to RAM
     if "--ram-experts-gb" in args and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:

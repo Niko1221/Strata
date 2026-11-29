@@ -1,7 +1,20 @@
 /** Prepared vision files stay in the source config; activation belongs to a loaded instance. */
+import { isHy4, isHy4Family, hy4VisionShard } from './hy4.mjs';
+import { isInkling, isInklingFamily, inklingVisionShard } from './inkling.mjs';
+
+export function hasPreparedPictures(config){
+ if(isInkling(config))return !!inklingVisionShard(config);
+ if(isHy4(config))return !!hy4VisionShard(config);
+ return !!config?.vision;
+}
+
 export function runtimeVision(config,requested){
  const mode=requested??(config.ui_vision_enabled===false?'no':config.ui_vision_device);
  if(mode!==undefined&&!['yes','no','cpu','gpu'].includes(mode))throw new Error('Choose whether to enable picture reading.');
+ if(isInkling(config)||isHy4(config)){
+  if(mode&&mode!=='no'&&!hasPreparedPictures(config))throw new Error('Prepare this model’s vision files before enabling picture reading.');
+  return undefined;
+ }
  if(mode==='no')return undefined;
  if(mode===undefined)return config.vision;
  if(!config.vision)throw new Error('Prepare this model’s vision files before enabling picture reading.');
@@ -16,9 +29,10 @@ export function runtimeVision(config,requested){
  */
 export function markPictures(catalog,visionReader){
  if(!catalog||!Array.isArray(catalog.families))return catalog;
- const ready=(s)=>!!s.images&&(s.multi_file===true||visionReader===true);
  return {...catalog,families:catalog.families.map(f=>{
+  const reader=isInklingFamily(f.family)||isHy4Family(f.family)||visionReader===true;
+  const ready=s=>!!s.images&&(s.multi_file===true||reader);
   const sizes=(f.sizes??[]).map(s=>({...s,imagesCapable:!!s.images,images:ready(s)}));
-  return {...f,imagesCapable:!!f.images,images:sizes.length?sizes.some(s=>s.images):!!f.images&&visionReader===true,sizes};
+  return {...f,imagesCapable:!!f.images,images:sizes.length?sizes.some(s=>s.images):!!f.images&&reader,sizes};
  })};
 }

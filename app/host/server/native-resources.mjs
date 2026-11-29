@@ -1,5 +1,7 @@
 import {USER_KEY,flagValue} from './native-user-args.mjs';
 import {isQwen36Config} from './q36-run-contract.mjs';
+import {isHy4} from './hy4.mjs';
+import {isInkling} from './inkling.mjs';
 import {parseEngineVersion} from './engine-version.mjs';
 
 /** The engine's own default reserve, and the one setup writes for pictures read on the GPU: neither is a choice of the person. */
@@ -63,10 +65,11 @@ const computeOnly=g=>g?.drives_display===false;
 /** Headroom is a worker/memory budget, not a hard utilisation throttle. */
 export function resourceSettings(config,hardware,profile,model={},values={}){
  if(!['work','performance'].includes(profile))throw new Error('Choose a resource preference.');
+ if(isHy4(config))return {args:[...(config.args??[])],ui_resource_baseline:{}};
  const args=[...(config.args??[])];
  const remove=flag=>{for(let at=args.indexOf(flag);at>=0;at=args.indexOf(flag))args.splice(at,2);};
  // strata-inkling has no --pool-workers; it uses --cpu-threads / its own pool.
- const noPoolWorkers=config.arch==='inkling2_loop';
+ const noPoolWorkers=isInkling(config);
  if(noPoolWorkers)remove('--pool-workers');
  const value=flag=>{const at=args.indexOf(flag);return at>=0?Number(args[at+1])||0:0;};
  const first=reserveChoice(config,hardware,values).asked;
@@ -101,7 +104,7 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  // The person's own RAM choice wins: a RAM mode or --ram-keep-gib in their args, and STRATA_RAM_KEEP_GIB or STRATA_RESIDENT_HEADROOM_GIB of theirs in the env (the engine reads those first).
  const mineEnv=Boolean((env??config.env)?.STRATA_RAM_KEEP_GIB);
  const modes=['--resident-experts','--mmap-experts','--resident-budget-gib','--ram-keep-gib'];
- if(profile==='work'&&ram>0&&arena>0&&!modes.some(f=>args.includes(f))){
+ if(!noPoolWorkers&&profile==='work'&&ram>0&&arena>0&&!modes.some(f=>args.includes(f))){
   if(engineKnowsRamKeep(engineVersionOfExe(config?.exe)??model?.engineVersion)){
    if(!mineEnv){env={...(env??config.env??{}),STRATA_RAM_KEEP_GIB:String(ramKeepGib(ram))};ramKeep=true;}
   }else if(ram*.8<arena+10){
