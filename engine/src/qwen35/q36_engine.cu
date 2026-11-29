@@ -3185,44 +3185,72 @@ struct Engine {
             if (!xq_post) quant(h, N, T, xq);
             static const bool p4_on = [] { const char* v = std::getenv("STRATA_Q36_P4"); return v != nullptr && v[0] == '1'; }();
             const bool fused_layer_selected = li < 64 && (fused_route_mask & (uint64_t(1) << li));
-            const bool fused_ok = route_mode == RouteMode::Fused
-                ? (fused_layer_selected && fxa && strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type))
-                : (route_mode == RouteMode::Default && p4_on && fxa &&
-                   strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type));
-            const bool i8_l = route_mode == RouteMode::Int8
-                ? (i8xq && K::native_expert_i8_supported(L.L) &&
-                   K::q36_i8_chunk_takes(n_ent, (int) g.n_expert, i8_few))
-                : ((route_mode == RouteMode::Default || (route_mode == RouteMode::Fused && !fused_layer_selected)) &&
-                   i8xq && K::native_expert_i8_supported(L.L) &&
-                   K::native_expert_i8_prompt(L.L, n_ent / std::max<int64_t>(1, ((int64_t) g.n_expert + 15) / 16)));
-            if (fused_ok) {   // 0216-accel P4: the fused int8 prompt kernels come first (2.4x int8 on 8K)
-                route_id = 0;
-                static bool said_fused = false;
-                if (!said_fused) { said_fused = true; std::fprintf(stderr, "strata-q36: prompt experts on the fused int8 kernels (0216-accel)\n"); }
-                strata::prefill::fused_q36::quantize_act_native(h, T, N, fxa, st);
-                strata::prefill::fused::group(ids, (int64_t) n_ent, (int) Kp, (int) g.n_expert, fscr, fslot, fsrc, st);
-                strata::prefill::fused_q36::NativeGeom ng{};
-                ng.gu_type = (int) L.L.gu_type; ng.d_type = (int) L.L.d_type;
-                ng.gu_row = (size_t) L.L.gu_row; ng.d_row = (size_t) L.L.d_row;
-                ng.up_off = (size_t) L.L.up_off; ng.down_off = (size_t) L.L.down_off;
-                for (int e0 = 0; e0 < (int) g.n_expert; e0 += strata::prefill::fused_q36::kQ36MaxBatch) {
-                    strata::prefill::fused_q36::Batch bt;
-                    bt.e0 = e0;
-                    bt.e1 = std::min((int) g.n_expert, e0 + strata::prefill::fused_q36::kQ36MaxBatch);
-                    for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = wbase + (size_t) e * L.stride;
-                    strata::prefill::fused_q36::experts_native_ext(bt, ng, (int) g.n_expert, (int64_t) n_ent, fscr,
-                                                                   fxa, fsrc, fha, eparts, st);
+            bool fused_ok = false;
+            if (route_mode == RouteMode::Fused) {
+                if (fused_layer_selected && fxa)
+                    fused_ok = strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type);
+            } else if (route_mode == RouteMode::Default) {
+                if (p4_on && fxa)
+                    fused_ok = strata::prefill::fused_q36::native_supported_ext(L.L.gu_type, L.L.d_type);
+            }
+            bool i8_supported = false;
+            bool i8_chunk = false;
+            bool i8_prompt = false;
+            if (route_mode == RouteMode::Int8) {
+                if (i8xq) {
+                    i8_supported = K::native_expert_i8_supported(L.L);
+                    if (i8_supported)
+                        i8_chunk = K::q36_i8_chunk_takes(n_ent, (int) g.n_expert, i8_few);
                 }
-                prow = fslot;   // dm is written by group row: place_kernel's slot[entry] is that row, src[p] is the token
-            } else if (i8_l) {   // 0216-accel P1: our int8 dot-product kernels (DP4A on sm_86)
-                route_id = 1;
-                K::native_expert_i8_quantize(h, T, N, i8xq, st);
-                K::native_expert_i8(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                    std::min<int64_t>(n_ent, g.n_expert) + 1, n_ent, i8xq, i8scr, eparts, st);
-            } else {
-                route_id = 2;
-                K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                         std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+            } else if (route_mode == RouteMode::Default || (route_mode == RouteMode::Fused && !fused_layer_selected)) {
+                if (i8xq) {
+                    i8_supported = K::native_expert_i8_supported(L.L);
+                    if (i8_supported)
+                        i8_prompt = K::native_expert_i8_prompt(L.L, n_ent / std::max<int64_t>(1, ((int64_t) g.n_expert + 15) / 16));
+                }
+            }
+            const bool i8_ok = route_mode == RouteMode::Int8 ? i8_chunk : i8_prompt;
+            const q36route::PromptRouteContext route_context{
+                route_mode, li, fused_route_mask, p4_on, fxa != nullptr, i8xq != nullptr,
+                n_ent, (int) g.n_expert, i8_few
+            };
+            const q36route::PromptRouteSupport route_support{fused_ok, i8_ok, i8_chunk, i8_prompt};
+            const q36route::PromptRoute prompt_route = q36route::select_prompt_route(route_context, route_support);
+            switch (prompt_route) {
+                case q36route::PromptRoute::Fused: {   // 0216-accel P4: the fused int8 prompt kernels come first (2.4x int8 on 8K)
+                    route_id = 0;
+                    static bool said_fused = false;
+                    if (!said_fused) { said_fused = true; std::fprintf(stderr, "strata-q36: prompt experts on the fused int8 kernels (0216-accel)\n"); }
+                    strata::prefill::fused_q36::quantize_act_native(h, T, N, fxa, st);
+                    strata::prefill::fused::group(ids, (int64_t) n_ent, (int) Kp, (int) g.n_expert, fscr, fslot, fsrc, st);
+                    strata::prefill::fused_q36::NativeGeom ng{};
+                    ng.gu_type = (int) L.L.gu_type; ng.d_type = (int) L.L.d_type;
+                    ng.gu_row = (size_t) L.L.gu_row; ng.d_row = (size_t) L.L.d_row;
+                    ng.up_off = (size_t) L.L.up_off; ng.down_off = (size_t) L.L.down_off;
+                    for (int e0 = 0; e0 < (int) g.n_expert; e0 += strata::prefill::fused_q36::kQ36MaxBatch) {
+                        strata::prefill::fused_q36::Batch bt;
+                        bt.e0 = e0;
+                        bt.e1 = std::min((int) g.n_expert, e0 + strata::prefill::fused_q36::kQ36MaxBatch);
+                        for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = wbase + (size_t) e * L.stride;
+                        strata::prefill::fused_q36::experts_native_ext(bt, ng, (int) g.n_expert, (int64_t) n_ent, fscr,
+                                                                       fxa, fsrc, fha, eparts, st);
+                    }
+                    prow = fslot;   // dm is written by group row: place_kernel's slot[entry] is that row, src[p] is the token
+                    break;
+                }
+                case q36route::PromptRoute::Int8: {   // 0216-accel P1: our int8 dot-product kernels (DP4A on sm_86)
+                    route_id = 1;
+                    K::native_expert_i8_quantize(h, T, N, i8xq, st);
+                    K::native_expert_i8(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                        std::min<int64_t>(n_ent, g.n_expert) + 1, n_ent, i8xq, i8scr, eparts, st);
+                    break;
+                }
+                case q36route::PromptRoute::Grouped: {
+                    route_id = 2;
+                    K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                             std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+                    break;
+                }
             }
             if (!stream_base && lhy(li)) stream_done();
         } else {

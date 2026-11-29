@@ -1,0 +1,17 @@
+{
+  "taskId": "ADAPTER-LAYER-ROUTE",
+  "title": "Stage C: выбор prompt expert route через adapter",
+  "nodes": [
+    {"id": "start", "label": "Вход в grp_prompt", "shape": "start"},
+    {"id": "context", "label": "Явный PromptRouteContext", "shape": "process"},
+    {"id": "support", "label": "Ленивые support-предикаты в core", "shape": "process"},
+    {"id": "select", "label": "select_prompt_route", "shape": "process"},
+    {"id": "dispatch", "label": "Fused / Int8 / Grouped launches", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "context"},
+    {"from": "context", "to": "support"},
+    {"from": "support", "to": "select"},
+    {"from": "select", "to": "dispatch"}
+  ]
+}

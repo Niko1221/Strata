@@ -10,6 +10,16 @@
 
 Текущие session id хранятся в `participants.json`. Cutover выполнен: guard использует новый реестр A/H/N, полномочия старого reviewer отозваны.
 
+## Внутренние stage одного пункта
+
+- Один пункт плана выполняется в одном task-worktree и одной task-ветке.
+- Внутренние stage не создают отдельные plan items, worktree и повторные merge/cleanup циклы.
+- Каждый stage проходит свой evidence/N review и фиксируется промежуточным commit A в том же рабочем дереве.
+- `main` не двигается до приёмки всего пункта; после финального acceptance выполняется один merge и один post-item cleanup.
+- Разные policy-решения, а не внутренние implementation slices, оформляются отдельными tasks.
+
+Пример: #67 Stage A/B/C — одна задача и одна ветка; Stage C начинается от промежуточного Stage B commit без пересоздания дерева.
+
 ## Команды
 
 ```text
@@ -40,7 +50,7 @@ python tools/workflow/workflow.py validate --task-id TASK-001
 | UPSTREAM_PR_CHECK | full 160k/200k, progress на обоих, INTEGRATION_REPORT approved |
 | MERGED | UPSTREAM_PR_CHECK pass |
 | ARCHIVED | no_change/regress/critical_risk на любом full-окне |
-| CLEANUP | CLEANUP_REPORT от A, bundle/ZIP проверены, локальные ветки/worktree очищены |
+| CLEANUP | CLEANUP_REPORT от A после приёмки всего пункта, bundle/ZIP проверены, локальные ветки/worktree очищены |
 
 Пропуск gate, self-approval, неверный author, отсутствующий artifact, чужой baseline window/profile и одновременная запись блокируются.
 

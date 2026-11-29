@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,33 @@ inline const char* mode_name(Mode mode) {
         case Mode::Default:
         default: return "default";
     }
+}
+
+enum class PromptRoute { Fused, Int8, Grouped };
+
+struct PromptRouteContext {
+    Mode mode;
+    size_t layer;
+    uint64_t fused_mask;
+    bool p4_on;
+    bool fused_ready;
+    bool i8_ready;
+    int64_t entries;
+    int experts;
+    int i8_few;
+};
+
+struct PromptRouteSupport {
+    bool fused;
+    bool i8;
+    bool i8_chunk;
+    bool i8_prompt;
+};
+
+inline PromptRoute select_prompt_route(const PromptRouteContext&, const PromptRouteSupport& support) {
+    if (support.fused) return PromptRoute::Fused;
+    if (support.i8) return PromptRoute::Int8;
+    return PromptRoute::Grouped;
 }
 
 }  // namespace q36route

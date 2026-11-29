@@ -1030,6 +1030,207 @@
       },
       "createdAt": "2026-11-29T08:15:17+00:00",
       "updatedAt": "2026-11-29T11:03:01+00:00"
+    },
+    "ADAPTER-LAYER-ROUTE": {
+      "taskId": "ADAPTER-LAYER-ROUTE",
+      "gate": "UPSTREAM_PR_CHECK",
+      "baseSha": "78de93b766a486dede9e4c4c744c38a64d2a8839",
+      "branch": "task/ADAPTER-ROUTE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "ae117267fc80ee44d7d0217930fe6788d7b882d80b990e979a62791b21bfdfcb",
+          "status": null,
+          "recordedAt": "2026-11-29T11:19:20+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea.json",
+          "author": "A",
+          "sha256": "caae8740487e9f032f7787b712ab71b70ad32757b7868f22abf2bd22921738ec",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:07:50+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "25357cc77b118c8e6d8bec34838bffabe78c326e37a0a071cbca3a31572c6ce9",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:07:50+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "1c55692b4890dc8cfaa80ea9a12da6afa263431edb7cdd33f619becb03b8e9f1",
+          "status": null,
+          "recordedAt": "2026-11-29T11:24:24+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "ddd99b352261d06b7a04702f610c2a7ccdef67b75594f661f7865ee942c5318b",
+          "status": null,
+          "recordedAt": "2026-11-29T11:24:27+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm.json",
+          "author": "H",
+          "sha256": "99afcc3b92c36fddd39f610bb1348d4634eceb1ece2337ce4c1135382ce2b824",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:24:30+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "410393dcc91ed5d5b2f02e833475a63adba84cc8a1e196c67d4bf80037464b7e",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:24:30+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/PATCH.diff",
+          "author": "H",
+          "sha256": "b82a1f7ced929271e19e87be843f096a9f6af09901ea592e15f97247d5ec0c55",
+          "status": null,
+          "recordedAt": "2026-11-29T11:24:43+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "e6364df0530aa44f8c4bc97bc7998c9e9479eadde04c475f001ecd154cae5911",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T13:11:16+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "2b1b60cc04e92ae047a467eaeed3eef2e1cf3c772c903d23249655e39d49cc6e",
+          "status": null,
+          "recordedAt": "2026-11-29T12:36:46+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "ee5440bce0e2e6655577fbb359ce92957aea2c24eb4546eb7f7d99fa1d5361a8",
+          "status": null,
+          "recordedAt": "2026-11-29T13:00:57+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "9998d4ccd34d1d4663e1130dd92f2e70771346fb28ceb193925a2f130c20934e",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T13:11:31+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "6da1db3d04c5d6f99ac82ae1645c815b50f305ab20607e1b44f08e296232894e",
+          "status": "pass",
+          "recordedAt": "2026-11-29T13:11:31+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1480.1,
+              "tg": 22.7,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.2,
+              "tg": 23.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.1,
+              "tg": 23.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 908.1,
+              "tg": 16.3,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 748.2,
+              "tg": 12.8,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T13:11:31+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T11:07:15+00:00",
+      "updatedAt": "2026-11-29T13:11:31+00:00"
     }
   }
 }
