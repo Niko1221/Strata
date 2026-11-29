@@ -1,0 +1,122 @@
+# Strata GUI & Harness Execution Handoff (`owner/app`)
+
+**Date:** 2026-11-29  
+**Branch:** `owner/app` (local-only; remote pushes intentionally blocked)  
+**Target Spec:** `C:\Users\AI-Server\Desktop\STRATA_HARNESS_UI_HANDOFF.md`  
+**Live Test Environment:** Windows (x64), NVIDIA GeForce RTX 5070 (11.9 GB VRAM), 63.1 GB RAM, Strata Engine `0.1.67` (with shape `inkling2` `0.1.69`), Control `0.1.67`, DeepSeek Harness (`DSH`) `0.2.1-alpha.3`, Node `v24.12.0`, sandboxed in `C:\Users\AI-Server\Desktop\Strata\owner\sandbox`.
+
+---
+
+## 1. Summary & Commit Log on `owner/app`
+
+All changes were implemented cleanly on `owner/app` with **zero** new server runtime npm dependencies and without mutating `%LOCALAPPDATA%\Strata`, `%APPDATA%\Strata`, or `Documents\Strata`.
+
+| Commit | Area | Summary & Files Touched |
+| --- | --- | --- |
+| `c67ac5924` | `[GUI]` | Recognize local `Inkling-2-Mini-SQv2-20.strata` and dropped-in weight files on disk (`terminal/setup.py`, `terminal/tools/strata_mcp.py`, `terminal/tools/test_strata_mcp.py`, `app/host/server/store.mjs`, `app/host/server/native-control.mjs`, `app/host/src/lib/native.ts`, `app/host/src/components/VersionPicker.tsx`, `app/host/src/components/NativeModels.tsx`, `app/host/tests/sqv2-recognition.test.mjs`) |
+| `62064d707` | `[GUI]` | Reduce chat persistence SSD write amplification (`#7435` PR 1): skip per-checkpoint `fsync()`, defer `chats/index.json` rewrite via `indexDirty` until flush/drain, use `15s`/`30s` checkpoint debouncing for streaming (`app/host/server/chat-store.mjs`, `app/host/server/index.mjs`, `app/host/src/lib/chat-sync.ts`, `app/host/src/lib/session-persist.ts`, `app/host/src/lib/store.ts`, `app/host/tests/chat-store.test.mjs`, `app/host/tests/session-persist.test.mjs`) |
+| `e7150c30f` | `[GUI]` | Isolate `<Composer>` draft state to stop full chat re-renders on keystroke, remove duplicate `height = 'auto'` forced reflows with `@supports (field-sizing: content)` + single-rAF non-collapsing fallback, and preserve native `Ctrl+Z`/`Cmd+Z` undo (`#5245`, `#7390`) (`app/host/src/screens/Chat.tsx`, `app/host/src/lib/commands.ts`, `app/host/src/styles/app.css`, `app/host/tests/composer-perf.test.mjs`) |
+| `d74ec5206` | `[GUI]` | Stop Strata host & Control child processes before Windows NSIS update extraction (`#7396`) (`app/desktop/src-tauri/nsis/installer.nsi`, `app/desktop/src-tauri/src/main.rs`, `app/desktop/src-tauri/src/updater.rs`) |
+| `a90de49ff` | `[GUI]` | Fix `continuable` helper resume & snapshot replay guard (`#7456`, `#6516`, `#7196`), skill delete API & modal (`#7209`), interactive `/goal` user questions (`#7265`), Docker `host.docker.internal` `/v1/*` access with Serving API key (`#7425`), updated port copy (`#7244`), pre-existing `app.css` audit tokens + `#7069`, `#7276`, `#7254` (`app/host/server/agent/agent-bridge.mjs`, `app/host/server/index.mjs`, `app/host/server/request-guard.mjs`, `app/host/server/skill-files.mjs`, `app/host/src/components/GoalBar.tsx`, `app/host/src/components/SubagentRow.tsx`, `app/host/src/lib/store.ts`, `app/host/src/locales/en.json`, `app/host/src/screens/Serving.tsx`, `app/host/src/screens/Skills.tsx`, `app/host/src/styles/app.css`, + 5 test files) |
+| `ca245320d` | `[GUI]` | Simplify sidebar/toolbar/settings disclosures, live `/api/agent/status` & About Harness version, clearer mode labels (`Chat only`, `Ask first`, `Read only`, `Auto`), `Chat only` fast path, `tool-skill` omission when 0 skills enabled, default compaction `reasoningEffort: 'none'` (`#7385`), `agent.forget(id)` on chat delete (`ChatToolbar.tsx`, `TaskTree.tsx`, `Sidebar.tsx`, `ContextPanel.tsx`, `SettingsUpdates.tsx`, `Settings.tsx`, `ComposerControls.tsx`, `ChatDefaultsSetting.tsx`, `NativeModels.tsx`, `types.ts`, `store.ts`, `server/index.mjs`, `strata-context.mjs`, `preset.mjs`, `profile.mjs`, `tests/agent-kv-prefix.test.mjs`) |
+| `883743e12` | `[GUI]` | Sync & translate new UI strings (`s9162`–`s9186`) and updated `portReservedBody` across all 10 locales (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ru`, `pt`, `ko`, `he`) |
+| `3528b4fe5` | `[GUI]` | Resolve 6 test-compatibility regressions caught by full `npm test` (`Chat.tsx`, `SettingsUpdates.tsx`, `NativeModels.tsx`, `ComposerControls.tsx`, `Serving.tsx`, `store.ts` discrete flush vs streaming debounce, `s9187`–`s9189` in 10 locales) |
+| `f78708934` | `[GUI]` | Default `ComposerControls` fallback mode to `chatDefaults.mode` (`Ask first`) when no session is open yet (`app/host/src/components/ComposerControls.tsx`) |
+| `18c62f1d0` | `[GUI]` | Wire `Set up & load` for unregistered `On disk` models through `local_files_path` -> `gguf_dir` so local `.strata`/`.gguf` setup does not trigger a full re-download (`app/host/server/native-control.mjs`, `app/host/src/lib/native.ts`, `app/host/tests/sqv2-recognition.test.mjs`) |
+
+---
+
+## 2. `Inkling-2-Mini-SQv2-20.strata` Recognition Fix & Live RTX 5070 + Harness Results
+
+### Root Causes & Fixes
+1. **Models directory & weight detection:** `pickModelsDirectory` (`app/host/server/store.mjs`) used `hasGguF` which only checked `.gguf` and missed `.strata`; updated to `hasWeights` checking `.gguf` and `.strata`.
+2. **UI & MCP on-disk detection:** `terminal/tools/strata_mcp.py`, `terminal/setup.py`, and `markLocalFilesOnDisk` (`app/host/server/native-control.mjs`) did not surface `Inkling-2-Mini-SQv2-20.strata` (`19,374,768,128` B) and `Inkling-2-Mini-Vision-v2.strata` (`636,551,168` B) + `dflash2.safetensors` (`551,600,700` B) when present in `Models/inkling-2-mini` without a prior install config. Added size-pinned discovery surfacing **`On disk`** badge in `VersionPicker.tsx`, **`Model files on disk`** / **`Set up & load`** in `NativeModels.tsx`.
+3. **In-place setup wiring (`18c62f1d0`):** Live browser testing caught that clicking **`Set up & load`** on an unregistered `On disk` model previously omitted `gguf_dir`, causing `strata_install` to start a 19.4 GB download instead of registering the local `.strata` file. Fixed `markLocalFilesOnDisk` to record `local_files_path` and `installArgs` to automatically supply `gguf_dir: size.local_files_path`.
+
+### Observed Live Sandboxed Results (RTX 5070, `http://127.0.0.1:18791`)
+- **Direct `Set up & load` on `Inkling-2-Mini -> SQ-20` (post-`18c62f1d0`):**
+  - Initial UI state: badge `On disk` (`Needs 19 GB of memory`), status `Model files on disk · 0.6 GB extra download`, button `Set up & load`.
+  - After clicking `Set up & load`: `POST /api/native/plan` returned HTTP `200` with `download_gb: 0`, `partly_downloaded: true`, `disk_needed_gb: 8`, and `--gguf-dir C:\...\sandbox\data\Models\inkling-2-mini\Inkling-2-Mini-SQv2-20.strata`.
+  - Setup registered `SQ-20` as `Downloaded`; clicking `Load model` loaded onto **NVIDIA GeForce RTX 5070** (`Ready`, free VRAM moved from `11 GB` to `1 GB free of 11.9 GB`, free RAM `50.4 GB` to `32.1 GB`).
+  - `Unload` cleanly released the model back to `Load model`, restoring `11.1 GB free of 11.9 GB` VRAM and `50.5 GB free of 63.1 GB` RAM.
+- **Live Inference (`Chat only` fast path):**
+  - Mode `Chat only` (`PONG` prompt) generated `"OK"` (post-`18c62f1d0`) and `"PONG"` (pre-`18c62f1d0`) at **`27 tok/s · last reply`** with **`0` Harness warning notices**.
+- **Live Harness Tool Turn (`Ask first`):**
+  - Verified on `http://127.0.0.1:18791` (pre-`18c62f1d0`): generated at **`27 tok/s`**, executed read-only command & file search tools (`Work log · 12`, `Ran a command, searched a search`), and rendered tool summaries cleanly.
+  - Note: in that test run, the sandbox profile's existing persisted chat workspace pointed to `C:\Users\AI-Server\Documents\Strata\Workspace` rather than `owner\sandbox\workspace`, so `README.txt` was absent in the listed folder; `Ask first` correctly permitted read-only inspection without prompting.
+- **Settings -> About & Skills in Live Sandboxed Host:**
+  - `Settings -> About` displayed exact version string: `Strata v0.2.23 · Engine 0.1.67 · Harness 0.2.1-alpha.3`.
+  - `Skills`: created `"Temp Check"`, opened `Delete skill?` confirmation dialog citing `skills-removed`, and deleted cleanly.
+  - **0 uncaught JS console errors** observed across both live runs.
+
+---
+
+## 3. Feature & Bug Triage Matrix (vs `STRATA_HARNESS_UI_HANDOFF.md`)
+
+| Item | Status | Notes |
+| --- | --- | --- |
+| **SQv2-20.strata recognition + setup** | **Done** | Recognized on disk, wires `--gguf-dir` on `Set up & load`, verified live on RTX 5070 |
+| **BUG-1 (`#7435` PR 1)** | **Done** | 15s/30s streaming debounce, deferred `index.json` writes, non-`fsync` checkpoints, immediate flush for discrete actions (`patchSession(..., false)`). PR 2 (SQLite/JSONL/blobs) deferred |
+| **BUG-2 (`#5245`, `#7390`)** | **Done** | Isolated `<Composer>`, removed duplicate `height = 'auto'` reflows, preserved native `Ctrl+Z` undo |
+| **BUG-3 (`#7396`)** | **Done** | NSIS `StrataStopOwnProcesses` + Rust `stop_host` before installer launch |
+| **BUG-4 (`#7414`)** | **Deferred** | Overlaps open PR `#7453` (`zhangkom`) — left to avoid duplicating contributor work |
+| **BUG-5 (`#7456`, `#7196`, `#6516`)** | **Done** | Re-attach `session/follow` & reset `ChildProjector` on `continuable` resume; translated log modal + browser-mode inline notice |
+| **BUG-6 (`#7209`)** | **Done** | `DELETE /api/skills/:id`, `archiveSkillFolder` (`skills-removed`), bundled guard, Trash button & confirmation dialog in `Skills.tsx` |
+| **BUG-7 (`#7265`)** | **Done** | Interactive `/goal` runs route `user-questions/request` to `QuestionCard`; `GoalBar` displays `Waiting for your answer` |
+| **BUG-8 (`#7425`, `#7426`, `#7063`)** | **Done (PR `#7425`)** | Allow `host.docker.internal` / `*.docker.internal` on `/v1/*` with Serving API key or `STRATA_ALLOW_DOCKER_HOST=1` + Docker note in `Serving.tsx`; `/api/*` remains loopback-only (`terminal/serve/web` `#7063` not modified) |
+| **BUG-9 (`#7053`)** | **Deferred** | Control/host structured progress `{ key, values }` localization requires coordinated `strata_control` + host protocol change |
+| **BUG-10 (`#7244`)** | **Done (Copy)** / **`[Confirm with owner]` (Port)** | Updated `portReservedBody` & busy-port copy across all 10 locales to state chats stay safe on disk; preserved `PREFERRED_PORT = 47831` pinned by `tests/port-reserved-7244.test.mjs` |
+| **BUG-11 (`#7058`, `#5380`)** | **Deferred** | V100 capability matrix / dual-GPU `GpuRoles` headroom alignment not touched in this pass |
+| **BUG-12 (`#7069`, `#7276`, `#7184`, `#7254`, `#7277`)** | **Mostly Done** | Fixed all 7 pre-existing `app.css` audit errors + `#7069`, `#7276`, `#7254` (`#7184` already present in `tool-cards.ts`; `.enginechip__dot` `#7277` untouched) |
+| **UI-1..UI-4 & H-1, H-4** | **Done (Core)** | Empty Subagents hidden; empty Tasks collapsed; single-workspace Chats flattened; live `/api/agent/status`; About Harness version; mode labels (`Chat only`, `Ask first`, `Read only`, `Auto`) + fast path; `Token limit` disclosure; `Connect an API model` link; Settings `Advanced` disclosures; `tool-skill` omitted when 0 enabled skills (`STRATA_AGENT_ALL_TOOLS=1` override); default compaction `reasoningEffort: 'none'` (`STRATA_COMPACTION_REASONING=on` override); `agent.forget(id)` on chat delete. Owner-declined items strictly untouched (`More`, `PANELS`, `Tuning`, no Settings search, no CPU/GPU temp, no extra nav icon). Deferred: full H-2/UI-5 turn file checkpoints + inline diff UI, H-3 OS sandbox rewrite, H-5 DSH monkey-patch removal / Stage 2 RFC, collapsing `NativeModels` Expert controls into `<details>` |
+| **10-Locale Sync** | **Done** | Updated `portReservedBody` + `s9162`–`s9189` across all 10 locales |
+
+---
+
+## 4. Visual GUI Audit Summary (`preview:ui` at `http://localhost:5272`)
+
+Audited via headless Chromium browser subagent across **Light & Dark themes** and **1440x900 desktop / 390x844 mobile** viewports:
+- **Chat:** Flattened `Chats` list under single workspace, collapsed empty `Tasks`, hidden empty Subagents toolbar button, native `Ctrl+Z` composer undo restored `"Undo check text"` cleanly, mode menu showed all 4 humanized options + hints, Reasoning menu kept `Token limit` collapsed by default and expandable on click.
+  - Caught initial-landing fallback bug where `#/chat` with no open session displayed `Chat only` instead of `Ask first`; fixed in `f78708934` and re-verified on `http://127.0.0.1:18791`.
+- **Models & Settings:** `Connect an API model` card routed to `Settings -> Models`; all 7 Settings tabs (`Appearance`, `Models`, `Context and memory`, `Tools`, `Storage`, `Engine`, `About`) kept exact order; `Advanced` disclosures toggled cleanly.
+- **Themes, Responsive & Console:** Clean wrapping/contrast at 1440px and 390px in both Dark and Light themes; **0 uncaught JS console errors**.
+
+---
+
+## 5. Verification Matrix (Strictly Observed Results)
+
+### Passed After Final Code Commit (`18c62f1d0`)
+- **`python scripts/fr_sync.py check`** (`app/host`): exit `0` — `French catalogs complete`.
+- **`npm.cmd run audit`** (`app/host`): exit `0` — `ui audit: clean` (all tokens, 5/5 motion tokens, kit copy sync, keyframes, materials, elevation, capsules, 49/56 icons, no native `<select>`, CSS classes).
+- **`npm.cmd run typecheck`** (`app/host`): exit `0` (`tsc --noEmit`).
+- **`npm.cmd run build`** (`app/host`): exit `0` (`vite build`, 551 modules).
+- **Full `npm.cmd test`** (`app/host`, `node scripts/test.mjs`): exit `0` — **2439 tests | 2291 passed | 0 failed | 148 skipped** (skipped tests require `STRATA_HARNESS_DIR`, `STRATA_TEST_BROWSER`, or `STRATA_TEST_PI_AI_DIR`).
+- **Live Sandboxed GUI (`http://127.0.0.1:18791`)**: Verified direct `Set up & load` on `Inkling-2-Mini-SQv2-20.strata` (`download_gb: 0` plan, `--gguf-dir`), RTX 5070 `Load model` -> `Ready`, `Chat only` generation (`"OK"`, `27 tok/s`), `Unload` freeing VRAM (`11.1 GB free of 11.9 GB`), and `0` uncaught JS console errors.
+
+### Passed Earlier on `owner/app` (Unchanged Areas Since Their Commit)
+- **`npm.cmd run contrast` / `measure` / `luminance`** (against `http://localhost:5272` on `3528b4fe5`; UI tokens/CSS unchanged in `f78708934` and `18c62f1d0`):
+  - `contrast`: PASS (all Light & Dark WCAG AA pairings).
+  - `measure`: PASS (`10px`, `16px`, `22px` normal & focus: 46–68 chars/line).
+  - `luminance`: PASS (all 9 screens `ok`).
+- **`python terminal/tools/test_strata_mcp.py`** (on `f78708934`; Python untouched afterwards): **59 tests | 57 passed | 0 failed | 2 skipped** (`Ran 59 tests in 41.440s`).
+- **Real Harness Integration Batch 1** (`STRATA_HARNESS_DIR=C:\Users\AI-Server\AppData\Local\Programs\Strata\harness`, 6 files: `agent-kv-prefix`, `agent-skills`, `agent-tools`, `agent-tools-settings`, `agent-bridge`, `agent-subagents`, on `3528b4fe5`): **55 tests | 54 passed | 0 failed | 1 skipped** (`STRATA_TEST_BROWSER`).
+
+### Failed (Pre-Existing / Environment-Specific)
+- **Rust Tauri `cargo test`** (`app/desktop/src-tauri` with `TAURI_CONFIG='{"bundle":{"resources":[]}}'`, on `f78708934`): **56 tests | 55 passed | 1 failed** — all 7 `updater::tests` (including `#7396` `nsis_install_section_stops_own_processes_before_extract`) passed; 1 pre-existing unrelated failure in `desktoplog::tests::logs_are_pruned_and_saved_into_one_file` at `src\desktoplog.rs:572`.
+- **Real Harness Integration Batch 2** (`STRATA_HARNESS_DIR` set, 12 files on `3528b4fe5`): **93 tests | 91 passed | 2 failed**:
+  - `tests/agent-compaction.test.mjs:45` (`a long chat on a small window compacts before it overflows`) — confirmed still fails with `STRATA_COMPACTION_REASONING=on`.
+  - `tests/agent-working-memory.test.mjs:176` (`the packaged Harness recalls work across restarts and requires a fresh Read after a stale edit`) — pre-existing failure (working-memory plugin untouched).
+
+### Not Run / Skipped
+- Full remaining `tests/agent-*.test.mjs` files under `STRATA_HARNESS_DIR` beyond the 18 files in Batches 1–2 (they run their unit assertions in `npm.cmd test`, while their live-Harness cases are included in the 148 skipped tests).
+- Live OS-native desktop shell window (`sandbox.cmd npm run dev` in `app/desktop`) and full NSIS installer build (tested via Chromium + `cargo test`, not full MSI/NSIS packaging).
+- Multi-language screenshot capture (`node scripts/language-shots.mjs`).
+
+---
+
+## 6. Deferred Items (`[Confirm with owner]`)
+
+1. Change default app port away from `47831` (`#7244`, e.g., `17831`/`27831`) for fresh installs (updating `tests/port-reserved-7244.test.mjs` assertion `PREFERRED_PORT = 47831`).
+2. `NativeModels.tsx`: collapse Expert controls (`KV`, `Low-RAM`, `Layer split`, `GPU roles`, `Drafter`) inside `"Advanced run settings"` disclosure without breaking `ui-r3` / `models-installed-pending` assertions.
+3. Optional header polish: `CPU/GPU temp` readout in `ChatToolbar` (`#7270`), `i-settings` icon in `.nav__bottom`, Settings search bar.
+4. Structural follow-ups: **BUG-1 PR 2** (`node:sqlite` WAL / JSONL chat journal + external media blobs), **BUG-4 (`#7414`)** via PR `#7453`, **BUG-9 (`#7053`)** Control progress localization, **BUG-11 (`#7058`/`#5380`)** V100 / dual-GPU fit alignment, **PR H-2 / UI-5** checkpoints & turn undo, **PR H-3** OS command sandbox, and **PR H-5** Stage 1/2 Harness refactor.
