@@ -82,6 +82,8 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   в `docs/` с provenance и проверенными ссылками, coverage manifest PASS. ZIP не используется для логов.
 - Архивация GitHub-ветки — это close/archive/mark merged на GitHub, а не создание ZIP. В отчёте/PR обязательно указать,
   какая ветка и почему закрыта; влитые ветки должны отображаться на GitHub как merged, предпочтительно через merged PR.
+  Объяснение — по формату тела коммита: что сделано, что проверено, каково было ожидание, результат
+  (полностью/частично/сверх ожиданий/не подтвердилось/только портит), почему закрываем и ссылки на evidence.
 
 ## Workflow v3
 
