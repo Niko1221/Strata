@@ -3635,5 +3635,6 @@
   "portReservedTitle": "El puerto {0} está reservado por el sistema",
   "portReservedBody": "Ningún programa usa el puerto {0}, pero el sistema lo reserva; en Windows suele ser WSL (red en modo reflejado), Hyper-V o Docker. Strata se inició en el puerto {1} y lo usará de nuevo la próxima vez, para que tus chats y ajustes se queden en un solo lugar. Para elegir un puerto tú mismo, abre Ajustes y define el puerto de la aplicación. Los chats y ajustes guardados en el puerto {0} no se muestran aquí.",
   "s9160": "Ya no se ofrece",
-  "s9161": "Actualización disponible"
+  "s9161": "Actualización disponible",
+  "Model memory": "Memoria del modelo"
 }

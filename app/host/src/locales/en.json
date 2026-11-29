@@ -3636,13 +3636,5 @@
   "portReservedBody": "Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Chats and settings saved on port {0} are not shown here.",
   "s9160": "No longer offered",
   "s9161": "Update available",
-  "Model memory": "Model memory",
-  "12 GB (default)": "12 GB (default)",
-  "Safe (about 10 GB)": "Safe (about 10 GB)",
-  "Free inactive memory first (asks each load)": "Free inactive memory first (asks each load)",
-  "Resident {0} GB · physical footprint {1} GB · swap {2} GB": "Resident {0} GB · physical footprint {1} GB · swap {2} GB",
-  "Free inactive memory first? Strata will ask macOS to compress or swap other apps' inactive pages. This can make other apps slow until they are used again.": "Free inactive memory first? Strata will ask macOS to compress or swap other apps' inactive pages. This can make other apps slow until they are used again.",
-  "Keeps 7 GB for macOS instead of trying for 12 GB.": "Keeps 7 GB for macOS instead of trying for 12 GB.",
-  "Tries for 12 GB and asks macOS to compress or swap other apps’ inactive pages before loading.": "Tries for 12 GB and asks macOS to compress or swap other apps’ inactive pages before loading.",
-  "Aims for 12 GB of real resident model memory on a 16 GB Mac; macOS keeps about 5 GB.": "Aims for 12 GB of real resident model memory on a 16 GB Mac; macOS keeps about 5 GB."
+  "Model memory": "Model memory"
 }
