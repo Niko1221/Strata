@@ -824,7 +824,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
-    if s.mac_memory and s.mac_memory != "off" and ram_gb:
+    if s.mac_memory and s.mac_memory != "off" and ram_gb and not is_inkling and not is_hy4:
         from strata_control import mac_memory
         found = mac_memory.plan(float(ram_gb), str(s.model or cfg.get("model_name") or ""), "safe" if s.mac_memory == "safe" else "max")
         if found:

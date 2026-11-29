@@ -27,6 +27,12 @@ class MacMemoryLaunchTest(unittest.TestCase):
         self.assertNotIn("ui_mac_memory", cfg)
         self.assertNotIn("STRATA_METAL_KEEP_FREE_GB", cfg.get("env") or {})
 
+    def test_inkling_mapped_weights_are_not_given_the_arena_mode(self):
+        base = {"args": [], "backend": "metal", "exe": "component:strata-inkling"}
+        cfg = runner.derive_config(base, S.LaunchSettings(mac_memory="max"), bool_flags=frozenset(), ram_gb=16.0)
+        self.assertNotIn("ui_mac_memory", cfg)
+        self.assertNotIn("STRATA_METAL_KEEP_FREE_GB", cfg.get("env") or {})
+
 
 if __name__ == "__main__":
     unittest.main()
