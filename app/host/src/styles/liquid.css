@@ -1944,3 +1944,47 @@ button.composer-att__btn:hover {
 .artifact-tab[data-selected='true']:focus-within .artifact-tab__close {
   opacity: 1;
 }
+
+/* ====================================== 37. phase 4 models, setup, monitor ==
+   Plain-English version hints, calm Setup secondary pills, and Monitor's
+   Overview/Detailed segmented toggle. */
+
+.version-row__hint {
+  display: block;
+  font-size: var(--st-fs-xs);
+  color: var(--st-ink-muted);
+  margin-top: 2px;
+}
+
+.monitor-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.monitor-context-requests:not(:has(.monitor-requests)) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.native-resource-choice > button {
+  border-radius: var(--st-r-lg);
+}
+.native-resource-choice > button[data-selected='true'] {
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+
+.onboard-continue-anyway,
+.onboard-later {
+  min-height: calc(32px * var(--st-ui-scale));
+  padding: 4px 12px;
+  border-radius: var(--st-r-pill);
+  text-decoration: none;
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard);
+}
+.onboard-continue-anyway:hover:not(:disabled),
+.onboard-later:hover:not(:disabled) {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}

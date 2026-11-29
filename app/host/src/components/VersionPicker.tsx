@@ -26,6 +26,20 @@ const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local fil
 
 const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
 const whole = (n: number) => `${Math.round(n)} GB`;
+function plainVersionHint(v: CatalogVersion): string {
+  const note = versionNote(v.model);
+  if (note) return note;
+  if (v.custom) return 'Local files';
+  const m = v.model.toUpperCase();
+  if (/^SQ-20\b/.test(m)) return 'Highest quality pack';
+  if (/^SQ-15\b/.test(m)) return 'Balanced quality & speed';
+  if (/^SQ-10\b/.test(m)) return 'Compact & fast pack';
+  if (/^(IQ1|IQ2|Q2_)/.test(m)) return 'Compact · fastest';
+  if (/^(IQ3|Q3_|GSQ-RCO-IQ3)/.test(m)) return 'Balanced speed & quality';
+  if (/^(IQ4|Q4_|UD-Q4)/.test(m)) return 'High accuracy';
+  if (/^(Q5|Q6|Q8)/.test(m)) return 'Maximum detail';
+  return '';
+}
 
 /**
  * Where the versions of the chosen base model are listed, each exactly once. At the top: the versions we recommend (the pick for this PC first; no "Recommended" tag since 11-02, the order says it) and the versions already downloaded (tagged "Downloaded"). Below, folded under "More
@@ -92,6 +106,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const state = versionFit(v, hardware, cache);
     const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
+    const hint = plainVersionHint(v);
     const sizeText = have || v.custom
       ? gb(v.download_gb)
       : onDisk
@@ -101,6 +116,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
       <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
       <span className="version-row__body">
         <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom ? <span className="version-row__tags">{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? <span className="version-tag">{tr("No longer offered")}</span> : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
+        {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
         {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
         {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
       </span>
