@@ -7484,13 +7484,15 @@ textarea {
 .version-trigger[aria-expanded="true"] .version-trigger__chev { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) { .version-trigger__chev { transition: none; } }
 
-/* Models navbar: the family as an icon, a name and a chevron (round 8, item 5) */
-.family-trigger { display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px 0 10px; border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: var(--st-surface); color: var(--st-ink); font: 700 var(--st-fs-md) var(--st-font); cursor: pointer; }
-.family-trigger:hover { background: var(--st-surface-2); }
-.family-trigger svg:first-child { color: var(--st-icon); }
-.family-trigger__chev { color: var(--st-icon); transition: transform var(--st-t-local) var(--st-ease-in-out); }
+/* Models selector: the model family right above the version picker */
+.native-family-block { margin-bottom: var(--st-s-4); }
+.family-trigger { display: flex; width: 100%; align-items: center; gap: 10px; min-height: 44px; padding: 8px 14px; border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: var(--st-surface); color: var(--st-ink); font: 700 var(--st-fs-md) var(--st-font); text-align: left; cursor: pointer; transition: background var(--st-t-control) var(--st-ease-standard), border-color var(--st-t-control) var(--st-ease-standard); }
+.family-trigger:hover { background: var(--st-surface-2); border-color: var(--st-ink-muted); }
+.family-trigger:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+.family-trigger svg:first-child { color: var(--st-icon); flex: none; }
+.family-trigger__chev { margin-left: auto; color: var(--st-icon); transition: transform var(--st-t-local) var(--st-ease-in-out); }
 .family-trigger[aria-expanded="true"] .family-trigger__chev { transform: rotate(180deg); }
-@media (prefers-reduced-motion: reduce) { .family-trigger__chev { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .family-trigger, .family-trigger__chev { transition: none; } }
 .family-menu { display: flex; flex-direction: column; gap: 2px; padding: 6px; }
 .family-menu__item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--st-ink); text-align: left; font: inherit; cursor: pointer; }
 .family-menu__item:hover, .family-menu__item:focus-visible { background: var(--st-surface-2); }
