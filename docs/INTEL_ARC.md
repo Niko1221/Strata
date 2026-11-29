@@ -646,6 +646,16 @@ vocab=200058 experts=128` (the file's own build label says IQ1_S although the re
 The standalone `ink_sy_main.cpp` CLI (Linux's `strata-inkling-sycl`) was the one `.strata`-only entry point; it now opens
 through `InkModelFile` and dispatches to `load_from_model_file` like the plugin does.
 
+**Tess-4.5, an Inkling-2-Mini fine-tune, runs from its NVFP4 GGUF (measured 2026-11-29).**
+`migtissera/Tess-4.5-26B-A3B-GGUF`, `Tess-4.5-Inkling-2-Mini-NVFP4.gguf` (17,627,963,520 bytes, SHA-256 `e9c96d…`,
+llama.cpp layout: NVFP4 experts in layers 0-19, Q8_0 non-expert tensors, F32 loop controllers). The engine reports
+`build=GGUF-NVFP4`, loads in **9.64 s**, `VRAM experts=3072/3072 (14.71 GiB, 5 slabs)`, `DevAlloc=19.28 GiB`, KV 1184
+MiB at 32K, one slot, and `native lossless GGUF_RAW SG16+XMX kernels active for 512/3072 experts` (the other 2560 go
+through the S_K transcode). Greedy answers: a code prompt (150 tokens) at **32.0 tok/s**, and a hash-table explanation
+with `17*23` (270 tokens) at **35.3 tok/s**, both correct. It uses Inkling-2-Mini's tokenizer and chat template (the
+fine-tune publishes neither) and the Vision shard above; Tess's own `mmproj` and DSpark draft are not read on this
+backend.
+
 ### Hy4-Flash (`strata-hy4`) on Windows
 
 The biggest shape engine builds here too: `engine\src\hy4flash\sycl\build_hy4_sycl_windows.bat` is the Windows form of
