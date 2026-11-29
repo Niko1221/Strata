@@ -75,7 +75,7 @@ test('the Strata Host sends guarded input directly to the loopback engine and re
 });
 
 test('a busy or different resident and image messages are refused before any completion POST', async () => {
-  for (const status of [{ state: 'busy' }, { ...resident, model: 'different-model' }, { ...resident, context_length: null }]) {
+  for (const status of [{ state: 'busy' }, { state: 'idle' }, { ...resident, model: 'different-model' }, { ...resident, context_length: null }]) {
     const methods = [];
     const fetcher = async (url, options) => { methods.push(options.method ?? 'GET'); return Response.json(status); };
     assert.equal((await inklingOsCompletion(connection.baseUrl, payload, { fetcher })).status, 409);
@@ -85,6 +85,24 @@ test('a busy or different resident and image messages are refused before any com
   assert.equal((await inklingOsCompletion(connection.baseUrl, { ...payload, messages: [image] }, {
     fetcher: () => assert.fail('image request contacted the engine'),
   })).status, 400);
+});
+
+test('an idle bridge can load the first model while the OS guards against replacement', async () => {
+  const calls = [];
+  const fetcher = async (url, options) => {
+    calls.push([new URL(url).pathname, options.body && JSON.parse(options.body)]);
+    if (!options.method) return Response.json({ state:'idle', allow_idle_load:true, context_preference:131072 });
+    return new Response('occupied after the status check', { status:409 });
+  };
+  const response = await inklingOsCompletion(connection.baseUrl, { ...payload, context_length:4096 }, { fetcher });
+  assert.equal(response.status,409);
+  assert.deepEqual(calls, [
+    ['/v1/engine/status', undefined],
+    ['/v1/chat/completions', {
+      model, stream:true, messages:[{ role:'system', content:'Answer briefly.\\u000c\n\t' }, payload.messages[1]],
+      max_tokens:1024, preserve_resident:true,
+    }],
+  ]);
 });
 
 test('an OS context refusal keeps the tool definitions and never increases capacity on retry', async () => {

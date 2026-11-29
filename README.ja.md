@@ -10,7 +10,9 @@ Hakua / Strata は、[Niko1221/Strata](https://github.com/Niko1221/Strata) を�
 
 ## Inkling 2 Mini CHiPS
 
-Hakua 0.8.10 では、[Inkling 用の CUDA エンジン](docs/HAKUA_INSTALL.md#inkling-2-mini-chips)を入れ、「モデル」→「ローカルのモデルファイルを使う」で CHiPS の `.strata` ファイルのフルパスを入力します。「ファイルを確認」から「準備して読み込む」に進むと、Strata は元の場所にある重みを Inkling 専用エンジンで読み込みます。RTX 5060 Ti 16 GB で完全な CHiPS SQv2 パックを使い、Harness 経由のデスクトップチャットで `2 + 2` に `4` と返ることを確認しました。[CHiPS モデル配布ページ](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [検証記録](_docs/2026-11-29_strata-v089-chips-gui_Codex.md)
+Inkling2-OS 1.5.2を使う場合は、OpenAI Chat Completionsのカスタム接続「Inkling2 CUDA Engine (local)」に `http://127.0.0.1:18083/v1` を設定します。ログオン時に待機するブリッジが、Strataから最初の推論を依頼されたときに保存先のモデルを読み込みます。[接続の手順](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
+
+Strataで直接読み込む場合は、[Inkling用CUDAエンジン](docs/HAKUA_INSTALL.md#inkling-2-mini-chips)を入れ、「モデル」→「ローカルのモデルファイルを使う」からCHiPSの `.strata` ファイルを指定します。0.8.10では完全なCHiPS SQv2パックをRTX 5060 Ti 16 GBで検証しました。[モデル配布ページ](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [検証記録](_docs/2026-11-29_strata-v089-chips-gui_Codex.md)
 
 ## 作業手順をスキルとして再利用する
 

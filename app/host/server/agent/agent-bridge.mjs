@@ -36,7 +36,7 @@ import { TurnGuard, GoalGuard, guardNote, GUARD_NOTES } from './turn-guard.mjs';
 import { cutNotice, cutNudge, hasCutFileWrite } from './reply-cut.mjs';
 import { MarkerStore, MAX_TOOL_FIXES, FIXING_STATUS, correctionText, endNote } from './tool-fix.mjs';
 import { watchForWake } from './wake-watch.mjs';
-import { INKLING_COMPACT_PRESET, INKLING_COMPACT_WINDOW, readInklingOsResident } from '../inkling-os.mjs';
+import { INKLING_COMPACT_PRESET, INKLING_COMPACT_WINDOW, inklingOsContext, readInklingOsResident } from '../inkling-os.mjs';
 
 /**
  * Which provider a turn talks to. A route the app can forward (a local model, or an OpenAI-style server on this computer or network) goes
@@ -567,8 +567,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const headers = connection?.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : undefined;
       const target = runtime.profile.shapeTargets[route.route];
       const resident = await readInklingOsResident(target.baseUrl, { headers, signal }).catch(() => null);
-      if (resident?.state === 'ready' && resident.model === route.modelId && Number.isInteger(resident.context_length) && resident.context_length > 0) {
-        route = { ...route, contextWindow: resident.context_length };
+      const context = inklingOsContext(resident, route.modelId);
+      if (context !== null) {
+        route = { ...route, contextWindow: context };
         if (route.contextWindow <= INKLING_COMPACT_WINDOW) agentPreset = INKLING_COMPACT_PRESET;
       }
     }

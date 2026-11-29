@@ -10,7 +10,9 @@ Download the per-user setup program from [Hakua Releases](https://github.com/zap
 
 ## Inkling 2 Mini CHiPS
 
-In Hakua 0.8.10, install the [Inkling CUDA companion](docs/HAKUA_INSTALL.md#inkling-2-mini-chips). Open **Models → Use local model files**, enter the full path to the CHiPS `.strata` file, then choose **Check files → Prepare and load**. Strata uses the weights in place and selects the Inkling engine. The complete CHiPS SQv2 pack answered `2 + 2` with `4` in desktop chat through the Harness on an RTX 5060 Ti 16 GB. [CHiPS model files](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [Verification record](_docs/2026-11-29_strata-v089-chips-gui_Codex.md)
+To use the CHiPS model through Inkling2-OS 1.5.2, add **Inkling2 CUDA Engine (local)** as a custom OpenAI Chat Completions connection at `http://127.0.0.1:18083/v1`. Select the CHiPS model and send a chat message. With the Inkling2 sign-in bridge registered, the first request loads the model from its existing location. [Setup for the idle bridge](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
+
+To run the file directly in Strata, install its [Inkling CUDA companion](docs/HAKUA_INSTALL.md#inkling-2-mini-chips), then open **Models → Use local model files → Check files → Prepare and load**. The earlier 0.8.10 validation used the complete CHiPS SQv2 pack in desktop chat on an RTX 5060 Ti 16 GB. [CHiPS model files](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [Verification record](_docs/2026-11-29_strata-v089-chips-gui_Codex.md)
 
 ## Reuse agent workflows
 

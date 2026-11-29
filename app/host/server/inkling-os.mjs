@@ -47,7 +47,22 @@ export async function readInklingOsResident(baseUrl, { headers, signal, fetcher 
   return response.json();
 }
 
-/** Send only to a currently resident model. The OS checks the exact token count before touching the worker. */
+function validContext(capacity) {
+  return Number.isInteger(capacity) && capacity >= 2 && capacity <= MAX_CONTEXT;
+}
+
+export function inklingOsContext(status, model) {
+  if (status?.state === 'ready' && status.model === model &&
+      Number.isInteger(status.pid) && status.pid > 0 && validContext(status.context_length)) {
+    return status.context_length;
+  }
+  if (status?.state === 'idle' && status.allow_idle_load === true && validContext(status.context_preference)) {
+    return status.context_preference;
+  }
+  return null;
+}
+
+/** A supported idle bridge can load the first requested model. A live worker may not be replaced. */
 export async function inklingOsCompletion(baseUrl, body, { headers, signal, fetcher = fetch } = {}) {
   const messages = Array.isArray(body?.messages) ? body.messages.map(message => message && textMessage(message)) : [];
   if (typeof body?.model !== 'string' || !messages.length || messages.some(message => !message)) {
@@ -56,16 +71,19 @@ export async function inklingOsCompletion(baseUrl, body, { headers, signal, fetc
   const base = baseUrl.replace(/\/+$/, '');
   const options = { headers, redirect: 'error', signal };
   const resident = await readInklingOsResident(base, { headers, signal, fetcher });
-  const context = resident?.context_length;
-  if (resident?.state !== 'ready' || resident.model !== body.model || !Number.isInteger(resident.pid) || resident.pid <= 0
-      || !Number.isInteger(context) || context < 2 || context > MAX_CONTEXT) {
-    return refusal(409, 'The selected Inkling2 model must already be resident and ready. Strata left the running model alone.');
+  const context = inklingOsContext(resident, body.model);
+  if (context === null) {
+    return refusal(409, 'Inkling2 must be idle with on-demand support or have the selected model ready.');
   }
   // Keep most of a small resident window for the prompt. The OS enforces its own model-specific output limit.
   const output = Math.min(1024, Math.max(1, Math.floor(context / 8)));
   const requested = body.max_completion_tokens ?? body.max_tokens;
-  const payload = { ...body, messages, context_length: context,
+  const payload = { ...body, messages,
     max_tokens: Number.isInteger(requested) && requested > 0 ? Math.min(requested, output) : output };
+  if (resident.state === 'ready') payload.context_length = context;
+  else delete payload.context_length;
+  if (resident.allow_idle_load === true) payload.preserve_resident = true;
+  else delete payload.preserve_resident;
   delete payload.max_completion_tokens;
   delete payload.reasoning_effort;
   return fetcher(base + '/chat/completions', { ...options, method: 'POST', body: JSON.stringify(payload) });

@@ -173,7 +173,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     if (!res.ok) {
       // Provider errors can echo credentials/request bodies. Report status, not their raw body.
       await res.body?.cancel();
-      if (residentInkling && res.status === 409) fail('The selected Inkling2 model must already be resident and ready. Strata left the running model alone.');
+      if (residentInkling && res.status === 409) fail('Inkling2 must be idle with on-demand support or have the selected model ready.');
       fail(res.status === 401 || res.status === 403 ? 'The model API rejected the credentials. Check the API key.' : res.status === 404 ? 'The model API could not find this endpoint or model. Check the base URL and model ID.' : res.status === 429 ? 'The model API is rate limited or out of credit. Try again later.' : `The model API returned HTTP ${res.status}. Check the connection and try again.`);
     }
     return res;

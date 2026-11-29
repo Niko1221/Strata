@@ -1,5 +1,9 @@
 # Hakua Windows release qualification
 
+## 0.8.11 Windows release
+
+The guarded localhost connection can activate a model on an idle Inkling2-OS 1.5.2 bridge. Its request preserves any model already loaded by another client. This release also brings the reviewed Harness timing, per-model context preference and foreground CHiPS Terminal changes into main. [Install and connect](HAKUA_INSTALL.md)
+
 ## 0.8.10 Windows release
 
 This patch fixes a Harness crash when a turn stalls. The host cancels that turn, retires its session, and presents a message so the user can send again. The desktop also accepts the full path to a local `.strata` file through preview and preparation, and loads Inkling with its dedicated CUDA engine.
