@@ -30,8 +30,11 @@ EMPTY_THINK = "<|message_model|><|content_thinking|><|end_message|>"
 
 
 class ForcedCall(unittest.TestCase):
+    # the mock engine's recorded_* file keeps a kernel handle after close: plain TemporaryDirectory teardown loses
+    # WinError 32 on unlink (suite 2026-11-29 at the wave tip, deterministic); house precedent (on-branch, post-rebase)
+    # the same-branch cleanup-tolerance commits - cleanup tolerance only, no assertion touched.
     def check(self, level, before):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with _MockServerHarness(Path(td), [REMAINDER], parallel=1) as h:
                 base = f"http://127.0.0.1:{h.port}"
                 r = _post_json(f"{base}/v1/chat/completions", {

@@ -55,9 +55,12 @@ def next_turn(msgs, reply, question):
 
 
 class SlotRouting(unittest.TestCase):
+    # the mock engine's recorded_* file keeps a kernel handle after close: plain TemporaryDirectory teardown loses
+    # WinError 32 on unlink (suite 2026-11-29 at the wave tip, deterministic); house precedent (on-branch, post-rebase)
+    # the same-branch cleanup-tolerance commits - cleanup tolerance only, no assertion touched.
     def run_session(self, parallel, between=None, extra=()):
         """turn 1, optionally a request in between, turn 2, turn 3 of one conversation: [(prompt_tokens, cached_tokens), ...]"""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with Harness(Path(td), parallel=parallel, extra=extra) as h:
                 c = Client(f"http://127.0.0.1:{h.port}")
                 got = []
@@ -103,7 +106,7 @@ class SlotRouting(unittest.TestCase):
         self.assertReused(t3, "turn 3 (the chat is back in the slot)")
 
     def server_log_after(self, parallel, requests):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with Harness(Path(td), parallel=parallel) as h:
                 c = Client(f"http://127.0.0.1:{h.port}")
                 msgs = conversation("A")
@@ -132,7 +135,7 @@ class SlotRouting(unittest.TestCase):
         # not take the one free slot (the chat's) because it is the only one free.
         think = "<|message_model|><|content_thinking|>" + "x" * 300
         scripts = [REPLY, think, "<|message_model|><|content_text|>Title<|end_message|><|content_model_end_sampling|>", REPLY]
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             h = Harness(Path(td), parallel=2)
             h.tok = h.tok
             encoded = [h.tok.encode(s, parse_special=True) for s in scripts]
@@ -150,7 +153,7 @@ class SlotRouting(unittest.TestCase):
         (the prompt and the reply, no thinking): (p1, turn 2's prompt tokens, its cached tokens, the engine's GEN/BGEN lines)."""
         think = "<|message_model|><|content_thinking|>" + "x" * 300
         scripts = [think, REPLY, REPLY]
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             h = Harness(Path(td), parallel=parallel, extra=extra)
             h.script_path.write_text(json.dumps([h.tok.encode(s, parse_special=True) for s in scripts]), encoding="utf-8")
             with h:
@@ -185,7 +188,7 @@ class SlotRouting(unittest.TestCase):
 
     def test_an_engine_that_does_not_say_ckpt_key_is_never_sent_the_key(self):
         # (an older engine answers an unknown key with an error): the mock without --cache-model has no ckpt_key in INFO
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             think = "<|message_model|><|content_thinking|>" + "x" * 300
             h = Harness(Path(td), parallel=1)
             h.cfg_path.write_text(json.dumps({**json.loads(h.cfg_path.read_text(encoding="utf-8")),
@@ -206,7 +209,7 @@ class SlotRouting(unittest.TestCase):
         self.assertNotIn("ckpt", StrataEngine.sampling_keys({"strata_checkpoint": False}, inkling=True))   # (a client's one-shot flag is not this)
 
     def test_two_chats_each_keep_their_prompt_with_two_slots(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with Harness(Path(td), parallel=2) as h:
                 c = Client(f"http://127.0.0.1:{h.port}")
                 a, b = conversation("A"), conversation("B")
@@ -224,7 +227,7 @@ class SlotRouting(unittest.TestCase):
     def test_a_follow_up_found_by_the_checkpoint_goes_to_the_slot_that_holds_it(self):
         # the follow-up does not extend the whole held stream (the reply was not sent back token for token), only the checkpoint:
         # the server must still recognise the slot.  A different assistant text than the one the mock produced:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with Harness(Path(td), parallel=2) as h:
                 c = Client(f"http://127.0.0.1:{h.port}")
                 a = conversation("A")
@@ -248,7 +251,7 @@ class KeepChats(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             if keep is None:
                 os.environ.pop("STRATA_INKLING_KEEP_CHATS", None)
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 with Harness(Path(td), parallel=2, extra=("--draft", draft)) as h:
                     c = Client(f"http://127.0.0.1:{h.port}")
                     main, check = conversation("MAIN"), conversation("CHECK")
@@ -283,7 +286,7 @@ class KeepChats(unittest.TestCase):
         from unittest import mock
         with mock.patch.dict(os.environ, {}):
             os.environ.pop("STRATA_INKLING_KEEP_CHATS", None)
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 with Harness(Path(td), parallel=1) as h:
                     c = Client(f"http://127.0.0.1:{h.port}")
                     main, check = conversation("MAIN"), conversation("CHECK")
