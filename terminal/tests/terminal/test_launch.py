@@ -1135,6 +1135,18 @@ class FlagsCommand(unittest.TestCase):
         self.assertIn("Nothing was changed.", out)
         self.assertEqual(store.list_presets(), [])
 
+    def test_replace_set_makes_the_pairs_the_whole_advanced_set_for_that_start(self):          # #6388
+        """A saved preset keeps the --set keys of the start that saved it. The default start adds to them; --replace-set (what the Docker
+        entrypoint passes when STRATA_SET is set) makes this start's pairs the whole advanced set, so a key it leaves out is gone."""
+        fake = Result(profile="launch-docker", urls=["http://127.0.0.1:8080"], key=None, tune_word=None, notices=[], config="/x")
+        with mock.patch.object(Runner, "run", return_value=fake):
+            code, out, err = run_cli(["launch", "--no-tui", "--model", "q2_0", "--set", "experts=5", "--set", "reserve-mib=600", "--save-preset", "docker"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.plan("--preset", "docker", "--set", "reserve-mib=600")["settings"]["extra"],
+                         {"--experts": "5", "--reserve-mib": "600"})          # the CLI default still adds to the preset
+        self.assertEqual(self.plan("--preset", "docker", "--set", "reserve-mib=600", "--replace-set")["settings"]["extra"],
+                         {"--reserve-mib": "600"})
+
     def test_the_access_help_names_the_flags_for_showing_and_setting_a_key(self):             # #3713 #3951
         from strata_cli.launch import screens
         self.assertIn("strata launch --show-key", screens.AccessScreen.help_text)
