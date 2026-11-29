@@ -60,7 +60,7 @@ bool File::open(const std::string& p, std::string& err) {
     const int fd = ::open(p.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + p; return false; }
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0) { err = "cannot stat " + p; return false; }
     file_bytes = (size_t)st.st_size;
     const size_t page = (size_t)getpagesize();
     map_bytes = (file_bytes + page - 1) / page * page;
@@ -80,7 +80,13 @@ bool File::open(const std::string& p, std::string& err) {
             const uint32_t et = r.get<uint32_t>();
             const uint64_t n = r.get<uint64_t>();
             if (et == 8) for (uint64_t k = 0; k < n && r.ok; ++k) r.str();
-            else r.p += n * scalar_size(et);
+            else {
+                // n comes from the file: bound it like str() does, and refuse element types with no
+                // known size (nested arrays, unknown types) instead of silently skipping them
+                const size_t es = scalar_size(et);
+                if (es == 0 || n > (uint64_t)(r.end - r.p) / es) r.ok = false;
+                else r.p += n * es;
+            }
         } else {
             const double v = scalar_num(r, t);
             meta_num[key] = v;
