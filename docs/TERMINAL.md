@@ -256,6 +256,23 @@ Logs shows recent **redacted request transitions** from the versioned telemetry 
 
 The [wide four-GPU Serving preview](terminal-previews/serving-110-color.png), [80-column parallel-request preview](terminal-previews/serving-80-light.png), [80-column recent-request detail preview](terminal-previews/requests-80-detail.png), [80-column slot detail preview](terminal-previews/serving-80-slot-detail.png) and [wide four-stage mapping preview](terminal-previews/serving-110-stages.png) and [wide sampled batching preview](terminal-previews/serving-110-batch-sample.png) are **layout fixtures**, with illustrative values. They are not hardware runs or benchmark results.
 
+## Shared settings with the desktop app
+
+The Terminal and the app now read and write one `app-settings.json` (beside the installed components; `STRATA_SETTINGS_FILE`
+overrides the path). Serving settings (API key, model port, pause, last model and profile), first-run answers and the install
+record are shared. Chats, agent sessions and attachments are never copied. Each section records when it was written, so an older
+writer cannot replace a newer choice; a first run imports existing settings once, by recency, after writing a backup. `--plan`
+never writes.
+
+`strata launch` uses the shared last model, model port and API key when no flag, preset or run config supplies one; explicit
+flags still win. The app's paused Serving switch refuses a Terminal start unless `--force` is given. The app's API UI port
+(8791) is not shared: the shared port is the model-serving port.
+
+On Apple silicon with 16 GB or more, `--mac-memory max` aims for 12 GB of resident model memory, `safe` for about 10 GB with
+about 7 GB kept for macOS, and `off` leaves the engine default. The app's Full performance screen exposes the same three choices,
+plus an opt-in "free inactive memory first" that asks before every load. Post-load readouts report RSS and physical footprint
+separately from swap; none of this is a guarantee, and macOS kernel/wired memory cannot be swapped by Strata.
+
 ## Reading the Serving view
 
 The [schema v1 telemetry field matrix](TERMINAL_TELEMETRY_FIELDS.md) gives each displayed value's source, unit, scope, sensitivity and missing-data rule. Use it when connecting another UI or consuming `status --json`.

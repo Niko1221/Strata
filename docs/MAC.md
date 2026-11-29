@@ -136,6 +136,33 @@ memory is told the model does not fit.
 The ready-made Mac engine is in the app and in the Terminal's engine component, not in the release zips. The zips (for
 `START-HERE.bat` and `setup.sh`) have no Mac engine: `./setup.sh` builds it.
 
+Inkling-2-Mini is offered on a Mac from the same catalog once the Metal shape engine is installed: SQ-10 is the 16 GB choice,
+with SQ-15 and SQ-20 shown as larger options. It goes through `mac_inkling_setup` and the Metal `strata-inkling` engine, not
+the Qwen repack path.
+
+### One configuration for the app and the Terminal
+
+The app and `strata launch` share `app-settings.json` (next to the installed components; `STRATA_SETTINGS_FILE` picks another
+path). The shared sections are serving (API key, model port, pause, last model and profile), first-run answers, and the install
+record. Chats, agent sessions and attachments never move. Each section carries the time it was written; a slower writer cannot
+replace a newer choice. On first use, existing app and Terminal settings are imported once, merge-by-recency, with a backup; the
+same file is used whichever front end was installed first. `--plan` only reads it.
+
+### Resident memory on a 16 GB Mac
+
+Full performance now offers three opt-in choices, only on Apple silicon with 16 GB or more:
+
+- **12 GB (default)** aims for 12 GB of **real resident** model memory, leaving about 5 GB for macOS and other programs.
+- **Safe** keeps about 7 GB for macOS and aims for about 10 GB.
+- **Free inactive memory first** uses the 12 GB plan and asks macOS to compress or swap other apps' inactive pages before the
+  load. It asks for confirmation on every load and is never automatic.
+
+The app applies the plan to the launch copy only and saves it in the model's run config as `ui_mac_memory`; the engine knobs are
+`STRATA_METAL_KEEP_FREE_GB` and, only when explicitly chosen, `STRATA_METAL_ARENA_GB`. After load the screen reports measured RSS,
+physical footprint and swap separately. This is a target, not a guarantee: macOS cannot swap its kernel or wired memory, and
+mapped file pages can be dropped. The 300 MB figure is the non-model Strata control process, not the whole operating system.
+The Terminal equivalent is `strata launch --mac-memory max|safe|off`.
+
 ## Defaults and options
 
 The config uses the Mac defaults: `--spec 2` with MTP (best on mixed text; an explicit `--spec N` in the config's `args` is kept),
