@@ -87,6 +87,8 @@ A-only setup — только `worktree add <literal_path> <literal_branch>` п�
 ## Архивация веток и удаление логов
 
 - «Архивация ветки» означает close/archive/mark merged на GitHub, а не создание ZIP.
+- Перед закрытием или архивацией ветки A фиксирует в отчёте/PR: какая ветка, какое решение (merged/rejected/superseded/no_change) и почему, со ссылкой на evidence, PR или main commit.
+- Ветки, влитые в main, должны быть отмечены на GitHub как merged. Предпочтительный путь — merged PR; локальный ff-only/push сам по себе не считается доказательством GitHub merged badge, поэтому фактическое состояние ветки проверяется после публикации.
 - ZIP не используется для архивации веток и raw logs. Для dirty temporary worktree ZIP допускается только как явно выбранный обратимый способ сохранения незакоммиченного состояния.
 - Перед добавлением любого raw log в список удаления A обязана подготовить docs coverage manifest: каждый лог → проверенная docs summary с provenance и рабочими ссылками; coverage должен быть PASS.
 - Только после docs coverage PASS и отдельного подтверждения списка+размера разрешено удаление originals и post-check. ZIP не заменяет docs coverage.
