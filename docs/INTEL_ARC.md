@@ -677,6 +677,28 @@ it streams. It runs, but not at a speed for interactive use (the Coder IQ1_M is 
 card). One bug seen: `--info` on an Engram file crashes (`0xC0000409`, no output) while `--info` on the model file works
 and the engine serves the Engram normally.
 
+### Long-context coding on a 64 GB Windows PC: the commit wall
+
+An agent session against the Coder IQ1_M at 256K (91 requests, prompts growing to 130K tokens) started showing client
+retries although every request returned 200. The cause was Windows **commit**, not the model: 78.8 of 79.3 GiB
+committed with 24.6 GiB of RAM free, so the engine's conversation-cache admission failed (`skip parking (physical RAM
+admission; need 1673 MiB plus 2560 MiB floor)`), its mapped pack pages were evicted, and prefill fell from about
+600 tok/s to **27-35**. A 132K-token turn read 122,651 tokens in 840 s and was cancelled by the client, and a 63K turn
+decoded at **9.2 tok/s**.
+
+The same 63K-token prompt on a lean config - `--kv-resident 65536` (was 32768) and `--conversation-cache-mib 2048`
+(was 8192) - reached its first token in **35.5 s** (about 1,760 tok/s) and decoded at **74 tok/s**; the same prompt
+again, with its prefix cached, reached the first token in **0.4 s** and decoded 172 tokens at **80.9 tok/s**. Commit
+was 18.4 GiB after the restart and 56.8 GiB with the model loaded and one 63K request behind it; free VRAM fell from
+1,520 to 654 MiB, the extra 32K of resident KV.
+
+Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
+Coder IQ1_M, temperature 0, one slot, `--prefill 2048`, `--vram-reserve-mib 512`. On a 64 GB machine the ceiling for
+this workload is **commit**, not free RAM: read `TotalVirtualMemorySize - FreeVirtualMemory` before blaming the
+network, and keep the client's planned context at about 96K or below. A cold 63K prefill is half a minute of silence,
+which is enough for a client's idle timeout to retry the whole turn; a recording proxy that answers a streaming
+request immediately and sends an SSE `: keepalive` comment every 8 s makes those retries visible and prevents them.
+
 ## Reporting a problem
 
 Open an issue with the card, the driver version, the `sycl-ls` output, the oneAPI version, the model and flags, and the engine's
