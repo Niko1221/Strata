@@ -14,6 +14,30 @@ from serve import frontend, inkling_dialect, inkling_kind, toolformat
 
 
 class TestInklingDialect(unittest.TestCase):
+    def test_native_shape_selects_inkling_chat_and_image_protocol(self):
+        from serve.server import Service, StrataEngine
+        from serve.test_inkling_reasoning_budget import InkTokenizer, TEMPLATE
+
+        engine = StrataEngine("strata-inkling.exe", ["--max-context", "32768"], lazy=True)
+        engine.info["images"] = 1
+        service = Service(engine, InkTokenizer(), frontend.ChatTemplate(TEMPLATE))
+        self.assertTrue(service.inkling)
+        self.assertTrue(service.has_vision())
+        prompt = service.render_prompt([{"role": "user", "content": "What is 2 + 2?"}], None, {"enable_thinking": False})
+        self.assertTrue(prompt.endswith("<|message_model|><|content_text|>"))
+
+    def test_unknown_picture_probe_keeps_the_requested_projector(self):
+        from unittest.mock import patch
+
+        cfg = {"arch": "inkling2_loop", "args": ["--native", "model.gguf", "--vision", "vision.strata", "--draft", "off"]}
+        with patch.object(inkling_kind, "probe", return_value=None):
+            args = inkling_kind.engine_args(cfg, "strata-inkling.exe", announce=False)
+        self.assertEqual(args[args.index("--vision") + 1], "vision.strata")
+        with patch.object(inkling_kind, "probe", return_value={"images": "0"}):
+            args = inkling_kind.engine_args(cfg, "strata-inkling.exe", announce=False)
+        self.assertNotIn("--vision", args)
+        self.assertNotIn("vision.strata", args)
+
     @staticmethod
     def channels(raw, step=1):
         """(reasoning, content) the dialect streams for raw model output fed `step` characters at a time."""

@@ -84,11 +84,13 @@ def parse_info(text: str) -> dict:
     return {}
 
 
-def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float = 30.0) -> dict | None:
+def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float | None = None) -> dict | None:
     import subprocess
     model = next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
     if not exe or not model or not Path(str(exe)).is_file():
         return None
+    if timeout is None:
+        timeout = 120.0 if Path(str(model)).suffix.lower() == ".gguf" else 30.0
     vision = next((args[i + 1] for i, a in enumerate(args) if a == "--vision" and i + 1 < len(args)), None)
     dspark = next((args[i + 1] for i, a in enumerate(args) if a == "--dspark" and i + 1 < len(args)), None)
     try:
@@ -115,8 +117,9 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         info = None
-    _PROBES[key] = info or None
-    return _PROBES[key]
+    if info:
+        _PROBES[key] = info
+    return info or None
 
 
 def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
@@ -324,7 +327,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         from strata_control import inkling_family, inkling_probe
         text = inkling_probe.note(cfg)
         _NOTE["text"] = text
-    if wants_images and (info or {}).get("images") != "1":
+    if wants_images and info is not None and info.get("images") != "1":
         at = args.index("--vision")
         del args[at:at + 2]
         if announce:

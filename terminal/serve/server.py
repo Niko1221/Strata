@@ -63,7 +63,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import inkling_dialect  # #7035: thinking_level_line / inkling_default_budget need the dialect
+from serve import hy4_dialect, hy4_kind, inkling_dialect, inkling_kind
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -1488,6 +1488,8 @@ class StrataEngine:
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
+        self.hy4_engine = hy4_kind.is_hy4_exe(exe)
+        self.inkling_engine = inkling_kind.is_inkling_exe(exe)
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--model", "--output-language")}
         self.model_path = paths.get("--model") or paths.get("--native") or paths.get("--pack", "pack/full")
@@ -4829,7 +4831,6 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if cfg.get("arch") == "qwen38_dense":
         from strata_control.qwen38_dense import arguments
         return arguments(cfg)
-    from serve import inkling_kind
     if inkling_kind.is_inkling(cfg):
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if cfg.get("output_language") not in (None, "", "model-default"):
@@ -6306,6 +6307,10 @@ class Service:
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
+        shape = inkling_kind if self.inkling else hy4_kind if self.hy4 else None
+        if shape:
+            self.stop_ids.update(shape.end_ids(tokenizer))
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + shape.literal_tags(tokenizer))
         self.family = None                              # the model family ("deepseek41"): set_family() below
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
@@ -12378,7 +12383,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tcfg = {}
     tpath = Path(a.tokenizer)
     embedded_template = None
-    from serve import inkling_kind
     dense_native = a.engine == "strata" and cfg.get("arch") == "qwen38_dense"
     inkling_gguf = (
         a.engine == "strata"
@@ -12489,7 +12493,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                             env=vision_env(cfg, env), lazy=lazy)
         budget_args = engine_args(cfg, announce=False) if "args" in cfg else []
         req_budget = ram_fit.budget_from_args(budget_args)
-        from serve import hy4_kind, inkling_kind  # three-way intake dropped these local imports
         if req_budget is None and (hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg)):
             mem_now = ram_fit.mem_gib()
             if mem_now and mem_now.get("total_gib", 0.0) <= 36.0:
