@@ -811,8 +811,9 @@ def run_launch(a: argparse.Namespace) -> int:
                 for i in items:
                     sm = store.summary(i)
                     is_hy4 = i.family == "hy4-flash"
+                    is_native = i.family in ("hy4-flash", "inkling-2-mini")
                     req = "1 request" if is_hy4 else ((str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card')
-                    tuned = "built-in" if is_hy4 else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
+                    tuned = "built-in" if is_native else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
                     _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
                          f"{req:<14} "
                          f"{tuned:<16} {i.last_used or ''}")
@@ -949,7 +950,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
-                tune_word = "built-in" if s.family == "hy4-flash" else s.tune
+                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:
