@@ -4,7 +4,21 @@
 
 The desktop installer now checks both the model directory and the repository directory used for ready-made packs before calculating working space. Choosing a catalogue model in an empty library could previously stop the preview with `name 'ready_dir' is not defined`. Preparing a custom model again also carries its saved source and display name through preview and installation.
 
-The direct Inkling context menu includes 1,048,576 tokens. The selected capacity, the effective runtime limit and the number of tokens in a test prompt are separate measurements. See the [Windows instructions](HAKUA_INSTALL.md) and the [verification record](../_docs/2026-11-29_0812-model-preparation_Codex.md).
+The installed Models screen returned the 68 GB download estimate for Qwen3.8 Swift IQ2_XS at 512K. The previous release returned HTTP 400 for that selection. The installed Host passed all 26 preview checks across the offered settings for Swift IQ2_XS (8K–512K), CHiPS SQv2-20 (8K–1M) and fqoir GSQ-RCO-IQ3_S (8K–1M). One selection in each of the eleven catalogue families also passed. The Swift check ended at the preview.
+
+CHiPS SQv2-20 loaded on an RTX 5060 Ti 16 GB and RTX 3080 10 GB with a 1,048,576-token window. Native Strata answered `2 + 2` correctly and copied a code from the middle of a 2,614-token prompt. Its picture reader identified one of two solid colors. The new native CUDA component grows the cache as the input grows.
+
+For fqoir’s GGUF, use the local llama.cpp CUDA connection. At 32,768 tokens, the 5060 Ti alone generated a median **44.06 tokens/s** and the two cards generated **8.92 tokens/s** with the release configuration. Each of the six timed responses contained the complete count from 1 to 50 and used 243 output tokens. Both configurations also passed three short text checks and recognized blue and green images with the publisher’s BF16 projector. In the same tests the upstream automatic two-card placement reached 6.41 tokens/s. Native Strata produced incorrect text from this GGUF. [Windows instructions](HAKUA_INSTALL.md) · [Verification record](../_docs/2026-11-29_0812-model-preparation_Codex.md)
+
+The same GGUF ran at a configured 1,048,576 tokens on both GPUs with Q4 K/V caches and 18 expert layers on CPU. It answered three short questions and identified both test images. With prompt caching disabled, it returned the exact code planted halfway through each of three independent inputs. The largest actual input was 10,291 tokens. The short-chat generation rates above were measured with the 32K configuration.
+
+| Actual input tokens | Code copied correctly | Input processing | Input tokens/s |
+| ---: | :---: | ---: | ---: |
+| 690 | Yes | 117.36 s | 5.88 |
+| 2,612 | Yes | 420.53 s | 6.21 |
+| 10,291 | Yes | 1,683.63 s | 6.11 |
+
+In the installed Windows desktop, the local GGUF connection answered a Japanese request for the sum of 17 and 25 with `42`. The plain chat retained the answer after a reload. A separate Harness-enabled attempt was stopped after four minutes without a visible answer.
 
 ## 0.8.11 Windows release
 

@@ -10,7 +10,8 @@
   "assets": [
     "Strata-0.8.12-windows-x64-setup.exe",
     "Strata-0.8.12-windows-x64.tar.7z",
-    "strata-inkling-0.8.8-windows-x86_64-cuda-cuda13.tar.gz",
+    "strata-inkling-0.8.12-windows-x86_64-cuda-cuda13.tar.gz",
+    "start-inkling-gguf.ps1",
     "SHA256SUMS.txt"
   ],
   "upstream": {

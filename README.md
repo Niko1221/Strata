@@ -14,6 +14,12 @@ For a catalogue model such as **Qwen3.8-Flash-Next → Swift IQ2_XS**, open **Mo
 
 For **Inkling 2 Mini CHiPS**, install the Inkling CUDA component, open **Models → Use local model files**, select your complete `.strata` file, then choose **Check files → Prepare and load**. To change its context later, select the same custom model and load it again. Strata reuses the original file or folder. The Inkling selector offers up to **1M (1,048,576 tokens)**. Whether a request fits depends on the runtime, available memory and input length. [CHiPS setup](docs/HAKUA_INSTALL.md#inkling-2-mini-chips) · [Model files](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [Release verification](docs/HAKUA_RELEASE.md)
 
+For **fqoir’s GSQ-RCO-IQ3_S OpenUncensored**, download the 11.43 GB GGUF and launch it with `start-inkling-gguf.ps1`. In Strata, open **Settings → Models**, add a custom OpenAI Chat Completions connection at `http://127.0.0.1:18512/v1`, then choose the model in your chat. The launcher uses llama.cpp on your own GPU. [GGUF and image projector](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF) · [Launch command and GPU selection](docs/HAKUA_INSTALL.md#inkling-gsq-rco-iq3_s-gguf)
+
+At a 32K context setting, an RTX 5060 Ti 16 GB generated **44.06 tokens/s**. Adding an RTX 3080 10 GB gave **8.92 tokens/s** with the release launcher. Both configurations counted from 1 to 50 correctly in all three timed runs and identified both test images. On this PC, use the 5060 Ti alone for short chats. [Hardware and long-input results](docs/HAKUA_RELEASE.md)
+
+With **1M** selected on the two GPUs, the fqoir model copied a code from the middle of **690, 2,612 and 10,291 input tokens**. Reading the longest prompt took 28 minutes 4 seconds. A full million-token prompt is still untested. [Input lengths and timings](docs/HAKUA_RELEASE.md)
+
 If Inkling2-OS 1.5.2 manages your model, add a custom OpenAI Chat Completions connection named **Inkling2 CUDA Engine (local)** at `http://127.0.0.1:18083/v1` and choose the model it advertises. The first chat request starts the model on an idle bridge. [Connect to Inkling2-OS](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
 
 ## Reuse an agent workflow

@@ -14,6 +14,12 @@ Strata をタスクトレイから終了し、普段使っている Windows ア�
 
 **Inkling 2 Mini CHiPS** を直接使うには、Inkling 用 CUDA エンジンを導入し、「モデル」→「ローカルのモデルファイルを使う」から完全な `.strata` ファイルを選んで、ファイルの確認と読み込みに進みます。後から会話コンテキストを変えるときは、同じカスタムモデルを選んで読み込み直すと、元のファイルやフォルダーを再利用できます。Inkling の設定上限は **1M（1,048,576 トークン）** です。実際に扱える入力長は、エンジンと空きメモリに左右されます。[CHiPS の導入手順](docs/HAKUA_INSTALL.md#inkling-2-mini-chips) · [モデル配布元](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [実機での検証範囲](docs/HAKUA_RELEASE.md)
 
+**fqoir 版 GSQ-RCO-IQ3_S OpenUncensored** は、11.43 GB の GGUF を `start-inkling-gguf.ps1` で起動します。「設定」→「モデル」で OpenAI Chat Completions のカスタム接続を追加し、`http://127.0.0.1:18512/v1` を指定すると、チャットのモデル選択に表示されます。推論にはこの PC の GPU と llama.cpp を使います。[GGUF と画像プロジェクター](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF) · [起動コマンドと GPU の選び方](docs/HAKUA_INSTALL.md#inkling-gsq-rco-iq3_s-gguf)
+
+32K 設定での生成速度は、RTX 5060 Ti 16 GB 単体で **44.06 トークン/秒**、RTX 3080 10 GB を加えた2枚で **8.92 トークン/秒**でした。どちらも計測した3回すべてで 1 から 50 まで正しく数え、青と緑の画像を識別できました。この構成で短いチャットを使うなら、5060 Ti 単体が速く動きます。[測定条件と長い入力の結果](docs/HAKUA_RELEASE.md)
+
+同じ2枚で **1M** を選ぶと、fqoir 版は **690、2,612、10,291 トークン**の入力に埋め込んだ確認コードを、いずれも正確に返しました。最長の入力を読むのにかかった時間は28分4秒です。100万トークンを実際に入力した場合の動作は未検証です。[入力長ごとの実測](docs/HAKUA_RELEASE.md)
+
 Inkling2-OS 1.5.2 でモデルを管理している場合は、OpenAI Chat Completions のカスタム接続「Inkling2 CUDA Engine (local)」に `http://127.0.0.1:18083/v1` を指定し、そこで表示されたモデルを選びます。ブリッジが待機中なら、最初のチャットでモデルが起動します。[接続手順](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
 
 ## 作業手順を再利用する

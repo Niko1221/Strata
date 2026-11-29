@@ -10,11 +10,29 @@ Register the idle loopback bridge in Inkling2-OS 1.5.2. In Strata, create a cust
 
 ### Inkling 2 Mini CHiPS
 
-Download the [Hakua 0.8.8 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.8.12/strata-inkling-0.8.8-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64 and the RTX 50 series. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.8.8-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. Approximately 543 MiB of space is needed for the extracted component. The archive has SHA-256 integrity checks and is unsigned.
+Download the [Hakua 0.8.12 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.8.12/strata-inkling-0.8.12-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64. It contains CUDA code for the RTX 3080 and RTX 5060 Ti. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.8.12-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. Approximately 546 MiB of space is needed for the extracted component. The archive has SHA-256 integrity checks and is unsigned.
 
 Open **Models → Use local model files (.strata or .gguf)…** and enter the full path to `Inkling-2-Mini-SQv2-20-CHiPS.strata`. Choose **Check files**, then **Prepare and load**. To change its context later, select the saved custom model under **Models**, choose the new context and load it again. Strata reuses the original source. If the saved profile has no source path, use **Other local models** to select the complete file again. Restart Strata after adding the engine if it was already open. See the [release record](HAKUA_RELEASE.md) for measured settings.
 
 The standard 0.8.5 CUDA engine remains available for its existing profiles in the offline bundle and the [previous release](https://github.com/zapabob/Strata/releases/tag/v0.8.7). Keep prior components and the prior installer for rollback. The dedicated Inkling component is selected by its higher package version.
+
+### Inkling GSQ-RCO-IQ3_S GGUF
+
+Download the 11,425,259,648-byte model and the Windows launcher. Put them in the same folder and run this command there in PowerShell. The first run downloads and verifies the pinned llama.cpp b12774 server and its CUDA 13.5 runtime. Later runs use the saved files. [Publisher’s weights and optional image projector](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF/tree/be8423d72122bedc1af056afa01f4b04e5a0911d) · [Download the launcher](https://github.com/zapabob/Strata/releases/download/v0.8.12/start-inkling-gguf.ps1) · [Upstream CUDA build](https://github.com/ggml-org/llama.cpp/releases/tag/b12774)
+
+```powershell
+.\start-inkling-gguf.ps1 -ModelPath ".\Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored.gguf" -Gpu '0' -Context 32768
+```
+
+Use the GPU numbers shown by `nvidia-smi`. For two cards, pass `-Gpu '0,1'` with your main card first. To read pictures, add `-ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf"`. Keep the launcher running while chatting. Ctrl+C stops it. If Windows marks the downloaded script as blocked, verify it against the release checksums, then open its file properties and select **Unblock**.
+
+In **Settings → Models**, add a **Custom model API** connection. Choose **OpenAI Chat Completions**, set the address to `http://127.0.0.1:18512/v1` and fetch the model list. Select `fqoir-inkling-2-mini-gsq-rco-iq3-s`, apply the connection and choose it at the top of your chat. The native Inkling importer can identify this GGUF, but its answers failed the arithmetic and copying checks in this release. [Measurements](HAKUA_RELEASE.md)
+
+For a 1M window on the tested RTX 5060 Ti 16 GB and RTX 3080 10 GB pair, use the two-card command below. This configuration uses Q4 attention caches and keeps some experts in system RAM. Start with a plain chat. Enabling the agent adds instructions to the input, which took about six tokens per second to process on this PC. The 32K one-card command is faster for short chats.
+
+```powershell
+.\start-inkling-gguf.ps1 -ModelPath ".\Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored.gguf" -ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf" -Gpu '0,1' -Context 1048576
+```
 
 ## 0.6.0 candidate and local dense GGUF
 
