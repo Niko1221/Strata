@@ -2656,7 +2656,8 @@ server.listen(PORT, HOST, () => {
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
-  if (control && (process.env.STRATA_PACKAGED === '1' || native.autoLoad().enabled)) Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (control && process.env.STRATA_PACKAGED !== '1' && native.autoLoad().enabled) Promise.resolve(native.refresh(false)).catch(() => {});
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));

@@ -2274,6 +2274,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     .slice(-40);
   const provisionalTitle = shortTitle(body);
   const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
+  let turnFinished = false;
 
   patchSession(sessionId, (s) => reattach ? ({
     ...s,
@@ -2502,25 +2503,9 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
             tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
             promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,
           }));
+          turnFinished = true;
           // The final text is in `state`: write it once now instead of waiting for the coalescing timer.
           flushSessions();
-          if (state.autoChatTitle && shouldAutoTitle) {
-            const sessNow = state.sessions.find(s => s.id === sessionId);
-            const reply = sessNow?.messages.find(m => m.id === assistantId);
-            if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && reply.content.trim()) {
-              void api.post<{ title: string | null }>('/api/chat/title', {
-                prompt: body,
-                answer: reply.content.slice(0, 800),
-                nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
-                remoteModel: state.remoteModel,
-              }).then(res => {
-                const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
-                const latest = state.sessions.find(s => s.id === sessionId);
-                if (nextTitle && latest && latest.title === provisionalTitle)
-                  renameSession(sessionId, nextTitle);
-              }).catch(() => {});
-            }
-          }
         }
       },
       turnAbort.signal,
@@ -2544,6 +2529,23 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     flushWaiting();
     // A cancelled or failed turn is still worth keeping.
     flushSessions();
+    if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
+      const sessNow = state.sessions.find(s => s.id === sessionId);
+      const reply = sessNow?.messages.find(m => m.id === assistantId);
+      if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && reply.content.trim()) {
+        void api.post<{ title: string | null }>('/api/chat/title', {
+          prompt: body,
+          answer: reply.content.slice(0, 800),
+          nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
+          remoteModel: state.remoteModel,
+        }).then(res => {
+          const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
+          const latest = state.sessions.find(s => s.id === sessionId);
+          if (nextTitle && latest && latest.title === provisionalTitle)
+            renameSession(sessionId, nextTitle);
+        }).catch(() => {});
+      }
+    }
     clearStatus(sessionId);
     markTurn(sessionId, null);
     removeAgentAsk(sessionId);
