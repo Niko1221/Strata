@@ -1495,3 +1495,198 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
     transition: none;
   }
 }
+
+/* ------------------------------------------- 34. Phase 1: liquid buttons & chrome -- */
+/* Fix button size/icon specificity lost to .st-btn in app.css:775 */
+.st-btn--sm {
+  height: calc(34px * var(--st-ui-scale));
+  padding: 0 12px;
+  gap: 6px;
+  font-size: var(--st-fs-sm);
+}
+.st-btn--lg {
+  height: calc(46px * var(--st-ui-scale));
+  padding: 0 22px;
+}
+.st-btn--icon {
+  width: calc(36px * var(--st-ui-scale));
+  height: calc(36px * var(--st-ui-scale));
+  padding: 0;
+  border-radius: var(--st-r-pill);
+}
+.st-btn--icon.st-btn--sm {
+  width: calc(28px * var(--st-ui-scale));
+  height: calc(28px * var(--st-ui-scale));
+  padding: 0;
+}
+
+/* Unified Liquid primary, secondary, ghost & danger buttons across Light and Dark */
+[data-theme='dark'] .st-btn--primary {
+  background: color-mix(in srgb, var(--st-accent) 22%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 34%, transparent);
+  color: var(--st-accent-surface-ink);
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+[data-theme='dark'] .st-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-accent) 30%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-accent) 44%, transparent);
+}
+[data-theme='dark'] .st-btn--primary:active:not(:disabled) {
+  background: color-mix(in srgb, var(--st-accent) 36%, var(--st-surface));
+}
+.st-btn--secondary {
+  background: color-mix(in srgb, var(--st-surface) 88%, transparent);
+  border: 1px solid var(--st-hairline-strong);
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+.st-btn--secondary:hover:not(:disabled) {
+  background: var(--st-fill-hover);
+  border-color: color-mix(in srgb, var(--st-ink) 20%, var(--st-line));
+}
+.st-btn--ghost:disabled,
+.st-btn--icon:disabled {
+  background: transparent;
+  border-color: transparent;
+  color: var(--st-ink-muted);
+  opacity: 0.4;
+}
+.st-btn--danger {
+  border: 1px solid color-mix(in srgb, var(--st-danger) 28%, transparent);
+}
+.st-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-danger) 18%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-danger) 40%, transparent);
+}
+
+/* Uniform tactile press + translucent hover across custom buttons and chips */
+.composer-add,
+.composer-mic,
+.composer-choice,
+.chat-model-picker,
+.chat-agents,
+.fcard__open,
+.fcard__more,
+.fsum__open,
+.telemetry__chip,
+.askq__opt,
+.jumplatest,
+.shortcut-capture {
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    border-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard),
+    transform var(--st-t-micro) var(--st-ease-standard);
+}
+.composer-add:hover:not(:disabled) {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}
+.composer-add:not(:disabled):active,
+.composer-mic:not(:disabled):active,
+.composer-choice:not(:disabled):active,
+.chat-model-picker:not(:disabled):active,
+.chat-agents:not(:disabled):active,
+.fcard__open:not(:disabled):active,
+.fcard__more:not(:disabled):active,
+.fsum__open:not(:disabled):active,
+.telemetry__chip:not(:disabled):active,
+.askq__opt:not(:disabled):active,
+.jumplatest:not(:disabled):active,
+.st-tab:not(:disabled):active {
+  transform: scale(var(--st-press-scale));
+}
+
+/* Segmented controls share one capsule language */
+.editor-tabs,
+.provider-kind,
+.run-expert__tabs {
+  border-radius: var(--st-r-pill);
+  border: 1px solid var(--st-hairline);
+}
+.editor-tabs button,
+.provider-kind button,
+.run-expert__tabs button {
+  border-radius: var(--st-r-pill);
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard),
+    transform var(--st-t-micro) var(--st-ease-standard);
+}
+.native-choice__col .native-resource-choice {
+  border-radius: var(--st-r-pill);
+  border-color: var(--st-hairline);
+}
+.native-choice__col .native-resource-choice button {
+  border-radius: var(--st-r-pill);
+}
+
+/* Restore Liquid Glass across headers, menus, popovers, slashmenu, and composer */
+.main__head {
+  background: var(--st-material-tint);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+  border-bottom: 1px solid var(--st-hairline);
+}
+.select__pop,
+.menu,
+.telepop,
+.slashmenu {
+  background: var(--st-material-tint-strong);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+  border-color: var(--st-hairline-strong);
+  box-shadow: var(--st-sh-pop), inset 0 1px 0 var(--st-specular);
+}
+.composer {
+  background: var(--st-material-tint);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+}
+.composer .st-composer {
+  background: color-mix(in srgb, var(--st-surface) 92%, transparent);
+  border: 1px solid var(--st-hairline-strong);
+}
+.composer .st-composer:focus-within {
+  border-color: color-mix(in srgb, var(--st-accent) 45%, var(--st-line));
+}
+[data-transparency='opaque'] .select__pop,
+[data-transparency='opaque'] .menu,
+[data-transparency='opaque'] .telepop,
+[data-transparency='opaque'] .slashmenu,
+[data-transparency='opaque'] .composer .st-composer {
+  background: var(--st-surface);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .select__pop,
+  .menu,
+  .telepop,
+  .slashmenu,
+  .composer .st-composer {
+    background: var(--st-surface);
+  }
+}
+
+/* Palette active row & Toasts z-index above modals */
+.palette__row {
+  min-height: calc(40px * var(--st-ui-scale));
+}
+.palette__row[aria-selected='true'] {
+  background: color-mix(in srgb, var(--st-accent) 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-accent) 22%, transparent);
+}
+.st-toasts {
+  z-index: var(--layer-toast);
+}
+
+/* Collapsed rail shape & compact overlay animation */
+.app[data-rail='true'] .nav__settings-btn {
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  border-radius: var(--st-r-pill);
+}
+.app[data-nav-open='true'] > .nav {
+  --st-from-x: calc(-1 * var(--st-panel-shift));
+  --st-from-y: 0px;
+  animation: st-enter var(--st-t-local) var(--st-ease-enter);
+}

@@ -1,29 +1,23 @@
 /* Review annotations, 9 October 2026. */
 :root, [data-theme='dark'] {
-  --st-focus: var(--st-ink-muted);
-  --st-dialog-height: min(560px, calc(100dvh - 48px));
+  --st-focus: var(--st-accent);
+  --st-dialog-height: min(680px, calc(100dvh - 48px));
   --st-chart-decode: #10b981;
   --st-chart-prefill: #0a7854;
 }
 [data-theme='dark'] { --st-chart-decode: #34d399; --st-chart-prefill: #228963; }
-/* Pointer selection keeps the normal boundary; keyboard focus uses neutral fill. */
-:focus-visible { outline: none; }
-button:focus-visible, a:focus-visible { box-shadow: inset 0 0 0 1px var(--st-ink-muted); }
-input:focus, textarea:focus, [contenteditable]:focus { outline: none; box-shadow: none; }
-.st-input:focus, .st-composer:focus-within, .composer .st-composer:focus-within { border-color: var(--st-line); }
-.st-input:focus, .st-input--bare:focus, .st-input--bare:focus-visible { outline: none; box-shadow: none; }
-.st-composer textarea:focus { border: none; }
+/* Crisp keyboard focus rings across buttons, links, inputs, and composer without disturbing mouse clicks. */
+:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+input:focus, textarea:focus, [contenteditable]:focus { outline: none; }
+.st-input:focus { border-color: color-mix(in srgb, var(--st-accent) 55%, var(--st-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-accent) 14%, transparent); }
+.st-input--bare:focus, .st-input--bare:focus-visible { outline: none; box-shadow: none; }
+.st-composer textarea:focus { border: none; box-shadow: none; }
 .main__head, .main__head.main__head--plain {
-  background: var(--st-surface);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  mask-image: none;
-  border-bottom: 1px solid var(--st-line);
   min-height: var(--st-header-h);
   height: var(--st-header-h);
   padding-block: 12px;
 }
-.main__head::before, .main__head::after { display: none; }
 .task-tree { margin: 8px 0 14px; }
 .task-tree__heading {
   display: inline-flex;
@@ -39,7 +33,7 @@ input:focus, textarea:focus, [contenteditable]:focus { outline: none; box-shadow
 .task-tree .navsessions { margin: 0; padding-left: 0; border: 0; }
 .task-tree .ws__empty { padding: 8px 10px; margin: 0; }
 .skills-search { justify-content: flex-end; }
-.dialog-surface { height: var(--st-dialog-height); max-height: var(--st-dialog-height); }
+.dialog-surface { height: auto; max-height: var(--st-dialog-height); }
 .dialog-head, .dialog-actions { flex: none; }
 .dialog-body { flex: 1; min-height: 0; }
 .editor-tabs { display: inline-flex; gap: 4px; border-radius: 12px; padding: 4px; background: var(--st-surface-2); margin-bottom: 20px; }
@@ -135,8 +129,7 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .task-schedule-summary strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-schedule-summary p { margin: 6px 0 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .task-editor-panel .task-schedule:has([aria-label='Day of week']) { grid-template-columns: repeat(3, minmax(0,1fr)); }
-.composer { background: var(--st-bg); backdrop-filter: none; -webkit-backdrop-filter: none; border-top-color: transparent; }
-.composer::before, .composer::after { display: none; }
+.composer { border-top-color: transparent; }
 .st-composer__bar, .chatsplit[data-preview='true'] .st-composer__bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .st-composer__bar > .spacer, .chatsplit[data-preview='true'] .st-composer__bar > .spacer { display: block; flex: 1; min-width: 0; }
 /* Stop and Send are the same height: Stop (secondary) was 38px and Send (primary) 32px, so the whole message box moved 5px every time a reply started or ended. */

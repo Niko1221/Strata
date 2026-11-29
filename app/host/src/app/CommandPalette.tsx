@@ -102,6 +102,12 @@ export function CommandPalette({ open }: {
     useEffect(() => {
         setCursor(0);
     }, [query]);
+    const listRef = useRef<HTMLDivElement>(null);
+    const selectedCmdId = filtered[cursor]?.id;
+    useEffect(() => {
+        if (open && selectedCmdId)
+            listRef.current?.querySelector<HTMLElement>(`[id="command-${selectedCmdId}"]`)?.scrollIntoView({ block: 'nearest' });
+    }, [open, selectedCmdId, cursor]);
     const grouped = useMemo(() => {
         const map = new Map<string, (Command & {
             indices: number[];
@@ -137,11 +143,11 @@ export function CommandPalette({ open }: {
       <div className="scrim" data-open={open} onClick={() => setPalette(false)} aria-hidden="true"/>
       <div ref={modalRef} className="modal" data-open={open} role="dialog" aria-modal="true" aria-label={tr("Command palette")} inert={!open}>
         <div className="modal__head">
-          <Icon name="chat" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
+          <Icon name="search" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
           <input ref={inputRef} className="st-input st-input--bare" style={{ flex: 1 }} placeholder={tr("Search chats, screens or actions…")} aria-label={tr("Search commands")} aria-activedescendant={flat[cursor] ? `command-${flat[cursor].id}` : undefined} value={query} onChange={(e) => setQuery(e.target.value)} {...ime.events} onKeyDown={onKeyDown}/>
           <kbd className="kbd">{tr("esc")}</kbd>
         </div>
-        <div className="palette__list">
+        <div className="palette__list" ref={listRef}>
           {tr(flat.length === 0 ? (<div className="small muted" style={{ padding: 18 }}>{tr("Nothing matches “{0}”. Try > for commands, # for conversations, or @ for workspaces.", [query])}</div>) : (grouped.map(([group, items]) => (<div key={group} style={{ marginBottom: 6 }}>
                 <div className="navgroup__label" style={{ padding: '8px 12px 4px' }}>
                   {tr(group)}
@@ -150,11 +156,7 @@ export function CommandPalette({ open }: {
                 index += 1;
                 const active = index === cursor;
                 const i = index;
-                return (<button key={c.id} id={`command-${c.id}`} type="button" className={cx('navitem', 'palette__row')} data-danger={c.danger || undefined} aria-selected={active} style={{
-                        height: 42,
-                        background: active ? 'var(--st-surface-2)' : undefined,
-                        boxShadow: active ? 'inset 0 0 0 1px var(--st-line)' : undefined,
-                    }} onMouseEnter={() => setCursor(i)} onClick={() => {
+                return (<button key={c.id} id={`command-${c.id}`} type="button" className={cx('navitem', 'palette__row')} data-danger={c.danger || undefined} aria-selected={active} onMouseEnter={() => setCursor(i)} onClick={() => {
                         setPalette(false);
                         c.run();
                     }}>

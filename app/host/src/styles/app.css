@@ -2134,7 +2134,6 @@ textarea.st-input {
   background: var(--st-surface);
   border: 1px solid var(--st-line);
   border-radius: var(--st-r-xl);
-  box-shadow: var(--st-sh-pop);
   overflow: hidden;
   opacity: 0;
   visibility: hidden;
@@ -6267,14 +6266,10 @@ html, body {
 
 .select__pop {
    z-index: var(--layer-dialog-popover);
-   background: var(--st-surface);
-   
 }
 
 .menu, .anchored-popover {
    z-index: var(--layer-popover);
-   background: var(--st-surface);
-   
 }
 
 /* The accent fill is the tinted material, not the raw brand green with white
@@ -6283,13 +6278,12 @@ html, body {
    line all come from the accent-surface tokens, so the button and the reader's
    own message bubble keep agreeing in both themes. */
 
-.st-btn:disabled {
+.st-btn:not(.st-btn--ghost):not(.st-btn--icon):disabled {
    background: var(--st-surface-2);
    border-color: var(--st-line);
    color: var(--st-ink-muted);
    opacity: .65;
    box-shadow: none;
-   
 }
 
 /* The toggle follows the same accent material; its knob is the surface, not a
@@ -7062,17 +7056,6 @@ textarea {
 }
 .expert-engine .parameter-control > .st-btn {
   margin-left: auto;
-}
-
-[data-theme='dark'] .st-btn--primary:not(:disabled) {
-  background: var(--st-audit-primary-dark);
-  border-color: var(--st-audit-primary-dark);
-  color: var(--st-audit-white);
-}
-[data-theme='dark'] .st-btn--primary:hover:not(:disabled) {
-  background: var(--st-audit-primary-dark-hover);
-  border-color: var(--st-audit-primary-dark-hover);
-  color: var(--st-audit-white);
 }
 
 .st-msg__actions:has([aria-expanded='true']) {

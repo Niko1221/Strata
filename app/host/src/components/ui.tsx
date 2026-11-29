@@ -486,7 +486,7 @@ export function Toasts() {
             {tr(t.action ? <button type="button" className="st-btn st-btn--sm" style={{ marginTop: 8 }} onClick={t.action.run}>{tr(t.action.label)}</button> : null)}
           </div>
           <button type="button" className="st-btn st-btn--icon st-btn--sm" onClick={() => dismissToast(t.id)} aria-label={tr("Dismiss")}>
-            <Icon name="chevron" size={15} style={{ transform: 'rotate(90deg)' }}/>
+            <Icon name="x" size={14}/>
           </button>
         </div>)))}
     </div>);
