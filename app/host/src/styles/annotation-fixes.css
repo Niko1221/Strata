@@ -182,6 +182,7 @@ html[data-motion='reduced'] .voice-wave span, html[data-motion='reduced'] .agent
 .dialog-head:has(.protocol-switch) h2 { flex: 1; }
 .dialog-head .protocol-switch { align-self: auto; }
 .dialog-surface.dialog-surface--compact { width: min(440px, calc(100dvw - 32px)); height: auto; max-height: calc(100dvh - 48px); }
+.dialog-surface.native-manage-dialog { width:min(760px,calc(100dvw - 32px)); height:auto; max-height:calc(100dvh - 48px); }
 .dialog-surface--compact .dialog-body { flex: none; line-height: 1.6; }
 .dialog-surface--compact .dialog-body p { margin: 0; overflow-wrap: anywhere; }
 .serving-access-status { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
@@ -749,7 +750,7 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .native-image-reading input[type=checkbox]:focus-visible,.native-gpu-options input[type=checkbox]:focus-visible{outline:2px solid var(--st-accent);outline-offset:3px}
 .native-image-reading input[type=checkbox]:disabled,.native-gpu-options input[type=checkbox]:disabled{opacity:.5;cursor:default}
 /* Manage models: the downloaded models as a short list. Same surface, line and pill tokens as the settings version rows. */
-.native-manage { display:grid; gap:16px; min-width:min(560px,100%); }
+.native-manage { display:grid; gap:16px; min-width:0; }
 .native-manage-list { display:grid; gap:10px; }
 .native-manage-row { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:14px; padding:14px 16px; border:1px solid var(--st-line); border-radius:var(--st-r-md,12px); background:var(--st-surface); }
 .native-manage-row[data-selected] { border-color:var(--st-accent); background:var(--st-accent-surface); }
