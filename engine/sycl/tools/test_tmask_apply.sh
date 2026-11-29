@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regression test for the SYCL device token mask's per-row bitmap (mask alignment lane, branch C).
 #
-# The T2 decision memo (notes/pr3800-mask-alignment-findings.md, 2026-11-14) pinned the corruption rriggs
+# The mask alignment lane (2026-11-14) pinned the corruption rriggs
 # measured on the SYCL build (PR #3800 comment 6873068359: temp 0 6/6 corrupt, fallback only on rows 1-3,
 # "took 1" forced lowest-ids; single-row windows clean) to tmask_apply_launch in sycl/src/core/verify.cpp
 # reading the MKN bitmap at words[v >> 5] - the row offset t * n_words the call site's own comment promises

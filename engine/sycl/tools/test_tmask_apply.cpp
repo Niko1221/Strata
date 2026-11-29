@@ -1,6 +1,6 @@
 // Host-side regression harness for the SYCL device token mask (test_tmask_apply.sh drives it).
 //
-// The mask alignment lane found (2026-11-14, T2 decision memo in notes/pr3800-mask-alignment-findings.md)
+// The mask alignment lane found (2026-11-14)
 // that tmask_apply_launch in sycl/src/core/verify.cpp read the MKN bitmap at words[v >> 5] without the row
 // offset: every window row was masked with row 0's bitmap, so rows 1..T-1 of an MTP window lost their own
 // masks (row 0 stayed correct, the host fallback fired on rows 1-3, forced lowest-ids produced padding
