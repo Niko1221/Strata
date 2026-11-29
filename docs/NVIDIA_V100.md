@@ -50,6 +50,18 @@ decided per architecture when the engine is built.
 | Dense 2-4 column GEMVs and the head | the interleaved `native_mmvq_il` with a Volta rows table (`STRATA_SM70_TABLE=1`), and decoupled 6-token launch (`STRATA_B6_MMVQ_ROWS=1`). Opt-in `STRATA_Q8_INPLACE=1` converts dense `Q8_0` matrices in-place (`+0.0 MiB` VRAM) to split planes with bit-exact prefill dequantization and `6` blocks/SM on Volta. |
 | Hyper-connection read | coalesced 4-block `Q8_0` down projection (`STRATA_GR_Q8_DOWN_MODE=2`), split mid (`STRATA_GR_Q8_UP_COLS=16`), and pre-normalized up projection (`STRATA_GR_Q8_UP_MODE=2`). Bit-exact to the unfused `Q8_0` HC kernels. |
 
+### Inkling-2-Mini (`strata-inkling`)
+
+The Inkling engine has its own kernels. On sm_70 and sm_75 it picks the ones below by itself. Each gives the same output bits as the
+kernel it replaces, and its switch puts the old kernel back. Other cards, sm_72 included, keep the old kernels.
+
+| Part | sm_70 | sm_75 | Back to the old kernel |
+| --- | --- | --- | --- |
+| Prompt experts (SF4 / MX8 packs such as SQ-20) | `k_ink_moe_wmma_f16_bn128` | `k_ink_moe_wmma_f16_bn128` | `STRATA_INK_WMMA_BN128=0` |
+
+Measured with SQ-20, `strata-inkling --bench`, 3 runs each against the same commit without the change. Prompt reading at 8192 tokens:
+one V100-PCIE-32GB 1,959 -> 2,452 tok/s (CUDA 12.9); one Tesla T4 367 -> 447 tok/s (CUDA 13.0, a third of the experts in RAM).
+
 ## Default `sm_70` table & `volta-forever` detection
 
 Every single-GPU or uniform-`sm_70` run enables 21 bit-exact switches by default (`STRATA_SM70_PERF=0` or `STRATA_DEFAULTS=026` turns the table off; any individual switch you set yourself wins):
@@ -103,6 +115,18 @@ CUDA_VISIBLE_DEVICES=0 ./build/qsa_prompt_attn_parity 32768 2048 5     # synthet
 
 It compares the tensor-core attention with the FP32 kernel and an FP64 host reference and times both. The Q4_0 cases are skipped
 below sm_80.
+
+The Inkling kernels have their own check. It runs each new kernel and the kernel it replaces on synthetic inputs (no model) and
+compares the outputs word for word. Exit 0 = all equal, 77 = no card of compute capability 7.0 or newer.
+
+```sh
+cmake -S engine -B build -DSTRATA_ENABLE_CUDA=ON -DSTRATA_INK_PARITY_SM7X=ON -DCMAKE_CUDA_ARCHITECTURES=70 ... && cmake --build build --target ink_sm7x_parity
+CUDA_VISIBLE_DEVICES=0 ./build/src/inkling2/cuda/ink_sm7x_parity
+```
+
+With a model, compare the logits with `--kld-eval` against a `--dump-ref` of the build without the change, at the same chunk size for
+both (`INK_DUMP_CHUNK` / `INK_KLD_CHUNK` 2048, 16 and 1). When some experts live in RAM, set `STRATA_INK_EXACT=1` for both runs:
+otherwise a timing probe at start picks the cold-expert lane, and the CPU lane rounds differently from the card.
 
 ## Limits
 
