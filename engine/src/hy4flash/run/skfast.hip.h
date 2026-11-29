@@ -267,17 +267,21 @@ struct LinMulti {
     skd::LinJob* d_jobs = nullptr;
     skd::LinJob* d_jobs1 = nullptr;
     int njobs = 0, total_blocks = 0, total_blocks1 = 0, K = 0, fmt = 0;
+    skd::LinJob* d_jobs_cmp = nullptr;  // STRATA_HY4_CMP=1 (CUDA): the tensor-core GEMV, 16 rows per block
+    int total_blocks_cmp = 0;
 };
 
 #if HY4_CUDA
 }  // namespace hy4
 #include "sk_dp4a_cuda.hip.h"
+#include "sk_cmp_cuda.hip.h"
 namespace hy4 {
 #endif
 
 // production decode entry: S_K weights, 1 <= M <= 16 (K % 256 == 0, X 16-byte aligned)
 inline void linear_h_gemv(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
 #if HY4_CUDA
+    if (skd::linear_h_gemv_cmp(s, fmt, W, N, K, X, Y, M)) return;
     if (skd::linear_h_gemv_dp4a(s, fmt, W, N, K, X, Y, M)) return;
 #endif
     switch (fmt) {
@@ -321,12 +325,27 @@ inline LinMulti linear_multi_build(int fmt, int K, int n, const void* const* W, 
     if (hipMemcpy(d.d_jobs, h2, sizeof(skd::LinJob) * n, hipMemcpyHostToDevice) != hipSuccess) abort();
     if (hipMalloc((void**)&d.d_jobs1, sizeof(skd::LinJob) * n) != hipSuccess) abort();
     if (hipMemcpy(d.d_jobs1, h1, sizeof(skd::LinJob) * n, hipMemcpyHostToDevice) != hipSuccess) abort();
+#if HY4_CUDA
+    if (skd::cmp_tc_on() && skd::cmp_fmt_ok(fmt) && (K & 255) == 0) {
+        skd::LinJob h3[16];
+        int blk3 = 0;
+        for (int i = 0; i < n && i < 16; ++i) {
+            h3[i] = h1[i];
+            h3[i].blk0 = blk3;
+            blk3 += (N[i] + 15) / 16;
+        }
+        d.total_blocks_cmp = blk3;
+        if (hipMalloc((void**)&d.d_jobs_cmp, sizeof(skd::LinJob) * n) != hipSuccess) abort();
+        if (hipMemcpy(d.d_jobs_cmp, h3, sizeof(skd::LinJob) * n, hipMemcpyHostToDevice) != hipSuccess) abort();
+    }
+#endif
     return d;
 }
 inline void linear_multi_free(LinMulti& d) {
     if (d.d_jobs) (void)hipFree(d.d_jobs);
     if (d.d_jobs1) (void)hipFree(d.d_jobs1);
-    d.d_jobs = d.d_jobs1 = nullptr;
+    if (d.d_jobs_cmp) (void)hipFree(d.d_jobs_cmp);
+    d.d_jobs = d.d_jobs1 = d.d_jobs_cmp = nullptr;
 }
 
 namespace skd {
@@ -409,6 +428,7 @@ __device__ __forceinline__ uint32_t byte_at4(const uint32_t (&w)[4], int o) {
 // Y_i[m][n] = sum_k W_i[n][k] X[m][k] for all jobs i, 1 <= M <= 16, one launch. Each Y_i is a separate float [M][N_i] buffer.
 inline void linear_h_multi(hipStream_t s, const LinMulti& d, const __half* X, int M) {
 #if HY4_CUDA
+    if (skd::linear_h_multi_cmp(s, d, X, M)) return;
     if (skd::linear_h_multi_dp4a(s, d, X, M)) return;
 #endif
     switch (d.fmt) {

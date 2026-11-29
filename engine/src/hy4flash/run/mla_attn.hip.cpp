@@ -10,6 +10,9 @@
 #include <cstring>
 #if HY4_CUDA
 #include "sk_cublas_ctx.hip.h"
+#if HY4_CUDA
+#include "sk_cmp_core_cuda.hip.h"
+#endif
 #endif
 
 namespace hy4 {
@@ -2033,6 +2036,142 @@ static void launch_vup_dec(hipStream_t s, const void* kvb, const __half* ctx, co
     else if (M <= 6) hipLaunchKernelGGL((k_vup_dec<FMT, 6>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
     else hipLaunchKernelGGL((k_vup_dec<FMT, 8>), grid, dim3(256), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH);
 }
+#if HY4_CUDA
+// ---- STRATA_HY4_CMP=1 (compute capability 8.0 cards with a weak FP32 pipe): the two MLA decode projections on tensor cores (M <= 8)
+// vup: o[t][h][j] = sigmoid(gate) * sum_c Wv[h*448+192+j][c] ctx[t][h][c]: a per-head GEMV, the shared CMP tile core (16 rows per block, 2 warps split K = 512)
+template <int FMT>
+__global__ void __launch_bounds__(64) k_cmp_vup(const uint8_t* __restrict__ kvb, const __half* __restrict__ ctx, const float* __restrict__ gate, __half* __restrict__ o, int M, int NH) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int SB = skd::cmp_sb_bytes(FMT);
+    __shared__ float red[1 * 32 * 4];
+    const int h = blockIdx.x, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const int j0 = blockIdx.y * 16;
+    const uint8_t* pa = kvb + ((size_t)h * 448 + 192 + j0 + g) * (2 * SB);
+    const uint8_t* pb = kvb + ((size_t)h * 448 + 192 + j0 + g + 8) * (2 * SB);
+    const bool live[1] = {g < M};
+    const __half* xh[1] = {ctx + ((size_t)(g < M ? g : 0) * NH + h) * MLA_KV_LORA};
+    float acc[1][4];
+    skd::cmp_tile_dot<FMT, 1, 2>(pa, pb, MLA_KV_LORA >> 6, xh, live, acc);
+    if (!skd::cmp_tile_reduce<1, 2>(acc, red)) return;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 2 * c + (i & 1), j = j0 + g + (i >> 1) * 8;
+        if (m < M) {
+            const size_t gi = (size_t)m * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + j;
+            float v = acc[0][i];
+            if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
+            o[gi] = __float2half(v);
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+// prep_q (S8 kv_b): qa[t][h][c] = sum_{i<192} q_nope[t][h][i] * Wk[h*448+i][c] (+ rope part). The reduction runs over weight ROWS, so the block stages the
+// [192 rows][64 columns] S8 tile of one sub-group in shared memory and the operand B = q * eff(row) (fp32, x256) is split into fp16 hi + lo (two mma per k16:
+// ~22-bit products, fp32 accumulation). Block = (head, 64-column chunk), 4 warps x 16 columns.
+constexpr int CMP_PREP_W = 17;  // shared words per staged row (16 + 1 pad: no bank conflicts between the 4 k-pair lanes)
+__global__ void __launch_bounds__(128) k_cmp_prep_q_s8(const uint8_t* __restrict__ kvb, const float* __restrict__ q_b, __half* __restrict__ qa, int M, int NH, int p0, float theta,
+                                                        TreePos tp, const int* __restrict__ p0_dev, const TreePos* __restrict__ tp_dev) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int SB = 262;
+    const int h = blockIdx.x, chunk = blockIdx.y, s = chunk >> 2, sg = chunk & 3;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    __shared__ uint32_t ws[MLA_NOPE][CMP_PREP_W];  // weight bytes ^ 0x80 (= q + 128)
+    __shared__ uint32_t bs[2][MLA_NOPE / 2][8];    // B pairs: [hi/lo][row pair][token] = (row 2p, row 2p+1) as half2
+    __shared__ float es[MLA_NOPE];
+    {
+        constexpr int NT = MLA_NOPE * 4 / 128;  // 6 loads per thread, all issued before the first store
+        uint32_t r[NT][4];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const int idx = tid + 128 * k, i = idx >> 2, q4 = idx & 3;
+            skd::cmp_ld16(kvb + ((size_t)h * 448 + i) * (2 * SB) + s * SB + 6 + 64 * sg + 16 * q4, r[k]);
+        }
+        for (int i = tid; i < MLA_NOPE; i += 128) es[i] = skd::cmp_eff1(kvb + ((size_t)h * 448 + i) * (2 * SB) + s * SB, sg) * 256.0f;
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const int idx = tid + 128 * k, i = idx >> 2, q4 = idx & 3;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) ws[i][4 * q4 + b] = r[k][b] ^ 0x80808080u;
+        }
+    }
+    __syncthreads();
+    // B = q[t][i] * eff(i) * 256 split into hi + lo fp16, rows paired for the k-pairs of the fragment
+    for (int idx = tid; idx < (MLA_NOPE / 2) * 8; idx += 128) {
+        const int pr = idx >> 3, t = idx & 7;
+        uint32_t hi = 0, lo = 0;
+        if (t < M) {
+            const float v0 = q_b[((size_t)t * NH + h) * MLA_QHEAD + 2 * pr] * es[2 * pr];
+            const float v1 = q_b[((size_t)t * NH + h) * MLA_QHEAD + 2 * pr + 1] * es[2 * pr + 1];
+            const __half2 hh = __floats2half2_rn(v0, v1);
+            const float2 hf = __half22float2(hh);
+            hi = h2_bits(hh);
+            lo = h2_pack(v0 - hf.x, v1 - hf.y);
+        }
+        bs[0][pr][t] = hi;
+        bs[1][pr][t] = lo;
+    }
+    __syncthreads();
+    const int col0 = 16 * wave;  // within the 64-column chunk
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k0 = 0; k0 < MLA_NOPE; k0 += 16) {
+        uint32_t a[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {  // a0: (rows k0+2c, +1; col g) a1: col g+8; a2: rows +8; a3: rows +8, col g+8
+            const int r0 = k0 + 2 * c + ((q >> 1) << 3), col = col0 + g + ((q & 1) << 3);
+            const uint32_t w0 = ws[r0][col >> 2], w1 = ws[r0 + 1][col >> 2];
+            const uint32_t sel = (col & 3) | (((col & 3) + 4) << 4);  // byte b of row r0 -> 0, byte b of row r0+1 -> 1
+            const uint32_t pb2 = __byte_perm(w0, w1, sel);
+            a[q] = h2_sub(__byte_perm(pb2, 0x64646464u, 0x4140), 0x64806480u);
+        }
+        const int pr = (k0 >> 1) + c;  // row pair of k-slot 2c (k-slot 2c+8 -> pr + 4)
+        skd::mma16816_acc(d, a[0], a[1], a[2], a[3], bs[0][pr][g], bs[0][pr + 4][g]);
+        skd::mma16816_acc(d, a[0], a[1], a[2], a[3], bs[1][pr][g], bs[1][pr + 4][g]);
+    }
+    // d0: (col g, token 2c) d1: (col g, 2c+1) d2: (col g+8, 2c) d3: (col g+8, 2c+1)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = 2 * c + (i & 1), col = 256 * s + 64 * sg + col0 + g + (i >> 1) * 8;
+        if (m < M) qa[((size_t)m * NH + h) * MLA_ROW + col] = __float2half(d[i] * (1.0f / 256.0f));
+    }
+    if (chunk != 0) return;
+    const int p0_use = p0_dev ? *p0_dev : p0;
+    const int tp_n = tp_dev ? tp_dev->n : tp.n;
+    for (int idx = tid; idx < 8 * 32; idx += 128) {
+        const int m = idx / 32, i = idx % 32;
+        if (m >= M) continue;
+        const float* qp = q_b + ((size_t)m * NH + h) * MLA_QHEAD + MLA_NOPE + 2 * i;
+        const int rpos = tp_n > 0 ? p0_use + (int)(tp_dev ? tp_dev->depth[m] : tp.depth[m]) : p0_use + m;
+        float o0, o1;
+        rope_pair(qp[0], qp[1], rpos, i, theta, o0, o1);
+        *reinterpret_cast<__half2*>(qa + ((size_t)m * NH + h) * MLA_ROW + MLA_KV_LORA + 2 * i) = __floats2half2_rn(o0, o1);
+    }
+#else
+    __trap();
+#endif
+}
+
+static bool cmp_prep_dec(hipStream_t s, int fmt, const void* kvb, const float* q_b, __half* qa, int M, int NH, int p0, float theta, TreePos tp, const int* p0_dev, const TreePos* tp_dev) {
+    if (!skd::cmp_tc_on() || fmt != 8 || M < 1 || M > 8) return false;
+    hipLaunchKernelGGL(k_cmp_prep_q_s8, dim3(NH, MLA_KV_LORA / 64), dim3(128), 0, s, (const uint8_t*)kvb, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
+    return true;
+}
+static bool cmp_vup_dec(hipStream_t s, int fmt, const void* kvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
+    if (!skd::cmp_tc_on() || M < 1 || M > 8) return false;
+    const dim3 grid(NH, MLA_VHEAD / 16);
+    switch (fmt) {
+        case 4: hipLaunchKernelGGL(k_cmp_vup<4>, grid, dim3(64), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH); return true;
+        case 5: hipLaunchKernelGGL(k_cmp_vup<5>, grid, dim3(64), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH); return true;
+        case 6: hipLaunchKernelGGL(k_cmp_vup<6>, grid, dim3(64), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH); return true;
+        case 8: hipLaunchKernelGGL(k_cmp_vup<8>, grid, dim3(64), 0, s, (const uint8_t*)kvb, ctx, gate, o, M, NH); return true;
+        default: return false;
+    }
+}
+#endif
+
 }  // namespace
 
 size_t mla_workspace_bytes(int M, int NH, int max_keys) {
@@ -2294,6 +2433,9 @@ void mla_prep_q_t(hipStream_t s, const float* q_b, const __half* wk_bt, __half* 
 }
 
 void mla_prep_q_dec(hipStream_t s, int fmt, const void* kv_b, const float* q_b, __half* qa, int M, int NH, int p0, float theta, TreePos tp) {
+#if HY4_CUDA
+    if (cmp_prep_dec(s, fmt, kv_b, q_b, qa, M, NH, p0, theta, tp, nullptr, nullptr)) return;
+#endif
     switch (fmt) {
         case 2: launch_prep_dec<2>(s, kv_b, q_b, qa, M, NH, p0, theta, tp); break;
         case 3: launch_prep_dec<3>(s, kv_b, q_b, qa, M, NH, p0, theta, tp); break;
@@ -2304,6 +2446,9 @@ void mla_prep_q_dec(hipStream_t s, int fmt, const void* kv_b, const float* q_b, 
     }
 }
 void mla_prep_q_dec_d(hipStream_t s, int fmt, const void* kv_b, const float* q_b, __half* qa, int M, int NH, const int* p0_dev, float theta, const TreePos* tp_dev) {
+#if HY4_CUDA
+    if (cmp_prep_dec(s, fmt, kv_b, q_b, qa, M, NH, 0, theta, TreePos{}, p0_dev, tp_dev)) return;
+#endif
     switch (fmt) {
         case 2: launch_prep_dec<2>(s, kv_b, q_b, qa, M, NH, 0, theta, TreePos{}, p0_dev, tp_dev); break;
         case 3: launch_prep_dec<3>(s, kv_b, q_b, qa, M, NH, 0, theta, TreePos{}, p0_dev, tp_dev); break;
@@ -2315,6 +2460,9 @@ void mla_prep_q_dec_d(hipStream_t s, int fmt, const void* kv_b, const float* q_b
 }
 
 void mla_vup_dec(hipStream_t s, int fmt, const void* kv_b, const __half* ctx, const float* gate, __half* o, int M, int NH) {
+#if HY4_CUDA
+    if (cmp_vup_dec(s, fmt, kv_b, ctx, gate, o, M, NH)) return;
+#endif
     switch (fmt) {
         case 2: launch_vup_dec<2>(s, kv_b, ctx, gate, o, M, NH); break;
         case 3: launch_vup_dec<3>(s, kv_b, ctx, gate, o, M, NH); break;

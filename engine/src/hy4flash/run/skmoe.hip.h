@@ -518,6 +518,10 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec1_wl(const uint8_t* __restric
     }
 }
 
+#if HY4_CUDA
+#include "sk_cmp_moe_cuda.hip.h"
+#endif
+
 #if !HY4_CUDA
 // ---------------------------------------------------------------- RDNA2 Wave32 sdot4 grouped MoE GEMMs (no WMMA, all 8 waves active, K-major int4 LDS reads)
 // Gate/up: block handles 32 gate rows (0..31) + 32 up rows (32..63) of expert e across BM tokens (BM in {16, 32, 64}).
@@ -1500,13 +1504,31 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
     const int P = M * MOE_TOPK;
     const skd::MoeWs w = skd::moe_ws_split(ws, P);
     const int eb = P < MOE_E ? P : MOE_E;
-    if (z_out && slot_rec && M == 1 && !skd::moe_has_cpu() && !accum) {
+#if HY4_CUDA
+    const bool cmp_moe = skd::cmp_tc_on() && skd::cmp_moe_codes_ok() && M <= skd::moe_dec_max_m() && M <= HY4_MOE_DEC_MAXM;  // STRATA_HY4_CMP=1: tensor-core decode experts
+#else
+    const bool cmp_moe = false;
+#endif
+    if (z_out && slot_rec && M == 1 && !skd::moe_has_cpu() && !accum && !cmp_moe) {
         hipLaunchKernelGGL(skd::k_moe_gu_dec1, dim3(MOE_D / 8, MOE_TOPK), dim3(256), 0, s, sec4_base, slot_rec, z, z_f32, w.h2);
         hipLaunchKernelGGL(skd::k_moe_dn_dec1, dim3(MOE_D / 16, MOE_TOPK), dim3(256), 0, s, sec4_base, slot_rec, topk_w, w.h2, w.y, z_out, z_out_h, (unsigned*)w.fill);
         return;
     }
     // k_moe_reduce skips CPU experts via ex[e].pad, so w.y does not need a full memset
     hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+#if HY4_CUDA
+    if (cmp_moe) {
+        const __half* zc = z;
+        if (z_f32) {  // the fp32 latent goes to fp16 once, into the head of w.y (written by the down kernel only after the gate/up kernel has read it)
+            __half* zh = reinterpret_cast<__half*>(w.y);
+            const int n2 = M * MOE_D / 2;
+            hipLaunchKernelGGL(skd::k_cmp_f2h, dim3((n2 + 255) / 256), dim3(256), 0, s, z_f32, zh, n2);
+            zc = zh;
+        }
+        hipLaunchKernelGGL(skd::k_cmp_moe_gu, dim3(MOE_D / 8, eb), dim3(skd::CMP_MOE_NW * 32), 0, s, sec4_base, experts, zc, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2);
+        hipLaunchKernelGGL(skd::k_cmp_moe_dn, dim3(MOE_D / 16, eb), dim3(skd::CMP_MOE_NW * 32), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+    } else
+#endif
     if (M <= skd::moe_dec_max_m() && M <= HY4_MOE_DEC_MAXM) {
         // Experts with cnt == 1 run the fast raw-load-pipelined 1-token kernels (3 KB LDS, ~223 GB/s);
         // experts with cnt >= 2 run k_moe_*_dec<MT> on the compact wlm list (wl64 / wcnt+2). Bit-identical to M=1!

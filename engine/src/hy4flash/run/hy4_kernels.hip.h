@@ -566,6 +566,69 @@ __global__ void __launch_bounds__(32) k_router_topk_w32(const float* __restrict_
     }
 }
 
+#if HY4_CUDA
+// ---- the same top-16 router for sm_80+ (STRATA_HY4_CMP=1): each lane caches its best (value, expert); a round is one REDUX max over the order-preserving integer key
+// of the value and one REDUX min over the expert ids that tie, then only the winning lane rescans its 16 values. The k-th winner stays in lane k; the weight sum
+// is gathered in slot order. Same selection, order and additions as k_router_topk_w32 (bit-identical idx / w / rec).
+__device__ __forceinline__ uint32_t rt_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void __launch_bounds__(32) k_router_topk_w32r(const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w, int K, float scale,
+                                                         const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int lane = threadIdx.x;
+    const float* lg = logits + (size_t)blockIdx.x * 512;
+    float p[16], v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + 32 * j;
+        p[j] = sigmoidf_(lg[e]);
+        v[j] = p[j] + bias[e];
+    }
+    uint32_t vk[16];  // integer keys: the scans and the removal never touch the FP32 pipe
+#pragma unroll
+    for (int j = 0; j < 16; ++j) vk[j] = rt_key(v[j]);
+    auto best = [&](uint32_t& bk, int& bj) {
+        bk = 0u; bj = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (vk[j] > bk) { bk = vk[j]; bj = j; }  // ascending j = ascending expert id: the first maximum is the lowest id
+    };
+    uint32_t bk;
+    int bj;
+    best(bk, bj);
+    int my_e = 0;
+    float my_p = 0.f;
+    for (int k = 0; k < K; ++k) {
+        const uint32_t kmax = __reduce_max_sync(0xffffffffu, bk);
+        const uint32_t cand = bk == kmax ? (uint32_t)(lane + 32 * bj) : 0xffffffffu;
+        const uint32_t win = __reduce_min_sync(0xffffffffu, cand);
+        const int bi = (int)win;
+        float wp = 0.f;
+        if (lane == (bi & 31)) {
+            const int wj = bi >> 5;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                if (j == wj) { wp = p[j]; vk[j] = 0u; }
+            best(bk, bj);
+        }
+        wp = __shfl_sync(0xffffffffu, wp, bi & 31);
+        if (lane == k) { my_e = bi; my_p = wp; }
+    }
+    float sum = 0.f;
+    for (int k = 0; k < K; ++k) sum += __shfl_sync(0xffffffffu, my_p, k);  // slot order, as the reference
+    if (lane < K) {
+        idx[(size_t)blockIdx.x * K + lane] = my_e;
+        w[(size_t)blockIdx.x * K + lane] = my_p / (sum + 1e-20f) * scale;
+        if (rec) rec[lane] = ex_layer[my_e];
+    }
+#else
+    __trap();
+#endif
+}
+#endif  // HY4_CUDA
+
 // ---- argmax over logits [V] (one row) -> token id; 1 block of 1024
 __global__ void k_argmax(const float* __restrict__ logits, int V, int32_t* __restrict__ out) {
     __shared__ float sv[32];
