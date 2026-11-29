@@ -2,8 +2,7 @@
 
 > **Port status (2026-11-28):** The measurements below were collected on the earlier experimental branch, not on this upstream-main port. The current code port starts from upstream Strata commit `8db8753d55850a1e36cf61db19faf8f08fa90f30`. Re-run the guarded sweep and semantic generation test on the exact PR head before treating this port as validated. Historical MSI evidence is retained below and is not represented as a pass for the new revision.
 
-
-## Current validated baseline
+## Historical predecessor-branch evidence (not current PR validation)
 
 Target artifact: `Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf`
 
@@ -13,7 +12,7 @@ Expected SHA-256:
 3a94bfe6e8f2741a438c0356fdc6a96ced55d453c3215e7b10a7bedcc470bd26
 ```
 
-The MSI RTX 3050 (sm_86) has passed CUDA selfcheck and a 16-token CUDA benchmark with opt-in CPU-preferred Unified Memory. The observed baseline was approximately 0.3 prompt tokens/s and 1.0 decode tokens/s. The run placed 424 experts on the GPU and 2,648 in host RAM.
+On the predecessor experimental branch, the MSI RTX 3050 (sm_86) passed CUDA selfcheck and a 16-token CUDA benchmark with opt-in CPU-preferred Unified Memory. That historical run observed approximately 0.3 prompt tokens/s and 1.0 decode tokens/s, with 424 experts on the GPU and 2,648 in host RAM. These figures are retained as historical evidence only; they do not validate the current PR head.
 
 ## Opt-in behavior in the CUDA port
 
