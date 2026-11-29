@@ -1,30 +1,68 @@
 {
   "taskId": "ADAPTER-LAYER-ROUTE",
-  "status": "PENDING",
+  "status": "PASS",
   "before": {
-    "branches": [],
-    "worktrees": []
+    "branches": [
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-adapter-route",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
   },
   "after": {
-    "branches": [],
-    "worktrees": []
+    "branches": [
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
   },
   "deletedBranches": [],
-  "removedWorktrees": [],
+  "removedWorktrees": [
+    "E:/tmp/workflow-adapter-route"
+  ],
   "keptBranches": [
     "main",
-    "task/ADAPTER-LAYER-ROUTE"
+    "task/ADAPTER-ROUTE",
+    "task/WORKFLOW-V3-RENDER-PERF"
   ],
-  "toolsDocsOnly": [],
-  "bundleVerify": "PENDING",
-  "zipCrc": "PENDING",
+  "toolsDocsOnly": [
+    "docs/workflow/state.json",
+    "docs/workflow/events.jsonl",
+    "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/CLEANUP_REPORT.json"
+  ],
   "dirtyWorktrees": [],
+  "bundleVerify": "PASS",
+  "zipCrc": "NOT_APPLICABLE",
+  "zipCrcReason": "Cleanup использует git bundle; ZIP не создавался, dirtyWorktrees пуст.",
   "remoteMutated": false,
+  "bundle": {
+    "path": "glm/2026-11-29_session/adapter-extraction/adapter-layer-stage-c-2026-11-29.bundle",
+    "sha256": "77e3492dcec2f535a50103e8acdef8f31f33d7b0f3f2136ec4347775ee752467",
+    "base": "78de93b766a486dede9e4c4c744c38a64d2a8839",
+    "head": "c39501fc004f175770f511b8096759417cadf982"
+  },
+  "merge": {
+    "mode": "ff-only",
+    "backupTag": "pre-adapter-stage-c-2026-11-29",
+    "mainRef": "c39501fc004f175770f511b8096759417cadf982"
+  },
   "postState": {
     "branches": [
       "main",
-      "task/ADAPTER-LAYER-ROUTE"
+      "task/ADAPTER-ROUTE",
+      "task/WORKFLOW-V3-RENDER-PERF"
     ],
-    "worktrees": []
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
   }
 }

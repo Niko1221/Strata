@@ -1033,7 +1033,7 @@
     },
     "ADAPTER-LAYER-ROUTE": {
       "taskId": "ADAPTER-LAYER-ROUTE",
-      "gate": "UPSTREAM_PR_CHECK",
+      "gate": "CLEANUP",
       "baseSha": "78de93b766a486dede9e4c4c744c38a64d2a8839",
       "branch": "task/ADAPTER-ROUTE",
       "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
@@ -1043,91 +1043,98 @@
           "author": "A",
           "sha256": "ae117267fc80ee44d7d0217930fe6788d7b882d80b990e979a62791b21bfdfcb",
           "status": null,
-          "recordedAt": "2026-11-29T11:19:20+00:00"
+          "recordedAt": "2026-11-29T13:14:11+00:00"
         },
         "IDEA": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea.json",
           "author": "A",
           "sha256": "caae8740487e9f032f7787b712ab71b70ad32757b7868f22abf2bd22921738ec",
           "status": "generated",
-          "recordedAt": "2026-11-29T11:07:50+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "IDEA_DIAGRAM": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea-flow.mmd",
           "author": "A",
           "sha256": "25357cc77b118c8e6d8bec34838bffabe78c326e37a0a071cbca3a31572c6ce9",
           "status": "generated",
-          "recordedAt": "2026-11-29T11:07:50+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "IMPL_PLAN": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/IMPL_PLAN.md",
           "author": "H",
           "sha256": "1c55692b4890dc8cfaa80ea9a12da6afa263431edb7cdd33f619becb03b8e9f1",
           "status": null,
-          "recordedAt": "2026-11-29T11:24:24+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "DOC_IMPL": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/DOC_IMPL.md",
           "author": "H",
           "sha256": "ddd99b352261d06b7a04702f610c2a7ccdef67b75594f661f7865ee942c5318b",
           "status": null,
-          "recordedAt": "2026-11-29T11:24:27+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "ALGORITHM": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm.json",
           "author": "H",
           "sha256": "99afcc3b92c36fddd39f610bb1348d4634eceb1ece2337ce4c1135382ce2b824",
           "status": "generated",
-          "recordedAt": "2026-11-29T11:24:30+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "ALGORITHM_DIAGRAM": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm-flow.mmd",
           "author": "H",
           "sha256": "410393dcc91ed5d5b2f02e833475a63adba84cc8a1e196c67d4bf80037464b7e",
           "status": "generated",
-          "recordedAt": "2026-11-29T11:24:30+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "PATCH": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/PATCH.diff",
           "author": "H",
-          "sha256": "b82a1f7ced929271e19e87be843f096a9f6af09901ea592e15f97247d5ec0c55",
+          "sha256": "b7e746376d54e23cefedf1bd5b8fb44bc13c57e7430a0b5156995606910428e5",
           "status": null,
-          "recordedAt": "2026-11-29T11:24:43+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "REVIEW_REPORT": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/REVIEW_REPORT.md",
           "author": "N",
-          "sha256": "e6364df0530aa44f8c4bc97bc7998c9e9479eadde04c475f001ecd154cae5911",
+          "sha256": "f57270bb2442c8bc12e9c4f10ad6550d3e298d82aa7c0c28210e334ff7b83174",
           "status": "CODE_APPROVED",
-          "recordedAt": "2026-11-29T13:11:16+00:00"
+          "recordedAt": "2026-11-29T13:14:13+00:00"
         },
         "FAST_RUN_REPORT": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FAST_RUN_REPORT.md",
           "author": "A",
           "sha256": "2b1b60cc04e92ae047a467eaeed3eef2e1cf3c772c903d23249655e39d49cc6e",
           "status": null,
-          "recordedAt": "2026-11-29T12:36:46+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "FULL_RUN_REPORT": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FULL_RUN_REPORT.md",
           "author": "A",
           "sha256": "ee5440bce0e2e6655577fbb359ce92957aea2c24eb4546eb7f7d99fa1d5361a8",
           "status": null,
-          "recordedAt": "2026-11-29T13:00:57+00:00"
+          "recordedAt": "2026-11-29T13:14:12+00:00"
         },
         "INTEGRATION_REPORT": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/INTEGRATION_REPORT.md",
           "author": "A",
           "sha256": "9998d4ccd34d1d4663e1130dd92f2e70771346fb28ceb193925a2f130c20934e",
           "status": "INTEGRATION_APPROVED",
-          "recordedAt": "2026-11-29T13:11:31+00:00"
+          "recordedAt": "2026-11-29T13:14:13+00:00"
         },
         "UPSTREAM_PR_CHECK": {
           "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/UPSTREAM_PR_CHECK.md",
           "author": "A",
           "sha256": "6da1db3d04c5d6f99ac82ae1645c815b50f305ab20607e1b44f08e296232894e",
           "status": "pass",
-          "recordedAt": "2026-11-29T13:11:31+00:00"
+          "recordedAt": "2026-11-29T13:14:13+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "46e09cb4f418eb2bbc1bdb34f4ce4e8f6195bde60d1d9fe3f0b8cd0c8fef4959",
+          "status": "PASS",
+          "recordedAt": "2026-11-29T13:14:13+00:00"
         }
       },
       "metrics": {
@@ -1230,7 +1237,7 @@
         "status": "not-run"
       },
       "createdAt": "2026-11-29T11:07:15+00:00",
-      "updatedAt": "2026-11-29T13:11:31+00:00"
+      "updatedAt": "2026-11-29T13:14:13+00:00"
     }
   }
 }
