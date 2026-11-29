@@ -577,7 +577,9 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
 // the experts a predicted routing names, most likely first (by the best logit over the window's tokens)
 void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
     K = std::min(K, 32);
-    std::pair<float, int> pw[8 * 32];
+    std::pair<float, int> pw[8 * 32];   // holds the window's predictions: T (the decode window, 8)
+                                        // times K clamped to 32; the write below stays inside anyway
+    const int np_max = (int) (sizeof pw / sizeof pw[0]);
     int np = 0;
     for (int t = 0; t < T; ++t) {
         const float* lg = pred + (size_t) t * NE;
@@ -592,7 +594,11 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
         for (int j = 0; j < nt; ++j) {
             int q = 0;
             while (q < np && pw[q].second != top[j]) ++q;
-            if (q == np) pw[np++] = {lg[top[j]], top[j]};
+            if (q == np) {
+                if (np >= np_max) continue;   // a wider window than the array was sized for: drop the
+                                              // extra expert from the prefetch hint, never overwrite
+                pw[np++] = {lg[top[j]], top[j]};
+            }
             else pw[q].first = std::max(pw[q].first, lg[top[j]]);
         }
     }
