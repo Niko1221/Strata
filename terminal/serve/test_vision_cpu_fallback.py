@@ -6,6 +6,7 @@ card with no room, the words for the Terminal's summary go with it (Vision.cpu_n
 """
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -58,7 +59,11 @@ class Construction(unittest.TestCase):
 
 class Fallback(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # the fake readers write to engine.log through an inherited handle; on Windows the OS/AV can hold that
+        # handle briefly after the child is killed, so a plain rmtree of the temp dir intermittently fails with
+        # WinError 32. The reader processes are killed and their handles closed in stop_all (which runs before
+        # this cleanup); ignore_cleanup_errors lets the rare still-locked file be skipped instead of failing the test.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.procs, self.logs = [], []
         self.addCleanup(self.stop_all)
@@ -97,6 +102,11 @@ class Fallback(unittest.TestCase):
         out, error = io.StringIO(), None
 
         def keep(what, args, **kw):
+            # the fake readers are Python scripts: on Windows a stripped env ({"CUDA_VISIBLE_DEVICES": ...}) is the
+            # child's WHOLE environment and a Python child needs SystemRoot/PATH just to start (it dies at
+            # _Py_HashRandomization_Init otherwise) - merge the real environment under the test's overrides.
+            if kw.get("env") is not None:
+                kw["env"] = {**os.environ, **kw["env"]}
             p = plain_popen(what, args, **kw)
             self.procs.append(p)
             return p
