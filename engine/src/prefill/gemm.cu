@@ -10,6 +10,9 @@
 
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
+#if defined(STRATA_USE_HIP)
+#include "dense_i8.h"
+#endif
 #endif
 
 #include <cublas_v2.h>
@@ -89,6 +92,7 @@ namespace {
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
 // an output rocBLAS wrote as FP16 is Inf there, not saturated).  As the activation counter in kernels.cu.
 __device__ int g_f16_range_on_g = 0;
+bool g_f16_range_host = false;   // the host's copy of g_f16_range_on_g (the int8 FP32-out path skips widen's range note)
 __device__ unsigned g_f16_range_max_g[2] = {0, 0};
 __device__ unsigned long long g_f16_range_over_g[2] = {0, 0};
 __device__ __forceinline__ void f16_range_note_g(int k, float f) {
@@ -129,6 +133,7 @@ __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restr
 
 void gemm_set_f16_range(bool on) {
 #if defined(__HIPCC__)
+    g_f16_range_host = on;
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on_g, &v, sizeof v) != cudaSuccess) {
         std::fprintf(stderr, "prefill gemm: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -750,6 +755,9 @@ Gemm::~Gemm() {
     for (void* e : side_free_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
+#if defined(STRATA_USE_HIP)
+    if (i8_buf_) { strata_dense_i8_free(*static_cast<StrataDenseI8Buf*>(i8_buf_)); delete static_cast<StrataDenseI8Buf*>(i8_buf_); }
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
@@ -1175,7 +1183,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
-            f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
+            f16_inplace(X, scratch_, Y + r0, T, n, K, ldy, true);   // the weight is this call's, in the scratch
         }
         return;
     }
@@ -1303,6 +1311,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
+    const bool w_scratch = w_scratch_once_ && W == scratch_;   // set by native() for its own scratch only
+    w_scratch_once_ = false;
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
@@ -1317,7 +1327,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if defined(__HIPCC__)
-    if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
+    if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy, w_scratch); return; }
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -1458,12 +1468,46 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     return true;
 }
 #endif
-void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                       bool w_scratch) {
 #if defined(__HIPCC__)
     const float one = 1.0f, zero = 0.0f;
     bool done = false;
+#if defined(STRATA_USE_HIP)
+    // (opt-in STRATA_DENSE_I8=1): W8A8 int8 when W is the scratch this call's weight was just written into
+    // (dense_i8.cu overwrites it with the int8 rows).  STRATA_DENSE_I8_CHECK=N compares the first N products' first
+    // 128 rows against this FP16 GEMM.
+    if (w_scratch && strata_dense_i8_mode() == 1) {
+        if (i8_buf_ == nullptr) i8_buf_ = new StrataDenseI8Buf();
+        auto& b = *static_cast<StrataDenseI8Buf*>(i8_buf_);
+        int64_t ci = -1;
+        const int64_t rr = std::min<int64_t>(T, 128);
+        uint16_t* ref = nullptr;
+        if (T >= 128 && strata_dense_i8_check_take(ci) && (ref = strata_dense_i8_ref(b, rr * N * 4, stream_)) != nullptr)
+            ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) rr, (int) K, &one, W,
+                            CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, ref, CUDA_R_16F, (int) N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+               "cublasGemmEx f16 (STRATA_DENSE_I8_CHECK reference)");
+        // (STRATA_DENSE_I8_F32O=1): an output that would be widened is written as FP32 by the int8 kernel itself (the
+        // same FP16-rounded values); not with the debug passes that read the FP16 rows (STRATA_DBG_NAN, the range check,
+        // the I8_CHECK report)
+        static const bool dbg_nan_i8 = std::getenv("STRATA_DBG_NAN") != nullptr;
+        const bool f32o = strata_dense_i8_f32o_on() && !dbg_nan_i8 &&
+                          !g_f16_range_host && ref == nullptr;
+        // (STRATA_DENSE_I8_UPMIX=1, upmix_once): the whole product with gr_mix_r as its epilogue (not with the debug passes)
+        const bool um = upmix_set_ && strata_dense_i8_upmix_on() && N == 4 * upmix_.n_embd && !dbg_nan_i8 && !g_f16_range_host &&
+                        ref == nullptr;
+        StrataUpmixArgs ua{};
+        if (um) ua = {upmix_.R, upmix_.rs, upmix_.w, upmix_.mixed, upmix_.mixed16, upmix_.mixed_h, upmix_.n_embd};
+        upmix_set_ = false;   // one product only, taken or not
+        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o && !um, um ? &ua : nullptr);
+        if (done && ref != nullptr) strata_dense_i8_check_report(ci, ref, Y, rr, T, N, K, ldy, stream_);
+        if (done && um) { upmixed_ = true; return; }
+        if (done && f32o) return;   // already FP32
+    }
+#endif
 #if defined(STRATA_ROCBLAS_AVAILABLE)
-    done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
+    if (!done) done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
 #endif
     if (!done) {
         ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &one, W,
@@ -1652,6 +1696,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+            w_scratch_once_ = true;   // the scratch holds this call's weight (STRATA_DENSE_I8 may overwrite it)
             f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
@@ -1675,6 +1720,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         return;
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+    w_scratch_once_ = true;   // as above
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
