@@ -2385,6 +2385,15 @@ def main(argv: list[str] | None = None) -> int:
             print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
             return 2
         ap.error("unrecognized arguments: " + " ".join(extras))
+    read_only = bool(getattr(a, "plan", False) or getattr(a, "show_key", False) or getattr(a, "status", False)
+                     or getattr(a, "stop", False) or getattr(a, "list_presets", False) or getattr(a, "delete_preset", None)
+                     or getattr(a, "command", None) in ("status", "monitor", "logs", "connection", "config"))
+    if not read_only:
+        try:
+            from strata_control import shared
+            shared.import_existing()             # one-time merge of the app's old settings; idempotent
+        except Exception:                        # a thin bundle ships without strata_control
+            pass
     if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")
