@@ -36,6 +36,17 @@ int run(size_t free_after_alloc_start, int n_glob, int slots, int start_cap, int
 }  // namespace
 
 int main() {
+    CHECK(ink_kv_split_start(1, true, 0, 1048576, 131072, 8192) == 8192);
+    CHECK(ink_kv_split_start(1, true, 0, 131072, 4096, 8192) == 4096);
+    CHECK(ink_kv_split_start(1, true, 0, 32768, 4096, 8192) == 0);
+    CHECK(ink_kv_split_start(1, true, 0, 131072, 131072, 8192) == 0);
+    CHECK(ink_kv_split_start(1, true, 0, 131072, 0, 8192) == 0);
+    CHECK(ink_kv_split_start(1, false, 0, 1048576, 32768, 8192) == 0);
+    CHECK(ink_kv_split_start(2, true, 0, 1048576, 32768, 8192) == 0);
+    for (int mode : {-1, 1}) CHECK(ink_kv_split_start(1, true, mode, 1048576, 32768, 8192) == 0);
+    CHECK(ink_kv_host_tail_budget(1048576, 3ull << 30, 16384) == 0);
+    CHECK(ink_kv_host_tail_budget(1048576, 4ull << 30, 16384) == 65536);
+    CHECK(ink_kv_host_tail_budget(16384, 4ull << 30, 16384) == 16384);
     // next capacity: whole 8K steps, covers the request, never past the context, 64-aligned
     CHECK(ink_kv_next_cap(8192, 8193, 131072) == 16384);
     CHECK(ink_kv_next_cap(8192, 20000, 131072) == 20032);

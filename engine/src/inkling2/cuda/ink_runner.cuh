@@ -3079,10 +3079,17 @@ struct InkCudaRunner {
                 }
             }
             const int eff_kv_offload_mode = swa_in_host ? 1 : kv_offload_mode;
+            const int split_start = strata::core::ink_kv_split_start(max_slots, m.ls_active, eff_kv_offload_mode,
+                                                                      max_ctx, vram_fit_ctx, c1_init_dev_cap);
             if (ink_elastic_1m_enabled(m.primary_gpu) && !m.ls_active) {
                 elastic_kv.plan(m.primary_gpu, max_slots, max_ctx, kv_dtype, vram_fit_ctx, eff_kv_offload_mode,
                                 host_avail, kv_dev_ctx, kv_host_ctx, max_ctx);
                 kv_alloc_ctx = kv_dev_ctx + kv_host_ctx;
+            } else if (split_start > 0) {
+                kv_dev_ctx = kv_alloc_ctx = split_start;
+                kv_host_ctx = 0;
+                std::fprintf(stderr, "[InkCUDA] Layer-split global KV starts at %d device tokens and grows with input (max_ctx=%d)\n",
+                             kv_dev_ctx, max_ctx);
             } else if (eff_kv_offload_mode == 1 && host_fit_ctx >= 256) {
                 if (host_fit_ctx < max_ctx) max_ctx = std::max(256, host_fit_ctx);
                 kv_dev_ctx = 0;
@@ -3572,7 +3579,9 @@ struct InkCudaRunner {
     bool ensure_global_kv_cap(int needed_pos) {
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
         if (needed_pos <= kv_alloc_ctx) return true;
-        if (needed_pos > max_ctx) return false;
+        // A mapped tail uses a different stride. The device growth path below
+        // copies device-only buffers and cannot use a capacity that includes it.
+        if (needed_pos > max_ctx || kv_host_ctx > 0) return false;
         const int old_cap = kv_alloc_ctx;
         int new_cap = strata::core::ink_kv_next_cap(old_cap, needed_pos, max_ctx);
 
@@ -3598,7 +3607,12 @@ struct InkCudaRunner {
                     // The whole rest of the context first, so the K/V never has to grow again (a tail sized to just this request made the next, longer
                     // request end the engine, #6905); only when that does not fit in host memory, just what this request needs.
                     if (kv_offload_mode >= 0 && kv_host_ctx == 0) {
-                      const int tails[2] = {strata::core::ink_kv_host_tail_full(kv_dev_ctx, max_ctx), strata::core::ink_kv_host_tail_need(kv_dev_ctx, new_cap)};
+                      int full_tail = strata::core::ink_kv_host_tail_full(kv_dev_ctx, max_ctx);
+                      if (m.ls_active && max_slots == 1 && max_ctx >= 131072) {
+                          full_tail = strata::core::ink_kv_host_tail_budget(full_tail, ink_ram_available_bytes(), 8 * per_pos);
+                          if (full_tail < needed_pos - kv_dev_ctx) return false;
+                      }
+                      const int tails[2] = {full_tail, std::min(full_tail, strata::core::ink_kv_host_tail_need(kv_dev_ctx, new_cap))};
                       for (int ti = 0; ti < 2; ++ti) {
                         const int hcap = tails[ti];
                         if (ti == 1 && hcap == tails[0]) break;

@@ -15,6 +15,23 @@
 
 namespace strata::core {
 
+// A single conversation on split cards can grow its global K/V on demand. At long
+// context, pinning the whole host tail during startup can exhaust WDDM's allocation
+// budget before the runner has created its workspaces or read its first token.
+inline int ink_kv_split_start(int slots, bool layer_split, int offload_mode, int requested,
+                              int device_fit, int initial_device_cap) {
+    if (!layer_split || slots != 1 || offload_mode != 0 || requested < 131072 ||
+        device_fit < 256 || device_fit >= requested) return 0;
+    return std::min(device_fit, initial_device_cap);
+}
+
+inline int ink_kv_host_tail_budget(int requested_tail, uint64_t free_bytes, size_t bytes_per_position) {
+    constexpr uint64_t reserve = 3ull << 30;
+    if (requested_tail <= 0 || free_bytes <= reserve || bytes_per_position == 0) return 0;
+    const uint64_t positions = (free_bytes - reserve) / bytes_per_position;
+    return static_cast<int>(std::min<uint64_t>(positions, requested_tail));
+}
+
 // Next global-K/V capacity (positions) when `needed_pos` does not fit in `old_cap`: whole 8K steps, at least what was asked,
 // never past `max_ctx`, 64-aligned.
 inline int ink_kv_next_cap(int old_cap, int needed_pos, int max_ctx) {
