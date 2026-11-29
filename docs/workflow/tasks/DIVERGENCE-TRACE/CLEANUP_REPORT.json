@@ -1,0 +1,30 @@
+{
+  "taskId": "DIVERGENCE-TRACE",
+  "status": "PENDING",
+  "before": {
+    "branches": [],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "task/DIVERGENCE-TRACE"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "PENDING",
+  "zipCrc": "PENDING",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "task/DIVERGENCE-TRACE"
+    ],
+    "worktrees": []
+  }
+}

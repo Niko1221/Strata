@@ -41,6 +41,7 @@
 #include "q36_fa.cuh"
 #include "q36_fdec_decode.cuh"   // the code unpackers, also checked by tests/cuda/fdec_decode_golden.cu
 #include "q36_route_adapter.cuh"
+#include "q36_divergence_trace.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -96,22 +97,18 @@ bool divergence_env_is_one(const char* name) {
 }
 
 uint64_t fnv1a64_floats(const float* values, size_t count) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-    uint64_t hash = 1469598103934665603ULL;
-    for (size_t i = 0; i < count * sizeof(float); ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+    return q36trace::fnv1a64_floats(values, count);
 }
 
 uint64_t fnv1a64_bytes(const void* values, size_t count, uint64_t hash = 1469598103934665603ULL) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-    for (size_t i = 0; i < count; ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+    return q36trace::fnv1a64_bytes(values, count, hash);
+}
+
+void emit_divergence_json(uint64_t& sequence, q36trace::TraceRecord record) {
+    record.sequence = ++sequence;
+    const std::string json = q36trace::serialize_trace_record(record);
+    std::fprintf(stderr, "strata-q36: divergence-json %s\n", json.c_str());
+    std::fflush(stderr);
 }
 
 constexpr int kThreads = 256;
@@ -1783,6 +1780,7 @@ struct Engine {
     bool route_trace = false;
     uint64_t fused_route_mask = q36route::fused_mask_from_env();
     bool divergence_trace = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE");
+    uint64_t divergence_sequence = 0;
     bool divergence_trace_floats = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE_FLOATS");
     int divergence_trace_layer = [] {
         const char* value = std::getenv("STRATA_Q36_DIVERGENCE_TRACE_LAYER");
@@ -3120,9 +3118,11 @@ struct Engine {
         const bool route_measure = route_trace && !use_mmq && T > kGemmT;
         int route_id = -1;
         const bool trace_layer0 = divergence_trace && !graph_mode && li == 0;
+        const bool trace_layer = divergence_trace && !graph_mode &&
+                                 (divergence_trace_layer < 0 || (int) li == divergence_trace_layer);
         std::vector<float> input_host;
         std::vector<int32_t> ids_host;
-        if (trace_layer0) {
+        if (trace_layer0 || trace_layer) {
             const int sample = std::min(64, N);
             input_host.resize((size_t) sample);
             ids_host.resize((size_t) n_ent);
@@ -3380,6 +3380,137 @@ struct Engine {
                              (long long) n_ent, N, (unsigned long long) routed_hash);
             }
         }
+        if (trace_layer) {
+            CK(cudaStreamSynchronize(st));
+            q36trace::TraceRecord input_record;
+            input_record.layer = li;
+            input_record.stage = "input";
+            input_record.p0 = p0;
+            input_record.T = T;
+            input_record.route = route_id;
+            input_record.hash = fnv1a64_floats(input_host.data(), input_host.size());
+            input_record.row = T - 1;
+            input_record.sample_scope = "last64";
+            if (divergence_trace_floats) {
+                input_record.include_floats = true;
+                input_record.floats.assign(input_host.begin(), input_host.end());
+            }
+            emit_divergence_json(divergence_sequence, input_record);
+
+            uint64_t metadata_hash = q36trace::kFnvOffset;
+            for (int64_t e = 0; e < n_ent; ++e) {
+                const int32_t token = (int32_t) (e / Kp);
+                const int32_t pick = (int32_t) (e % Kp);
+                const int32_t expert = ids_host[(size_t) e];
+                metadata_hash = fnv1a64_bytes(&token, sizeof(token), metadata_hash);
+                metadata_hash = fnv1a64_bytes(&pick, sizeof(pick), metadata_hash);
+                metadata_hash = fnv1a64_bytes(&expert, sizeof(expert), metadata_hash);
+            }
+            const bool image_ready = (route_id == 0 && fha != nullptr) || (route_id == 1 && i8scr != nullptr);
+            if (!image_ready) {
+                q36trace::TraceRecord himage_record;
+                himage_record.layer = li;
+                himage_record.stage = "himage";
+                himage_record.status = "unavailable";
+                himage_record.reason = route_id == 0 || route_id == 1 ? "buffer_unavailable" : "route_not_fused_or_i8";
+                himage_record.p0 = p0;
+                himage_record.T = T;
+                himage_record.route = route_id;
+                emit_divergence_json(divergence_sequence, himage_record);
+            } else {
+                const int blocks = FF / 32;
+                const size_t row_bytes = route_id == 0 ? (size_t) (FF / 64) * 80 : (size_t) blocks * 36;
+                std::vector<uint8_t> image_host((size_t) n_ent * row_bytes);
+                std::vector<int32_t> slot_host;
+                std::vector<int32_t> ent_dst_host;
+                std::vector<int32_t> original_to_group;
+                if (route_id == 0) {
+                    slot_host.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(image_host.data(), fha, image_host.size(), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(slot_host.data(), fslot, slot_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                } else {
+                    ent_dst_host.resize((size_t) n_ent);
+                    original_to_group.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(image_host.data(), i8scr, image_host.size(), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(ent_dst_host.data(), ent_dst, ent_dst_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                }
+                CK(cudaStreamSynchronize(st));
+                uint64_t image_hash = q36trace::kFnvOffset;
+                if (route_id == 0) {
+                    for (int64_t e = 0; e < n_ent; ++e) {
+                        const uint8_t* row = image_host.data() + (size_t) slot_host[(size_t) e] * row_bytes;
+                        for (int blk = 0; blk < FF / 64; ++blk) {
+                            const uint8_t* ab = row + (size_t) blk * 80;
+                            for (int half = 0; half < 2; ++half) {
+                                image_hash = fnv1a64_bytes(ab + 64 + 4 * half, 4, image_hash);
+                                image_hash = fnv1a64_bytes(ab + 32 * half, 32, image_hash);
+                            }
+                        }
+                    }
+                } else {
+                    for (int64_t p = 0; p < n_ent; ++p)
+                        original_to_group[(size_t) ent_dst_host[(size_t) p]] = (int32_t) p;
+                    for (int64_t e = 0; e < n_ent; ++e) {
+                        const uint8_t* row = image_host.data() + (size_t) original_to_group[(size_t) e] * row_bytes;
+                        for (int blk = 0; blk < blocks; ++blk) {
+                            const uint8_t* q81 = row + (size_t) blk * 36;
+                            image_hash = fnv1a64_bytes(q81, 4, image_hash);
+                            image_hash = fnv1a64_bytes(q81 + 4, 32, image_hash);
+                        }
+                    }
+                }
+                q36trace::TraceRecord himage_record;
+                himage_record.layer = li;
+                himage_record.stage = "himage";
+                himage_record.p0 = p0;
+                himage_record.T = T;
+                himage_record.route = route_id;
+                himage_record.hash = image_hash;
+                himage_record.layout = route_id == 0 ? "fused" : "i8";
+                himage_record.entries = n_ent;
+                himage_record.blocks = blocks;
+                himage_record.metadata_hash = metadata_hash;
+                emit_divergence_json(divergence_sequence, himage_record);
+            }
+            if (!image_ready || eparts == nullptr) {
+                q36trace::TraceRecord routed_record;
+                routed_record.layer = li;
+                routed_record.stage = "routed";
+                routed_record.status = "unavailable";
+                routed_record.reason = route_id == 0 || route_id == 1 ? "buffer_unavailable" : "route_not_fused_or_i8";
+                routed_record.p0 = p0;
+                routed_record.T = T;
+                routed_record.route = route_id;
+                emit_divergence_json(divergence_sequence, routed_record);
+            } else {
+                std::vector<float> routed_host((size_t) n_ent * (size_t) N);
+                std::vector<int32_t> routed_slot;
+                if (route_id == 0) {
+                    routed_slot.resize((size_t) n_ent);
+                    CK(cudaMemcpyAsync(routed_slot.data(), fslot, routed_slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                }
+                CK(cudaMemcpyAsync(routed_host.data(), eparts, routed_host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                uint64_t routed_hash = q36trace::kFnvOffset;
+                for (int64_t e = 0; e < n_ent; ++e) {
+                    const size_t row = route_id == 0 ? (size_t) routed_slot[(size_t) e] : (size_t) e;
+                    routed_hash = fnv1a64_bytes(routed_host.data() + row * (size_t) N,
+                                                (size_t) N * sizeof(float), routed_hash);
+                }
+                q36trace::TraceRecord routed_record;
+                routed_record.layer = li;
+                routed_record.stage = "routed";
+                routed_record.p0 = p0;
+                routed_record.T = T;
+                routed_record.route = route_id;
+                routed_record.hash = routed_hash;
+                routed_record.layout = route_id == 0 ? "fused" : "i8";
+                routed_record.entries = n_ent;
+                routed_record.features = N;
+                routed_record.metadata_hash = metadata_hash;
+                emit_divergence_json(divergence_sequence, routed_record);
+            }
+        }
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
         if (T <= kGemmT) {
@@ -3408,6 +3539,27 @@ struct Engine {
                          "strata-q36: divergence stage=shared layer=0 p0=%lld T=%d route=%d fnv1a64=%016llx\n",
                          (long long) p0, T, route_id, (unsigned long long) hash);
         }
+        if (trace_layer) {
+            const int sample = std::min(64, N);
+            std::vector<float> host((size_t) sample);
+            CK(cudaMemcpyAsync(host.data(), sy + (size_t) (T - 1) * N,
+                               (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            q36trace::TraceRecord shared_record;
+            shared_record.layer = li;
+            shared_record.stage = "shared";
+            shared_record.p0 = p0;
+            shared_record.T = T;
+            shared_record.route = route_id;
+            shared_record.hash = fnv1a64_floats(host.data(), host.size());
+            shared_record.row = T - 1;
+            shared_record.sample_scope = "last64";
+            if (divergence_trace_floats) {
+                shared_record.include_floats = true;
+                shared_record.floats.assign(host.begin(), host.end());
+            }
+            emit_divergence_json(divergence_sequence, shared_record);
+        }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
         if (divergence_trace && !graph_mode &&
@@ -3427,6 +3579,20 @@ struct Engine {
                 for (float value : host) std::fprintf(stderr, " %.9g", value);
                 std::fprintf(stderr, "\n");
             }
+            q36trace::TraceRecord out_record;
+            out_record.layer = li;
+            out_record.stage = "out";
+            out_record.p0 = p0;
+            out_record.T = T;
+            out_record.route = route_id;
+            out_record.hash = hash;
+            out_record.row = T - 1;
+            out_record.sample_scope = "last64";
+            if (divergence_trace_floats) {
+                out_record.include_floats = true;
+                out_record.floats.assign(host.begin(), host.end());
+            }
+            emit_divergence_json(divergence_sequence, out_record);
         }
         if (pf) {
             cudaEventRecord(prof_b, st);
@@ -5381,7 +5547,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, vram_reserve_mib = 768;
-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    bool serve_mode = false, graph = true, vision = false, batch_mtp = false, trace_divergence = false;
     int kv_type = KV_F32;
     // the five levers from the command line: kKnobUnset leaves the environment and the engine's own value in play
     int cli_super_chunk = Engine::kKnobUnset, cli_fa_layer = Engine::kKnobUnset, cli_fa_tile = Engine::kKnobUnset,
@@ -5424,6 +5590,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") graph = false;
+        else if (a == "--trace-divergence") trace_divergence = true;
         else if (a == "--no-warmup") warm = false;
         else if (a == "--mtp") {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
@@ -5473,7 +5640,7 @@ int strata::qwen35::run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] [--trace-divergence]\n"
                          "       [--super-chunk N] [--fa all|N] [--fa-tile 0..3] [--pinned-layers N] "
                          "[--read-windows N]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
@@ -5538,6 +5705,7 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.att_mb = att_mb;
+    E.divergence_trace = trace_divergence || E.divergence_trace;
     E.use_graph = graph && !E.divergence_trace;
     if (E.divergence_trace)
         std::fprintf(stderr, "strata-q36: divergence trace enabled; CUDA graph disabled\n");

@@ -1238,6 +1238,120 @@
       },
       "createdAt": "2026-11-29T11:07:15+00:00",
       "updatedAt": "2026-11-29T13:14:13+00:00"
+    },
+    "DIVERGENCE-TRACE": {
+      "taskId": "DIVERGENCE-TRACE",
+      "gate": "UPSTREAM_PR_CHECK",
+      "baseSha": "ffac21ce7a61a9df02cc91687620c19d3b9936c6",
+      "branch": "task/DIVERGENCE-TRACE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "939fe33859dfeafcf945f1c3d337c151ca9148af13ed438e985c92a9dd79d49d",
+          "status": null,
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/idea.json",
+          "author": "A",
+          "sha256": "5d32c595476b1e255f2392da7f6a04e141b59440d3b488d8f6b313003c028153",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "dd36b21ade8378e849130e8ffae0ddaca7a1763a21d4752a95a4ad0e64de4284",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "d5f74ac52a87b377183d1361cc3f82db555d3268541325405d741d4c6c39b782",
+          "status": null,
+          "recordedAt": "2026-11-29T13:50:19+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "5d9ab1e313c62e77300ec3ad11fcc38d596f2b485d99505ecb8f5ce4f60fd7bc",
+          "status": null,
+          "recordedAt": "2026-11-29T20:11:12+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/algorithm.json",
+          "author": "H",
+          "sha256": "eaf3738b4abaeda752b8518647ddfc1c5915348af5424101b5b93eb17fe71aa3",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:50:34+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "853b965000cc1bffae76c759929d7f542c1ef6b3eca8fbad60e3b6173d179768",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:50:34+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/PATCH.diff",
+          "author": "H",
+          "sha256": "abf0d4f8213d40cc579b7c5ff71ad9213b68c6a7fcfeecce35af79c5946e5e3f",
+          "status": null,
+          "recordedAt": "2026-11-29T20:11:12+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T20:19:35+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "6e0921c07854e539be3ebb31842d5a9388cf4d9b06cec6e7c4a1927b0a87b719",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T20:19:50+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "7f110e2f38673f06c2aec8fa595bf9cd10ff187c6337dde567cfc0c728188c89",
+          "status": "pass",
+          "recordedAt": "2026-11-29T20:19:50+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T20:20:01Z"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "workflowNote": "#68 DIVERGENCE-TRACE — diagnostic feature. N scope требует один real AB-pair и default-off smoke; optimization metrics 32k/160k/200k и improvement speed gate не применяются. Final acceptance основан на build rc=0, CTest 6/6, default-off exact parity 2/2 с JSONL 0/0 и real AB 2200/2200 records / 440 groups с payload parity без route/layout. Optimization metrics не fabricate. Refs: N-final-runtime-review.md SHA 216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1; runtime-proof-68.json SHA a9244a10e1b2061c060c69880b51d0c91efec6211638d69f1cfb1a0eedcd9c0a; raw bundle real-ab-layout-fix-2026-11-29.",
+      "createdAt": "2026-11-29T13:17:21+00:00",
+      "updatedAt": "2026-11-29T20:20:01+00:00"
     }
   }
 }

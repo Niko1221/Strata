@@ -1,0 +1,42 @@
+flowchart TD
+  start(["CLI/env effective trace"])
+  graph_off["Trace включён → graph disabled"]
+  layer["Traced layer и chunk p0/T"]
+  input["Собрать input sample"]
+  route["Выполнить существующий route"]
+  available{"Fused/int8 buffer доступен?"}
+  himage["Собрать himage/routed hash"]
+  unavailable["Emit unavailable hash=null"]
+  shared["Собрать shared sample"]
+  out["Собрать out sample"]
+  flush["JSONL prefix + immediate fflush"]
+  baseline["Baseline default через serve.server"]
+  candidate["Candidate fused через serve.server"]
+  match{"Numerical/schema mismatch?"}
+  stop["Early-stop process tree, no orphan"]
+  continue["Продолжить streaming compare"]
+  complete{"Полная canonical sequence?"}
+  bundle["Сохранить raw bundle и summary JSON"]
+  finish(["PASS только при полном совпадении"])
+
+  start --> graph_off
+  graph_off --> layer
+  layer --> input
+  input --> route
+  route --> available
+  available -- "да" --> himage
+  available -- "нет" --> unavailable
+  himage --> shared
+  unavailable --> shared
+  shared --> out
+  out --> flush
+  flush --> baseline
+  baseline --> candidate
+  candidate --> match
+  match -- "да" --> stop
+  match -- "нет" --> continue
+  continue --> complete
+  complete -- "нет, ещё записи" --> candidate
+  complete -- "да" --> bundle
+  stop --> bundle
+  bundle --> finish
