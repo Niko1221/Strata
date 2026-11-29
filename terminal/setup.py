@@ -10705,7 +10705,10 @@ def inkling_folder(a) -> Path:
     if getattr(a, "gguf_dir", None):
         p = Path(a.gguf_dir)
         return p.parent if p.is_file() else p
-    return Path(getattr(a, "models_dir", None) or (home() / "models")) / inkling_family.FAMILY
+    base = Path(getattr(a, "models_dir", None) or (home() / "models"))
+    if not (base / inkling_family.FAMILY).is_dir() and not getattr(a, "models_dir", None) and (home() / "Models" / inkling_family.FAMILY).is_dir():
+        return home() / "Models" / inkling_family.FAMILY
+    return base / inkling_family.FAMILY
 
 
 def inkling_local_source(a, model: str | None = None) -> tuple[Path, Path, bool] | None:

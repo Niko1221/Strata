@@ -1276,5 +1276,45 @@ class DraftLayerAndCancel(unittest.TestCase):
             top.wait(10)
 
 
+class LocalFilesOnDiskTest(unittest.TestCase):
+    """Models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata dropped into the models folder is recognized before any run config exists."""
+
+    @staticmethod
+    def _sparse_file(path: Path, size: int) -> None:
+        path.write_bytes(b"")
+        if M.WIN:
+            subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True)
+        with open(path, "r+b") as f:
+            f.truncate(size)
+
+    def test_sqv2_20_recognized_without_run_config(self):
+        from strata_control import inkling_family
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            install = d / "install"
+            data = d / "data"
+            ink_dir = data / "Models" / "inkling-2-mini"
+            install.mkdir(parents=True)
+            ink_dir.mkdir(parents=True)
+            (d / "settings.json").write_text(json.dumps({"data_dir": str(data)}), encoding="utf-8")
+            self._sparse_file(ink_dir / inkling_family.SQ20_FILE, inkling_family.FILES[inkling_family.SQ20_FILE][0])
+            self._sparse_file(ink_dir / inkling_family.VISION_FILE, inkling_family.FILES[inkling_family.VISION_FILE][0])
+            with mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(d / "settings.json"), "STRATA_INKLING_SHOW": "1"}):
+                s = M.Strata(install, src=HERE.parent)
+                hw = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 32.0, "usable": True}]}
+                table = s.model_table(hw)
+                ink_fam = next(f for f in table if f["family"] == "inkling-2-mini")
+                sq20 = next(x for x in ink_fam["sizes"] if x["model"] == "SQ-20")
+                sq15 = next(x for x in ink_fam["sizes"] if x["model"] == "SQ-15")
+                self.assertFalse(sq20["installed"])
+                self.assertTrue(sq20.get("files_on_disk"))
+                self.assertEqual(sq20.get("remaining_download_gb"), round(inkling_family.size_of(inkling_family.DFLASH2_FILE) / 1e9, 1))
+                self.assertNotIn("files_on_disk", sq15)
+                self._sparse_file(ink_dir / inkling_family.DFLASH2_FILE, inkling_family.size_of(inkling_family.DFLASH2_FILE))
+                sq20_full = next(x for x in next(f for f in s.model_table(hw) if f["family"] == "inkling-2-mini")["sizes"] if x["model"] == "SQ-20")
+                self.assertTrue(sq20_full.get("files_on_disk"))
+                self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
