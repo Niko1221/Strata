@@ -2597,11 +2597,16 @@ button.composer-att__btn:hover {
   --st-file-badge-bg: rgba(21, 94, 239, 0.11);
   --st-file-badge-ink: #175cd3;
 
-  --st-send-bg: #111827;
-  --st-send-bg-hover: #1f2937;
+  --st-measure: 88ch;
+
+  --st-send-bg: #263142;
+  --st-send-bg-hover: #1b2432;
   --st-send-ink: #ffffff;
-  --st-stop-bg: #111827;
-  --st-stop-ink: #ffffff;
+  --st-send-edge: rgba(15, 23, 42, 0.14);
+  --st-stop-bg: color-mix(in srgb, var(--st-ink) 7%, var(--st-surface));
+  --st-stop-bg-hover: color-mix(in srgb, var(--st-ink) 12%, var(--st-surface));
+  --st-stop-ink: var(--st-ink-soft);
+  --st-stop-edge: color-mix(in srgb, var(--st-ink) 14%, transparent);
 
   --st-code-bg: #e8edf4;
   --st-code-head-bg: #dfe6ef;
@@ -2658,11 +2663,14 @@ button.composer-att__btn:hover {
   --st-file-badge-bg: rgba(108, 182, 255, 0.16);
   --st-file-badge-ink: #8ec5ff;
 
-  --st-send-bg: #eef2f7;
-  --st-send-bg-hover: #ffffff;
-  --st-send-ink: #0b1017;
-  --st-stop-bg: #eef2f7;
-  --st-stop-ink: #0b1017;
+  --st-send-bg: rgba(255, 255, 255, 0.14);
+  --st-send-bg-hover: rgba(255, 255, 255, 0.22);
+  --st-send-ink: #f1f5f9;
+  --st-send-edge: rgba(255, 255, 255, 0.16);
+  --st-stop-bg: rgba(255, 255, 255, 0.07);
+  --st-stop-bg-hover: rgba(255, 255, 255, 0.13);
+  --st-stop-ink: var(--st-ink-soft);
+  --st-stop-edge: rgba(255, 255, 255, 0.13);
 
   --st-code-bg: #090d13;
   --st-code-head-bg: rgba(255, 255, 255, 0.04);
@@ -4546,6 +4554,15 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .st-msg--assistant .st-bubble p:last-child {
   margin-bottom: 0;
 }
+.st-msg--assistant .st-bubble p.md-step-lead {
+  margin: 16px 0 8px;
+  color: var(--st-ink);
+  font-weight: 640;
+  letter-spacing: -0.01em;
+}
+.st-msg--assistant .st-bubble p.md-step-lead:first-child {
+  margin-top: 2px;
+}
 .st-msg--assistant .st-bubble strong {
   color: var(--st-ink);
   font-weight: 640;
@@ -4810,20 +4827,26 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   border-radius: var(--st-r-pill);
   background: var(--st-send-bg);
   color: var(--st-send-ink);
+  box-shadow: inset 0 0 0 1px var(--st-send-edge);
   cursor: pointer;
   animation: st-enter var(--st-t-micro) var(--st-ease-enter) both;
   transition:
     background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard),
     transform var(--st-t-micro) var(--st-ease-standard),
     opacity var(--st-t-micro) var(--st-ease-standard);
 }
 .composer-stop {
   background: var(--st-stop-bg);
   color: var(--st-stop-ink);
+  box-shadow: inset 0 0 0 1px var(--st-stop-edge);
 }
-.composer-send:hover:not(:disabled),
-.composer-stop:hover:not(:disabled) {
+.composer-send:hover:not(:disabled) {
   background: var(--st-send-bg-hover);
+}
+.composer-stop:hover:not(:disabled) {
+  background: var(--st-stop-bg-hover);
+  color: var(--st-ink);
 }
 .composer-send:active:not(:disabled),
 .composer-stop:active:not(:disabled) {
@@ -4837,6 +4860,193 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .composer-stop:focus-visible {
   outline: 2px solid var(--st-focus);
   outline-offset: 2px;
+}
+
+/* 5. Generous Chat Column Width, Older-Turn Meta Hiding, Interactive File Pills & Sidebar Update Card */
+:root[data-measure='wide'] {
+  --st-measure: 112ch;
+}
+:root[data-measure='wide'] .chat__inner {
+  max-width: 1120px;
+}
+:root[data-measure='wide'] .composer__inner {
+  max-width: calc(1120px - 56px);
+}
+:root[data-measure='full'] .chat__inner {
+  max-width: 100%;
+}
+:root[data-measure='full'] .composer__inner {
+  max-width: calc(100% - 56px);
+}
+
+/* Latest assistant reply shows actions + stats; older turns hide BOTH until hovered/focused */
+.st-msg--assistant[data-last='true'] .st-msg__actions,
+.st-msg--assistant[data-last='true'] .response-stats {
+  opacity: 1;
+}
+.st-msg--assistant:not([data-last='true']) .response-stats {
+  opacity: 0;
+  transition: opacity var(--st-t-micro) var(--st-ease-standard);
+}
+.st-msg--assistant:hover .response-stats,
+.st-msg--assistant:focus-within .response-stats,
+.st-msg--assistant:has([data-copied]) .response-stats {
+  opacity: 1;
+}
+@media (hover: none) {
+  .st-msg--assistant:not([data-last='true']) .response-stats {
+    opacity: 1;
+  }
+}
+
+/* Interactive split file-location (open Explorer) & filename (open Preview sidebar) buttons */
+.md-file__dir--btn,
+.md-file__name--btn {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: color var(--st-t-micro) var(--st-ease-standard);
+}
+.md-file__dir--btn {
+  color: var(--st-file-dir);
+  font-weight: 450;
+}
+.md-file__name--btn {
+  color: var(--st-file-ink);
+  font-weight: 600;
+}
+.md-file__dir--btn:hover {
+  color: var(--st-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-file__name--btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-file__dir--btn:focus-visible,
+.md-file__name--btn:focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+/* Celebratory Liquid Glass Update Card in Sidebar Footer (.nav-update) */
+.nav-update {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  margin-bottom: 6px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--st-accent) 26%, var(--st-glass-rim));
+  background: color-mix(in srgb, var(--st-accent) 9%, var(--st-surface));
+  box-shadow: inset 0 1px 0 var(--st-specular);
+}
+[data-theme='dark'] .nav-update {
+  background: color-mix(in srgb, var(--st-accent) 13%, var(--st-surface-2));
+  border-color: color-mix(in srgb, var(--st-accent) 30%, var(--st-glass-rim));
+}
+.nav-update__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--st-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.nav-update__badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--st-accent) 18%, var(--st-surface));
+  color: var(--st-accent-text);
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+.nav-update__dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--st-accent);
+  box-shadow: 0 0 0 2px var(--st-surface);
+}
+.nav-update__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.nav-update__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.nav-update__head strong {
+  font-size: var(--st-fs-sm);
+  font-weight: 650;
+  color: var(--st-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nav-update__ver {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--st-r-pill);
+  background: color-mix(in srgb, var(--st-accent) 16%, transparent);
+  color: var(--st-accent-text);
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.nav-update__copy small {
+  font-size: var(--st-fs-xs);
+  color: var(--st-ink-muted);
+}
+.nav-update__main:hover .nav-update__copy small {
+  color: var(--st-accent-text);
+}
+.nav-update__actions {
+  display: flex;
+  align-items: center;
+}
+.nav-update__actions .st-btn {
+  width: 100%;
+  justify-content: center;
+  border-radius: 10px;
+}
+.nav-update-rail {
+  position: relative;
+  justify-content: center;
+  margin-bottom: 4px;
+  color: var(--st-accent-text);
+  background: color-mix(in srgb, var(--st-accent) 12%, transparent);
+}
+.nav-update-rail .nav-update__dot {
+  top: 5px;
+  right: 5px;
 }
 
 

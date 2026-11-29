@@ -1,7 +1,8 @@
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
+import { sessionTitle } from '../lib/session-title';
+import { pauseForUpdate, resumeAfterUpdate } from '../lib/agent-pause';
 import { UsageDashboard } from '../components/UsageDashboard';
-import { FloatingMenu } from '../components/FloatingMenu';
 import { lazyScreen } from '../lib/lazy-screen';
 import { measureFrame } from '../lib/overlay-place';
 import { timeSkipPrompt, timeSkipTabId, type TimeSkipRun } from '../lib/time-skip';
@@ -12,6 +13,7 @@ import { closePreviewTab } from '../lib/preview-tabs';
 import { endPreviewDeferral, previewsDeferred } from '../lib/recovery';
 import { messageArtifacts, openItem, syncArtifacts } from '../lib/preview-merge';
 import { createImeGuard } from '../lib/ime-enter';
+import { useImeKeys } from '../lib/ime-keys';
 import { allCodePreviews, mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
 import { PreviewResizeHandle } from '../components/PreviewResizeHandle';
@@ -20,7 +22,7 @@ import { ComposerControls } from '../components/ComposerControls';
 import { ChatPhotos } from '../components/ChatPhotos';
 import { useChatPhotos, removeChatPhoto } from '../lib/chat-photos';
 import { useNative } from '../lib/native';
-import { COMPACT_FILES_FROM, mainResult, previewOf } from '../lib/deliverables';
+import { COMPACT_FILES_FROM, fileAction, mainResult, previewOf } from '../lib/deliverables';
 import { noModelNotice } from '../lib/no-model';
 import { ReasoningBlock } from '../components/ReasoningBlock';
 import { StatusLine } from '../components/StatusLine';
@@ -37,18 +39,17 @@ import { formatStepDuration, hasMeaningfulWorkSteps, summarizeWorkLog } from '..
 import { ApprovalDock, SCOPE } from '../components/ApprovalCard';
 import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import { openExternal } from '../lib/open-external';
-import { api } from '../lib/client';
 import { busyPlan, isLiveFollowUp, parkedReady } from '../lib/while-busy';
 import { composeNumbered, composeQuoted, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
 /** Chat — talk to the one loaded model. */
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
-import { Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
+import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
-import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, continueLast, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
-import { CopyBtn, MenuCloseContext } from '../components/CopyBtn';
+import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
+import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
 import { useLocation } from '../lib/router';
@@ -248,6 +249,10 @@ export function ChatScreen() {
         setSelectedPreview(id);
         setPreviewTabClosed(session?.id, id, false, id);
     }
+    const [branchRequest, setBranchRequest] = useState<{ messageId: string; initialTitle: string } | null>(null);
+    function requestBranch(messageId: string) {
+        setBranchRequest({ messageId, initialTitle: session ? `${sessionTitle(session)} (branch)` : tr('New chat') });
+    }
     function openTimeSkip(id: string) { selectPreview(timeSkipTabId(id)); }
     function openLink(url: string) {
         const item = artifactFromUrl(url);
@@ -260,16 +265,61 @@ export function ChatScreen() {
         }
         openPreview(item);
     }
+    function openInlineFile(filePath: string, fileName: string, messageText?: string) {
+        const sid = session?.id;
+        const fallbackFromMessage = (err?: unknown) => {
+            if (messageText) {
+                const ext = (fileName.split('.').pop() ?? '').toLowerCase();
+                const fences: { lang: string; code: string }[] = [];
+                for (const match of messageText.matchAll(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g)) {
+                    fences.push({ lang: match[1].trim().split(/\s+/)[0]?.toLowerCase() ?? '', code: match[2] });
+                }
+                const langMap: Record<string, string[]> = {
+                    ts: ['ts', 'typescript', 'tsx'], tsx: ['tsx', 'typescript', 'ts'],
+                    js: ['js', 'javascript', 'jsx', 'mjs', 'cjs'], jsx: ['jsx', 'javascript', 'js'], mjs: ['mjs', 'js', 'javascript'],
+                    css: ['css', 'scss', 'less'], scss: ['scss', 'css'],
+                    html: ['html', 'htm'], htm: ['htm', 'html'],
+                    md: ['md', 'markdown', 'mdx'], py: ['py', 'python'], json: ['json', 'jsonc'],
+                };
+                const wanted = langMap[ext] ?? (ext ? [ext] : []);
+                const hit = fences.find(f => wanted.includes(f.lang)) ?? (fences.length === 1 ? fences[0] : undefined);
+                if (hit) {
+                    const kind = /^html?$/i.test(ext) ? 'website' : /^(md|mdx|markdown)$/i.test(ext) ? 'markdown' : 'code';
+                    openPreview({ id: `inline:${sid ?? 'chat'}:${filePath}`, kind, title: fileName, content: hit.code, at: Date.now() });
+                    return;
+                }
+            }
+            if (err)
+                pushToast('info', tr('The file has no preview'), plainFailureText(err instanceof Error ? err.message : String(err)).message);
+        };
+        if (!sid) {
+            fallbackFromMessage();
+            return;
+        }
+        void previewOf(sid, { path: filePath, name: fileName }).then(openPreview, err => fallbackFromMessage(err));
+    }
+    function openInlineFolder(filePath: string, dirPath: string) {
+        const sid = session?.id;
+        if (!sid)
+            return;
+        const cleanDir = dirPath.replace(/[\\/]+$/, '');
+        void fileAction.open(sid, filePath, 'folder').catch(() => (cleanDir ? fileAction.open(sid, cleanDir, 'app') : Promise.reject(new Error('No folder')))).catch(err => {
+            pushToast('info', tr('The folder was not opened'), plainFailureText(err instanceof Error ? err.message : String(err)).message);
+        });
+    }
     /* The message list is memoised (#4640 family: Out of Memory in a long chat): a streamed token changes one message, so the others must not
        re-render. These handlers keep one identity for the life of the screen and always call the newest functions above. */
-    const latestHandlers = useRef({ editPrompt, openPreview, closeTab, openTimeSkip, openLink });
-    latestHandlers.current = { editPrompt, openPreview, closeTab, openTimeSkip, openLink };
+    const latestHandlers = useRef({ editPrompt, openPreview, closeTab, openTimeSkip, openLink, openInlineFile, openInlineFolder, requestBranch });
+    latestHandlers.current = { editPrompt, openPreview, closeTab, openTimeSkip, openLink, openInlineFile, openInlineFolder, requestBranch };
     const messageHandlers = useMemo(() => ({
         onEditPrompt: (text: string) => latestHandlers.current.editPrompt(text),
         onPreview: (a: PreviewArtifact) => latestHandlers.current.openPreview(a),
         onClosePreview: (id: string) => latestHandlers.current.closeTab(id),
         onOpenTimeSkip: (id: string) => latestHandlers.current.openTimeSkip(id),
         onOpenLink: (url: string) => latestHandlers.current.openLink(url),
+        onOpenFile: (filePath: string, fileName: string, messageText?: string) => latestHandlers.current.openInlineFile(filePath, fileName, messageText),
+        onOpenFolder: (filePath: string, dirPath: string) => latestHandlers.current.openInlineFolder(filePath, dirPath),
+        onRequestBranch: (messageId: string) => latestHandlers.current.requestBranch(messageId),
     }), []);
     const scroller = useRef<HTMLDivElement>(null);
     const focusMode = useStore((s) => s.focus);
@@ -596,7 +646,7 @@ export function ChatScreen() {
 
             <div className="chat__inner">
               {tr(session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
-            <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink}/>))))}
+            <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch}/>))))}
               <QueuedMessages chatId={session.id}/>
             </div>
           </div>
@@ -610,6 +660,7 @@ export function ChatScreen() {
         <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
         {tr(resizeHandle)}
       </div>
+      <BranchChatDialog request={branchRequest} onClose={() => setBranchRequest(null)}/>
     </>);
 }
 interface SlashCommand {
@@ -619,39 +670,27 @@ interface SlashCommand {
     icon: IconName;
     run: () => void;
 }
-/** Tell the toolbar button which of "Pause for update" and "Resume agents" it is now. */
-function announcePaused(paused: boolean) { window.dispatchEvent(new CustomEvent('strata:agents-paused', { detail: paused })); }
-/** Whether the host still holds the pause; true when it cannot be asked, so the person is never left without a Resume. */
-async function hostIsPaused() {
-    try { return (await api.get<{ paused?: boolean }>('/api/agent/status')).paused === true; } catch { return true; }
-}
-/** Resolves true when the host is paused afterwards (also after a failed preparation: the host stays paused until it is resumed). */
-async function pauseForUpdate() {
-    pushToast('info', 'Saving agent work and preparing the update…');
-    try {
-        const result = await api.post<{ checkpoint: string; receipts: { chatId: string; helperId?: string }[] }>('/api/chat/pause-for-update', {});
-        const agents = result.receipts.map(row => (row.helperId ?? row.chatId) + ' ✓');
-        pushToast('info', 'Agent work saved. Ready for update.', [...agents, result.checkpoint].join('\n'));
-        announcePaused(true);
-        return true;
-    } catch (error) {
-        pushToast('error', 'Update preparation failed', error instanceof Error ? error.message : String(error));
-        const paused = await hostIsPaused();
-        announcePaused(paused);
-        return paused;
-    }
-}
-/** Lift the pause (#7099): for a pause the person started and no update followed. Resolves true when the agents work again. */
-async function resumeAfterUpdate() {
-    try {
-        await api.post('/api/chat/resume-after-update', {});
-        pushToast('info', 'Agent work resumed.');
-        announcePaused(false);
-        return true;
-    } catch (error) {
-        pushToast('error', 'Could not resume agent work', error instanceof Error ? error.message : String(error));
-        return false;
-    }
+function BranchChatDialog({ request, onClose }: { request: { messageId: string; initialTitle: string } | null; onClose: () => void }) {
+    const [title, setTitle] = useState('');
+    const ime = useImeKeys();
+    useEffect(() => {
+        if (request)
+            setTitle(request.initialTitle);
+    }, [request]);
+    const commit = () => {
+        if (!request || !title.trim())
+            return;
+        branchFrom(request.messageId, title.trim());
+        onClose();
+    };
+    return (<Dialog open={!!request} compact title={tr("Branch from here")} onClose={onClose} actions={<><Btn onClick={onClose}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!title.trim()} onClick={commit}>{tr("New chat")}</Btn></>}><label className="input-field" htmlFor="branch-chat-name"><span>{tr("Chat name")}</span><input className="st-input" id="branch-chat-name" value={title} autoFocus onFocus={e => e.currentTarget.select()} onChange={e => setTitle(e.target.value)} {...ime.events} onKeyDown={e => {
+            if (ime.owns(e))
+                return;
+            if (e.key === 'Enter' && title.trim()) {
+                e.preventDefault();
+                commit();
+            }
+        }}/></label></Dialog>);
 }
 function useSlashCommands(clear: () => void, setDraft: (value: string) => void): SlashCommand[] {
     const demo = useStore(s => s.library?.mode === 'simulated');
@@ -958,13 +997,16 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     </div>);
 }
 const Message = memo(MessageView);
-function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
+function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
     message: ChatMessage;
     isLast: boolean;
     onEditPrompt: (text: string) => void;
     onPreview: (a: PreviewArtifact) => void;
     onClosePreview: (id: string) => void;
     onOpenLink: (url: string) => void;
+    onOpenFile: (filePath: string, fileName: string, messageText?: string) => void;
+    onOpenFolder: (filePath: string, dirPath: string) => void;
+    onRequestBranch: (messageId: string) => void;
     onOpenTimeSkip: (id: string) => void;
     timeSkipDone: boolean;
     timeSkipReal?: boolean;
@@ -984,12 +1026,13 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     const workLog = useMemo(() => (m.role === 'assistant' && m.activity?.length ? summarizeWorkLog(m.activity, !!m.streaming) : null), [m.role, m.activity, m.streaming]);
     const [sentTime, setSentTime] = useState(() => relTime(m.at));
     const sentQuote = m.role === 'user' ? parseQuoted(m.content) : null;
+    const handleOpenFile = useCallback((filePath: string, fileName: string) => onOpenFile(filePath, fileName, m.content), [onOpenFile, m.content]);
     // #5993: which of this message's numbered quotes still have their source message in the chat ('1' / '0' each; '' when it has none), so a deleted source shows its label without the jump
     const quoteSourcesHere = useStore(s => m.quotes?.length ? m.quotes.map(q => s.sessions.find(x => x.id === activeSession)?.messages.some(y => y.id === q.messageId) ? '1' : '0').join('') : '');
     if (m.role === 'user') {
         const followUp = isLiveFollowUp(m);
         return (<div className={cx('st-msg st-msg--user', followUp && 'st-msg--follow-up')} data-message-id={m.id} onMouseEnter={() => setSentTime(relTime(m.at))} onFocus={() => setSentTime(relTime(m.at))}>
-        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{sentQuote.reply}</span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession}/> : <span className="st-bubble__text">{m.content}</span>}</div>
+        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{sentQuote.reply}</span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/> : <span className="st-bubble__text">{m.content}</span>}</div>
         <div className="st-msg__meta">
           <time dateTime={m.at} title={tr(new Date(m.at).toLocaleString(localeTag()))}>{followUp ? new Date(m.at).toLocaleTimeString(localeTag(), { timeStyle: 'medium' }) : tr(sentTime)}</time>
           <span className="st-msg__actions">
@@ -999,7 +1042,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
                 if (prompt !== null)
                     onEditPrompt(prompt);
             }}/>
-            <MessageMenu label={tr("More message actions")}><button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}>{tr("Quote")}</button><button role="menuitem" className="menu__item" onClick={() => branchFrom(m.id)}><Icon name="branch"/>{tr("Branch from here")}</button></MessageMenu>
+            <IconBtn name="quote" title={tr("Quote")} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} onClick={() => onRequestBranch(m.id)}/>
           </span>
         </div>
       </div>);
@@ -1016,8 +1060,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
         {tr(planCard ? <PlanCard chatId={activeSession} planId={m.planId!}/> : null)}
         {tr(m.error ? (<ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode)}/>) : null)}
         {tr(!m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{tr(workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null)}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{tr(workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{tr(step.title)}</span>{tr(step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null)}</span>{tr(step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null)}</li>))}</ol></details> : null)}
-        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview}/>) : null)}
-        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
+        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : null)}
+        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
             <i />
             <i />
             <i />
@@ -1039,11 +1083,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
           <span className="st-msg__actions">
             <CopyBtn text={m.content} label="Response" title="Copy response" size={16}/>
             <IconBtn name="refresh" title={tr("Ask again")} size={16} onClick={() => void retryLast(m.id)}/>
-            <MessageMenu label={tr("More response actions")}>
-              {tr(isLast ? <button role="menuitem" className="menu__item" onClick={() => void continueLast()}>{tr("Continue")}</button> : null)}
-              <button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}>{tr("Quote")}</button>
-              <button role="menuitem" className="menu__item" onClick={() => branchFrom(m.id)}>{tr("Branch from here")}</button>
-            </MessageMenu>
+            <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} size={16} onClick={() => onRequestBranch(m.id)}/>
           </span>
           {tr(m.tokens || m.tps || m.durationMs ? <span className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</span> : null)}
         </div>) : null)}
@@ -1060,14 +1101,6 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
         return <div key={i} className="sent-quote sent-quote--numbered">{canJump ? <button type="button" className="sent-quote__label" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(source!.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}>{label}</button> : <span className="sent-quote__label xs muted">{label}</span>}<button type="button" className="sent-quote__text" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}>{q}</button></div>;
     })}</div>;
     return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
-}
-function MessageMenu({ label, children }: {
-    label: string;
-    children: React.ReactNode;
-}) {
-    const [open, setOpen] = useState(false);
-    const trigger = useRef<HTMLButtonElement>(null);
-    return <><button ref={trigger} className="st-btn st-btn--icon" aria-label={tr(label)} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}><Icon name="ellipsis" size={16}/></button>{tr(open ? <FloatingMenu anchor={trigger.current} title={tr(label)} onClose={() => setOpen(false)}><MenuCloseContext.Provider value={() => setOpen(false)}><div onClick={() => setOpen(false)}>{tr(children)}</div></MenuCloseContext.Provider></FloatingMenu> : null)}</>;
 }
 /**
  * A tool call, with the grant it needs. Approvals are per action and per turn —

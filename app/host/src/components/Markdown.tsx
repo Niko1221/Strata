@@ -57,14 +57,28 @@ export function parseInlineFileRef(raw: string): InlineFileRef | null {
         return null;
     return { badge, dir, name, loc };
 }
-function renderFileSpan(info: InlineFileRef, key: number | string, title?: string): ReactNode {
+interface FileClickHandlers {
+    onOpenFile?: (filePath: string, fileName: string) => void;
+    onOpenFolder?: (filePath: string, dirPath: string) => void;
+}
+function stripFileLoc(raw: string): string {
+    return raw.replace(/(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
+}
+function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: string, title?: string, handlers?: FileClickHandlers): ReactNode {
+    const cleanPath = stripFileLoc(rawPath || `${info.dir}${info.name}`);
+    const canOpenFolder = !!(info.dir && handlers?.onOpenFolder);
+    const canOpenFile = !!handlers?.onOpenFile;
     return (<code key={key} className="md-code md-code--file" data-badge={info.badge} title={title}>
-      {info.dir ? <span className="md-file__dir">{info.dir}</span> : null}
-      <span className="md-file__name">{info.name}</span>
+      {info.dir ? (canOpenFolder
+        ? <button type="button" className="md-file__dir md-file__dir--btn" title={tr("Show in folder")} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{info.dir}</button>
+        : <span className="md-file__dir">{info.dir}</span>) : null}
+      {canOpenFile
+        ? <button type="button" className="md-file__name md-file__name--btn" title={tr("Open {0} in sidebar", [info.name])} onClick={() => handlers!.onOpenFile!(cleanPath, info.name)}>{info.name}</button>
+        : <span className="md-file__name">{info.name}</span>}
       {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
     </code>);
 }
-function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null): ReactNode {
+function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
         if (image) {
@@ -82,7 +96,7 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             const inner = part.slice(1, -1);
             const fileRef = parseInlineFileRef(inner);
             if (fileRef)
-                return renderFileSpan(fileRef, i, fileRef.dir ? inner : undefined);
+                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers);
             return <code key={i} className="md-code">{inner}</code>;
         }
         if (part.startsWith('**') && part.endsWith('**'))
@@ -96,7 +110,7 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             const labelRef = parseInlineFileRef(link[1]) ?? parseInlineFileRef(decoded);
             if (labelRef) {
                 const shown = parseInlineFileRef(link[1]) ?? { ...labelRef, dir: '', name: link[1] };
-                return renderFileSpan(shown, i, decoded);
+                return renderFileSpan(shown, i, decoded, decoded, handlers);
             }
             return <code key={i} className="md-code md-code--file" title={decoded}><span className="md-file__name">{link[1]}</span></code>;
         }
@@ -115,15 +129,15 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
     });
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
-function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null): ReactNode {
+function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     if (!hasMath(text))
-        return inlineMarks(text, onOpenLink, imageSession);
+        return inlineMarks(text, onOpenLink, imageSession, handlers);
     return text.split(/(`[^`]+`)/g).map((chunk, c) => {
         if (chunk.length > 1 && chunk.startsWith('`') && chunk.endsWith('`'))
-            return <Fragment key={c}>{inlineMarks(chunk, onOpenLink, imageSession)}</Fragment>;
+            return <Fragment key={c}>{inlineMarks(chunk, onOpenLink, imageSession, handlers)}</Fragment>;
         return <Fragment key={c}>{splitMath(chunk).map((part, p) => part.kind === 'math'
             ? <MathView key={p} tex={part.tex} display={part.display}/>
-            : <Fragment key={p}>{inlineMarks(part.text, onOpenLink, imageSession)}</Fragment>)}</Fragment>;
+            : <Fragment key={p}>{inlineMarks(part.text, onOpenLink, imageSession, handlers)}</Fragment>)}</Fragment>;
     });
 }
 /**
@@ -200,7 +214,7 @@ function listIndent(line: string): number {
     }
     return n;
 }
-function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null): { node: ReactNode; next: number } | null {
+function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): { node: ReactNode; next: number } | null {
     const first = lines[startAt];
     const baseIndent = listIndent(first);
     const ordered = /^\s*\d+[.)]\s+\S/.test(first);
@@ -222,10 +236,10 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
         if (taskMatch) {
             const checked = taskMatch[1].toLowerCase() === 'x';
             parts.push(<span key="task" className="md-task-box" data-checked={checked ? 'true' : undefined} aria-hidden="true">{checked ? '✓' : ''}</span>);
-            parts.push(<Fragment key="body">{tr(inline(taskMatch[2], onOpenLink, imageSession))}</Fragment>);
+            parts.push(<Fragment key="body">{tr(inline(taskMatch[2], onOpenLink, imageSession, handlers))}</Fragment>);
         }
         else {
-            parts.push(<Fragment key="body">{tr(inline(rawBody, onOpenLink, imageSession))}</Fragment>);
+            parts.push(<Fragment key="body">{tr(inline(rawBody, onOpenLink, imageSession, handlers))}</Fragment>);
         }
         i++;
         while (i < lines.length && lines[i].trim()) {
@@ -233,7 +247,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             if (subIndent < baseIndent + 2)
                 break;
             if (/^\s*([-*+]|\d+[.)])\s+\S/.test(lines[i])) {
-                const sub = parseList(lines, i, onOpenLink, imageSession);
+                const sub = parseList(lines, i, onOpenLink, imageSession, handlers);
                 if (!sub || sub.next <= i)
                     break;
                 parts.push(sub.node);
@@ -243,7 +257,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             if (!continuesParagraph(lines, i))
                 break;
             parts.push(' ');
-            parts.push(<Fragment key={`c${i}`}>{tr(inline(lines[i].trim(), onOpenLink, imageSession))}</Fragment>);
+            parts.push(<Fragment key={`c${i}`}>{tr(inline(lines[i].trim(), onOpenLink, imageSession, handlers))}</Fragment>);
             i++;
         }
         items.push(<li key={itemKey}>{tr(parts)}</li>);
@@ -252,7 +266,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
         return null;
     return { node: ordered ? <ol key={key}>{tr(items)}</ol> : <ul key={key}>{tr(items)}</ul>, next: i };
 }
-export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession }: {
+export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder }: {
     text: string;
     onOpenLink?: (url: string) => void;
     /** Where an HTML or Markdown code block can be shown in the sidebar: the message it belongs to, and the handlers that open and close a preview. */
@@ -261,7 +275,10 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
     onClosePreview?: (id: string) => void;
     /** The chat whose folder a picture path in the answer is read from (the host serves only files inside it). */
     imageSession?: string | null;
+    onOpenFile?: (filePath: string, fileName: string) => void;
+    onOpenFolder?: (filePath: string, dirPath: string) => void;
 }) {
+    const fileHandlers: FileClickHandlers | undefined = onOpenFile || onOpenFolder ? { onOpenFile, onOpenFolder } : undefined;
     const nodes: ReactNode[] = [];
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
@@ -304,12 +321,12 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
             const Tag = heading[1].length <= 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
-            nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession))}</Tag>);
+            nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers))}</Tag>);
             i++;
             continue;
         }
         if (/^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line)) {
-            const parsed = parseList(lines, i, onOpenLink, imageSession);
+            const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers);
             if (!parsed) {
                 nodes.push(<p key={i}>{line}</p>);
                 i++;
@@ -327,11 +344,11 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
                 rows.push(cells(lines[i++]));
-            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j}>{tr(inline(c, onOpenLink, imageSession))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k}>{tr(inline(c, onOpenLink, imageSession))}</td>))}</tr>))}</tbody></table></div>);
+            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
             continue;
         }
         if (/^>\s?/.test(line)) {
-            nodes.push(<blockquote key={i}>{tr(inline(line.replace(/^>\s?/, ''), onOpenLink))}</blockquote>);
+            nodes.push(<blockquote key={i}>{tr(inline(line.replace(/^>\s?/, ''), onOpenLink, imageSession, fileHandlers))}</blockquote>);
             i++;
             continue;
         }
@@ -341,13 +358,14 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
         i++;
         while (true) {
             const hard = /( {2,}|\\)$/.test(current);
-            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(/( {2,}|\\)$/, ''), onOpenLink, imageSession))}</Fragment>);
+            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(/( {2,}|\\)$/, ''), onOpenLink, imageSession, fileHandlers))}</Fragment>);
             if (i >= lines.length || !continuesParagraph(lines, i))
                 break;
             parts.push(hard ? <br key={`b${parts.length}`}/> : ' ');
             current = lines[i++].trimStart();
         }
-        nodes.push(<p key={key}>{tr(parts)}</p>);
+        const isStepLead = parts.length === 1 && /^Step\s+\d+\s*[:—–-]\s+\S/i.test(line.trim());
+        nodes.push(isStepLead ? <p key={key} className="md-step-lead">{tr(parts)}</p> : <p key={key}>{tr(parts)}</p>);
     }
     return <>{tr(nodes)}</>;
 }

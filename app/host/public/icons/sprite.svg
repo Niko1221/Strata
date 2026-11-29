@@ -283,4 +283,8 @@
 <path d="M16.4 11.6C16.4 9.17 14.43 7.2 12 7.2C9.57 7.2 7.6 9.17 7.6 11.6C7.6 14.03 9.57 16 12 16C12.6 16 13.2 15.88 13.7 15.66" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
 <path d="M13.6 13.4L16.8 16.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
   </symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24" fill="none">
+    <path opacity="0.12" d="M4.75 7.75C4.75 6.51 5.76 5.5 7 5.5H9.25C10.49 5.5 11.5 6.51 11.5 7.75V10C11.5 11.24 10.49 12.25 9.25 12.25H7C5.76 12.25 4.75 11.24 4.75 10V7.75ZM13.25 7.75C13.25 6.51 14.26 5.5 15.5 5.5H17.75C18.99 5.5 20 6.51 20 7.75V10C20 11.24 18.99 12.25 17.75 12.25H15.5C14.26 12.25 13.25 11.24 13.25 10V7.75Z" fill="currentColor"></path>
+    <path d="M9.25 12.25H7C5.76 12.25 4.75 11.24 4.75 10V7.75C4.75 6.51 5.76 5.5 7 5.5H9.25C10.49 5.5 11.5 6.51 11.5 7.75V11.25C11.5 14.4 9.85 16.85 7 18.25M17.75 12.25H15.5C14.26 12.25 13.25 11.24 13.25 10V7.75C13.25 6.51 14.26 5.5 15.5 5.5H17.75C18.99 5.5 20 6.51 20 7.75V11.25C20 14.4 18.35 16.85 15.5 18.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+  </symbol>
 </svg>

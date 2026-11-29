@@ -2034,7 +2034,7 @@ export function startNewChat() {
  * deleting messages by hand, which loses the original. Branching keeps both:
  * the new session carries the history up to the chosen turn and diverges there.
  */
-export function branchFrom(messageId: string): string | null {
+export function branchFrom(messageId: string, customTitle?: string): string | null {
   const sessionId = state.activeSession;
   if (!sessionId) return null;
   const source = state.sessions.find((s) => s.id === sessionId);
@@ -2043,10 +2043,11 @@ export function branchFrom(messageId: string): string | null {
   if (at < 0) return null;
 
   const now = new Date().toISOString();
+  const named = customTitle?.trim();
   const branch: Session = {
     ...source,
     id: uid('s'),
-    title: `${source.title} (branch)`,
+    title: named ? named : `${source.title} (branch)`,
     defaultTitle: false,
     createdAt: now,
     updatedAt: now,

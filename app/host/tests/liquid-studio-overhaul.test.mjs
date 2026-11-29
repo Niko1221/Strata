@@ -368,6 +368,14 @@ test('Markdown file/path split coloring, nested step lists, hidden FolderChip af
   assert.ok(addIdx > 0 && effortIdx > addIdx && modeIdx > effortIdx && micIdx > modeIdx, 'composer controls follow + -> thinking -> mode -> mic');
   assert.match(chatSrc, /className="composer-send"/);
   assert.match(chatSrc, /className="composer-stop"/);
+
+  // Direct Quote + named Branch dialog without 3-dots MessageMenu, interactive file/folder buttons, and wider measure
+  assert.doesNotMatch(chatSrc, /function MessageMenu/);
+  assert.match(chatSrc, /name="quote"/);
+  assert.match(chatSrc, /id="branch-chat-name"/);
+  assert.match(mdSrc, /className="md-file__dir md-file__dir--btn"/);
+  assert.match(mdSrc, /className="md-file__name md-file__name--btn"/);
+  assert.match(read('src/styles/liquid.css'), /--st-measure:\s*88ch;/);
 });
 
 

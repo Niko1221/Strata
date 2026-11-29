@@ -300,3 +300,22 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
   - `npm.cmd test`: **2456 tests | 2308 passed | 0 failed | 148 skipped**.
   - Live `Inkling-2-Mini (SQ-20)` Light & Dark verification on `http://127.0.0.1:18791` confirming continuous numbered step lists with nested bullets, intact `.md-code` pills, split-color `.md-code--file` badges/paths/filenames/lines, hidden `.folderchip` + `+` menu folder access, bare `+` & mic icons, swapped Thinking/mic positions, and conditional circular `Send` / `Stop` buttons (`0` console/page errors).
+
+## 15. Subtle Stop/Send Chrome, Sidebar Update Card, Interactive File/Location Pills, Wide Chat Column & Direct Quote/Branch Actions
+
+- **Subtle `Stop` & Balanced `Send` Buttons (`liquid.css`)**:
+  - Replaced dark/black Light-mode and stark white Dark-mode `.composer-stop` fills with a calm, subtle neutral ring pill (`--st-stop-bg`, `--st-stop-edge`, `--st-stop-ink`), and softened Dark-mode `.composer-send` (`rgba(255, 255, 255, 0.14)` + specular hairline) so neither button glares or screams in either theme.
+- **Celebratory Sidebar Update Card (`SidebarUpdateCard.tsx`, `agent-pause.ts`, `Sidebar.tsx`, `ChatToolbar.tsx`, `liquid.css`)**:
+  - Moved the update-waiting indicator and `Pause for update` / `Resume agents` control out of the top-right chat header into a dedicated Liquid Glass `.nav-update` card in the left sidebar footer (`Update available` + version badge + `Get update` shortcut straight to `Settings -> About`, collapsing cleanly to `.nav-update-rail` when the sidebar is minimized).
+- **Interactive File-Name (`Open in Sidebar`) & File-Location (`Show in Explorer`) Clicks + Step Leads (`Markdown.tsx`, `Chat.tsx`, `liquid.css`)**:
+  - Turned split file pills (`src/LighthouseScene.tsx`, `styles/ocean.css`) in chat into two independent buttons: clicking `.md-file__dir--btn` (`src/`, `styles/`) opens that directory/file in File Explorer (`fileAction.open(..., 'folder')`), while clicking `.md-file__name--btn` (`LighthouseScene.tsx`, `ocean.css`) opens the file directly in the Preview Sidebar (`previewOf`, with automatic fallback to matching fenced code blocks in the reply).
+  - Added `.md-step-lead` styling so standalone `Step N — …` headings written by models render with crisp semibold hierarchy above bullet lists.
+- **Generous Chat Measure (`88ch`), Cohesive Older-Turn Meta Hiding & Direct `Quote` + Named `Branch` Dialog (`Chat.tsx`, `store.ts`, `ui.tsx`, `sprite.svg`, `liquid.css`)**:
+  - Increased `--st-measure` to `88ch` (`112ch` / `1120px` in `Wide`, `100%` in `Full width`) so assistant replies span comfortably across the `864px` conversation column instead of wrapping narrowly at `56ch`.
+  - Hid `.response-stats` (`tokens · tok/s · s`) on older assistant messages alongside `.st-msg__actions` (`opacity: 0` at rest, revealing together on hover/focus while `[data-last='true']` stays visible).
+  - Replaced the `...` (`MessageMenu`) dropdown and `Continue` item with direct `Quote` (`#i-quote` added to `sprite.svg?v=2`) and `Branch from here` icons next to `Copy` and `Ask again`/`Rewind`, plus an IME-safe `BranchChatDialog` that prompts for `Chat name` (`branchFrom(messageId, customTitle)`) and opens the newly named chat window immediately.
+- **Verification**:
+  - `npm.cmd run audit` (`ui audit: clean`, `51/58` sprite symbols), `npm.cmd run typecheck`, `npm.cmd run build`: exit `0`.
+  - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
+  - `npm.cmd test`: **2456 tests | 2308 passed | 0 failed | 148 skipped**.
+  - Live `Inkling-2-Mini (SQ-20)` multi-turn verification on `http://127.0.0.1:18791` using a Lighthouse canvas scene prompt + multi-file `.tsx`/`.css` architecture prompt, confirming live HTML canvas preview, syntax-highlighted `LighthouseScene.tsx` & `ocean.css` sidebar tabs on click, subtle Light/Dark `Stop` button, sidebar `Update available` card, `864px` column width, hidden old-turn stats, visible `Quote` icon, and named `"Lighthouse Architecture"` chat branching (`0` console/page errors).
