@@ -1,0 +1,11 @@
+flowchart TD
+  start(["Stage A в main"])
+  extract["Вынести env/mask/mode policy"]
+  callback["Передать готовый support result"]
+  proof{"Доказать behavior parity"}
+  finish(["Stage B готов к review"])
+
+  start --> extract
+  extract --> callback
+  callback --> proof
+  proof -- "PASS" --> finish

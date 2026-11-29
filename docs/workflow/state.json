@@ -822,6 +822,207 @@
       },
       "createdAt": "2026-11-29T03:42:21+00:00",
       "updatedAt": "2026-11-29T05:27:13+00:00"
+    },
+    "ADAPTER-ROUTE": {
+      "taskId": "ADAPTER-ROUTE",
+      "gate": "UPSTREAM_PR_CHECK",
+      "baseSha": "a0c8d17b559274c2a8ec876e7a6800b2f05e919f",
+      "branch": "task/ADAPTER-ROUTE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "4f50a9c512b64751a4c443badafff5be6f1387a71919eb07411e6a4df82d1ac8",
+          "status": null,
+          "recordedAt": "2026-11-29T08:23:33+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/idea.json",
+          "author": "A",
+          "sha256": "5ec57ca9f8c265a7cb555d656aca1bba5ea8976e3b66ada4aa303dd9e64d29a9",
+          "status": "generated",
+          "recordedAt": "2026-11-29T08:23:33+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "577f60e1d6034a54c873c93facbca255e8448ad23037a67fc7ed2578d4d3308b",
+          "status": "generated",
+          "recordedAt": "2026-11-29T08:23:33+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "58e14da7ba155a620bdacef4ea34ae0437b524a08123059b65edd9348df599c5",
+          "status": null,
+          "recordedAt": "2026-11-29T08:44:26+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/algorithm.json",
+          "author": "H",
+          "sha256": "6aedfea699fcd85484c707e3cec26c407fee758cab9b888f4c990b943b06c7eb",
+          "status": "generated",
+          "recordedAt": "2026-11-29T08:44:30+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "75f4a6ce6596c26593ee5d362ed7ccbffe43e454d65640032fe2b68f0f5ffeab",
+          "status": "generated",
+          "recordedAt": "2026-11-29T08:44:30+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/PATCH.diff",
+          "author": "H",
+          "sha256": "d7b6004bd26e0188aaa2c8cdeea9e7656239c482b8e4d59a865b6ea02bdc8e43",
+          "status": null,
+          "recordedAt": "2026-11-29T10:00:40+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "16277822f03f2419643a7ae3faa00f8f5ea0315256bbdb4a001cd52858f70011",
+          "status": null,
+          "recordedAt": "2026-11-29T10:00:41+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "b2df8bf46d248dc1d1571fc498400725fd4d9f51049649183b75ad8851b6d537",
+          "status": null,
+          "recordedAt": "2026-11-29T10:00:41+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "c498c4eb7149ced27a6362cdc9996dc66fd88260470872ec20bb2191fa0382ff",
+          "status": null,
+          "recordedAt": "2026-11-29T10:39:07+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "b6dc91ae76cc19b10e69f5597e0af8a52433ac3d23de3df4f093a5dba264fc22",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T10:45:45+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "9a32c1c468a0ff0966e38802227081fc6fc802873d3fbc586961ec871e629496",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T10:45:58+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "135fe1a838eeff9961d39d4e799bb77a6a06cc2240e6ce83af7aed8bbeb7a541",
+          "status": "pass",
+          "recordedAt": "2026-11-29T10:45:58+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1464.4,
+              "tg": 21.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.3,
+              "tg": 21.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            },
+            {
+              "window": "32k",
+              "pp": 1480.5,
+              "tg": 22.5,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 908.1,
+              "tg": 16.0,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 747.5,
+              "tg": 12.7,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-ROUTE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T10:45:58+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T08:15:17+00:00",
+      "updatedAt": "2026-11-29T10:45:58+00:00"
     }
   }
 }

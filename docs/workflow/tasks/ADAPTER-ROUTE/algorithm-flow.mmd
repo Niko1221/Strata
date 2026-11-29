@@ -1,0 +1,34 @@
+flowchart TD
+  start(["Pinned base a0c8d17b5"])
+  header["Создать host-only inline q36route adapter"]
+  mask["fused_mask_from_env в field initializer"]
+  requested["requested_mode_from_env(route_env) в Engine::init"]
+  trace["trace_enabled в прежней точке init"]
+  trace_on{"Trace включён?"}
+  events["Создать route events"]
+  default{"Requested mode Default?"}
+  support["Support checks остаются в core"]
+  select["select_mode с готовым bool supported"]
+  log["i8_few и logging через mode_name"]
+  verify{"Точный text-only transform?"}
+  fix["Исправить только разрешённые replacements"]
+  package["Зафиксировать SHA и READY_FOR_A"]
+  finish(["Stage B готов к review"])
+
+  start --> header
+  header --> mask
+  mask --> requested
+  requested --> trace
+  trace --> trace_on
+  trace_on -- "да" --> events
+  trace_on -- "нет" --> default
+  events --> default
+  default -- "да" --> log
+  default -- "нет" --> support
+  support --> select
+  select --> log
+  log --> verify
+  verify -- "нет" --> fix
+  fix --> header
+  verify -- "да" --> package
+  package --> finish
