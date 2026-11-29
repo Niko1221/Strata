@@ -1722,13 +1722,26 @@ def _timeskip(a: argparse.Namespace) -> int:
 
 
 def _reopen_run(store, data: dict):
-    """Rebuild a run object from its durable record so apply/restore survive a restart."""
+    """Rebuild a run object from its durable record so apply/restore survive a restart.
+
+    Checkpoint/Attempt are rebuilt by their own field names, dropping keys this version does not
+    know: a record written by a newer Control (or edited by hand) would otherwise raise a bare
+    TypeError from the **-unpack instead of reopening with what it can read. TimeSkipRun.load has
+    already refused a schema_version this Control does not read, so an unknown key here is an
+    additive field, not an unreadable record.
+    """
     from strata_control import time_skip
+
+    def narrow(cls, record):
+        return {k: v for k, v in record.items() if k in cls.__dataclass_fields__}
+
     run = time_skip.TimeSkipRun(store.root, Path(data["workspace"]), data["prompt"], [],
                                 run_id=data["id"])
     run.state = data.get("state", run.state)
-    run.checkpoints = [time_skip.Checkpoint(**cp) for cp in data.get("checkpoints", [])]
-    run.attempts = [time_skip.Attempt(**att) for att in data.get("attempts", [])]
+    run.checkpoints = [time_skip.Checkpoint(**narrow(time_skip.Checkpoint, cp))
+                       for cp in data.get("checkpoints", [])]
+    run.attempts = [time_skip.Attempt(**narrow(time_skip.Attempt, att))
+                    for att in data.get("attempts", [])]
     run.selected_checkpoint = data.get("selected_checkpoint")
     run.decision = data.get("decision")
     run.events = data.get("events", [])
