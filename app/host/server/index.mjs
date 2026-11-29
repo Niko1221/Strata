@@ -73,6 +73,7 @@ import { createRustxngRuntime } from './rustxng-runtime.mjs';
 import { createRustxngSearch } from './web-search-rustxng.mjs';
 import { btwRequest } from './chat-btw.mjs';
 import { createModelProviders } from './model-providers.mjs';
+import { isInklingOsConnection } from './inkling-os.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
 import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
@@ -209,6 +210,7 @@ const visionProbe = createVisionProbe();
 function withPictureAnswers(list) {
   const secrets = new Map(modelProviders.withSecrets().map(c => [c.id, c]));
   const connections = (list.connections ?? []).map(c => ({ ...c, models: c.models.map(m => {
+    if (isInklingOsConnection(c)) return { ...m, reads: false, thinks: false };
     const asked = visionProbe.known(c, m.id);
     if ((m.vision == null || m.reasoning == null) && asked === undefined && c.protocol === 'openai-chat' && secrets.has(c.id)) void visionProbe.check(secrets.get(c.id), m.id).catch(() => {});
     // Pictures are on unless the person or the server says no; a model that thinks says so too (OpenRouter's supported_parameters).
@@ -219,6 +221,7 @@ function withPictureAnswers(list) {
 /** Why a picture cannot go to this API model, in plain words and with the way to fix it; null when it can. */
 async function pictureRefusal(connection, model) {
   if (!connection || !model) return 'This API model is no longer available. Choose another model in the chat picker.';
+  if (isInklingOsConnection(connection)) return 'The local Inkling2 CUDA connection accepts text only.';
   if (connection.protocol !== 'openai-chat') return `Pictures can only be sent to model APIs that use the OpenAI chat style. "${connection.name}" uses a different style, so the picture stays in the preview. Add the model through an OpenAI-compatible address (a /v1 address) to send pictures.`;
   // Pictures are on by default: only an explicit no (the person's switch, or the server's own list) stops one.
   if (readsPicturesByDefault(model, await visionProbe.check(connection, model.id))) return null;
