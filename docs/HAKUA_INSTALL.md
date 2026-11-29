@@ -1,8 +1,8 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.8.11
+## Hakua 0.8.12
 
-Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.11/Strata-0.8.11-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.8.11/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.8.11/Strata-0.8.11-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
+Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.8.12/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
 
 ### Connect to Inkling2-OS
 
@@ -10,9 +10,9 @@ Register the idle loopback bridge in Inkling2-OS 1.5.2. In Strata, create a cust
 
 ### Inkling 2 Mini CHiPS
 
-Download the [Hakua 0.8.8 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.8.11/strata-inkling-0.8.8-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64 and the RTX 50 series. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.8.8-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. Approximately 543 MiB of space is needed for the extracted component. The archive has SHA-256 integrity checks and is unsigned.
+Download the [Hakua 0.8.8 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.8.12/strata-inkling-0.8.8-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64 and the RTX 50 series. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.8.8-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. Approximately 543 MiB of space is needed for the extracted component. The archive has SHA-256 integrity checks and is unsigned.
 
-Open **Models → Use local model files (.strata or .gguf)…** and enter the full path to Inkling-2-Mini-SQv2-20-CHiPS.strata. Choose **Check files**, then **Prepare and load**. Strata reads the weights from their existing location. The GUI smoke test used one slot, a 32,768-token context setting, and text-only chat through the Harness. Restart Strata after adding the engine if it was already open.
+Open **Models → Use local model files (.strata or .gguf)…** and enter the full path to `Inkling-2-Mini-SQv2-20-CHiPS.strata`. Choose **Check files**, then **Prepare and load**. To change its context later, select the saved custom model under **Models**, choose the new context and load it again. Strata reuses the original source. If the saved profile has no source path, use **Other local models** to select the complete file again. Restart Strata after adding the engine if it was already open. See the [release record](HAKUA_RELEASE.md) for measured settings.
 
 The standard 0.8.5 CUDA engine remains available for its existing profiles in the offline bundle and the [previous release](https://github.com/zapabob/Strata/releases/tag/v0.8.7). Keep prior components and the prior installer for rollback. The dedicated Inkling component is selected by its higher package version.
 

@@ -2,20 +2,22 @@
 
 [English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-Hakua / Strata is the Windows-focused fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). It runs local models for chat, coding and agent workflows. On compatible models, the native runtime can place mixture-of-experts weights across GPU memory, system RAM and SSD storage.
+Hakua / Strata is a Windows desktop app for running local language models. Use it to chat, work on code or give an agent access to tools you choose. Compatible mixture-of-experts models can place weights in GPU memory, system RAM and SSD storage. Hakua is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
-## Install on Windows
+## Install or update on Windows
 
-Download the per-user setup program from [Hakua Releases](https://github.com/zapabob/Strata/releases/latest). CUDA engines and model weights are separate downloads. Follow the [Windows guide](docs/HAKUA_INSTALL.md) to install the engine for your model. To use an Inkling 2 Mini SC117 pack, choose the matching SQ-10, SQ-15 or SQ-20 profile under **Models** and set a context length that fits your available memory.
+Close Strata, including its tray icon, and run the Windows x64 installer under your usual Windows account. An update uses your existing model library, chats and settings. The offline bundle includes the installer and the standard and Inkling CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) · [Checksums and offline bundle](https://github.com/zapabob/Strata/releases/tag/v0.8.12) · [Installation guide](docs/HAKUA_INSTALL.md)
 
-## Inkling 2 Mini CHiPS
+## Choose a model and context
 
-To use the CHiPS model through Inkling2-OS 1.5.2, add **Inkling2 CUDA Engine (local)** as a custom OpenAI Chat Completions connection at `http://127.0.0.1:18083/v1`. Select the CHiPS model and send a chat message. With the Inkling2 sign-in bridge registered, the first request loads the model from its existing location. [Setup for the idle bridge](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
+For a catalogue model such as **Qwen3.8-Flash-Next → Swift IQ2_XS**, open **Models**, choose a context length and review the download size before continuing. Version 0.8.12 fixes the shared installer error `name 'ready_dir' is not defined` when the model files have yet to be downloaded. For Inkling SC117, select the SQ-10, SQ-15 or SQ-20 profile that matches your weights.
 
-To run the file directly in Strata, install its [Inkling CUDA companion](docs/HAKUA_INSTALL.md#inkling-2-mini-chips), then open **Models → Use local model files → Check files → Prepare and load**. The earlier 0.8.10 validation used the complete CHiPS SQv2 pack in desktop chat on an RTX 5060 Ti 16 GB. [CHiPS model files](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [Verification record](_docs/2026-11-29_strata-v089-chips-gui_Codex.md)
+For **Inkling 2 Mini CHiPS**, install the Inkling CUDA component, open **Models → Use local model files**, select your complete `.strata` file, then choose **Check files → Prepare and load**. To change its context later, select the same custom model and load it again. Strata reuses the original file or folder. The Inkling selector offers up to **1M (1,048,576 tokens)**. Whether a request fits depends on the runtime, available memory and input length. [CHiPS setup](docs/HAKUA_INSTALL.md#inkling-2-mini-chips) · [Model files](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [Release verification](docs/HAKUA_RELEASE.md)
 
-## Reuse agent workflows
+If Inkling2-OS 1.5.2 manages your model, add a custom OpenAI Chat Completions connection named **Inkling2 CUDA Engine (local)** at `http://127.0.0.1:18083/v1` and choose the model it advertises. The first chat request starts the model on an idle bridge. [Connect to Inkling2-OS](docs/HAKUA_INSTALL.md#connect-to-inkling2-os)
 
-Open **Settings → Tools** and enable **Find skills on demand** to omit the full skill catalogue from agent requests. The agent can search and open one skill as needed. In **Skills**, enable learning from completed work and automatic application independently. A saved workflow is an editable `SKILL.md`. Automatic application uses skill names, trigger phrases and workspace scope. The **Skills** and **Helper assistants** switches are separate from file operations and `/goal`. See the [workflow guide](docs/WORKFLOW_SKILLS.md).
+## Reuse an agent workflow
 
-When the Harness stops responding, the desktop ends the turn and lets you send another message in the same chat. The DS4 launch and adapter paths remain available. See the [release record](docs/HAKUA_RELEASE.md) for verification scope and component compatibility. Hakua uses the [MIT licence](LICENSE). Models and bundled components have separate terms.
+Enable **Settings → Tools → Find skills on demand** to let the agent look up a saved procedure as needed. In **Skills**, you can enable learning from completed work and automatic application separately. Saved procedures are editable `SKILL.md` files. Helper assistants, file operations and `/goal` have their own settings. If the Harness ends a stalled turn, you can send another message in the same chat. [Workflow guide](docs/WORKFLOW_SKILLS.md)
+
+Hakua uses the [MIT licence](LICENSE). Model weights and bundled components have their own terms. See the [release record](docs/HAKUA_RELEASE.md) for hardware measurements, DS4 support and component versions.

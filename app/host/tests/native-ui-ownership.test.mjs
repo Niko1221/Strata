@@ -226,6 +226,45 @@ function preparedModel(policy=ordinaryPolicy,kv='int8') {
     s.installed.models=[{model:'B',ready:true,context:32768,contextChosen:true,kv}];s.servingPolicies={B:policy};return s;
 }
 
+function installedChips(source) {
+    const s=state([]), model='inkling-2-mini-custom-chips';
+    s.packaged=true;
+    s.catalog.contexts=[32768,131072,262144,524288];
+    s.catalog.families=[{family:'inkling-2-mini',title:'Inkling-2-Mini',images:true,sizes:[{id:'inkling-2-mini-sq-20',model:'SQ-20',download_gb:20,ram_needed_gb:20,experts_gb:10}]}];
+    s.installed.models=[{model,custom:true,display_name:'CHiPS',base_family:'inkling-2-mini',base_model:'SQ-20',custom_source:source,ready:true,context:32768,contextChosen:true}];
+    s.servingPolicies={[model]:{id:'inkling2_loop',ordinaryKv:[]}};
+    return s;
+}
+
+test('changing the CHiPS context plans and prepares the same local build through 1M',async t=>{
+    const p=await fixture(t,'models');
+    const source='C:/models/Inkling/CHiPS.strata';
+    await p.evaluate(s=>window.__putNative(s),installedChips(source));
+    const select=p.getByRole('combobox',{name:'Conversation context'});
+    for(const context of [131072,262144,524288,1048576]){
+        assert.equal(await select.locator(`option[value="${context}"]`).count(),1);
+        await select.selectOption(String(context));
+        await p.getByRole('button',{name:'Load model',exact:true}).click();
+        const index=await p.evaluate(()=>window.__requests.findLastIndex(r=>r.path==='/api/native/plan'));
+        const plan=await p.evaluate(i=>window.__requests[i].body,index);
+        assert.deepEqual([plan.context,plan.family,plan.model,plan.custom_label,plan.gguf_dir,plan.vision],
+            [context,'inkling-2-mini','SQ-20','CHiPS',source,'yes']);
+        await settle(p,index,{plan:{disk_short:null}});
+        const action=await p.evaluate(()=>window.__actions.at(-1));
+        assert.equal(action.body.kind,'install');
+        assert.deepEqual(action.body.args,plan);
+    }
+});
+
+test('an older custom row without its source prompts for the local files before preparation',async t=>{
+    const p=await fixture(t,'models');
+    await p.evaluate(s=>window.__putNative(s),installedChips(undefined));
+    await p.getByRole('combobox',{name:'Conversation context'}).selectOption('131072');
+    await p.getByRole('button',{name:'Load model',exact:true}).click();
+    assert.match(await p.getByRole('alert').textContent(),/Other local models.*choose.*model file/i);
+    assert.equal(await p.evaluate(()=>window.__requests.some(r=>r.path==='/api/native/plan') || window.__actions.length>0),false);
+});
+
 test('DeepSeek remains selected with an unavailable-runtime reason and cannot load or tune',async t=>{
     const p=await fixture(t,'models');
     const s=preparedModel({id:'deepseek41',ordinaryKv:[],note:'Dedicated engine'});

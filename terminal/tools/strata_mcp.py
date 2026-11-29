@@ -174,6 +174,12 @@ if WIN:
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_BREAKAWAY_FROM_JOB = 0x200, 0x08000000, 0x01000000
 
 
+def ready_pack_dir(target: Path, md: dict) -> Path | None:
+    """The repository folder used by setup.ready_where for a ready-made model pack."""
+    repo = md.get("repo")
+    return target / "models" / repo.replace("/", "--") if repo else None
+
+
 def log(msg: str) -> None:
     """Diagnostics go to stderr: stdout carries only the protocol."""
     try:
@@ -2937,8 +2943,9 @@ class Tools:
             else:
                 have_files = inkling_family.local_files(target / "models" / inkling_family.FAMILY)
                 md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
-        partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
-            or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
+        ready_dir = ready_pack_dir(target, md)
+        partly = (bool(gguf_dir) or any(have_dir.glob("*.gguf*"))
+                  or (ready_dir is not None and any(ready_dir.glob("*.gguf*"))))
         repack_gb = 0 if (md.get("hy4") or md.get("inkling")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
         vision_extra = 0 if (md.get("hy4") or md.get("inkling")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
         need = (8 if partly else md["download_gb"] + 8) + vision_extra + repack_gb       # a Mac repacks Unsloth's shards into one file for the GPU (mac_fit.repacked_gb)

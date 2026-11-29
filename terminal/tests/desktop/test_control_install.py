@@ -202,6 +202,31 @@ class InstallerServerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STRATA_CONTROL_INSTALL": "1", "STRATA_INSTALL_DIR": str(self.root)}):
             spec.loader.exec_module(self.mcp)
 
+    def test_catalog_install_plans_a_download_in_an_empty_folder(self):
+        s = self.mcp.Strata(self.root, ROOT)
+        cards = [
+            {"index": 0, "name": "RTX 5060 Ti", "vram_gb": 16, "usable": True, "vendor": "nvidia"},
+            {"index": 1, "name": "RTX 3080", "vram_gb": 10, "usable": True, "vendor": "nvidia"},
+        ]
+        with mock.patch.object(s, "hardware", return_value={"ram_gb": 32, "gpus": cards}), \
+             mock.patch.object(s, "inkling_visible", return_value=True), \
+             mock.patch.object(s, "data_dir", return_value=self.root), \
+             mock.patch.object(s, "disk_free", return_value=100):
+            for family, model, context, vision in [
+                ("inkling-2-mini", "SQ-20", 131072, "yes"),
+                ("swift", "IQ2_XS", 524288, "no"),
+            ]:
+                with self.subTest(family=family):
+                    result = self.mcp.Tools(s).strata_install(
+                        family=family, model=model, context=context, gpus="1,0", vision=vision, confirm=False)
+                    plan = result["plan"]
+                    self.assertFalse(plan["partly_downloaded"])
+                    self.assertGreater(plan["download_gb"], 0)
+                    self.assertIsNone(plan["disk_short"])
+                    self.assertEqual(plan["images"], vision)
+                    self.assertIn("--gpus 1,0", plan["setup_command"])
+                    self.assertIsNone(s.install_job())
+
     def test_the_catalog_comes_from_setup_py_in_the_bundle(self):
         s = self.mcp.Strata(self.root, ROOT)
         self.assertEqual(s.root, self.root.resolve())

@@ -81,7 +81,10 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const servingPolicy = selectedSize ? native?.servingPolicies?.[selectedSize.id] : undefined;
     const ordinaryKv = servingPolicy?.ordinaryKv ?? [];
     // The sizes this model offers for the conversation context; it opens at 128K (or its largest size when that is smaller).
-    const contextList = selectedSize?.localProfile ? sc117Contexts(installed?.context) : selectedSize?.multi_file ? deepseekContexts(installed?.contextMax) : native?.catalog?.contexts ?? [8192, 32768, 65536, 131072, 262144];
+    const catalogContexts = native?.catalog?.contexts ?? [8192, 32768, 65536, 131072, 262144];
+    const contextList = selectedSize?.localProfile ? sc117Contexts(installed?.context)
+        : selectedSize?.multi_file ? deepseekContexts(installed?.contextMax)
+        : selectedSize?.sourceFamily === INKLING_FAMILY ? contextChoices(catalogContexts, 1_048_576) : catalogContexts;
     // The model that is running is shown as running, with Unload: not offered for loading again.
     const downloaded = native?.installed?.models ?? [], allSizes = families.flatMap(f => f.sizes);
     // This computer for the fit figures: the biggest usable graphics card, or the ones chosen under Expert settings.
@@ -250,13 +253,18 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         setJobId(result.id);
     }
     else {
-        const planned = await api.post<Record<string, any>>('/api/native/plan', downloadValues);
+        if (selectedSize.custom && (!installed?.custom_source || !selectedSize.displayName))
+            throw new Error(`${tr('Other local models')} — ${tr('Choose a complete text model file (.strata or .gguf).')}`);
+        const prepareValues = selectedSize.custom
+            ? { ...downloadValues, gguf_dir: installed?.custom_source, custom_label: selectedSize.displayName }
+            : downloadValues;
+        const planned = await api.post<Record<string, any>>('/api/native/plan', prepareValues);
         if (planned?.plan?.disk_short) {
             setPlan(planned);
             return;
         }
         setDrafterGb(planned?.drafting?.needed ? Number(planned.drafting.gb) || null : null);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: downloadValues });
+        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: prepareValues });
         setJobId(result.id);
     } }); }
     /* Unload / Use in chat: a refusal (a chat is still using the model) is said here, beside the button, not far below the page. */
@@ -284,7 +292,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
       {tr(fitState === 'ssd' ? <p className="small muted native-spill-note"><Icon name="disk" size={16}/>{tr("may run slower")}</p> : null)}
       {tr(selectedSize?.multi_file && deepseekContextNote(context) ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr(deepseekContextNote(context))}</p> : null)}
       <div className="native-choice__row">
-       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Select ariaLabel={tr("Conversation context")} value={String(context)} disabled={selectedSize.localProfile && pending} options={contextChoices(contextList, context).map(n => ({ value: String(n), label: n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens` }))} onChange={n => pickContext(Number(n))}/></div>
+       <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Select ariaLabel={tr("Conversation context")} value={String(context)} disabled={selectedSize.localProfile && pending} options={contextChoices(contextList, context).map(n => ({ value: String(n), label: n === 1_048_576 ? '1M' : n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens` }))} onChange={n => pickContext(Number(n))}/></div>
        {tr(draftingChoices ? <div className="native-choice__col"><span className="native-choice__label">{tr("Drafting")}</span><Select ariaLabel={tr("Drafting")} value={drafting} disabled={!!active} options={draftingChoices.map(v => ({ value: v, label: tr(draftingWords[v]) }))} onChange={v => setDrafting(String(v))}/></div> : null)}
        {tr(!isHy4Selected ? <div className="native-choice__col"><span className="native-choice__label">{tr("Computer use")}</span><div className="native-resource-choice"><button aria-pressed={resourceProfile === 'work'} data-selected={resourceProfile === 'work'} onClick={() => setResourceProfile('work')}><Icon name="computer" size={20}/><span><strong>{tr("Leave room for my work")}</strong><small>{tr("Keeps 5-8 GB of memory free for other programs.")}</small></span>{tr(resourceProfile === 'work' ? <Icon name="check" size={15}/> : null)}</button><button aria-pressed={resourceProfile === 'performance'} data-selected={resourceProfile === 'performance'} onClick={() => setResourceProfile('performance')}><Icon name="bolt" size={20}/><span><strong>{tr("Full performance")}</strong><small>{tr("Give Strata priority")}</small></span>{tr(resourceProfile === 'performance' ? <Icon name="check" size={15}/> : null)}</button></div></div> : null)}
       </div>

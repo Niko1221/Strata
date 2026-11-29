@@ -1,5 +1,11 @@
 # Hakua Windows release qualification
 
+## 0.8.12 Windows release
+
+The desktop installer now checks both the model directory and the repository directory used for ready-made packs before calculating working space. Choosing a catalogue model in an empty library could previously stop the preview with `name 'ready_dir' is not defined`. Preparing a custom model again also carries its saved source and display name through preview and installation.
+
+The direct Inkling context menu includes 1,048,576 tokens. The selected capacity, the effective runtime limit and the number of tokens in a test prompt are separate measurements. See the [Windows instructions](HAKUA_INSTALL.md) and the [verification record](../_docs/2026-11-29_0812-model-preparation_Codex.md).
+
 ## 0.8.11 Windows release
 
 The guarded localhost connection can activate a model on an idle Inkling2-OS 1.5.2 bridge. Its request preserves any model already loaded by another client. This release also brings the reviewed Harness timing, per-model context preference and foreground CHiPS Terminal changes into main. [Install and connect](HAKUA_INSTALL.md)

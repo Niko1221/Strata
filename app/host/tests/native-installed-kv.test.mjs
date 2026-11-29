@@ -40,6 +40,15 @@ async function installedKv(config,{family='swift',listed=true}={}){
  }finally{await native.close();rmSync(root,{recursive:true,force:true});}
 }
 
+test('packaged metadata preserves the original custom file or folder on context changes',async()=>{
+ for(const source of ['D:/models/CHiPS.strata','D:/models/CHiPS']){
+  const model=await installedKv({custom:true,display_name:'CHiPS',custom_source:source});
+  assert.equal(model.custom_source,source);
+  assert.equal(model.display_name,'CHiPS');
+ }
+ assert.equal(Object.hasOwn(await installedKv({custom:true}),'custom_source'),false);
+});
+
 for(const kv of ['int8','q4_0','k8v4','fp16'])test(`packaged metadata restores saved ${kv} from its run config`,async()=>{
  const model=await installedKv({args:['--kv',kv]});
  assert.equal(model.kv,kv);assert.equal(model.ready,true);assert.equal(model.context,65536);
