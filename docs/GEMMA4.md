@@ -28,6 +28,8 @@ The latest full canonical 512/512 run (tokenizer dependencies and frozen assets 
 
 The final run used `tokenizers` and `jinja2` through `uv` and the frozen tokenizer/chat-template assets from the pre-Q-MM canonical artifacts.
 
+The same-input layer-0 Q diagnostic completed for n32, n2057, and `zh-tf13@53`: Q-MM post-RoPE Q was closer to the oracle in n32 and the Chinese case, but farther in n2057. See the [diagnostic report](../reports/001-gemma4-metal-validation.md#same-input-layer-0-q-diagnostic). These local traces do not change the formal acceptance thresholds or promote the preview to production.
+
 Do not use this preview for production or treat the n=8 result as full parity. The acceptance limits remain cosine ≥ 0.999, KL ≤ 0.010, and the specified top-1 check.
 
 ## Diagnostic performance baseline (teacher-forced decode, n=3; pre-Q-MM)

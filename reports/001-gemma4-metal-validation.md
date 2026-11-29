@@ -99,8 +99,8 @@ The Q-MM build passed all 20 benchmark runs in 1,117.8 seconds, with no failed r
 
 - E2E server and CodeAct smoke check completed on `127.0.0.1:8096`; this does not override the unresolved parity gate.
 - Keep this branch preview-only. Do not advertise release readiness or relax parity thresholds.
-- Resolve n32, n2057, and `zh-tf13@53`; the pre-Q-MM clean default build passed 42/45 on the formal 512-token oracle setting. The derived embedding scale clears n1023/n1024/n1025. Corrected-scale CPU-ref n2057 also failed (cos 0.999181893, KL 0.342210, matching argmax), so the long-prefix discrepancy was not GPU-only. Temporary trace instrumentation and router override remain removed.
-- The Q-only MPP integration has not passed the canonical parity gate. Its benchmark passed 20/20 runs; see the comparison above. Do not treat these diagnostic measurements as release performance evidence.
+- Resolve n32, n2057, and `zh-tf13@53`; the pre-Q-MM clean default build passed 42/45 on the formal 512-token oracle setting. The derived embedding scale clears n1023/n1024/n1025. Corrected-scale CPU-ref n2057 also failed (cos 0.999181893, KL 0.342210, matching argmax), so the long-prefix discrepancy was not GPU-only. Router override remains removed; layer-0 Q trace capture is available only through explicit diagnostic flags.
+- The Q-only MPP integration has not passed the canonical parity gate. Its benchmark passed 20/20 runs; see the comparison above. Runtime now defaults to GEMV; Q-MM remains diagnostic opt-in. Do not treat these measurements as release performance evidence.
 
 ## Evidence files
 
@@ -114,3 +114,31 @@ The Q-MM build passed all 20 benchmark runs in 1,117.8 seconds, with no failed r
 - Oracle batch-sensitivity diagnostics (corrected scale): `/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/oracle-batchdiag-scalefix/`.
 - Detailed current gate and measured benchmark notes: [`docs/bench-results/2026-11-28-gemma4-metal-status/README.md`](../docs/bench-results/2026-11-28-gemma4-metal-status/README.md).
 - User-facing scope and memory caveats: [`docs/GEMMA4.md`](../docs/GEMMA4.md).
+
+## Same-input layer-0 Q diagnostic
+
+The diagnostic trace run completed for the three unresolved parity cases. It is a layer-0 comparison, not a full-logit or canonical acceptance run. GEMV and Q-MM received byte-identical `attn_norm` traces for every prompt row. Raw-Q relative L2 compares GEMV against Q-MM over all prompt rows. The other oracle comparisons use the matching final `llama_decode` microbatch only; the oracle callback overwrites earlier trace dumps. `qcur` is the post-query-normalization/RoPE tensor (`Qcur_pos-0`).
+
+| Case | Prompt tokens | Oracle rows | Same input | Raw-Q GEMV vs Q-MM rel L2 | `attn_norm` GEMV vs oracle rel L2 | Post-RoPE GEMV vs oracle rel L2 | Post-RoPE Q-MM vs oracle rel L2 |
+|---|---:|---:|:---:|---:|---:|---:|---:|
+| n32 | 33 | 33 | yes | 1.314e-4 | 6.469e-8 | 1.639e-4 | 7.590e-6 |
+| n2057 | 2058 | 10 | yes | 1.315e-4 | 7.798e-8 | 1.759e-7 | 1.573e-4 |
+| zh-tf13@53 | 53 | 53 | yes | 1.139e-4 | 7.640e-8 | 1.568e-4 | 1.822e-6 |
+
+Q-MM's layer-0 post-RoPE output is closer to the oracle for n32 and `zh-tf13@53`, but substantially farther for the final n2057 microbatch. The kernel difference is real on exactly the same layer input, but its effect is case-dependent. This is insufficient to promote Q-MM or claim an end-to-end parity fix; keep GEMV as the runtime default and retain the canonical gate.
+
+Summary and raw traces: `/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/qmm-diagnostics-round4/qmm_diagnostic_summary.json`.
+
+Reproduction:
+
+```sh
+A=/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets
+D="$(mktemp -d "$A/qmm-diagnostics-run.XXXXXX")"
+ln -s "$A/tokenizer" "$D/tokenizer"
+uv run --python-preference only-managed --no-project --with numpy --with jinja2 \
+  --with-requirements terminal/requirements-gemma4.txt \
+  python engine/metal/tests/check_gemma4.py --q-diagnose \
+  --model "$A/gemma-4-26B-A4B-it-UD-Q4_K_S.gguf" \
+  --engine engine/build-metal/strata-gemma4-metal \
+  --oracle "$A/gemma4-oracle" --artifacts "$D"
+```

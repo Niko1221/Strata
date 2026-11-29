@@ -179,12 +179,9 @@ int serve_loop(strata::metal_gemma4::Gemma4MetalEngine& eng, int ctx) {
         size_t done = 0;
         bool failed = false;
         while (done < ids.size() && !stop.load()) {
-            const size_t group_start = (done / 512) * 512;
-            const size_t group_size = std::min<size_t>(512, ids.size() - group_start);
-            const bool use_q_mm = group_size > 8;
             const size_t T = std::min<size_t>(32, ids.size() - done);
             const bool last = (done + T == ids.size());
-            if (!eng.forward_chunk(ids.data() + done, (int)T, last, use_q_mm, logits, err)) {
+            if (!eng.forward_chunk(ids.data() + done, (int)T, last, false, logits, err)) {
                 std::printf("ERR prefill: %s\n", err.c_str());
                 std::fflush(stdout);
                 failed = true;
@@ -244,6 +241,9 @@ int main(int argc, char** argv) {
     bool cpu_ref = false;
     bool serve_mode = false;
 
+    bool q_mm = false;
+    int q_trace_layer = -1;
+    std::string q_trace_prefix;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--model" || a == "--native") && i + 1 < argc) model_path = argv[++i];
@@ -258,9 +258,12 @@ int main(int argc, char** argv) {
         else if (a == "--save-expert-profile" && i + 1 < argc) save_profile_path = argv[++i];
         else if ((a == "--expert-profile" || a == "--profile") && i + 1 < argc) profile_path = argv[++i];
         else if (a == "--cpu-ref") cpu_ref = true;
+        else if (a == "--q-mm") q_mm = true;
+        else if (a == "--q-trace-layer" && i + 1 < argc) q_trace_layer = std::atoi(argv[++i]);
+        else if (a == "--q-trace-prefix" && i + 1 < argc) q_trace_prefix = argv[++i];
         else {
             std::fprintf(stderr,
-                         "usage: strata-gemma4-metal --native <gguf> --tokens <id,id,...> [--n N | --teacher <id,id,...>] [--max-context C] [--dump-logits F] [--stream] [--arena-gb G] [--expert-profile P] [--save-expert-profile P] [--cpu-ref]\n");
+                         "usage: strata-gemma4-metal --native <gguf> --tokens <id,id,...> [--n N | --teacher <id,id,...>] [--max-context C] [--dump-logits F] [--stream] [--arena-gb G] [--expert-profile P] [--save-expert-profile P] [--cpu-ref] [--q-mm] [--q-trace-layer L --q-trace-prefix P]\n");
             return 2;
         }
     }
@@ -271,6 +274,23 @@ int main(int argc, char** argv) {
     }
     if (n_gen < 0) {
         std::fprintf(stderr, "strata-gemma4-metal: --n must be >= 0\n");
+        return 2;
+    }
+    if (q_mm && cpu_ref) {
+        std::fprintf(stderr, "strata-gemma4-metal: --q-mm requires the Metal forward path\n");
+        return 2;
+    }
+    if ((q_trace_layer >= 0) != !q_trace_prefix.empty() || q_trace_layer < -1) {
+        std::fprintf(stderr, "strata-gemma4-metal: --q-trace-layer and --q-trace-prefix must be set together\n");
+        return 2;
+    }
+    if (q_trace_layer >= 0 && (q_trace_layer > 29 || n_gen != 0 ||
+                               cpu_ref || serve_mode || !teacher_csv.empty())) {
+        std::fprintf(stderr, "strata-gemma4-metal: Q tracing requires layer 0..29, --n 0, and a non-serve Metal run\n");
+        return 2;
+    }
+    if (serve_mode && q_mm) {
+        std::fprintf(stderr, "strata-gemma4-metal: --q-mm is diagnostic-only and unavailable in --serve mode\n");
         return 2;
     }
     if (model_path.empty() || (!serve_mode && tokens_csv.empty())) {
@@ -285,6 +305,8 @@ int main(int argc, char** argv) {
     opt.arena_gb = arena_gb;
     opt.cpu_ref = cpu_ref;
     opt.profile_path = profile_path;
+    opt.q_trace_layer = q_trace_layer;
+    opt.q_trace_prefix = q_trace_prefix;
     std::string err;
     const double t_load0 = mtl::now_s();
     if (!eng.open(model_path, opt, err)) {
@@ -324,7 +346,7 @@ int main(int argc, char** argv) {
     while (done < prompt.size()) {
         const size_t group_start = (done / 512) * 512;
         const size_t group_size = std::min<size_t>(512, prompt.size() - group_start);
-        const bool use_q_mm = group_size > 8;
+        const bool use_q_mm = q_mm && group_size > 8;
         const size_t T = std::min<size_t>(32, prompt.size() - done);
         const bool last = (done + T == prompt.size());
         if (!eng.forward_chunk(prompt.data() + done, (int)T, last, use_q_mm, logits, err)) {

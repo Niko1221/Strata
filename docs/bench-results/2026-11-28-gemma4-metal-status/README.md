@@ -65,6 +65,7 @@ Artifacts: `/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/qmm-int
 
 - Resolve the three remaining canonical failures: n32, n2057, and `zh-tf13@53`; the complete run passed 42/45. See exact metrics in the report and artifacts in `qmm-integration-final`.
 - The Q-MM benchmark passed 20/20, but is diagnostic until the parity gate passes; rerun on the release candidate after resolving parity failures.
+- Q-MM remains diagnostic-only: the normal CLI and server default to GEMV, and `--q-mm` is rejected in server mode. Same-input layer-0 diagnostics completed for n32, n2057, and `zh-tf13@53`; Q-MM post-RoPE Q is closer to the oracle in n32/Chinese, but farther in n2057. This is not a full parity result. Artifacts: `/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/qmm-diagnostics-round4/`.
 
 The E2E server and CodeAct smoke check on port 8096 completed. Report: [`reports/001-gemma4-metal-validation.md`](../../../reports/001-gemma4-metal-validation.md); mirrored at `/Users/yhsung/Library/Mobile Documents/iCloud~md~obsidian/Documents/wiki/raw/assets/strata-gemma4/001-gemma4-metal-validation.md`.
 

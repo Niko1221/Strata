@@ -4,7 +4,7 @@
 
 **Goal:** Route only eligible Gemma4 prompt Q projections through the existing Metal dense-MM kernels and improve canonical 512/512 parity without changing decode or other projections.
 
-**Architecture:** The CLI marks each native prompt chunk according to the corresponding canonical oracle batch (512 tokens; dense-MM is selected only when that batch has more than 8 tokens). `Gemma4MetalEngine` uses `act_f16`, dtype-specific `dq_f16`, and `gemm_f16` for `attn_q` only. The existing 32-token chunking, Q norm/RoPE, K/V, attention, MoE, and decode GEMV remain unchanged.
+**Architecture:** Normal CLI and server prompts use GEMV. `--q-mm` explicitly opts eligible prompt Q projections into the existing Metal dense-MM path; decode remains GEMV. Optional Q tracing captures layer-0 normalized input, raw Q, and post-normalization/RoPE Q for same-input diagnostics. The existing 32-token chunking, Q norm/RoPE, K/V, attention, MoE, and decode GEMV remain unchanged.
 
 **Tech Stack:** C++20, Metal / MetalPerformancePrimitives, existing `dense_mm.metal`, `check_gemma4.py`.
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Canonical oracle remains `n_batch=512`, `n_ubatch=512`; acceptance limits are unchanged.
-- Use dense-MM only for prompt chunks belonging to a canonical batch with more than 8 tokens; decode and batches of 8 or fewer continue using GEMV.
+- Default to GEMV; use dense-MM only for prompt chunks explicitly opted in with `--q-mm` and belonging to a canonical batch with more than 8 tokens. Decode and batches of 8 or fewer use GEMV.
 - Change only `attn_q`; do not broaden into K/V, other projections, or layer-major batching.
 - Reuse bounded scratch; do not cache a second half-precision copy of all Q weights.
 - If the full formal gate still fails outside the approved Q-only scope, record evidence and request a new design before expanding scope.
@@ -80,3 +80,14 @@ uv run --python-preference only-managed --no-project --with numpy python engine/
 ```
 
 - [ ] Record full-gate and benchmark outcomes, preserve the Obsidian mirror, and leave the plan unchecked if any acceptance case remains failing.
+
+## Diagnostic correction (2026-12-02)
+
+The unresolved Q-MM parity result requires keeping dense-MM opt-in until a new formal gate passes.
+
+- Normal CLI and server prompts use GEMV. `--q-mm` is diagnostic-only and is rejected in server mode.
+- `--q-trace-layer 0 --q-trace-prefix <prefix>` records layer-0 `attn_norm`, raw Q, and postnorm/RoPE Q, with prompt-chunk metadata.
+- `check_gemma4.py --q-diagnose` compares GEMV and Q-MM raw Q on identical layer-0 inputs, then checks the oracle's final decode microbatch (up to 512 rows) against matching native trace rows. The oracle callback overwrites earlier dumps, so earlier microbatches are not present in the oracle trace.
+- [x] Record n32, n2057, and `zh-tf13@53` layer-0 diagnostic results in [`reports/001-gemma4-metal-validation.md`](../../../reports/001-gemma4-metal-validation.md#same-input-layer-0-q-diagnostic). The canonical acceptance gate remains incomplete.
+- GEMV and Q-MM received byte-identical layer-0 inputs. Q-MM post-RoPE Q was closer to the oracle on n32 and `zh-tf13@53`, but farther on n2057; do not promote this diagnostic to a parity claim.
+- Traces and JSON: `/Volumes/Samsung970EVOPlus/dev-projects/strata-gemma4-assets/qmm-diagnostics-round4/`.

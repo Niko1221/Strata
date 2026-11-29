@@ -67,6 +67,8 @@ const char *dump_dir() {
 
 bool wanted_name(const char *name) {
     if (!name) return false;
+    const char *target = std::getenv("STRATA_ORACLE_DUMP_TENSOR");
+    if (target && *target) return std::strcmp(name, target) == 0;
     static const char *names[] = {"inp_scaled", "attn_norm", "Qcur", "Kcur", "Vcur",
                                   "kq_soft_max", "kqv", "attn_post_norm", "attn_out",
                                   "ffn_moe_logits", "ffn_moe", "ffn_mlp", "ffn_post_norm",

@@ -126,6 +126,36 @@ def vec_cosine(a, b):
     return dot / (math.sqrt(na) * math.sqrt(nb))
 
 
+def compare_trace(a, b):
+    if len(a) != len(b):
+        return {"ok": False, "reason": "length mismatch: %d != %d" % (len(a), len(b))}
+    if not a:
+        return {"ok": False, "reason": "empty trace"}
+    if isinstance(a, bytes) and isinstance(b, bytes):
+        if len(a) % 4:
+            return {"ok": False, "reason": "trace byte count is not f32-aligned"}
+        pairs = zip(struct.iter_unpack("<f", a), struct.iter_unpack("<f", b))
+        values = ((x[0], y[0]) for x, y in pairs)
+        count = len(a) // 4
+    else:
+        values = zip(a, b)
+        count = len(a)
+    max_abs = 0.0
+    diff2 = 0.0
+    ref2 = 0.0
+    dot = 0.0
+    test2 = 0.0
+    for x, y in values:
+        d = x - y
+        max_abs = max(max_abs, abs(d))
+        diff2 += d * d
+        ref2 += x * x
+        test2 += y * y
+        dot += x * y
+    cosine = dot / (math.sqrt(ref2) * math.sqrt(test2)) if ref2 > 0 and test2 > 0 else None
+    return {"ok": True, "count": count, "max_abs": max_abs,
+            "rel_l2": math.sqrt(diff2 / ref2) if ref2 > 0 else None, "cosine": cosine}
+
 def softmax_and_log(logits):
     m = max(logits)
     exps = [math.exp(x - m) for x in logits]
@@ -360,6 +390,128 @@ def engine_prefill_row(ctx, ids, tag, extra=(), env_extra=None):
         r["reason"] = "--n 0 dump has %d rows and --n 1 fallback failed: %s" % (
             len(r["rows"]), r1.get("reason", "?"))
     return r
+
+
+def read_trace(path):
+    with open(path, "rb") as f:
+        blob = f.read()
+    if len(blob) % 4:
+        raise ValueError("%s: trace byte count is not f32-aligned" % path)
+    return blob
+
+def trace_tail(data, width, rows):
+    stride = width * 4
+    if width <= 0 or rows <= 0 or len(data) % stride:
+        raise ValueError("invalid f32 trace width or row count")
+    total_rows = len(data) // stride
+    if rows > total_rows:
+        raise ValueError("trace has %d rows; cannot select tail %d" % (total_rows, rows))
+    return data[(total_rows - rows) * stride:]
+
+
+def run_oracle_trace(ctx, ids, tensor_name, tag, width, tail_rows):
+    trace_dir = ctx.scratch("_%s_oracle_trace" % tag)
+    os.makedirs(trace_dir)
+    out_path = ctx.scratch("_%s_oracle_logits.f32" % tag)
+    tokcsv = ",".join(str(int(x)) for x in ids)
+    env = {"STRATA_ORACLE_DUMP": trace_dir, "STRATA_ORACLE_DUMP_TENSOR": tensor_name}
+    rc, _, err, wall = run_proc([ctx.oracle, ctx.model, tokcsv, out_path], env_extra=env)
+    if rc != 0:
+        raise RuntimeError("%s oracle trace failed (exit=%s): %s" % (tag, rc, err[-1000:]))
+    data_path = os.path.join(trace_dir, tensor_name + ".f32")
+    shape_path = os.path.join(trace_dir, tensor_name + ".shape")
+    if not os.path.isfile(data_path) or not os.path.isfile(shape_path):
+        raise RuntimeError("%s oracle did not dump %s" % (tag, tensor_name))
+    with open(shape_path) as f:
+        shape = tuple(int(x) for x in f.read().split())
+    expected = width * tail_rows
+    if math.prod(shape) != expected:
+        raise RuntimeError("%s %s final oracle microbatch shape %s has %d elements; expected %d"
+                           % (tag, tensor_name, shape, math.prod(shape), expected))
+    return {"data": read_trace(data_path), "shape": shape, "rows": tail_rows,
+            "wall_s": wall, "trace_path": data_path}
+
+def run_q_trace_engine(ctx, ids, mode, tag, q_width):
+    prefix = ctx.scratch("_%s_%s_qtrace" % (tag, mode))
+    logits = ctx.scratch("_%s_%s_logits.f32" % (tag, mode))
+    extra = ["--q-trace-layer", "0", "--q-trace-prefix", prefix]
+    if mode == "qmm":
+        extra.append("--q-mm")
+    run = run_engine(ctx, ids, 0, logits, extra=extra)
+    if not run.get("ok"):
+        raise RuntimeError("%s %s engine trace failed: %s"
+                           % (tag, mode, run.get("reason", "?")))
+    with open(prefix + ".meta") as f:
+        lines = f.read().splitlines()
+    if not lines or lines[0] != "layer 0 head_dim 256 q_width %d" % q_width:
+        raise RuntimeError("%s %s unexpected Q trace metadata: %s" % (tag, mode, lines[:1]))
+    next_pos = 0
+    for line in lines[1:]:
+        cols = line.split()
+        if len(cols) != 3 or cols[0] != "chunk" or int(cols[1]) != next_pos:
+            raise RuntimeError("%s %s invalid Q trace chunk metadata: %s" % (tag, mode, line))
+        next_pos += int(cols[2])
+    if next_pos != len(ids):
+        raise RuntimeError("%s %s traced %d/%d prompt rows" % (tag, mode, next_pos, len(ids)))
+    traces = {}
+    for key in ("attn_norm", "raw_q", "qcur"):
+        path = prefix + "." + key + ".f32"
+        data = read_trace(path)
+        expected = len(ids) * (2816 if key == "attn_norm" else q_width) * 4
+        if len(data) != expected:
+            raise RuntimeError("%s %s %s has %d bytes; expected %d"
+                               % (tag, mode, key, len(data), expected))
+        traces[key] = {"data": data, "trace_path": path}
+    return traces
+
+
+def do_q_diagnose(ctx):
+    cases = [("n32", fixed_seq(32)), ("n2057", fixed_seq(2057))]
+    prefixes = render_prefixes(ctx)
+    hist = list(prefixes["zh"]["ids"])
+    for k in range(13):
+        out = ctx.scratch("_zh_tf%d_oracle.f32" % k)
+        oracle = run_oracle(ctx, hist, out, log_suffix="zh_tf%d" % k)
+        if not oracle.get("ok"):
+            raise RuntimeError("building zh-tf13 history failed: " + oracle.get("reason", "?"))
+        hist.append(max(range(len(oracle["row"])), key=oracle["row"].__getitem__))
+    cases.append(("zh-tf13@%d" % len(hist), hist))
+
+    results = []
+    for tag, ids in cases:
+        tail_rows = len(ids) % 512 or 512
+        oracle_attn = run_oracle_trace(ctx, ids, "attn_norm-0", tag, 2816, tail_rows)
+        oracle_qcur = run_oracle_trace(ctx, ids, "Qcur_pos-0", tag, 4096, tail_rows)
+        gemv = run_q_trace_engine(ctx, ids, "gemv", tag, 4096)
+        qmm = run_q_trace_engine(ctx, ids, "qmm", tag, 4096)
+        same_input = gemv["attn_norm"]["data"] == qmm["attn_norm"]["data"]
+        gemv_attn_tail = trace_tail(gemv["attn_norm"]["data"], 2816, tail_rows)
+        gemv_qcur_tail = trace_tail(gemv["qcur"]["data"], 4096, tail_rows)
+        qmm_qcur_tail = trace_tail(qmm["qcur"]["data"], 4096, tail_rows)
+        result = {
+            "case": tag,
+            "tokens": len(ids),
+            "oracle_final_chunk_rows": tail_rows,
+            "same_attn_norm_gemv_qmm": same_input,
+            "raw_q_gemv_vs_qmm": compare_trace(gemv["raw_q"]["data"], qmm["raw_q"]["data"]),
+            "attn_norm_gemv_vs_oracle": compare_trace(gemv_attn_tail, oracle_attn["data"]),
+            "qcur_gemv_vs_oracle": compare_trace(gemv_qcur_tail, oracle_qcur["data"]),
+            "qcur_qmm_vs_oracle": compare_trace(qmm_qcur_tail, oracle_qcur["data"]),
+            "trace_paths": {
+                "oracle_attn_norm": oracle_attn["trace_path"],
+                "oracle_qcur": oracle_qcur["trace_path"],
+                "gemv": {k: v["trace_path"] for k, v in gemv.items()},
+                "qmm": {k: v["trace_path"] for k, v in qmm.items()},
+            },
+        }
+        result["diagnostic_complete"] = (same_input and all(result[k]["ok"] for k in
+                                                            ("raw_q_gemv_vs_qmm",
+                                                             "attn_norm_gemv_vs_oracle",
+                                                             "qcur_gemv_vs_oracle",
+                                                             "qcur_qmm_vs_oracle")))
+        results.append(result)
+    return {"diagnostic_complete": all(r["diagnostic_complete"] for r in results),
+            "results": results}
 
 
 # --------------------------------------------------------------------------
@@ -994,6 +1146,18 @@ def selftest():
     write_strp(pq, 40, 256, [(39, 255)])
     eq(read_strp(pq)[:3], (1, 40, 256), "strp qwen hdr")
     n += 1
+    exact = compare_trace([1.0, -2.0, 3.0], [1.0, -2.0, 3.0])
+    eq(exact["ok"], True, "q trace exact")
+    close(exact["max_abs"], 0.0, 0.0, "q trace exact max abs")
+    changed = compare_trace([1.0, -2.0], [1.0, 2.0])
+    eq(changed["ok"], True, "q trace different values measurable")
+    close(changed["max_abs"], 4.0, 0.0, "q trace max abs")
+    mismatch = compare_trace([1.0], [1.0, 2.0])
+    eq(mismatch["ok"], False, "q trace size mismatch rejected")
+    n += 1
+    tail = trace_tail(struct.pack("<6f", 0.0, 1.0, 2.0, 3.0, 4.0, 5.0), 2, 1)
+    eq(tail, struct.pack("<2f", 4.0, 5.0), "oracle last microbatch slice")
+    n += 1
     print("selftest: %d groups passed" % n)
 
 
@@ -1011,9 +1175,13 @@ def main():
     ap.add_argument("--oracle", required=False, default=None)
     ap.add_argument("--artifacts", required=False, default=None)
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--q-diagnose", action="store_true",
+                    help="compare same-input layer-0 raw Q and Qcur for GEMV vs Q-MM")
     ap.add_argument("--self-test", action="store_true",
                     help="run pure-python metric/parser self-checks only (no binaries)")
     args = ap.parse_args()
+    if args.q_diagnose and (args.bench or args.self_test):
+        ap.error("--q-diagnose cannot be combined with --bench or --self-test")
     if args.self_test:
         selftest()
         return 0
@@ -1022,6 +1190,23 @@ def main():
             ap.error("--%s is required" % k)
     ctx = Ctx(args)
     check_files(ctx)
+    if args.q_diagnose:
+        try:
+            report = do_q_diagnose(ctx)
+        except (OSError, RuntimeError, ValueError) as ex:
+            report = {"diagnostic_complete": False, "error": str(ex), "results": []}
+        path = os.path.join(ctx.artifacts, "qmm_diagnostic_summary.json")
+        with open(path, "w") as f:
+            json.dump(report, f, indent=1, default=str)
+        for r in report.get("results", []):
+            print("[%s] %s same_attn_norm=%s raw_q_max_abs=%s qcur_gemv_rel_l2=%s qcur_qmm_rel_l2=%s" % (
+                "TRACE" if r["diagnostic_complete"] else "FAIL", r["case"],
+                r["same_attn_norm_gemv_qmm"], r["raw_q_gemv_vs_qmm"].get("max_abs"),
+                r["qcur_gemv_vs_oracle"].get("rel_l2"),
+                r["qcur_qmm_vs_oracle"].get("rel_l2")))
+        print("q-diagnostic: %s; artifacts: %s" % (
+            "COMPLETE" if report["diagnostic_complete"] else "FAILED", path))
+        return 0 if report["diagnostic_complete"] else 1
     t0 = time.monotonic()
     results = []
     if args.bench:

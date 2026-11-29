@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <utility>
@@ -138,6 +139,21 @@ uint32_t qmm_unit(int type) {
     return type == ref::Q2_0 || type == ref::IQ3_S || type == ref::BF16 || type == ref::F32 ? 16u : 32u;
 }
 
+bool write_q_trace(const std::string& path, const float* data, size_t count, bool append,
+                   std::string& err) {
+    std::ofstream out(path, std::ios::binary | (append ? std::ios::app : std::ios::trunc));
+    if (!out) {
+        err = "gemma4: cannot open Q trace '" + path + "'";
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(data), (std::streamsize)(count * sizeof(float)));
+    if (!out) {
+        err = "gemma4: cannot write Q trace '" + path + "'";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 struct Gemma4MetalEngine::Impl {
@@ -151,6 +167,9 @@ struct Gemma4MetalEngine::Impl {
     int max_ctx = 8192;
     int pos = 0;
     uint64_t dense_bytes = 0;
+    int q_trace_layer = -1;
+    std::string q_trace_prefix;
+    bool q_trace_started = false;
 
     int lib_g4 = -1;
     mtl::Pipeline p_rms, p_rms_plain, p_geglu, p_rope, p_attn_max, p_attn_sum, p_attn_head,
@@ -174,6 +193,7 @@ struct Gemma4MetalEngine::Impl {
     mtl::Buffer b_hid[2], b_xn, b_moe, b_xprep, b_q, b_qr, b_kf, b_kr, b_vf, b_kstg, b_vstg,
         b_o, b_oproj, b_ao, b_tmp, b_rlog, b_ids, b_w, b_shg, b_shu, b_shh, b_shp, b_ymoe,
         b_exg, b_exu, b_exh, b_exd, b_wmask, b_last, b_logits;
+    mtl::Buffer b_qtrace_x, b_qtrace_raw;
     std::vector<mtl::Buffer> gkv_k, gkv_v;  // per-layer GPU F16 KV rings
     int cur_hid = 0;
 
@@ -431,6 +451,10 @@ bool Gemma4MetalEngine::Impl::open_gpu(std::string& err) {
     b_shh = FX(kFfnShared);
     b_exh = FX(kFfnExp);
     b_q = F((size_t)T * kHeads * 512);
+    if (!m.q_trace_prefix.empty()) {
+        b_qtrace_x = F((size_t)T * kEmb);
+        b_qtrace_raw = F((size_t)T * kHeads * 512);
+    }
     b_qr = F((size_t)T * kHeads * 512);
     b_kf = F((size_t)T * 8 * 512);
     b_kr = F((size_t)T * 8 * 512);
@@ -550,6 +574,14 @@ bool Gemma4MetalEngine::Impl::fwd_gpu(const int32_t* ids, int n_tok, bool need_l
         } else {
             disp_gemv(ds, d.attn_q, m.W, d.attn_q->offset, m.b_xn, 0, m.b_q, 0, T, kEmb,
                       (uint32_t)(kHeads * hd));
+        }
+        if (m.q_trace_layer == l) {
+            const uint32_t nx = (uint32_t)(T * kEmb);
+            const uint32_t nq = (uint32_t)(T * kHeads * hd);
+            push_flat(m.p_copy, {mtl::Arg::B(m.b_xn), mtl::Arg::B(m.b_qtrace_x),
+                                 mtl::Arg::V(nx)}, nx);
+            push_flat(m.p_copy, {mtl::Arg::B(m.b_q), mtl::Arg::B(m.b_qtrace_raw),
+                                 mtl::Arg::V(nq)}, nq);
         }
         disp_gemv(ds, d.attn_k, m.W, d.attn_k->offset, m.b_xn, 0, m.b_kf, 0, T, kEmb,
                   (uint32_t)(hkv * hd));
@@ -773,6 +805,24 @@ bool Gemma4MetalEngine::Impl::fwd_gpu(const int32_t* ids, int n_tok, bool need_l
             ds.push_back(std::move(dl));
         }
         m.cx.run(ds);
+        if (m.q_trace_layer == l) {
+            const bool append = m.q_trace_started;
+            const size_t nx = (size_t)T * kEmb;
+            const size_t nq = (size_t)T * kHeads * hd;
+            if (!write_q_trace(m.q_trace_prefix + ".attn_norm.f32",
+                               m.b_qtrace_x.as<float>(), nx, append, err) ||
+                !write_q_trace(m.q_trace_prefix + ".raw_q.f32",
+                               m.b_qtrace_raw.as<float>(), nq, append, err) ||
+                !write_q_trace(m.q_trace_prefix + ".qcur.f32",
+                               m.b_qr.as<float>(), nq, append, err)) return false;
+            const std::string meta_path = m.q_trace_prefix + ".meta";
+            std::ofstream meta(meta_path, append ? std::ios::app : std::ios::trunc);
+            if (!meta) { err = "gemma4: cannot open Q trace '" + meta_path + "'"; return false; }
+            if (!append) meta << "layer " << l << " head_dim " << hd << " q_width " << kHeads * hd << '\n';
+            meta << "chunk " << p0 << ' ' << T << '\n';
+            if (!meta) { err = "gemma4: cannot write Q trace '" + meta_path + "'"; return false; }
+            m.q_trace_started = true;
+        }
         ds.clear();
         m.cur_hid = 1 - m.cur_hid;
     }
@@ -800,6 +850,8 @@ bool Gemma4MetalEngine::open(const std::string& gguf_path, const Options& opt, s
     impl_ = std::make_unique<Impl>();
     Impl& m = *impl_;
     m.max_ctx = opt.ctx <= 0 ? 8192 : opt.ctx;
+    m.q_trace_layer = opt.q_trace_layer;
+    m.q_trace_prefix = opt.q_trace_prefix;
     if (m.max_ctx < 1 || m.max_ctx > 262144) {
         err = "gemma4: --max-context must be 1..262144";
         return false;
@@ -808,6 +860,16 @@ bool Gemma4MetalEngine::open(const std::string& gguf_path, const Options& opt, s
     if (!m.f.open(gguf_path, err)) return false;
     if (!Gemma4Layout::parse(m.f, m.lay, err)) {
         std::fprintf(stderr, "strata-gemma4-metal: %s\n", err.c_str());
+        return false;
+    }
+    if ((m.q_trace_layer >= 0) != !m.q_trace_prefix.empty() || m.q_trace_layer < -1) {
+        err = "gemma4: --q-trace-layer and --q-trace-prefix must be set together";
+        return false;
+    }
+    if (m.q_trace_layer >= 0 &&
+        (m.q_trace_layer >= (int)m.lay.layers.size() || opt.cpu_ref)) {
+        err = opt.cpu_ref ? "gemma4: Q tracing requires the Metal forward path"
+                          : "gemma4: Q trace layer is outside the model";
         return false;
     }
     // Quantized payloads may be any block-known type (dequantized generically);

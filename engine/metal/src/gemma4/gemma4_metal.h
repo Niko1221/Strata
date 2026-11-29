@@ -25,6 +25,8 @@ struct Options {
     double arena_gb = -1.0;     // arena budget in GiB (<= 0: auto from free memory)
     bool cpu_ref = false;       // --cpu-ref: keep the CPU reference path (parity baseline); default is Metal dispatch
     std::string profile_path;   // STRP v1 expert profile (strictly validated)
+    int q_trace_layer = -1;     // diagnostic-only raw Q trace; disabled when negative
+    std::string q_trace_prefix;
 };
 
 struct StreamStats {
@@ -52,8 +54,8 @@ public:
     void reset();
 
     // Runs ids[0..n_tok) (1 <= n_tok <= 32) at the current position. use_q_mm
-    // selects dense-MM for attn_q only when this chunk belongs to an oracle
-    // prefill batch larger than 8; decode and smaller batches pass false.
+    // opts into dense-MM for attn_q only; otherwise prompt and decode use GEMV.
+    // Decode callers always pass false.
     bool forward_chunk(const int32_t* ids, int n_tok, bool need_logits, bool use_q_mm,
                        const float*& logits_out, std::string& err);
 
