@@ -1055,8 +1055,22 @@ class Runner:
         self.children.append(p)
         return p
 
+    def _retire(self, p: subprocess.Popen) -> None:
+        """Close a finished child's output pipe and stop tracking it: a PIPE fd no one reads stays
+        open for the whole session, and a child whose unread output passes the pipe buffer stalls
+        on write."""
+        try:
+            if p.stdout is not None:
+                p.stdout.close()
+        except OSError:
+            pass
+        try:
+            self.children.remove(p)
+        except ValueError:
+            pass
+
     def _stop_children(self) -> None:
-        """End only the processes this runner started (by the handles it holds)."""
+        """End only the processes this runner started (by the handles it holds), and close their pipes."""
         for p in self.children:
             if p.poll() is None:
                 try:
@@ -1067,6 +1081,12 @@ class Runner:
                         p.kill()
                     except Exception:                        # noqa: BLE001
                         pass
+            try:
+                if p.stdout is not None:
+                    p.stdout.close()
+            except OSError:
+                pass
+        self.children.clear()
 
     def _cli(self, *args: str) -> list[str]:
         return [self.python, str(ROOT / "strata.py"), *args]
@@ -1142,6 +1162,7 @@ class Runner:
                 else:
                     self.emit("engine", str(ev.get("message") or ""))
             last = ev
+        self._retire(p)
         code = p.wait()
         if stale:
             # an engine is there and was too old: warn, never refuse (round 8, M: 0.1.45.3 was reused although 0.1.47 existed, and Gyro-S failed
@@ -1667,6 +1688,7 @@ class Runner:
                 yield None
                 continue
             if ln is _END:
+                self._retire(p)
                 return
             yield ln
 
@@ -2453,6 +2475,8 @@ class Runner:
                           round=(done, planned), minutes_left=left)
             time.sleep(1.0)
         reader.join(timeout=3)
+        if not reader.is_alive():
+            self._retire(p)
         result = None
         for line in reversed(out_lines):
             try:

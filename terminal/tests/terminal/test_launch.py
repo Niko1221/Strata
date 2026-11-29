@@ -1539,5 +1539,59 @@ class GpuRolesFlag(unittest.TestCase):
         self.assertNotIn("--kv", out["args"])                       # a Flash-Next value: not q36's, so not written
 
 
+class ChildPipes(unittest.TestCase):
+    """The runner holds every child's stdout PIPE for the session: closing it when the child is done
+    (and when the runner stops the rest) keeps the fds and the pipe buffer from leaking."""
+
+    class _Stdout:
+        def __init__(self):
+            self.closed = False
+        def close(self):
+            self.closed = True
+
+    class _Child:
+        def __init__(self, alive=True):
+            self.stdout = ChildPipes._Stdout()
+            self.pid = 4242
+            self._alive = alive
+        def poll(self):
+            return None if self._alive else 0
+        def terminate(self):
+            self._alive = False
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+    def test_retire_closes_the_pipe_and_drops_the_child(self):
+        from types import SimpleNamespace
+        from strata_cli.launch.runner import Runner
+        child = self._Child(alive=False)
+        r = SimpleNamespace(children=[child])
+        Runner._retire(r, child)
+        self.assertTrue(child.stdout.closed)
+        self.assertEqual(r.children, [])
+
+    def test_retire_keeps_an_unfinished_child_listed_but_closes_nothing_twice(self):
+        from types import SimpleNamespace
+        from strata_cli.launch.runner import Runner
+        child = self._Child()
+        r = SimpleNamespace(children=[child])
+        Runner._retire(r, child)                       # called on a child that is not done: pipe still closes
+        self.assertTrue(child.stdout.closed)
+        Runner._retire(r, child)                       # idempotent: no raise, already removed
+        self.assertEqual(r.children, [])
+
+    def test_stop_children_ends_the_children_closes_their_pipes_and_clears_the_list(self):
+        from types import SimpleNamespace
+        from strata_cli.launch.runner import Runner
+        done, stuck = self._Child(alive=False), self._Child()
+        r = SimpleNamespace(children=[done, stuck])
+        Runner._stop_children(r)
+        self.assertTrue(done.stdout.closed)
+        self.assertTrue(stuck.stdout.closed)           # ended by terminate/wait, pipe closed after
+        self.assertEqual(stuck.poll(), 0)
+        self.assertEqual(r.children, [])
+
+
 if __name__ == "__main__":
     unittest.main()
