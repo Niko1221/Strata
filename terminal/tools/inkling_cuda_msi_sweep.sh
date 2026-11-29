@@ -50,9 +50,11 @@ if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
 fi
 
 MEM_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-if [[ -z "$MEM_KB" ]] || (( MEM_KB < 6 * 1024 * 1024 )); then
-  echo "ERROR: less than 6 GiB MemAvailable; free memory before loading the 11.86 GB host expert arena" >&2
-  echo "MemAvailable=${MEM_KB:-unknown} kB (override is deliberately not provided)" >&2
+MIN_MEM_KB=$((12 * 1024 * 1024))
+if [[ -z "$MEM_KB" ]] || (( MEM_KB < MIN_MEM_KB )); then
+  echo "ERROR: less than 12 GiB MemAvailable; refusing to start the two-lane sweep" >&2
+  echo "The 11.86 GB host expert arena is not the full peak: trunk staging, temporary buffers, runtime and the OS also need RAM." >&2
+  echo "MemAvailable=${MEM_KB:-unknown} kB; required=${MIN_MEM_KB} kB (override is deliberately not provided)" >&2
   exit 4
 fi
 
