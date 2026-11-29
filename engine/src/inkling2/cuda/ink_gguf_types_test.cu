@@ -225,6 +225,7 @@ static int run_type(int t, int K, const Tabs& T, std::mt19937& rng) {
 
 // The tensor-core prefill kernels against the dp4a kernels on one synthetic expert: 40 tokens routed to expert 0, random weights of the type, random activations.
 // GU: k_ink_moe_gu_gguf_dp4a<16> against k_ink_moe_iq_tc<true, WT, 4>; DN: k_ink_moe_dn_gguf_dp4a<16> against k_ink_moe_iq_tc<false, 42, 4> / k_ink_moe_iq_tc<false, 20, 4>.
+template <bool SMEM>
 static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
     const int P = 40;
     const int Kg = kInkHidden, Kd = kInkInter;
@@ -288,17 +289,19 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
         k_ink_moe_gu_gguf_dp4a<16><<<dim3(kInkInter / 4, 1), 128>>>(d_body, d_ex, tb, d_xq, d_x, d_a, 0);
         const dim3 g(kInkInter / 64, 1);
         switch (wt) {
-            case 16: k_ink_moe_iq_tc<true, 16, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
-            case 17: k_ink_moe_iq_tc<true, 17, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
-            case 18: k_ink_moe_iq_tc<true, 18, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
-            case 19: k_ink_moe_iq_tc<true, 19, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
-            case 21: k_ink_moe_iq_tc<true, 21, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
-            default: k_ink_moe_iq_tc<true, 22, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 16: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 16, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 16, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 17: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 17, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 17, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 18: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 18, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 18, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 19: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 19, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 19, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 21: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 21, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 21, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            default: if constexpr (SMEM) k_ink_moe_iq_tc_smem<true, 22, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); else k_ink_moe_iq_tc<true, 22, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
         }
     } else {
         k_ink_moe_dn_gguf_dp4a<16><<<dim3(kInkHidden / 4, 1), 128>>>(d_body, d_ex, tb, d_xq, d_x, d_w, d_a, 0);
         const dim3 g(kInkHidden / 64, 1);
-        if (wt == 42) k_ink_moe_iq_tc<false, 42, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        if (SMEM && wt == 42) k_ink_moe_iq_tc_smem<false, 42, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else if (SMEM)    k_ink_moe_iq_tc_smem<false, 20, 8><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else if (wt == 42) k_ink_moe_iq_tc<false, 42, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
         else          k_ink_moe_iq_tc<false, 20, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
     }
     INK_CK(cudaGetLastError());
@@ -310,7 +313,7 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
     for (size_t i = 0; i < n_out; ++i) ss += (double)a[i] * a[i];
     const double rms = std::sqrt(ss / n_out);
     for (size_t i = 0; i < n_out; ++i) worst = std::max(worst, std::fabs((double)a[i] - b[i]));
-    std::printf("  tensor-core %s type %2d: max |tc - dp4a| %.3g, rms of the output %.3g -> %.2g relative %s\n", gu ? "gate/up" : "down", wt, worst, rms, worst / (rms + 1e-30),
+    std::printf("  tensor-core%s %s type %2d: max |tc - dp4a| %.3g, rms of the output %.3g -> %.2g relative %s\n", SMEM ? " (smem)" : "", gu ? "gate/up" : "down", wt, worst, rms, worst / (rms + 1e-30),
                 worst / (rms + 1e-30) < 2e-4 ? "ok" : "FAIL");
     cudaFree(d_body); cudaFree(d_ex); cudaFree(tb.cnt); cudaFree(tb.off); cudaFree(tb.active); cudaFree(tb.nact); cudaFree(tb.pairs); cudaFree(tb.tok_idx);
     cudaFree(d_x); cudaFree(d_xq); cudaFree(d_a); cudaFree(d_b); cudaFree(d_w);
@@ -394,9 +397,12 @@ int main(int argc, char** argv) {
     fails += run_type(42, 1152, T, rng);
     fails += run_type(20, 1152, T, rng);
     std::printf("tensor-core prefill kernels against the dp4a kernels:\n");
-    for (int t : {16, 17, 18, 19, 21, 22}) fails += run_tc_test(t, true, rng);
-    fails += run_tc_test(42, false, rng);
-    fails += run_tc_test(20, false, rng);
+    for (int t : {16, 17, 18, 19, 21, 22}) fails += run_tc_test<false>(t, true, rng);
+    fails += run_tc_test<false>(42, false, rng);
+    fails += run_tc_test<false>(20, false, rng);
+    for (int t : {16, 17, 18, 19, 21, 22}) fails += run_tc_test<true>(t, true, rng);
+    fails += run_tc_test<true>(42, false, rng);
+    fails += run_tc_test<true>(20, false, rng);
     if (fails == 0) std::printf("ALL GGUF TYPE ROW-DOT TESTS PASSED\n");
     else            std::printf("FAILED: %d\n", fails);
     return fails ? 1 : 0;
