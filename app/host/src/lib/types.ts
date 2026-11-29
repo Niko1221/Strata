@@ -306,7 +306,7 @@ export interface MonitorState {
     ramUsedGb: number | null;
     ramTotalGb: number;
     gpuTempC: number | null;
-    tempLimitC: number;
+    tempLimitC: number | null;
   };
   history: MonitorSample[];
   requests?: ServeRequest[];
