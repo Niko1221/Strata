@@ -629,7 +629,7 @@ const HOST_STOP_SECONDS: u64 = 60;
 /// Terminal's `strata runtime start`) are not touched. If the host does not finish in time it is ended, and the
 /// engines are ended by the job object (Windows) or by their owners following the host (`--die-with-pid`).
 #[cfg(not(target_os = "linux"))]
-fn stop_host(app: &tauri::AppHandle) {
+pub(crate) fn stop_host(app: &tauri::AppHandle) {
     let port = app.try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap());
     let token = app.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap().clone());
     if let Some(state) = app.try_state::<HostProcess>() {

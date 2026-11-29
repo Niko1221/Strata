@@ -294,6 +294,12 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>) {
         Err(e) => return fail(e.to_string()),
     };
     progress.lock().unwrap().state = "installing";
+    #[cfg(windows)]
+    {
+        // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
+        let app_stop = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::stop_host(&app_stop)).await;
+    }
     match launch_installer(&update.version, &bytes) {
         Ok(()) => {
             progress.lock().unwrap().state = "done";
@@ -534,5 +540,15 @@ mod tests {
         let vars = custom_profile_env_vars();
         assert!(vars.iter().any(|v| v == "STRATA_DESKTOP_DATA_DIR"), "{vars:?}");
         std::env::remove_var("STRATA_DESKTOP_DATA_DIR");
+    }
+
+    #[test]
+    fn nsis_install_section_stops_own_processes_before_extract() {
+        let nsi = include_str!("../nsis/installer.nsi");
+        let install_start = nsi.find("Section Install").expect("Section Install missing");
+        let section = &nsi[install_start..];
+        let stop_at = section.find("!insertmacro StrataStopOwnProcesses \"$INSTDIR\"").expect("StrataStopOwnProcesses missing in Section Install");
+        let copy_at = section.find("File \"${MAINBINARYSRCPATH}\"").expect("MAINBINARYSRCPATH missing in Section Install");
+        assert!(stop_at < copy_at, "StrataStopOwnProcesses must run before extracting files");
     }
 }
