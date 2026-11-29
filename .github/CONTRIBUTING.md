@@ -24,10 +24,15 @@ the situation, bring it to the original discussion and let a maintainer decide w
 Use the matching [issue form](https://github.com/Niko1221/Strata/issues/new/choose). A bug report should include:
 
 - The smallest steps or command that reproduce the problem, and the expected and actual behavior.
-- Strata version or commit, OS, GPU and VRAM, and relevant model, quantization, and configuration.
+- Strata version or commit, operating system, GPU, VRAM, system RAM, and relevant model, quantization, and configuration.
 - The exact error and relevant logs, with credentials and private content removed.
 - Whether you reproduced it yourself. Label a finding based only on reading code or a scanner as
   **unconfirmed static analysis**, and explain the suspected path without presenting it as an observed failure.
+
+If you file without the form, include the same details in prose. A heading named `What happened`
+makes intake check the body against the bug form, so use all of that form's required headings
+if you copy its structure. The bot adds `needs-format` and explains what is missing. Edit the
+title or body to clear the label. The daily sweep closes issues that keep it for five days.
 
 Do not invent reproduction steps, errors, affected hardware, or severity. If you cannot reproduce something,
 say what you inspected and what would verify the hypothesis. Feature requests should explain a concrete user
@@ -49,7 +54,9 @@ Reproduction status: <reproduced locally OR unconfirmed static analysis>
 
 Every issue and pull request title starts with its area in square brackets, then a short description: `[Engine]`, `[GUI]`, `[TUI]`,
 `[Benchmark]`, `[Docs]` or `[Other]`. For example `[Engine] fix decode stop on long prompts` or `[GUI] keep the model list after a tab
-switch`. The issue forms ask for the area and a check on the title fails when the prefix is missing.
+switch`. Use `[TUI]` for issues and changes in the Terminal, including `strata launch`, `connect`,
+and `monitor`. The issue forms ask for the area, and a pull request with no valid prefix fails the
+format check.
 
 ## Prepare a focused pull request
 
