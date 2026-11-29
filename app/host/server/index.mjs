@@ -1090,7 +1090,8 @@ async function api(req, res, path, method, url) {
         const saved = await trackChatSave(async () => {
           const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
           const base = req.headers['x-strata-base-rev'];
-          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null });
+          const saveMode = req.headers['x-strata-save-mode'];
+          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
         });
         hub.send('chats', { id, rev: saved.rev, from });
         return json(res, 200, saved);

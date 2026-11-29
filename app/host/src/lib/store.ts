@@ -1405,6 +1405,8 @@ let saveToast: string | null = null;
 
 const sessionWriter = createSessionWriter({
   transport: chatTransport,
+  delayMs: 15_000,
+  maxDelayMs: 30_000,
   enabled: false,   // on once the host's chats have been read (loadChatsFromHost), so an older copy here never replaces a newer file
   // Nothing is trimmed to fit (#5192). A chat the host cannot write keeps its last file and stays whole here; it is reported and
   // tried again. A host that does not answer is retried quietly: that is the app being down, not a full disk.

@@ -127,7 +127,7 @@ export interface HostChatEntry { id: string; rev: number; createdAt?: string | n
 export interface ChatTransport {
   list(): Promise<{ chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }>;
   get(id: string): Promise<{ rev: number; session: Session } | null>;
-  put(id: string, text: string, baseRev: number | null): Promise<{ rev: number; conflict: boolean }>;
+  put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
   remove(id: string): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
 }
@@ -193,6 +193,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   let lastSessions: Session[] = [];
   let running: Promise<SaveResult> | null = null;
   let rerun = false;
+  let rerunDurable = false;
   let lastResult: SaveResult = { ok: true, failed: [], written: 0, deleted: 0 };
   let failures = 0;
   // Chat object -> its JSON. WeakMap: a replaced chat is forgotten with its object.
@@ -213,7 +214,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     return text;
   };
 
-  async function pass(): Promise<SaveResult> {
+  async function pass(durable = true): Promise<SaveResult> {
     const sessions = pending;
     pending = null;
     if (!sessions) return lastResult;
@@ -232,7 +233,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
       const text = textOf(s);
       if (sent.get(s.id) === text) { failedIds.delete(s.id); continue; }
       try {
-        const saved = await transport.put(s.id, text, revs.get(s.id) ?? null);
+        const saved = await transport.put(s.id, text, revs.get(s.id) ?? null, durable ? undefined : { durable: false });
         revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, text); failedIds.delete(s.id);
         written++;
       } catch (error) {
@@ -253,15 +254,22 @@ export function createSessionWriter(options: SessionWriterOptions) {
     return lastResult;
   }
 
-  const flush = (): Promise<SaveResult> => {
+  const flush = ({ durable = true }: { durable?: boolean } = {}): Promise<SaveResult> => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
     if (!enabled) return Promise.resolve(lastResult);
-    // Nothing new, but a chat the host refused earlier: a flush (a turn ended, the page is going away) tries it again.
+    // Nothing new, but a chat the host refused earlier: a flush tries it again.
     if (pending === null && failedIds.size) pending = lastSessions;
-    if (running) { rerun = true; return running; }
+    if (running) { rerun = true; rerunDurable = rerunDurable || durable; return running; }
     running = (async () => {
       let result = lastResult;
-      do { rerun = false; result = await pass(); } while (rerun || pending !== null);
+      let nextDurable = durable;
+      do {
+        const runDurable = nextDurable || rerunDurable;
+        rerun = false;
+        rerunDurable = false;
+        nextDurable = false;
+        result = await pass(runDurable);
+      } while (rerun || pending !== null || rerunDurable);
       return result;
     })().finally(() => { running = null; });
     return running;
@@ -282,7 +290,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     const wait = timer === null ? delayFor(sessions) : 0;
     scheduled = sessions;
     pending = sessions;
-    if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush(); }, wait);
+    if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush({ durable: false }); }, wait);
   };
 
   return {
