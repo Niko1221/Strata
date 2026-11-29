@@ -269,9 +269,10 @@ flags still win. The app's paused Serving switch refuses a Terminal start unless
 (8791) is not shared: the shared port is the model-serving port.
 
 On Apple silicon with 16 GB or more, `--mac-memory max` aims for 12 GB of resident model memory, `safe` for about 10 GB with
-about 7 GB kept for macOS, and `off` leaves the engine default. The app's Full performance screen exposes the same three choices,
-plus an opt-in "free inactive memory first" that asks before every load. Post-load readouts report RSS and physical footprint
-separately from swap; none of this is a guarantee, and macOS kernel/wired memory cannot be swapped by Strata.
+about 7 GB kept for macOS, and `off` leaves the engine default. The app's Full performance screen exposes `max` and `safe`,
+plus an opt-in "free inactive memory first" that asks before every load; `off` is the Terminal's way to leave the engine
+default. Post-load readouts report RSS and physical footprint separately from swap; none of this is a guarantee, and macOS
+kernel/wired memory cannot be swapped by Strata.
 
 ## Reading the Serving view
 
