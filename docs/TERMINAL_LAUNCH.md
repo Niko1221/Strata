@@ -100,7 +100,7 @@ strata launch --show-key
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
 | `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
-| `--replace-set` | Opt-in, with `--set`: the pairs of this start are the whole advanced set, so a setting a saved preset kept and this start leaves out is dropped. Off unless you ask; the Docker entrypoint passes it when `STRATA_SET` is set. |
+| `--replace-set` | Opt-in, with `--set`: the pairs of this start are the whole advanced set, so a setting a saved preset kept and this start leaves out is dropped; with no `--set` it clears them all for this start. Off unless you ask; the Docker entrypoint passes it when `STRATA_SET` is set. |
 | `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). |
 | `--access local\|lan\|cloudflare\|tailscale`, `--port N` | Who can reach the server. |
 | `--api-key KEY`, `--api-key-env NAME`, `--new-key`, `--no-api-key` | The key clients must send. |

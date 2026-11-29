@@ -135,7 +135,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
     g.add_argument("--replace-set", action="store_true",
-                   help="with --set: the --set pairs of this start are the whole advanced set, so a setting the saved preset kept and this start leaves out is dropped. Off unless you ask")
+                   help="with --set: the --set pairs of this start are the whole advanced set, so a setting the saved preset kept and this start leaves out is dropped; with no --set it clears them all for this start. Off unless you ask")
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
