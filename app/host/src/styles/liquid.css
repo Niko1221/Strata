@@ -2102,3 +2102,36 @@ button.composer-att__btn:hover {
 .settings-search-empty {
   padding: 20px 4px;
 }
+
+/* ================================ 39. preview visual audit polish fixes ==
+   Match slashmenu to first-chat composer width, lift toasts clear of the
+   bottom composer, solidify mobile nav & slashmenu legibility, and keep compact
+   search/metric units unclipped on narrow viewports. */
+
+.chatcol:has(.first-chat-start) .composerwrap .slashmenu {
+  max-width: 740px;
+}
+.composerwrap .slashmenu {
+  background: color-mix(in srgb, var(--st-surface) 96%, transparent);
+}
+.st-toasts {
+  top: 68px;
+  right: 20px;
+  bottom: auto;
+}
+.app[data-nav-open='true'] > .nav {
+  background: color-mix(in srgb, var(--st-surface) 96%, transparent);
+}
+@media (max-width: 767px) {
+  .skills-header-search.st-input {
+    flex: 1 1 160px;
+    min-width: 140px;
+    width: auto;
+  }
+}
+@media (max-width: 680px) {
+  .monitor-speed-values .st-metric__value {
+    white-space: nowrap;
+    font-size: var(--st-fs-lg);
+  }
+}
