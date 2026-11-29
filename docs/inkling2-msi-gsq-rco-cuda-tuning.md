@@ -16,7 +16,7 @@ On the predecessor experimental branch, the MSI RTX 3050 (sm_86) passed CUDA sel
 
 ## Opt-in behavior in the CUDA port
 
-- `STRATA_INK_MANAGED_TRUNK=1` requests a CPU-preferred CUDA Unified Memory allocation for the trunk. It requires managed memory and concurrent managed access on the selected GPU.
+- `STRATA_INK_MANAGED_TRUNK=1` requests a CPU-preferred CUDA Unified Memory allocation for the trunk. It requires managed memory and concurrent managed access on the selected GPU. CPU-preferred is a placement hint, not a hard residency or VRAM cap: CUDA may migrate pages to the accessing GPU when a direct mapping cannot be established. `cudaMemAdviseSetAccessedBy` establishes a GPU mapping where possible; it does not pin the pages in host RAM.
 - This port deliberately rejects the managed-trunk option with layer split or dual-GPU execution; those paths need separate multi-GPU placement and validation.
 - With the variable unset, the existing `cudaMalloc` + host-to-device copy path remains unchanged.
 - For cold experts, pageable host arenas select CPU compute automatically; pinned arenas retain the launch probe. `STRATA_INK_EXACT=1` forces GPU copy-in for comparison.
@@ -66,5 +66,6 @@ For a separate CPU worker-count comparison, rerun with a larger seventh argument
 - Compare prefill and decode separately; they exercise different execution paths.
 - Pageable host arenas automatically select CPU cold-expert compute; pinned arenas retain the launch probe. Use `STRATA_INK_EXACT=1` to force GPU copy-in for an A/B comparison.
 - The `cold lane config` line reports whether the host arena is pinned or pageable+bounce, whether exact CUDA Graph staging is enabled or eager, and the worker count.
+- Treat CPU-preferred Unified Memory as a migration policy hint, not proof that the full trunk remains outside VRAM. Check actual device-memory use during the run; CUDA documents that preferred location does not prevent migration when direct mapping is unavailable.
 - A lower `--ctx` is a workload bound, not a model-context capability claim.
 - Do not increase pinning limits on this MSI without fresh RAM-availability evidence.
