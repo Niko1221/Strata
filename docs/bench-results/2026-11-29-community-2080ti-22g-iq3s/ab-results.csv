@@ -1,0 +1,14 @@
+variant,ready_s,note,chat,chat_ttft,code,code_ttft,tool,tool_ttft,prefill4k,prefill4k_ttft,decode_med,total_s,free_after
+R1-baseline,31.7,"Baseline: current config as-is; expert arena grab under 54 GiB free RAM (new baseline)",54.22,0.10,50.52,0.12,49.97,0.12,41.76,7.20,50.52,84.0,56.77
+R2-tail7,30.1,"Re-enable STRATA_ROUTE_TAIL_SKIP=7 (prior external test reported +17%)",63.61,0.09,62.80,0.08,59.25,0.09,60.88,7.17,62.80,78.7,56.77
+R3-suffixdraft,30.1,"prompt-lookup drafting (new in 0.2.23); draft accept 6/8 but slower",59.62,0.10,57.58,0.09,56.42,0.12,50.47,7.39,57.58,79.5,56.76
+R4-dotx4off,30.1,"Disable 4-row CPU expert kernel (STRATA_DOT_X4=0) to size the loss",54.46,0.12,57.91,0.11,51.97,0.13,59.35,7.68,54.46,81.1,56.73
+B1-confirm,30.1,"Repeat R2 to measure run-to-run drift",60.83,0.09,59.43,0.11,52.94,0.10,60.63,7.41,59.43,79.9,56.61
+B2-sm75off,30.1,"Disable sm_75 kernel family (STRATA_SM75_PERF=0)",56.56,0.08,54.51,0.08,49.46,0.10,51.59,7.98,54.51,81.7,56.61
+B3-convcache4096,30.1,"Double multi-turn conversation cache to 4096 MiB",60.53,0.09,55.64,0.11,53.81,0.10,52.88,7.39,55.64,80.3,56.66
+B4-specminp080,30.2,"Speculative draft acceptance threshold 0.70 -> 0.80",59.35,0.08,54.67,0.10,50.23,0.10,54.07,7.42,54.67,80.8,57.11
+B5-kvq4,30.1,"KV int8 -> q4_0 (save RAM; quality risk; long-doc TTFT degrades)",60.73,0.10,54.59,0.10,50.89,0.10,52.02,10.29,54.59,83.4,57.06
+C1-tail7ref,30.2,"Text reference run (includes full reasoning output)",59.67,0.09,63.47,0.74,53.30,0.83,61.80,7.14,59.67,81.7,57.42
+C2-sm75off,30.1,"Bit-equivalence claim recheck (sm_75 off)",60.07,0.09,60.08,0.77,50.02,0.85,60.77,7.68,60.07,80.9,57.40
+C3-dotx4off,30.2,"Bit-equivalence claim recheck (DOT_X4 off)",55.07,0.09,54.02,0.70,45.78,0.84,60.40,7.76,54.02,82.8,57.32
+D1-pin0,30.2,"cudaHostRegister long-FAILED; try zeroing pin reserve (STRATA_PIN_RESERVE_MIB=0)",59.93,0.09,59.23,0.68,52.72,0.79,59.24,7.19,59.23,83.9,57.34
