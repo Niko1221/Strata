@@ -48,7 +48,7 @@ import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
 import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, continueLast, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
-import { CopyBtn, CopyMenuItem, MenuCloseContext } from '../components/CopyBtn';
+import { CopyBtn, MenuCloseContext } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
 import { useLocation } from '../lib/router';
@@ -467,16 +467,18 @@ export function ChatScreen() {
         if (scroller.current?.querySelector('.first-chat-start'))
             textarea.current?.focus({ preventScroll: true });
     }, [setupVisible, readyForChat, session?.id, messageCount]);
-    const submit = useCallback((rawDraft: string, actions: { setDraft: (v: string) => void; getDraft: () => string }) => {
+    const submit = useCallback((rawDraft: string, actions: { setDraft: (v: string) => void; clearAttachments: () => void; getDraft: () => string }, attachments?: { id: string; name: string; kind: 'text' | 'pdf'; content?: string }[]) => {
         // While a QuestionCard is waiting above the composer, direct keyboard input to the question card instead of refusing with "still answering" (#6668).
         if (session && getState().agentAsks[session.id]?.length) {
             const askInput = document.querySelector<HTMLInputElement>('.askq .askq__own:not(:disabled)');
             askInput?.focus();
             return;
         }
-        const text = rawDraft.trim();
-        if (text === '/pause-for-update') { actions.setDraft(''); void pauseForUpdate(); return; }
-        if (text === '/resume-agents') { actions.setDraft(''); void resumeAfterUpdate(); return; }
+        const pdfNote = (attachments ?? []).filter(a => a.kind === 'pdf').map(a => `Attached PDF: ${a.name}`).join('\n');
+        const extraText = (attachments ?? []).filter(a => a.kind === 'text' && a.content).map(a => a.content).join('\n\n');
+        const text = [pdfNote, extraText, rawDraft.trim()].filter(Boolean).join('\n\n');
+        if (text === '/pause-for-update') { actions.setDraft(''); actions.clearAttachments(); void pauseForUpdate(); return; }
+        if (text === '/resume-agents') { actions.setDraft(''); actions.clearAttachments(); void resumeAfterUpdate(); return; }
         if (!text && !queuedPhotos.length)
             return;
         if (streaming) {
@@ -496,7 +498,7 @@ export function ChatScreen() {
                     if (!delivered) parkMessage(id, out);
                     if (sessionStorage.getItem(key) === rawDraft || actions.getDraft() === rawDraft) {
                         sessionStorage.removeItem(key);
-                        if (getState().activeSession === id) actions.setDraft('');
+                        if (getState().activeSession === id) { actions.setDraft(''); actions.clearAttachments(); }
                     }
                     if (getState().quotes[id] === quotes) clearQuotes(id);
                 }, error => {
@@ -505,6 +507,7 @@ export function ChatScreen() {
                 return;
             }
             actions.setDraft('');
+            actions.clearAttachments();
             void queueMessage(session.id, out).then(ok => { if (ok) { clearQuotes(session.id); return; } if (!ok) { if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; } actions.setDraft(text); pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.')); } }, e => { actions.setDraft(text); pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message); });
             return;
         }
@@ -519,6 +522,7 @@ export function ChatScreen() {
             if (why) { pushToast('info', tr(why.title), tr(why.message)); return; }
         }
         actions.setDraft('');
+        actions.clearAttachments();
         if (session) clearQuotes(session.id);
         void sendMessage(session ? quotedMessage(quotes, text, numberQuotes) : text);
     }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, chatNative, loaded]);
@@ -532,7 +536,7 @@ export function ChatScreen() {
             {tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
                 <Icon name="chevron" size={18}/></button>) : null)}
             <div className="chat__inner">
-              <UsageDashboard loaded={!!loaded}/>
+              <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>
             </div>
           </div>
           <Composer composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
@@ -575,7 +579,7 @@ export function ChatScreen() {
 
             <div className="chat__inner">
               {tr(session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
-            <UsageDashboard loaded={!!loaded}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink}/>))))}
+            <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink}/>))))}
               <QueuedMessages chatId={session.id}/>
             </div>
           </div>
@@ -691,11 +695,17 @@ interface ComposerHandle {
     setDraft(value: string): void;
     getDraft(): string;
 }
+interface ComposerAttachment {
+    id: string;
+    name: string;
+    kind: 'text' | 'pdf';
+    content?: string;
+}
 function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef, }: {
     composerRef: React.RefObject<ComposerHandle | null>;
     loaded: boolean;
     streaming: boolean;
-    onSubmit: (rawDraft: string, actions: { setDraft: (v: string) => void; getDraft: () => string }) => void;
+    onSubmit: (rawDraft: string, actions: { setDraft: (v: string) => void; clearAttachments: () => void; getDraft: () => string }, attachments?: ComposerAttachment[]) => void;
     onKey: (e: React.KeyboardEvent) => void;
     session: Session | null;
     onPreview: (a: PreviewArtifact) => void;
@@ -705,6 +715,9 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     const [draft, setDraftState] = useState(() => sessionStorage.getItem(draftKey) ?? '');
     const draftRef = useRef(draft);
     draftRef.current = draft;
+    const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
+    const attachedRef = useRef(attachedFiles);
+    attachedRef.current = attachedFiles;
     const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const resizeFrame = useRef(0);
     const scheduleResize = useCallback(() => {
@@ -733,6 +746,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     }, [textareaRef]);
     useEffect(() => {
         setDraftState(sessionStorage.getItem(draftKey) ?? '');
+        setAttachedFiles([]);
         scheduleResize();
         return () => {
             if (persistTimer.current) {
@@ -775,8 +789,11 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         return () => { if (composerRef.current === actionsRef.current) composerRef.current = null; };
     }, [composerRef, setDraft]);
     const clearDraft = useCallback(() => setDraft(''), [setDraft]);
-    const handleSend = useCallback(() => onSubmit(draftRef.current, actionsRef.current), [onSubmit]);
+    const clearAttachments = useCallback(() => setAttachedFiles([]), []);
+    const handleSend = useCallback(() => onSubmit(draftRef.current, { ...actionsRef.current, clearAttachments }, attachedRef.current), [onSubmit, clearAttachments]);
     const photos = useChatPhotos(session?.id), native = useNative();
+    const defaultMode = useStore(s => s.chatDefaults.mode);
+    const chatMode = session?.preferences?.mode ?? defaultMode;
     const remotePick = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
     const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady: !!native?.instances.some(i => i.status === 'ready') });
     const whileBusy = useStore(s => s.whileBusy), parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
@@ -814,13 +831,14 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         <div className="composer__inner">
           <ApprovalDock sessionId={session?.id}/>
           {tr(fileError ? <ErrorNotice message={fileError} action={tr("Dismiss")} onRetry={() => setFileError('')}/> : null)}
-          <FolderChip chatId={session?.id} disabled={streaming}/>
+          {tr(chatMode !== 'chat' ? <FolderChip chatId={session?.id} disabled={streaming}/> : null)}
           <GoalBar chatId={session?.id}/>
           {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
           {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
           <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined} style={{ boxShadow: 'var(--st-sh-bar)' }}>
+          {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== a.id))}/></div>))}</div> : null)}
           {tr(photos.length ? <ChatPhotos photos={photos} onRemove={id => removeChatPhoto(id, session?.id)}/> : null)}
-          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Try /time-skip, or load a model to chat…')} onFocus={() => setSlashDismissed(false)} onBlur={() => ime.current.reset()} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
+          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => ime.current.reset()} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
             // A picture on the clipboard (a screenshot, a copied image) is attached like a dropped file; text pastes as usual.
             const files = pastedFiles(e.clipboardData);
             if (!files.length)
@@ -873,15 +891,15 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
             }
         }}/>
           <div className="st-composer__bar">
-            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setDraft(`${draftRef.current}${draftRef.current ? '\n\n' : ''}Attached ${name}\n\n${text}`); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
+            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), name, kind: 'text', content: text }]); requestAnimationFrame(() => textareaRef.current?.focus()); }} onAttachFile={(file) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), ...file }]); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
             {streaming ? <>
-              {whileBusy !== 'wait' && !!draft.trim() && <Btn variant="primary" size="sm" icon="send" onClick={handleSend}>{tr('Send')}</Btn>}
+              {whileBusy !== 'wait' && (!!draft.trim() || !!attachedFiles.length) && <Btn variant="primary" size="sm" icon="send" onClick={handleSend}>{tr('Send')}</Btn>}
               <Btn variant="secondary" size="sm" icon="stop" onClick={stopStreaming}>{tr('Stop')}</Btn>
-            </> : <Btn variant="primary" size="sm" icon="send" disabled={(!draft.trim() && !photos.length) || draft.trim() === '/' || (!canChat && timeSkipPrompt(draft) === null)} onClick={handleSend}>{tr('Send')}</Btn>}
+            </> : <Btn variant="primary" size="sm" icon="send" disabled={(!draft.trim() && !photos.length && !attachedFiles.length) || draft.trim() === '/' || (!canChat && timeSkipPrompt(draft) === null)} onClick={handleSend}>{tr('Send')}</Btn>}
           </div>
         </div>
         {tr(streaming && draft.trim() && whileBusy !== 'wait' ? <p className="xs muted composer__busy-hint" role="status">{tr(whileBusy === 'queue' ? "Enter sends it when the answer is done." : "Enter sends it at the next step, or after the answer if needed.")}</p> : null)}
-        {tr(showNoModelHint({ streaming, canChat, hasText: !!draft.trim(), hasPhotos: photos.length > 0, bareSlash: draft.trim() === '/', isTimeSkip: timeSkipPrompt(draft) !== null }) ? <p className="xs muted composer__busy-hint" role="status">{tr("No model is loaded. Load one in Models to send this message.")}</p> : null)}
+        {tr(showNoModelHint({ streaming, canChat, hasText: !!draft.trim() || attachedFiles.length > 0, hasPhotos: photos.length > 0, bareSlash: draft.trim() === '/', isTimeSkip: timeSkipPrompt(draft) !== null }) ? <p className="xs muted composer__busy-hint" role="status">{tr("No model is loaded. Load one in Models to send this message.")}</p> : null)}
         <ChatTelemetry session={session}/>
         </div>
       </div>
@@ -889,6 +907,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
                 material blurs an already-blurred backdrop, which Liquid Glass
                 prohibits and which doubles the compositor cost for a muddier result.
                 The host repeats the composer's padding so the menu keeps its column. */}
+      <div id="composer-dictation-slot" className="composer-dictation-slot"/>
       {tr(slashQuery !== null ? (<div className="slashmenu-host" ref={slashHostRef}>
           <SlashMenu query={slashQuery} commands={commands} cursor={cursor} onHover={setCursor} onPick={(c) => {
                 setSlashOpen(false);
@@ -944,7 +963,7 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
         </div>
       </div>);
     }
-    return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-error={m.error ? 'true' : undefined}>
+    return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-error={m.error ? 'true' : undefined}>
       {tr(m.reasoning ? <ReasoningBlock message={m}/> : null)}
 
 
@@ -977,18 +996,15 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
 
       {tr(!m.streaming && !m.timeSkipId && (m.content || m.error) ? (<div className="st-msg__meta">
           <span className="st-msg__actions">
-            {tr(isLast ? <>
-              <CopyBtn text={m.content} label="Response" title="Copy response"/>
-              <IconBtn name="refresh" title={tr("Ask again")} onClick={() => void retryLast(m.id)}/>
-            </> : null)}
+            <CopyBtn text={m.content} label="Response" title="Copy response" size={16}/>
+            <IconBtn name="refresh" title={tr("Ask again")} size={16} onClick={() => void retryLast(m.id)}/>
             <MessageMenu label={tr("More response actions")}>
-              {tr(!isLast ? <><CopyMenuItem text={m.content} label="Response">Copy response</CopyMenuItem><button role="menuitem" className="menu__item" onClick={() => void retryLast(m.id)}>{tr("Ask again")}</button></> : null)}
               {tr(isLast ? <button role="menuitem" className="menu__item" onClick={() => void continueLast()}>{tr("Continue")}</button> : null)}
               <button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}>{tr("Quote")}</button>
               <button role="menuitem" className="menu__item" onClick={() => branchFrom(m.id)}>{tr("Branch from here")}</button>
-              {tr(m.tokens || m.tps || m.durationMs ? <p className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</p> : null)}
             </MessageMenu>
           </span>
+          {tr(m.tokens || m.tps || m.durationMs ? <span className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</span> : null)}
         </div>) : null)}
     </div>);
 }

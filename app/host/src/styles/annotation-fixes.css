@@ -132,8 +132,6 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .composer { border-top-color: transparent; }
 .st-composer__bar, .chatsplit[data-preview='true'] .st-composer__bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .st-composer__bar > .spacer, .chatsplit[data-preview='true'] .st-composer__bar > .spacer { display: block; flex: 1; min-width: 0; }
-/* Stop and Send are the same height: Stop (secondary) was 38px and Send (primary) 32px, so the whole message box moved 5px every time a reply started or ended. */
-.st-composer__bar > .st-btn:not(.st-btn--icon) { height: 32px; min-height: 32px; box-sizing: border-box; }
 .composer-mic { display: grid; place-items: center; flex: none; width: 32px; height: 34px; border: 0; border-radius: 9px; background: transparent; color: var(--st-ink-muted); cursor: pointer; }
 .composer-mic:hover, .composer-mic[aria-pressed='true'] { color: var(--st-accent-text); background: var(--st-surface-2); }
 .composer-mode { max-width: 170px; }
@@ -193,6 +191,7 @@ html[data-motion='reduced'] .voice-wave span, html[data-motion='reduced'] .agent
 .model-picker-option[aria-checked='true'] .model-picker-state { color: var(--st-accent-text); }
 .model-picker-manage { border-top: 1px solid var(--st-line); margin-top: 6px; padding-top: 12px; }
 .dictation-feedback { position: fixed; right: 24px; bottom: 110px; width: min(320px, calc(100dvw - 32px)); max-height: calc(100dvh - 48px); overflow: auto; z-index: var(--layer-popover); padding: 16px; border: 1px solid var(--st-line); border-radius: 18px; background: var(--st-surface); box-shadow: var(--st-sh-pop); animation: st-enter 200ms var(--st-ease-enter) both; }
+.composer-dictation-slot .dictation-feedback { position: relative; inset: auto; margin: 0 auto; width: min(360px, 100%); pointer-events: auto; }
 .dictation-feedback__head { display: flex; align-items: center; gap: 8px; }
 .dictation-feedback__head strong { flex: 1; font-size: var(--st-fs-sm); }
 .dictation-feedback__icon { display: flex; color: var(--st-ink-muted); }
@@ -274,10 +273,10 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .usage-heatmap__legend { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; font-size: 10px; color: var(--st-ink-muted); }
 .usage-heatmap__legend > span { display: inline-flex; align-items: center; gap: 4px; }
 .usage-heatmap__legend i { width: 10px; height: 10px; border-radius: 2px; background: var(--st-surface-2); }
-.usage-heatmap [data-level='1'], .usage-heatmap__legend [data-level='1'] { background: #31466a; }
-.usage-heatmap [data-level='2'], .usage-heatmap__legend [data-level='2'] { background: #4d82d8; }
-.usage-heatmap [data-level='3'], .usage-heatmap__legend [data-level='3'] { background: #6998e6; }
-.usage-heatmap [data-level='4'], .usage-heatmap__legend [data-level='4'] { background: #8aaeea; }
+.usage-heatmap [data-level='1'], .usage-heatmap__legend [data-level='1'] { background: color-mix(in srgb, var(--st-accent) 22%, var(--st-surface-2)); }
+.usage-heatmap [data-level='2'], .usage-heatmap__legend [data-level='2'] { background: color-mix(in srgb, var(--st-accent) 44%, var(--st-surface-2)); }
+.usage-heatmap [data-level='3'], .usage-heatmap__legend [data-level='3'] { background: color-mix(in srgb, var(--st-accent) 68%, var(--st-surface-2)); }
+.usage-heatmap [data-level='4'], .usage-heatmap__legend [data-level='4'] { background: color-mix(in srgb, var(--st-accent) 90%, var(--st-surface-2)); }
 .usage-home > .st-btn { margin-top: 20px; }
 .usage-model-chart { display: block; width: 100%; margin: 0 0 16px; }
 .usage-model-chart line { stroke: var(--st-line); stroke-width: 1; }
