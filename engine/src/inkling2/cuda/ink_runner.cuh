@@ -2932,6 +2932,7 @@ struct InkCudaRunner {
 
         INK_CK(cudaSetDevice(m.primary_gpu));
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
+        (void)ink_gemv_ps_ok();          // the persistent verify GEMV's start-up check, also outside any graph capture
         {
             const char* hv = std::getenv("STRATA_INK_HASH");
             if (hv && hv[0] == '1') {
@@ -4214,7 +4215,8 @@ struct InkCudaRunner {
             }
             if (ti0.fmt == FMT_BF16) {
                 if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
-                    k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (!(ink_gemv_ps_ok() && ink_gemv_ps_launch(st, mp, mp.cumN[count], X, M, K)))   // persistent CTAs, X staged once
+                        k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
@@ -4271,7 +4273,8 @@ struct InkCudaRunner {
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
                 if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
-                    k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (!(ink_gemv_ps_ok() && ink_gemv_ps_launch(st, mp, N, X, M, K)))   // persistent CTAs, X staged once
+                        k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);

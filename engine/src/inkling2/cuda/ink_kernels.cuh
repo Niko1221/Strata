@@ -8,6 +8,7 @@
 #include "ink_moe_cuda.cuh"
 
 #include <cuda_fp8.h>
+#include <vector>
 
 namespace strata::ink {
 
@@ -1576,6 +1577,180 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16_mlp(
 inline bool ink_gemv_mlp_on(int cc) {
     static const bool on = [] { const char* e = std::getenv("STRATA_INK_GEMV_MLP"); return !(e && e[0] == '0'); }();
     return on && cc == 70;   // measured on the V100 only
+}
+
+// k_ink_gemv_multi_bf16_ps<4, *>: persistent-CTA form of k_ink_gemv_multi_bf16<4, *> / _mlp for the V100 verify projections (M <= 3).
+// The old kernels stage all of X (M x K FP32) in every CTA of 8 rows, i.e. as many L2 bytes as the weights they stream. Here each CTA stages X
+// once (dynamic shared memory, M * K * 4 bytes, two float4 planes so a 16-lane group reads consecutive float4s) and walks the rows
+// grid-stride, 8 rows at a time (one per 16-lane group), loading a row's words 6 per lane ahead of the FMAs. A lane takes the same K items in
+// the same order as the 512-column tiles of the old kernels (k8 = lg, lg + 16, lg + 32, ... over the whole row, #6671) with the same FMAs and
+// the same shuffle sum: bit-identical. On by default after a start-up self check; STRATA_INK_GEMV_PS=0 keeps the mlp kernel.
+template <int MAX_M, bool IS_FP16>
+__global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16_ps(
+    InkMultiProj mp,
+    const float* __restrict__ X,     // [M, K] F32
+    int M, int K, int n_rows) {
+    INK_PDL_WAIT();
+    extern __shared__ float4 s_xps[];   // [M][2][K / 8]
+    const int tid = threadIdx.x;
+    const int sub = tid >> 4;
+    const int lg  = tid & 15;
+    const int K8 = K >> 3;
+    for (int m = 0; m < M; ++m) {
+        const float4* sx = reinterpret_cast<const float4*>(X + (size_t)m * K);
+        float4* d = s_xps + (size_t)m * 2 * K8;
+        for (int i = tid; i < 2 * K8; i += 128) d[(i & 1) * K8 + (i >> 1)] = sx[i];
+    }
+    __syncthreads();
+    constexpr int C = 6;   // words per lane in flight
+    for (int rb = blockIdx.x * 8; rb < n_rows; rb += gridDim.x * 8) {
+        const int grow = rb + sub;
+        const uint8_t* Wp = nullptr;
+        float* Yp = nullptr;
+        int Np = 0, lrow = 0;
+        const bool valid = (grow < n_rows) && ink_resolve_multi_proj(mp, grow, Wp, Yp, Np, lrow);
+        const uint4* wr = valid ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(Wp) + (size_t)lrow * K) : nullptr;
+        float acc[MAX_M];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+        uint4 wv[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c) { const int k8 = lg + 16 * c; wv[c] = (valid && k8 < K8) ? __ldg(wr + k8) : make_uint4(0u, 0u, 0u, 0u); }
+        for (int j0 = 0; j0 < K8; j0 += 16 * C) {
+            uint4 cw[C];
+#pragma unroll
+            for (int c = 0; c < C; ++c) cw[c] = wv[c];
+            if (j0 + 16 * C < K8) {
+#pragma unroll
+                for (int c = 0; c < C; ++c) { const int k8 = j0 + 16 * C + lg + 16 * c; wv[c] = (valid && k8 < K8) ? __ldg(wr + k8) : make_uint4(0u, 0u, 0u, 0u); }
+            }
+            if (valid) {
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    const int k8 = j0 + lg + 16 * c;
+                    if (k8 < K8) {
+                        float2 w0, w1, w2, w3;
+                        if constexpr (IS_FP16) {
+                            w0 = __half22float2(*reinterpret_cast<const __half2*>(&cw[c].x));
+                            w1 = __half22float2(*reinterpret_cast<const __half2*>(&cw[c].y));
+                            w2 = __half22float2(*reinterpret_cast<const __half2*>(&cw[c].z));
+                            w3 = __half22float2(*reinterpret_cast<const __half2*>(&cw[c].w));
+                        } else {
+                            w0 = bf16x2_to_f32x2(cw[c].x);
+                            w1 = bf16x2_to_f32x2(cw[c].y);
+                            w2 = bf16x2_to_f32x2(cw[c].z);
+                            w3 = bf16x2_to_f32x2(cw[c].w);
+                        }
+#pragma unroll
+                        for (int m = 0; m < MAX_M; ++m) {
+                            if (m < M) {
+                                const float4 x0 = s_xps[(size_t)m * 2 * K8 + k8];
+                                const float4 x1 = s_xps[(size_t)m * 2 * K8 + K8 + k8];
+                                acc[m] = fmaf(w0.x, x0.x, acc[m]); acc[m] = fmaf(w0.y, x0.y, acc[m]);
+                                acc[m] = fmaf(w1.x, x0.z, acc[m]); acc[m] = fmaf(w1.y, x0.w, acc[m]);
+                                acc[m] = fmaf(w2.x, x1.x, acc[m]); acc[m] = fmaf(w2.y, x1.y, acc[m]);
+                                acc[m] = fmaf(w3.x, x1.z, acc[m]); acc[m] = fmaf(w3.y, x1.w, acc[m]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                float v = acc[m];
+#pragma unroll
+                for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+                if (valid && lg == 0) Yp[(size_t)m * Np + lrow] = v;
+            }
+        }
+    }
+}
+
+// Start-up self check of the persistent form against k_ink_gemv_multi_bf16_mlp<4, true> on synthetic data (two fused projections, row counts
+// that are not multiples of 8, K = 2304 and 3072, M = 2 and 3): one differing bit leaves it off (the mlp kernel runs).
+// The runner calls ink_gemv_ps_ok() at init, outside any graph capture.
+__global__ void k_ink_gemv_ps_fill(float* p, size_t n, uint32_t seed, float amp) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        uint64_t x = (uint64_t)i * 0x9E3779B97F4A7C15ull + seed * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        p[i] = (((uint32_t)((x ^ (x >> 31)) >> 40) & 0xFFFFFF) * (1.0f / 16777216.0f) - 0.5f) * amp;
+    }
+}
+__global__ void k_ink_gemv_ps_to_f16(__half* d, const float* s, size_t n) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) d[i] = __float2half_rn(s[i]);
+}
+inline bool ink_gemv_ps_launch(cudaStream_t st, const InkMultiProj& mp, int n_rows, const float* X, int M, int K);
+inline bool ink_gemv_ps_selfcheck() {
+    const int shapes[2][3] = {{2304, 1000, 520}, {3072, 264, 0}};   // K, N0, N1
+    bool ok = true;
+    for (const auto& sh : shapes) {
+        const int K = sh[0], N0 = sh[1], N1 = sh[2], N = N0 + N1;
+        float *wf = nullptr, *x = nullptr, *y0 = nullptr, *y1 = nullptr;
+        __half* w = nullptr;
+        if (cudaMalloc(&wf, (size_t)N * K * 4) != cudaSuccess || cudaMalloc(&w, (size_t)N * K * 2) != cudaSuccess || cudaMalloc(&x, (size_t)3 * K * 4) != cudaSuccess ||
+            cudaMalloc(&y0, (size_t)3 * N * 4) != cudaSuccess || cudaMalloc(&y1, (size_t)3 * N * 4) != cudaSuccess) { ok = false; }
+        if (ok) {
+            k_ink_gemv_ps_fill<<<256, 256>>>(wf, (size_t)N * K, 11u + K, 0.25f);
+            k_ink_gemv_ps_to_f16<<<256, 256>>>(w, wf, (size_t)N * K);
+            k_ink_gemv_ps_fill<<<64, 256>>>(x, (size_t)3 * K, 12u + K, 8.0f);
+            for (int M = 2; M <= 3 && ok; ++M) {
+                InkMultiProj mp{};
+                mp.count = N1 > 0 ? 2 : 1;
+                mp.W[0] = reinterpret_cast<const uint8_t*>(w); mp.Y[0] = y0; mp.N[0] = N0; mp.cumN[0] = 0; mp.cumN[1] = N0;
+                if (N1 > 0) { mp.W[1] = reinterpret_cast<const uint8_t*>(w + (size_t)N0 * K); mp.Y[1] = y0 + (size_t)3 * N0; mp.N[1] = N1; mp.cumN[2] = N; }
+                cudaMemset(y0, 0xFF, (size_t)3 * N * 4);
+                k_ink_gemv_multi_bf16_mlp<4, true><<<(N + 7) / 8, 128>>>(mp, x, M, K);
+                InkMultiProj mq = mp;
+                mq.Y[0] = y1; if (N1 > 0) mq.Y[1] = y1 + (size_t)3 * N0;
+                cudaMemset(y1, 0x00, (size_t)3 * N * 4);
+                const bool launched = ink_gemv_ps_launch(0, mq, N, x, M, K);
+                std::vector<uint32_t> a((size_t)3 * N), b((size_t)3 * N);
+                if (!launched || cudaDeviceSynchronize() != cudaSuccess) { ok = false; break; }
+                cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost);
+                // compare the written rows only: projection p row r of token m sits at Y[p] + m * N[p] + r
+                for (int p = 0; p < mp.count && ok; ++p)
+                    for (int m = 0; m < M && ok; ++m)
+                        for (int r = 0; r < mp.N[p]; ++r) {
+                            const size_t o = (size_t)(p == 0 ? 0 : 3 * N0) + (size_t)m * mp.N[p] + r;
+                            if (a[o] != b[o]) { ok = false; break; }
+                        }
+            }
+        }
+        cudaGetLastError();
+        for (void* q : {(void*)wf, (void*)w, (void*)x, (void*)y0, (void*)y1}) if (q) cudaFree(q);
+        if (!ok) break;
+    }
+    return ok;
+}
+inline bool ink_gemv_ps_ok() {
+    static const bool ok = [] {
+        { const char* e = std::getenv("STRATA_INK_GEMV_PS"); if (e && e[0] == '0') return false; }
+        int dv = 0, mj = 0, mn = 0;
+        cudaGetDevice(&dv); cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dv); cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dv);
+        if (mj * 10 + mn != 70) return false;
+        const bool r = ink_gemv_ps_selfcheck();
+        std::fprintf(stderr, r ? "[InkCUDA] persistent verify GEMV on (start-up check vs the mlp kernel: bit-identical)\n"
+                               : "[InkCUDA] the persistent verify GEMV does not reproduce the mlp kernel's bits on this build / card: left OFF\n");
+        return r;
+    }();
+    return ok;
+}
+
+// Launch helper: returns false when the persistent form does not apply (the caller launches the mlp kernel).
+inline bool ink_gemv_ps_launch(cudaStream_t st, const InkMultiProj& mp, int n_rows, const float* X, int M, int K) {
+    const size_t smem = (size_t)M * K * sizeof(float);
+    if (M < 2 || M > 4 || (K % 16) != 0 || smem > 48 * 1024) return false;
+    static int n_sm = 0;
+    if (n_sm == 0) { int dv = 0; cudaGetDevice(&dv); cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dv); if (n_sm <= 0) n_sm = 80; }
+    constexpr int per_sm = 3;   // CTAs per SM (the measured best on the V100)
+    const int need = (n_rows + 7) / 8;
+    const int grid = std::max(1, std::min(need, n_sm * per_sm));
+    k_ink_gemv_multi_bf16_ps<4, true><<<grid, 128, smem, st>>>(mp, X, M, K, n_rows);
+    return true;
 }
 
 // GGUF Q8_0 dense matrices on the int8 tensor cores, one kernel for every batch size (decode 1..64 slots and prefill chunks).
