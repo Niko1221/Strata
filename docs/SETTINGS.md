@@ -470,7 +470,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (143)
+## Switches that go back to earlier behaviour (147)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -512,8 +512,11 @@ version made it the default.
 | `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | - | - |
 | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_DMOE` | on / off | NVIDIA and AMD | - | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
+| `STRATA_INK_GEMV_MLP` | on / off | NVIDIA and AMD | - | [NVIDIA_V100.md](NVIDIA_V100.md) |
+| `STRATA_INK_GEMV_PS` | on / off | NVIDIA and AMD | - | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_GGUF_COMPACT` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_GGUF_SPEC` | on / off | NVIDIA and AMD | v0.2.23 | - |
@@ -535,6 +538,7 @@ version made it the default.
 | `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5090` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5090_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_SCREEN_H` | on / off | NVIDIA and AMD | - | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_INK_SM120_PF` | number | NVIDIA | v0.2.21 | - |
 | `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | v0.2.23 | - |
 | `STRATA_INK_SPLIT` | on / off | NVIDIA and AMD | v0.2.21 | - |
