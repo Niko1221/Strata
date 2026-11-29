@@ -82,7 +82,14 @@ A-only setup — только `worktree add <literal_path> <literal_branch>` п�
 - `bundleVerify=PASS` и `zipCrc=PASS`; вместо ZIP CRC допускается пустой `dirtyWorktrees`;
 - `remoteMutated=false` и `postState.branches` без удалённых веток.
 
-Перед удалением A проверяет сохранённый bundle и CRC ZIP-архива. Очистка только локальная: remote-ветки, remote worktree и shared state не меняются. `main`, текущая task branch и перечисленные tools/docs exceptions сохраняются. Hook разрешает A только `git branch -D` и `git worktree remove` на `MERGED`/`ARCHIVED`; H/N/foreign блокируются.
+Перед удалением A проверяет сохранённый bundle и CRC ZIP-архива только для dirty temporary worktree; это не архив ветки или логов. Очистка только локальная: remote-ветки, remote worktree и shared state не меняются. `main`, текущая task branch и перечисленные tools/docs exceptions сохраняются. Hook разрешает A только `git branch -D` и `git worktree remove` на `MERGED`/`ARCHIVED`; H/N/foreign блокируются.
+
+## Архивация веток и удаление логов
+
+- «Архивация ветки» означает close/archive/mark merged на GitHub, а не создание ZIP.
+- ZIP не используется для архивации веток и raw logs. Для dirty temporary worktree ZIP допускается только как явно выбранный обратимый способ сохранения незакоммиченного состояния.
+- Перед добавлением любого raw log в список удаления A обязана подготовить docs coverage manifest: каждый лог → проверенная docs summary с provenance и рабочими ссылками; coverage должен быть PASS.
+- Только после docs coverage PASS и отдельного подтверждения списка+размера разрешено удаление originals и post-check. ZIP не заменяет docs coverage.
 
 ## Диаграммы
 
@@ -112,7 +119,7 @@ Fast run — 32k, минимум три прогона. Full run — 160k и 200
 
 Merge разрешён только при `progress` на 160k И 200k. `no_change` архивируется. Регресс 32k при progress full является флагом для анализа, а не автоматическим approve.
 
-Raw-логи хранятся в `glm/YYYY-MM-DD_session`; в docs попадают проверенные сводки.
+Raw-логи хранятся в `glm/YYYY-MM-DD_session`; в docs попадают проверенные сводки. Перед удалением raw log обязателен docs coverage manifest с provenance и проверенными ссылками; ZIP не используется.
 
 ## Qoder
 

@@ -78,6 +78,9 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   with what they were measured on. Make no claim without a measurement.
 - После #67 новые улучшения форка по возможности оформляй в новые файлы или узкие адаптеры; в существующем ядре
   оставляй только подключения и вызовы. Перед PR проверяй, что substantive logic не вернулась в core.
+- Перед добавлением raw log в список удаления A обязана доказать docs coverage: вся нужная информация перенесена
+  в `docs/` с provenance и проверенными ссылками, coverage manifest PASS. ZIP не используется для логов.
+- Архивация GitHub-ветки — это close/archive/mark merged на GitHub, а не создание ZIP.
 
 ## Workflow v3
 
