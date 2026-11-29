@@ -1988,3 +1988,117 @@ button.composer-att__btn:hover {
   background: var(--st-fill-hover);
   color: var(--st-ink);
 }
+
+/* ================================ 38. phase 5 serving, skills, tasks, settings ==
+   Unified capsule switch on Serving, crisp card rows on Skills, clickable
+   Serving request rows, TaskDetail back pill, and live Settings search. */
+
+.serving-model__tools input[type='checkbox'][role='switch'] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  border-radius: var(--st-r-pill);
+  border: 1px solid var(--st-hairline-strong);
+  background: color-mix(in srgb, var(--st-ink) 10%, var(--st-surface));
+  cursor: pointer;
+  transition:
+    background-color var(--st-t-control) var(--st-ease-standard),
+    border-color var(--st-t-control) var(--st-ease-standard);
+}
+.serving-model__tools input[type='checkbox'][role='switch']::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--st-r-pill);
+  background: var(--st-surface);
+  border: 1px solid var(--st-hairline);
+  transition: transform var(--st-t-control) var(--st-ease-standard);
+}
+.serving-model__tools input[type='checkbox'][role='switch']:checked {
+  background: var(--st-accent);
+  border-color: color-mix(in srgb, var(--st-accent) 72%, var(--st-ink));
+}
+.serving-model__tools input[type='checkbox'][role='switch']:checked::after {
+  transform: translateX(16px);
+}
+[data-theme='dark'] .serving-model__tools input[type='checkbox'][role='switch']::after {
+  background: var(--st-ink);
+}
+.serving-model__tools input[type='checkbox'][role='switch']:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.serving-req-row {
+  cursor: pointer;
+  transition: background-color var(--st-t-micro) var(--st-ease-standard);
+}
+.serving-req-row:hover {
+  background: var(--st-fill-hover);
+}
+
+.skill-group > div {
+  display: grid;
+  gap: 8px;
+}
+.skill-row {
+  border: 1px solid var(--st-hairline);
+  border-radius: var(--st-r-lg);
+  background: var(--st-surface);
+  padding: 14px 16px;
+  transition:
+    border-color var(--st-t-micro) var(--st-ease-standard),
+    background-color var(--st-t-micro) var(--st-ease-standard);
+}
+.skill-row:hover {
+  border-color: var(--st-hairline-strong);
+  background: color-mix(in srgb, var(--st-ink) 2%, var(--st-surface));
+}
+
+.task-back-btn .st-icon {
+  transform: rotate(90deg);
+}
+
+.settings-search-wrap {
+  padding-bottom: 14px;
+}
+.settings-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: 1px solid var(--st-hairline-strong);
+  border-radius: var(--st-r-pill);
+  background: var(--st-surface-2);
+}
+.settings-search .st-icon {
+  color: var(--st-icon);
+  flex: none;
+}
+.settings-search .st-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding-inline: 0;
+  min-height: calc(36px * var(--st-ui-scale));
+}
+.settings-search .st-input:focus {
+  box-shadow: none;
+}
+.settings-search-sections {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+}
+.settings-search-empty {
+  padding: 20px 4px;
+}

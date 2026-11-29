@@ -1,6 +1,6 @@
 import { tr } from '../lib/i18n';
 /** Settings panels share the existing preference controls. */
-import { useRef, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { Btn, Field, Icon, Select, type IconName } from '../components/ui';
 import { Brand } from '../components/Brand';
 import { SettingsModels } from '../components/SettingsModels';
@@ -30,6 +30,7 @@ export function SettingsScreen() {
     const [shell, saveShell] = useShellState();
     const active = prefs.settingsSection;
     const scrollRef = useRef<HTMLDivElement>(null);
+    const [search, setSearch] = useState('');
     const fields: {
         section: string;
         label: string;
@@ -74,6 +75,9 @@ export function SettingsScreen() {
         setSettingsSection(name);
         scrollRef.current?.scrollTo({ top: 0 });
     }
+    const needle = search.trim().toLowerCase();
+    const matchedFields = needle ? fields.filter(f => `${f.label} ${tr(f.label)} ${f.hint} ${tr(f.hint)} ${f.aliases ?? ''} ${f.section} ${tr(f.section)}`.toLowerCase().includes(needle)) : [];
+    const matchedPanels = needle ? PANELS.filter(p => `${p.name} ${tr(p.name)}`.toLowerCase().includes(needle)) : [];
     return <div className="settings-layout">
     <nav className="settingsindex" role="tablist" aria-label={tr("Settings sections")} onKeyDown={e => {
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
@@ -84,10 +88,21 @@ export function SettingsScreen() {
             activate(PANELS[next].name);
             document.getElementById(`settings-tab-${panelId(PANELS[next].name)}`)?.focus();
         }}>
-      {tr(PANELS.map(panel => <button key={panel.name} role="tab" id={`settings-tab-${panelId(panel.name)}`} aria-controls={`settings-panel-${panelId(panel.name)}`} aria-selected={active === panel.name} tabIndex={active === panel.name ? 0 : -1} className="settingsindex__item" onClick={() => activate(panel.name)}><Icon name={panel.icon as IconName} size={17}/>{tr(panel.name)}</button>))}
+      {tr(PANELS.map(panel => <button key={panel.name} role="tab" id={`settings-tab-${panelId(panel.name)}`} aria-controls={`settings-panel-${panelId(panel.name)}`} aria-selected={!needle && active === panel.name} tabIndex={active === panel.name ? 0 : -1} className="settingsindex__item" onClick={() => { setSearch(''); activate(panel.name); }}><Icon name={panel.icon as IconName} size={17}/>{tr(panel.name)}</button>))}
     </nav>
     <div className="settings-pane" ref={scrollRef}>
-      {tr(PANELS.map(panel => <div key={panel.name} role="tabpanel" tabIndex={0} id={`settings-panel-${panelId(panel.name)}`} aria-labelledby={`settings-tab-${panelId(panel.name)}`} hidden={active !== panel.name}>
+      <div className="settings-search-wrap">
+        <div className="settings-search">
+          <Icon name="search" size={16}/>
+          <input className="st-input" type="search" aria-label={tr("Search settings")} placeholder={tr("Search settings…")} value={search} onChange={e => setSearch(e.target.value)}/>
+          {tr(search ? <Btn size="sm" variant="ghost" onClick={() => setSearch('')}>{tr("Clear")}</Btn> : null)}
+        </div>
+      </div>
+      {tr(needle ? <div className="stack stack--lg settings-body">
+        {tr(matchedPanels.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Sections")}</h2><div className="st-card settings-search-sections">{tr(matchedPanels.map(p => <Btn key={p.name} size="sm" variant="secondary" icon={p.icon as IconName} onClick={() => { setSearch(''); activate(p.name); }}>{tr(p.name)}</Btn>))}</div></section> : null)}
+        {tr(matchedFields.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Matching settings")}</h2><div className="st-card st-card--flush">{tr(matchedFields.map(f => <Field key={`${f.section}:${f.label}`} label={tr(f.label)} hint={tr(f.hint)}>{tr(f.control)}</Field>))}</div></section> : null)}
+        {tr(!matchedFields.length && !matchedPanels.length ? <p className="small muted settings-search-empty">{tr("No settings match your search.")}</p> : null)}
+      </div> : PANELS.map(panel => <div key={panel.name} role="tabpanel" tabIndex={0} id={`settings-panel-${panelId(panel.name)}`} aria-labelledby={`settings-tab-${panelId(panel.name)}`} hidden={active !== panel.name}>
         {tr(panel.name === 'Models' ? <SettingsModels /> : panel.name === 'Tools' ? (active === panel.name ? <SettingsTools /> : null) : panel.name === 'Engine' && active === panel.name ? <div className="stack stack--lg settings-body"><section className="settings-section"><h2 className="h3" style={{ marginBottom: 14 }}>{tr("Engine")}</h2><NativeOperations /></section></div> : active === panel.name ? <div className="stack stack--lg settings-body">
           {tr(panel.sections.map(section => <section className="settings-section" key={section}>
             <h2 className="h3" style={{ marginBottom: 14 }}>{tr(section)}</h2>
