@@ -250,3 +250,72 @@ test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and S
   assert.match(copy, /showLabel\s*\?\s*'st-code__copy'\s*:\s*'st-btn--icon'/);
 });
 
+test('Work log coalesces spammy progressive status frames into clean timed timeline steps', async () => {
+  const result = await build({
+    entryPoints: [here('../src/lib/work-log.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    write: false,
+    logLevel: 'silent',
+  });
+  const code = result.outputFiles[0].text;
+  const workLogMod = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+
+  const rawEntries = [
+    { text: 'Starting...', at: 1000 },
+    { text: 'Read your message', at: 1050 },
+    ...Array.from({ length: 15 }, (_, i) => ({
+      text: `Thinking... ${i === 0 ? 1 : i * 40} tokens`,
+      at: 1200 + i * 1500,
+    })),
+    { text: 'Reading · src/App.tsx', at: 24200 },
+    { text: 'Wrote answer', at: 25000 },
+  ];
+
+  const summary = workLogMod.summarizeWorkLog(rawEntries, false);
+  assert.equal(summary.rawCount, 19);
+  assert.equal(summary.steps.length, 5, '15 Thinking frames collapse into 1 step');
+  assert.equal(summary.steps[0].title, 'Started');
+  assert.equal(summary.steps[1].title, 'Read your message');
+  assert.equal(summary.steps[2].kind, 'think');
+  assert.equal(summary.steps[2].title, 'Thought');
+  assert.equal(summary.steps[2].badge, '560 tokens');
+  assert.equal(summary.steps[2].durationMs, 23000);
+  assert.equal(workLogMod.formatStepDuration(summary.steps[2].durationMs), '23s');
+  assert.equal(summary.steps[3].title, 'Reading');
+  assert.equal(summary.steps[3].badge, 'src/App.tsx');
+  assert.equal(summary.steps[4].kind, 'done');
+  assert.equal(summary.steps[4].title, 'Wrote answer');
+  assert.equal(summary.totalDurationMs, 24000);
+
+  const liveSummary = workLogMod.summarizeWorkLog(
+    [
+      { text: 'Starting...', at: 1000 },
+      { text: 'Thinking... 1 tokens', at: 1200 },
+    ],
+    true,
+  );
+  assert.equal(liveSummary.steps.at(-1).title, 'Thinking…');
+  assert.equal(liveSummary.steps.at(-1).badge, '1 token');
+  assert.equal(liveSummary.steps.at(-1).live, true);
+});
+
+test('Preview sidebar subbar, HTML Preview/Code toggle, reopen badge, resize grip, and responsive split threshold hold', () => {
+  const panel = read('src/components/ArtifactPanel.tsx');
+  const toolbar = read('src/components/ChatToolbar.tsx');
+  const resize = read('src/components/PreviewResizeHandle.tsx');
+  const deliver = read('src/components/Deliverables.tsx');
+  const chat = read('src/screens/Chat.tsx');
+
+  assert.match(panel, /className="artifact-subbar"/);
+  assert.match(panel, /className="artifact-kind-badge"/);
+  assert.match(panel, /label:\s*'Preview'[\s\S]*?label:\s*'Code'/);
+  assert.match(panel, /label:\s*'Read'[\s\S]*?label:\s*'Source'/);
+  assert.match(toolbar, /className="chat-preview-toggle"/);
+  assert.match(resize, /className="preview-resize-handle__grip"/);
+  assert.match(deliver, /className="fcard__preview"/);
+  assert.match(chat, /splitWidth >= \(selectedRun \|\| planShown \? 760 : 840\)/);
+});
+
+

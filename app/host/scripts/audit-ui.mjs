@@ -85,6 +85,7 @@ const BLUR_ALLOWED = new Set([
   ".app[data-nav-open='true'] > .nav", // compact/mobile slide-over navigation sheet
   '.jumplatest', // floating scroll control over moving transcript
   '.quote-selection', // floating quote pill over transcript
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
 ]);
 
 /**
@@ -121,6 +122,8 @@ const ELEVATION_ALLOWED = new Set([
   '.jumplatest',
   '.rz__jump', // floating jump-to-latest pill inside open reasoning stream
   '.quote-selection', // the Quote button that floats beside selected words (#4785)
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.preview-resize-handle__grip', // tactile resize handle thumb floating on split divider
   '.st-btn--primary', // the accent fill's own lift
   '.st-slider::-webkit-slider-thumb', // a control affordance: the thumb needs to read against its track
   '.st-toggle::after', // same: the knob needs to read against its track

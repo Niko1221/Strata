@@ -225,4 +225,21 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `luminance.mjs` (**9/9 routes `ok`**, zero nested glass) & `contrast.mjs` (**100% WCAG AA PASS** across Light & Dark).
   - Live browser & `Inkling-2-Mini` `SQ-20` streaming verification on `http://127.0.0.1:18791` across Light & Dark modes (`0` console/page errors).
 
+## 11. Preview Sidebar & Work Log Studio Overhaul (`owner/app`)
+
+- **Work Log Phase Coalescing & Studio Timeline (`app/host/src/lib/work-log.ts`, `app/host/src/lib/store.ts`, `app/host/src/screens/Chat.tsx`, `app/host/src/styles/liquid.css`)**:
+  - Added `isProgressiveActivityUpdate` and `summarizeWorkLog` (`work-log.ts`) plus streaming status coalescing in `store.ts` so repetitive progressive frames (such as 15+ `"Thinking... N tokens"` updates) collapse into a single timed step (`Thought · 578 tokens · 24s`) for both live streams and previously saved sessions.
+  - Upgraded `<details className="activity-history">` with an interactive glass-tinted capsule summary (`Work log · N steps · Xs`) and a smooth `::details-content` vertical Studio timeline (`.worklog-list`, `.worklog-step`, semantic tinted step badges, monospace detail/token pills, and tabular per-step durations).
+- **Preview Sidebar Overhaul (`app/host/src/components/ArtifactPanel.tsx`, `ChatToolbar.tsx`, `PreviewResizeHandle.tsx`, `CopyBtn.tsx`, `Chat.tsx`, `liquid.css`)**:
+  - Replaced the disjointed DOM portal actions with a self-explanatory `.artifact-subbar` directly above the preview canvas featuring a kind badge (`HTML`, `Markdown`, language name, `Table`, `Image`, `PDF`, `Website`), contextual detail (`Live preview`, line/row count, zoom mode, or hostname), `Preview | Code` toggle for HTML (`srcDoc` and local HTML deliverables), `Read | Source` toggle for Markdown, `Fit | 100%` zoom for images, line-wrap toggle (`st-code__wrap`), full-bleed `.st-code--panel` syntax highlighting, and labelled `Copy / Copied` capsule.
+  - Resolved conflicting `.artifact-tabs` CSS rules into clean Studio pill tabs, added a labelled `.chat-preview-toggle` (`Preview N`) header badge when the sidebar is collapsed, lowered the desktop inline split threshold from `1120px` to `840px`, kept `.chat-toolbar` floating across split-screen mode so opening/closing Preview causes zero transcript jump, added a centered `.preview-resize-handle__grip`, and tracked zoom-aware `--st-under-composer` height so wrapped 2-line `.telemetry` rows never overlap scrolled messages.
+- **Deliverable & Artifact Cards (`app/host/src/components/Deliverables.tsx`, `ArtifactCard.tsx`, `liquid.css`)**:
+  - Added one-click `.fcard__preview` (`Preview`) buttons on previewable deliverable file cards and upgraded `.artifact-card` with tinted icon tiles and a trailing `Preview` CTA pill.
+- **Verification**:
+  - `npm.cmd run audit`, `npm.cmd run typecheck`, `npm.cmd run build`: exit `0` (`ui audit: clean`, 24 approved materials, 33 floating surfaces).
+  - `npm.cmd test` + `locale-gaps.test.mjs` + `liquid-studio-overhaul.test.mjs`: exit `0` — **2455 tests | 2307 passed | 0 failed | 148 skipped**.
+  - `luminance.mjs` (**9/9 routes `ok`**, zero nested glass) & `contrast.mjs` (**100% WCAG AA PASS** across Light & Dark).
+  - Live `Inkling-2-Mini` `SQ-20` verification on `http://127.0.0.1:18791` across Light & Dark modes (`0` console/page errors, clean 2-line split-screen telemetry mask).
+
+
 

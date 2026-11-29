@@ -14,6 +14,7 @@ import { settleAgents, updateAgent } from './agents';
 import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
 import { LoopScheduler } from './loop-runner';
 import { applyStatusFrame, clearStatus } from './live-status';
+import { isProgressiveActivityUpdate } from './work-log';
 import { approvalNeeded, questionAsked, workFinished } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
@@ -2386,8 +2387,19 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           // the reply too, so a quiet non-thinking turn is still inspectable.
           const text = typeof frame.text === 'string' ? frame.text.trim() : '';
           if (text) patchAssistant(m => {
+            const now = Date.now();
             const activity = [...(m.activity ?? [])];
-            if (activity.at(-1)?.text !== text) activity.push({ text, at: Date.now() });
+            const prev = activity.at(-1);
+            if (!prev) {
+              activity.push({ text, at: now });
+            } else if (prev.text !== text) {
+              const prev2 = activity.at(-2);
+              if (prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev.text, text)) {
+                activity[activity.length - 1] = { text, at: now };
+              } else {
+                activity.push({ text, at: now });
+              }
+            }
             return { ...m, activity: activity.slice(-80) };
           });
           // Manual mode waits for the person: a notification when they have opted in and Strata is in the background (#3477), once per question.
