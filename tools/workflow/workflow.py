@@ -34,6 +34,7 @@ ARTIFACT_AUTHORS = {
     "INTEGRATION_REPORT": "A",
     "UPSTREAM_PR_CHECK": "A",
     "DECISION_RECORD": "A",
+    "CLEANUP_REPORT": "A",
 }
 DIAGRAM_KINDS = {
     "idea": {"spec": "IDEA", "diagram": "IDEA_DIAGRAM", "author": "A"},
@@ -176,6 +177,21 @@ def write_templates(repo: Path, task_id: str, base: str, branch: str) -> None:
     }
     for name, text in templates.items():
         (folder / name).write_text(text, encoding="utf-8")
+    write_json(folder / "CLEANUP_REPORT.json", {
+        "taskId": task_id,
+        "status": "PENDING",
+        "before": {"branches": [], "worktrees": []},
+        "after": {"branches": [], "worktrees": []},
+        "deletedBranches": [],
+        "removedWorktrees": [],
+        "keptBranches": ["main", branch],
+        "toolsDocsOnly": [],
+        "bundleVerify": "PENDING",
+        "zipCrc": "PENDING",
+        "dirtyWorktrees": [],
+        "remoteMutated": False,
+        "postState": {"branches": ["main", branch], "worktrees": []},
+    })
     (folder / "PATCH.diff").write_text("", encoding="utf-8")
     for name, title in (("idea.json", "Идея задачи"), ("algorithm.json", "Алгоритм реализации")):
         write_json(folder / name, {
@@ -353,6 +369,51 @@ def validate_review(repo: Path, task: dict[str, Any]) -> None:
     artifact(repo, task, "REVIEW_REPORT")
 
 
+def validate_cleanup_report(repo: Path, task: dict[str, Any]) -> None:
+    item = artifact(repo, task, "CLEANUP_REPORT")
+    path = safe_repo_path(repo, item["path"])
+    if path.suffix != ".json":
+        raise WorkflowError("CLEANUP_REPORT должен быть .json")
+    data = read_json(path)
+    if not isinstance(data, dict) or data.get("taskId") != task["taskId"]:
+        raise WorkflowError("CLEANUP_REPORT не соответствует task-id")
+    if data.get("status") != "PASS":
+        raise WorkflowError("CLEANUP_REPORT требует status PASS")
+    for name in ("before", "after"):
+        inventory = data.get(name)
+        if not isinstance(inventory, dict) or not isinstance(inventory.get("branches"), list) or not isinstance(inventory.get("worktrees"), list):
+            raise WorkflowError(f"CLEANUP_REPORT требует {name} inventory")
+    for name in ("deletedBranches", "removedWorktrees", "keptBranches", "toolsDocsOnly", "dirtyWorktrees"):
+        if not isinstance(data.get(name), list):
+            raise WorkflowError(f"CLEANUP_REPORT требует список {name}")
+    kept = data["keptBranches"]
+    if "main" not in kept or task["branch"] not in kept:
+        raise WorkflowError("keptBranches должен содержать main и текущую task branch")
+    if "main" in data["deletedBranches"] or task["branch"] in data["deletedBranches"]:
+        raise WorkflowError("main и текущую task branch нельзя удалять")
+    if any(branch in data["after"]["branches"] for branch in data["deletedBranches"]):
+        raise WorkflowError("after.branches содержит удалённую ветку")
+    if data.get("bundleVerify") != "PASS":
+        raise WorkflowError("CLEANUP_REPORT требует bundleVerify PASS")
+    if data.get("zipCrc") != "PASS" and data["dirtyWorktrees"]:
+        raise WorkflowError("zipCrc должен быть PASS или dirtyWorktrees пуст")
+    if data.get("remoteMutated") is not False:
+        raise WorkflowError("cleanup не должен изменять remote")
+    post = data.get("postState")
+    if not isinstance(post, dict) or not isinstance(post.get("branches"), list):
+        raise WorkflowError("CLEANUP_REPORT требует postState.branches")
+    if "main" not in post["branches"] or task["branch"] not in post["branches"]:
+        raise WorkflowError("postState.branches должен содержать main и текущую task branch")
+    if any(branch in post["branches"] for branch in data["deletedBranches"]):
+        raise WorkflowError("postState.branches содержит удалённую ветку")
+    if not isinstance(post.get("worktrees"), list):
+        raise WorkflowError("CLEANUP_REPORT требует postState.worktrees")
+    if any(worktree in post["worktrees"] for worktree in data["removedWorktrees"]):
+        raise WorkflowError("postState.worktrees содержит удалённый worktree")
+    if any(worktree in data["after"]["worktrees"] for worktree in data["removedWorktrees"]):
+        raise WorkflowError("after.worktrees содержит удалённый worktree")
+
+
 def validate_task(repo: Path, task: dict[str, Any]) -> None:
     for name in task.get("artifacts", {}):
         artifact(repo, task, name)
@@ -374,6 +435,8 @@ def validate_task(repo: Path, task: dict[str, Any]) -> None:
         report = task.get("artifacts", {}).get("INTEGRATION_REPORT", {})
         if report.get("status") == "ARCHIVED" and task.get("integration", {}).get("verdict") != "ARCHIVED":
             raise WorkflowError("archive gate требует integration verdict ARCHIVED")
+    if task.get("gate") == "CLEANUP":
+        validate_cleanup_report(repo, task)
 
 
 def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
@@ -423,6 +486,8 @@ def cmd_record(args: argparse.Namespace) -> dict[str, Any]:
         path = task_diagram_path(repo, task_id, args.path)
         if path.suffix != DIAGRAM_ARTIFACT_SUFFIXES[args.name]:
             raise WorkflowError("diagram spec должен быть .json, output — .mmd")
+    if args.name == "CLEANUP_REPORT" and path.suffix != ".json":
+        raise WorkflowError("CLEANUP_REPORT должен быть .json")
     if not path.is_file():
         raise WorkflowError(f"artifact не найден: {args.path}")
     with global_lock(repo):
@@ -547,7 +612,7 @@ def cmd_transition(args: argparse.Namespace) -> dict[str, Any]:
             "UPSTREAM_PR_CHECK": ("FULL_RUN_REPORT", "INTEGRATION_REPORT"),
             "MERGED": ("UPSTREAM_PR_CHECK",),
             "ARCHIVED": ("DECISION_RECORD",),
-            "CLEANUP": (),
+            "CLEANUP": ("CLEANUP_REPORT",),
         }[target]
         for name in required:
             artifact(repo, task, name)
@@ -575,6 +640,8 @@ def cmd_transition(args: argparse.Namespace) -> dict[str, Any]:
         if target == "MERGED":
             if task["artifacts"]["UPSTREAM_PR_CHECK"].get("status") != "pass":
                 raise WorkflowError("upstream PR check не pass")
+        if target == "CLEANUP":
+            validate_cleanup_report(repo, task)
         task["gate"] = target
         task["updatedAt"] = utc_now()
         write_json(state_path(repo), state)

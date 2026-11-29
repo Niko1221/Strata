@@ -20,11 +20,12 @@ python tools/workflow/workflow.py diagram --task-id TASK-001 --kind idea --spec 
 python tools/workflow/workflow.py diagram --task-id TASK-001 --kind algorithm --spec docs/workflow/tasks/TASK-001/algorithm.json --out docs/workflow/tasks/TASK-001/algorithm-flow.mmd --author H
 python tools/workflow/workflow.py metrics --task-id TASK-001 --file docs/workflow/tasks/TASK-001/metrics.json
 python tools/workflow/workflow.py review --task-id TASK-001 --verdict CODE_APPROVED --report docs/workflow/tasks/TASK-001/REVIEW_REPORT.md
+python tools/workflow/workflow.py record --task-id TASK-001 --name CLEANUP_REPORT --path docs/workflow/tasks/TASK-001/CLEANUP_REPORT.json --author A --status PASS
 python tools/workflow/workflow.py transition --task-id TASK-001 --to G1
 python tools/workflow/workflow.py validate --task-id TASK-001
 ```
 
-`init` создаёт полный набор MD-шаблонов, `idea.json`, `algorithm.json` и `metrics.template.json`. Артефакты регистрируются с SHA-256; изменение файла после регистрации блокирует validate.
+`init` создаёт полный набор MD-шаблонов, `idea.json`, `algorithm.json`, `metrics.template.json` и `CLEANUP_REPORT.json`. Артефакты регистрируются с SHA-256; изменение файла после регистрации блокирует validate.
 
 ## Гейты
 
@@ -39,9 +40,32 @@ python tools/workflow/workflow.py validate --task-id TASK-001
 | UPSTREAM_PR_CHECK | full 160k/200k, progress на обоих, INTEGRATION_REPORT approved |
 | MERGED | UPSTREAM_PR_CHECK pass |
 | ARCHIVED | no_change/regress/critical_risk на любом full-окне |
-| CLEANUP | локальные ветки/worktree удалены |
+| CLEANUP | CLEANUP_REPORT от A, bundle/ZIP проверены, локальные ветки/worktree очищены |
 
 Пропуск gate, self-approval, неверный author, отсутствующий artifact, чужой baseline window/profile и одновременная запись блокируются.
+
+## Git guard
+
+Hook использует strict allowlist, а не denylist мутаций. Conservative shell tokenizer проверяет каждый simple command segment: dynamic executable, собранный через quotes/escaping/variables/command substitution/glob/braces, wrapper positions и compound commands блокируются fail-closed до раннего `return $null`. Разрешается только literal executable token `git`/`git.exe`, включая absolute path с forward slashes, и literal `-C <repo>` перед subcommand. Backslash в Git invocation запрещён, поэтому escaped forms вроде `\git` возвращают `Invalid` до role/gate проверок. Прочие `-c`, aliases, неизвестные subcommands/options и несколько целей запрещены.
+
+Read-only allowlist требует точный global prefix `--no-pager --no-optional-locks -c core.fsmonitor=false`. Для `diff`, `log` и `show` дополнительно обязательны `--no-ext-diff --no-textconv`. Read-only forms не читают worktree content: `status` запрещён, `diff` разрешён только как `--cached [-- <literal_path>]` или `<ref> <ref> [-- <literal_path>]`, поэтому clean/LFS filters не запускаются. `log`/`show` читают commit/tree. Остальные safe inventory forms — `branch -vv`/`--show-current`, `worktree list [--porcelain]`, `rev-parse`, `merge-base`, `for-each-ref` и `symbolic-ref --short HEAD`.
+
+Build/test detection переиспользует `Read-ShellTokens`: нормализуется executable leaf в каждом simple command segment с учётом assignments, wrappers и absolute/relative paths. Любой Python invocation (`python`, `python2`, `python3`, `python3.x`, `pythonw`, `py`, `pyw`, `pyw2`, `pyw3`, `pyw3.x`, включая `.exe`) классифицируется как A-only build/test boundary независимо от аргументов, поэтому `-m unittest`/`doctest`/`nose` и `-c` runners не обходят guard. Escaped/quoted/dynamic executable формы также блокируются fail-closed. Detection для `pytest`, `ninja`, `ctest`, `cmake --build` и `build_strata_nommq` сохранён.
+
+A-only setup — только `worktree add <literal_path> <literal_branch>` при наличии task state. Commit разрешён только A на `UPSTREAM_PR_CHECK` в формах `-m`, `-F`/`--file`; push и merge — только A на `MERGED`, без force/amend/no-verify и произвольных options. Остальные mutating subcommands блокируются.
+
+## CLEANUP
+
+Переход `MERGED -> CLEANUP` или `ARCHIVED -> CLEANUP` выполняет A после локальной очистки. `CLEANUP_REPORT.json` регистрируется как artifact с `status=PASS` и содержит:
+
+- `before`/`after` inventory веток и worktree;
+- `deletedBranches` и `removedWorktrees`;
+- `keptBranches`, обязательно включающий `main` и текущую task branch;
+- `toolsDocsOnly` — список сохраняемых tools/docs-only путей;
+- `bundleVerify=PASS` и `zipCrc=PASS`; вместо ZIP CRC допускается пустой `dirtyWorktrees`;
+- `remoteMutated=false` и `postState.branches` без удалённых веток.
+
+Перед удалением A проверяет сохранённый bundle и CRC ZIP-архива. Очистка только локальная: remote-ветки, remote worktree и shared state не меняются. `main`, текущая task branch и перечисленные tools/docs exceptions сохраняются. Hook разрешает A только `git branch -D` и `git worktree remove` на `MERGED`/`ARCHIVED`; H/N/foreign блокируются.
 
 ## Диаграммы
 
