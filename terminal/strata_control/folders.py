@@ -83,11 +83,7 @@ def problem(raw: str | os.PathLike | None) -> tuple[str, str] | None:
         return (f"This does not look like one folder path: {text}.",
                 "Type one full path, like D:\\Strata-models, with nothing else in front of or behind it. Nothing was downloaded or changed."
                 if os.name == "nt" else "Type one full path, like ~/strata-models. Nothing was downloaded or changed.")
-    try:
-        path = Path(text).expanduser()
-    except RuntimeError:
-        return (f"Strata cannot find the home folder in {text}.",
-                "Type the full path to a folder you own, without ~. Nothing was downloaded or changed.")
+    path = Path(text).expanduser()
     if not path.is_absolute():
         return (f"This is not a full path: {text}.",
                 "Type the whole path, starting with the drive, like D:\\Strata-models. Nothing was downloaded or changed."
