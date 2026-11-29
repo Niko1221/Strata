@@ -719,7 +719,8 @@ class Strata:
         rec = inkling_fit.recommend(vram_gib, ram_gib, unified, None, vision, igpu=igpu, arch=arch)
         placed = inkling_fit.place(build, vram_gib, ram_gib, rec["unified"], None, vision)
         return {"placement": placed, "mode": inkling_fit.mode(placed), "recommended": rec["build"] == build,
-                "unified": rec["unified"], "context": inkling_fit.DEFAULT_CONTEXT, "kv_gb": inkling_fit.kv_cache_gb(),
+                "fits": placed["ssd_gb"] <= 0.05, "unified": rec["unified"],
+                "context": inkling_fit.DEFAULT_CONTEXT, "kv_gb": inkling_fit.kv_cache_gb(),
                 "parallel_choices": list(inkling_fit.PARALLEL_CHOICES)}
 
     def hy4_size(self, family, model) -> dict | None:
@@ -1394,6 +1395,74 @@ class Strata:
         mf = self.mac()
         return [m for m in mf.app_sizes(family) if m in models] if mf else []
 
+    def _mac_inkling_family(self) -> dict | None:
+        """The Mac catalog's Inkling-2-Mini family, from the Inkling family data.  It is NOT in mac_fit.APP_FAMILIES:
+        those sizes go through mac_control_setup's Qwen repack, while Inkling has its own Mac installer."""
+        try:
+            from strata_control import inkling_family
+        except Exception:                               # noqa: BLE001 - an older Control folder: no Inkling catalog entry
+            return None
+        S = self.setup_module()
+        fd = (getattr(S, "INKLING_FAMILIES", None) or {}).get(inkling_family.FAMILY) or {}
+        return {"family": inkling_family.FAMILY, "title": inkling_family.TITLE,
+                "about": fd.get("about") or inkling_family.BY, "tag": fd.get("tag") or inkling_family.TAG,
+                "vision": True, "inkling": True}
+
+    def _mac_inkling_rows(self, ram: float, hw: dict, have: set) -> tuple[dict, list]:
+        """The three Strata packs as app catalog size rows, from inkling_family/inkling_fit.  Vision is on-demand, so
+        the fit rule counts the resident weights and context, not the shard a picture request reads later: that keeps
+        SQ-10 'fits' on a 16 GB Mac and the bigger builds 'may run slower', the same verdict the recommendation uses."""
+        fd = self._mac_inkling_family()
+        if fd is None:
+            return {}, []
+        from strata_control import inkling_family, inkling_fit
+        usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
+        sizes = []
+        for m in reversed(inkling_fit.STRATA_ORDER):     # SQ-10, SQ-15, SQ-20: the small machine's pick first
+            b = inkling_fit.BUILDS[m]
+            dl_bytes = sum((inkling_family.size_of(n) or 0)
+                           for n in inkling_family.files_of(m, vision=True, drafter=True))
+            tag = (fd["tag"] + m).lower()
+            ink = self.inkling_fit_row(m, ram if ram else None, usable, vision=False)
+            verdict = None if ink is None else ("fits" if ink["fits"] else "may run slower")
+            sizes.append({"model": m, "about": inkling_family.BUILD_ABOUT[m],
+                          "download_gb": round(dl_bytes / 1e9, 1), "experimental": False, "images": True,
+                          "ram_needed_gb": int(-(-b["footprint_gb"] // 1)), "experts_gb": b["bodies_gb"],
+                          "mem_total": False, "memory_gb": b["footprint_gb"], "fit_gb": b["footprint_gb"],
+                          "on_this_pc": verdict, "installed": tag in have, "id": tag, "gpu_options": None,
+                          "inkling": ink, "format": b.get("format", "strata"),
+                          **({"update_available": True} if tag in have and self.inkling_old_file(tag, m) else {})})
+        return fd, sizes
+
+    def _mac_inkling_recommend(self, hw: dict, ram: float, usable: list) -> dict | None:
+        """A small unified-memory Mac's pick, from inkling_fit.recommend() itself.  Only the 16..22 GiB tier changes:
+        bigger Macs keep the Qwen recommendation, smaller ones keep the existing 'no model' answer."""
+        if not (hw.get("mac") or sys.platform == "darwin") or not (16.0 <= ram < 22.0):
+            return None
+        try:
+            from strata_control import inkling_family, inkling_fit
+        except Exception:                               # noqa: BLE001
+            return None
+        pick = inkling_fit.recommend(None, ram, unified=True, vision=False)
+        build = pick["build"]
+        if build not in inkling_fit.STRATA_ORDER:
+            return None
+        ctx = inkling_fit.DEFAULT_CONTEXT
+        dl_bytes = sum((inkling_family.size_of(n) or 0)
+                       for n in inkling_family.files_of(build, vision=True, drafter=True))
+        notes = [f"{build} is the size inkling_fit recommends for {ram:.0f} GB of unified memory; "
+                 "the Vision shard is read when pictures are used"]
+        if build == "SQ-10":
+            notes.append("SQ-10 on a 16 GB Mac is experimental and may load without a drafter")
+        return {"family": inkling_family.FAMILY, "model": build, "title": f"{inkling_family.TITLE} {build}",
+                "context": ctx, "backend": "metal",
+                "gpu": {k: usable[0].get(k) for k in ("index", "name", "vram_gb")},
+                "download_gb": round(dl_bytes / 1e9, 1),
+                "why": f"{ram:.0f} GB of unified memory: {build} fits in the Metal share without streaming "
+                       "(Inkling-2-Mini's own fit rule)", "notes": notes,
+                "setup_command": f"./setup.sh --setup --yes --family {inkling_family.FAMILY} "
+                                 f"--model {build} --context {ctx}"}
+
     def _mac_verdict(self, model: str, ram: float) -> str:
         mf = self.mac()
         from strata_control import fit_label
@@ -1408,6 +1477,9 @@ class Strata:
         if not mf or not usable:
             why = (hw.get("gpus") or [{}])[0].get("problem") or "this Mac cannot run the Metal engine"
             return {"family": None, "model": None, "why": why}
+        ink = self._mac_inkling_recommend(hw, ram, usable)
+        if ink is not None:
+            return ink
         if ram < mf.MIN_STREAM_RAM_GB:
             return {"family": None, "model": None,
                     "why": f"{ram:.0f} GB of unified memory: Strata needs {mf.MIN_STREAM_RAM_GB:.0f} GB or more on a Mac (32 GB or more is what it was tested on)"}
@@ -1471,31 +1543,12 @@ class Strata:
                 if sizes:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
-        if self.inkling_visible():
-            usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
-            S = self.setup_module()
-            for f, fd in (getattr(S, "INKLING_FAMILIES", None) or {}).items():
-                sizes = []
-                for m in self.sizes_of(models, f):
-                    d = self.inkling_size(f, m)
-                    if not d:
-                        continue
-                    tag = (fd.get("tag", "") + m).lower()
-                    ink = self.inkling_fit_row(m, ram if ram else None, usable)
-                    verdict = None if ink is None else ("may run slower" if ink["mode"] == "cross_tier_ssd" else "fits")
-                    sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
-                                  **({"inkling": ink} if ink else {}),
-                                  **({"format": d["format"]} if d.get("format") else {}),
-                                  **({"offered": False} if d.get("offered") is False else {}),
-                                  **({"credit": d["credit"]} if d.get("credit") else {}),
-                                  **({"update_available": True} if tag in have and self.inkling_old_file(tag, m) else {}),
-                                  "experimental": False, "images": True,
-                                  "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
-                                  "memory_gb": d["footprint_gb"], "fit_gb": d["footprint_gb"],
-                                  "on_this_pc": verdict, "installed": tag in have, "id": tag, "gpu_options": None})
-                if sizes:
-                    out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
-                                "images": True, "sizes": sizes})
+        if hw.get("mac") or sys.platform == "darwin":  # the Mac catalog path is Darwin-only; hw['mac'] marks its report
+            ink_fd, ink_sizes = self._mac_inkling_rows(ram, hw, have)
+            if ink_fd and ink_sizes:
+                out.append({"family": ink_fd["family"], "title": ink_fd["title"], "about": ink_fd.get("about"),
+                            "experimental": False, "images": any(x["images"] for x in ink_sizes), "sizes": ink_sizes})
+
         return self._feed_rows(out, self.setup_module())
 
     def recommend(self, hw: dict) -> dict:
