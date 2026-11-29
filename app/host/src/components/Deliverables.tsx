@@ -52,13 +52,13 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
 export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [all, setAll] = useState(false);
   const textual = files.filter(f => f.lines !== null);
-  if (textual.length < 2) return null;
+  if (textual.length < 2 || textual.every(f => f.added === 0 && f.removed === 0)) return null;
   const shown = all ? textual : textual.slice(0, 3);
   const added = textual.reduce((n, f) => n + f.added, 0), removed = textual.reduce((n, f) => n + f.removed, 0);
   return <div className="edited">
     <div className="edited__head"><b>{tr('Edited {0} files', [textual.length])}</b></div>
     {shown.map(f => <button type="button" className="edited__row" key={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span>{f.name}</span><Plusminus added={f.added} removed={f.removed}/></button>)}
-    <button type="button" className="edited__row edited__row--all" disabled={textual.length <= 3 && !all} onClick={() => setAll(v => !v)}><span>{tr(all ? 'Show fewer' : 'See all')}</span><Plusminus added={added} removed={removed}/></button>
+    {textual.length > 3 || all ? <button type="button" className="edited__row edited__row--all" onClick={() => setAll(v => !v)}><span>{tr(all ? 'Show fewer' : 'See all')}</span><Plusminus added={added} removed={removed}/></button> : null}
   </div>;
 }
 

@@ -1375,10 +1375,10 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
 }
 .fsum__open {
   flex: none;
-  height: 28px;
+  height: 30px;
   padding: 0 12px;
   border: 1px solid var(--st-line);
-  border-radius: 8px;
+  border-radius: var(--st-r-pill);
   background: var(--st-surface);
   color: var(--st-ink);
   font: 600 var(--st-fs-sm) var(--st-font);
@@ -1896,4 +1896,51 @@ button.composer-att__btn:hover {
   .st-msg--assistant .st-msg__actions:has([aria-expanded='true']) {
     opacity: 1;
   }
+}
+
+/* ================================================= 36. phase 3 agentic ui ==
+   Risk-coded approval cards, distinct checkbox/radio geometry, calm PlanCard
+   controls, consistent deliverables & active-tab close affordance. */
+
+.approvaldock > .askcard,
+.approvaldock > .toolcard--compact {
+  border-radius: var(--st-r-lg);
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+}
+.askcard[data-risk='high'],
+.toolcard--compact[data-risk='high'] {
+  border-color: var(--st-warn);
+}
+.askcard[data-risk='high'] .askcard__icon,
+.toolcard--compact[data-risk='high'] summary > svg:first-child {
+  color: var(--st-warn-text);
+}
+
+.askq__indicator--check {
+  border-radius: var(--st-r-sm);
+  border-color: var(--st-ink-muted);
+}
+.askq__opt[data-on] .askq__indicator--check {
+  color: var(--st-accent-ink);
+}
+.askq__acts {
+  padding-bottom: 12px;
+}
+
+.plan {
+  border-radius: var(--st-r-lg);
+}
+.plan__input.st-input {
+  min-height: 34px;
+  height: 34px;
+  padding: 6px 10px;
+  font-size: var(--st-fs-sm);
+}
+
+.artifact-tab[data-selected='true'] .artifact-tab__close {
+  opacity: 0.72;
+}
+.artifact-tab[data-selected='true']:hover .artifact-tab__close,
+.artifact-tab[data-selected='true']:focus-within .artifact-tab__close {
+  opacity: 1;
 }
