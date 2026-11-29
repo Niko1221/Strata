@@ -32,10 +32,20 @@
 #include "strata/core/device_error_exit.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 
+namespace strata::ink {
+
+// During an optional split-stage capture, no captured operations have run
+// yet. Propagate capture errors so the caller can discard the graph and retry.
+inline thread_local bool ink_split_capture = false;
+struct InkSplitCaptureError {};
+
+}  // namespace strata::ink
+
 #define INK_CK(call)                                                                                                  \
     do {                                                                                                              \
         cudaError_t _e = (call);                                                                                      \
         if (_e != cudaSuccess) {                                                                                      \
+            if (strata::ink::ink_split_capture) throw strata::ink::InkSplitCaptureError{};                              \
             char _what[256];                                                                                          \
             std::snprintf(_what, sizeof(_what), "strata-inkling CUDA error %d at %s:%d", (int)_e, __FILE__, __LINE__);\
             strata::core::exit_device_error(_what, cudaGetErrorString(_e));                                           \
@@ -46,6 +56,7 @@
     do {                                                                                                              \
         cublasStatus_t _s = (call);                                                                                   \
         if (_s != CUBLAS_STATUS_SUCCESS) {                                                                            \
+            if (strata::ink::ink_split_capture) throw strata::ink::InkSplitCaptureError{};                              \
             char _what[256];                                                                                          \
             std::snprintf(_what, sizeof(_what), "strata-inkling cuBLAS error %d at %s:%d", (int)_s, __FILE__, __LINE__); \
             strata::core::exit_device_error(_what, "cublas error");                                                   \

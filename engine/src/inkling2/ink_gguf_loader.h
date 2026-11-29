@@ -1127,6 +1127,10 @@ struct GgufAdapter {
             if (!ti_dn || !lm.dn_base) { err = "GGUF: missing " + b + "ffn_down_exps.weight"; return false; }
             lm.dn_type = ti_dn->type;
             lm.dn_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_dn) / static_cast<uint64_t>(c.n_experts));
+            if (lm.gu_stride == 0 || lm.dn_stride == 0 || (!is_rewrite_layout && lm.up_stride == 0)) {
+                err = "GGUF: cannot determine expert tensor size in layer " + std::to_string(il);
+                return false;
+            }
 
             // Optional per-expert scales (mandatory for NVFP4, 1.0f if absent for requantized types)
             auto load_scale = [&](const std::string& sn, bool required, std::vector<float>& out) -> bool {

@@ -244,12 +244,15 @@ public:
             total_exp_bytes += e.body_bytes;
             max_exp_bytes = std::max<size_t>(max_exp_bytes, e.body_bytes);
         }
-        const bool need_cold_ssd = opts.ssd_experts || (ram_cap_bytes < total_exp_bytes);
-        size_t preload_cap = ram_cap_bytes;
+        // Only .strata stores expert bodies at Section 4 offsets. The GGUF and
+        // safetensors adapters assemble each body on demand from their tensors.
+        const bool ssd_only = opts.ssd_experts && opts.ram_experts_gb <= 0.0;
+        const bool need_cold_ssd = model.kind == ModelSourceKind::Strata &&
+                                   (opts.ssd_experts || ram_cap_bytes < total_exp_bytes);
+        size_t preload_cap = ssd_only ? 0 : ram_cap_bytes;
         size_t cold_ring_bytes = 0;
         if (need_cold_ssd) {
-            if (opts.ssd_experts && opts.ram_experts_gb <= 0.0) {
-                preload_cap = 0;
+            if (ssd_only) {
                 cold_ring_bytes = 512ULL << 20;  // bounded 512 MiB O_DIRECT/NO_BUFFERING LRU ring
             } else if (ram_cap_bytes == 0) {
                 preload_cap = 0;
@@ -268,7 +271,7 @@ public:
             loaded_bytes += dir[idx].body_bytes;
             ++n_loaded;
         }
-        if (n_loaded < dir.size() && max_exp_bytes > 0) {
+        if (need_cold_ssd && n_loaded < dir.size() && max_exp_bytes > 0) {
             std::vector<InkColdExpertDesc> cdescs(dir.size());
             const uint64_t sec4_off = model.rd.header().sections[4].file_offset;
             for (size_t i = 0; i < dir.size(); ++i) {

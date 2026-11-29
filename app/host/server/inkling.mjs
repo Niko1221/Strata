@@ -197,6 +197,16 @@ export function sc117RunContext(model, arch, context) {
 export function withInklingContext(args, context) {
   return setFlag(setFlag(args, '--ctx', null), '--max-context', context);
 }
+
+/** Keep the screen's candidate order. Control presents helper first and primary last. */
+export function applyInklingAutomaticPlacement(config, { supported, recommended, explicit }) {
+  if (!supported || !recommended || explicit || !isInkling(config) || config.backend !== 'cuda' ||
+      config.layer_split !== 'auto' || !Array.isArray(config.gpu) || config.gpu.length !== 2) return false;
+  config.gpu_order = 'as_given';
+  config.args = [...(config.args ?? []), '--auto-gpu-placement'];
+  config.env = { STRATA_INK_LS_EVOLVE: '1', ...(config.env ?? {}) };
+  return true;
+}
 /** Return the `--vision <path>` shard from an Inkling-2-Mini run config's args, or null if absent. */
 export function inklingVisionShard(config) {
   if (!isInkling(config) || !Array.isArray(config?.args)) return null;

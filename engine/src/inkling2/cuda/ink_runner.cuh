@@ -17,6 +17,7 @@
 #include "ink_kernels.cuh"
 #include "ink_manifest.hpp"
 #include "ink_moe_cuda.cuh"
+#include "ink_stage_transfer.cuh"
 #include "../ink_expert_spool.hpp"
 #include "ink_rtx5090_kernels.cuh"
 #include "ink_rtx5090_fp8.cuh"
@@ -38,6 +39,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -2718,8 +2720,10 @@ struct InkCudaRunner {
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
     int cur_stage = 0;
-    float* h_ls_bounce = nullptr;
-    int32_t* h_ls_meta_bounce = nullptr;
+    uint8_t* h_ls_bounce = nullptr;
+    size_t h_ls_bounce_bytes = 0;
+    InkStageTuner ls_transfer_tuner[2];
+    bool evolve_ls_transfers = false;
 
     // Dual-GPU Expert Parallelism (cuda-ep2) peer workspace & async sync (dynamically sized to max_batch -> zero B=64 cap!)
     cudaStream_t peer_st = nullptr;
@@ -2755,6 +2759,7 @@ struct InkCudaRunner {
         prefix_core_graph_cache.clear();
     }
     bool use_cuda_graph = true;
+    bool split_decode_graph = false;
     // Mode-3 batched multi-slot speculative staging pointers (owned by Rtx5090BatchedSpec when active)
     __half* d_bspec_k = nullptr;
     __half* d_bspec_v = nullptr;
@@ -2872,24 +2877,17 @@ struct InkCudaRunner {
         cur_moe_ws = (s == 0) ? &moe_ws : &se.ws;
     }
 
-    void copy_between_stages(int from_s, int to_s, const void* src, void* dst, size_t bytes) {
-        if (from_s == to_s || bytes == 0) return;
-        const int g_from = m.stage_gpu[from_s];
-        const int g_to   = m.stage_gpu[to_s];
-        if (m.stage_p2p[from_s][to_s]) {
-            INK_CK(cudaMemcpyPeerAsync(dst, g_to, src, g_from, bytes, ls_stages[to_s].st));
-        } else {
-            INK_CK(cudaSetDevice(g_from));
-            INK_CK(cudaMemcpyAsync(h_ls_bounce, src, bytes, cudaMemcpyDeviceToHost, ls_stages[from_s].st));
-            INK_CK(cudaEventRecord(ls_stages[from_s].ev_done, ls_stages[from_s].st));
-            INK_CK(cudaSetDevice(g_to));
-            INK_CK(cudaStreamWaitEvent(ls_stages[to_s].st, ls_stages[from_s].ev_done, 0));
-            INK_CK(cudaMemcpyAsync(dst, h_ls_bounce, bytes, cudaMemcpyHostToDevice, ls_stages[to_s].st));
-            INK_CK(cudaEventRecord(ls_stages[to_s].ev_done, ls_stages[to_s].st));
-            INK_CK(cudaSetDevice(g_from));
-            INK_CK(cudaStreamWaitEvent(ls_stages[from_s].st, ls_stages[to_s].ev_done, 0));
-            INK_CK(cudaSetDevice(g_to));
-        }
+    void copy_between_stages(int from_s, int to_s, const InkStageCopy* copies, size_t count, bool prefill = false) {
+        const StageExec& from = ls_stages[from_s];
+        const StageExec& to = ls_stages[to_s];
+        const InkStageEndpoint src{m.stage_gpu[from_s], from.st, from.ev_done};
+        const InkStageEndpoint dst{m.stage_gpu[to_s], to.st, to.ev_done};
+        const bool p2p = m.stage_p2p[from_s][to_s];
+        auto* tuner = evolve_ls_transfers && prefill && !p2p && count >= 4 && !ink_split_capture
+            ? &ls_transfer_tuner[from_s] : nullptr;
+        const auto candidate = tuner ? tuner->start(src, copies, count) : strata::core::InkStageCandidate{};
+        ink_copy_stage_ranges(src, dst, p2p, copies, count, h_ls_bounce, h_ls_bounce_bytes, candidate);
+        if (tuner) tuner->finish(src, dst);
     }
 
     void switch_stage_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8],
@@ -2899,29 +2897,32 @@ struct InkCudaRunner {
         const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
         StageExec& sf = ls_stages[from_s];
         StageExec& st_to = ls_stages[to_s];
-        if (m.stage_p2p[from_s][to_s]) {
-            INK_CK(cudaSetDevice(m.stage_gpu[from_s]));
-            INK_CK(cudaEventRecord(sf.ev_done, sf.st));
-            INK_CK(cudaSetDevice(m.stage_gpu[to_s]));
-            INK_CK(cudaStreamWaitEvent(st_to.st, sf.ev_done, 0));
-        }
-        copy_between_stages(from_s, to_s, sf.d_cur, st_to.d_cur, hbytes);
+        constexpr size_t max_copies = 4 + std::extent_v<decltype(StageExec::d_blocks)>
+                                       + std::extent_v<decltype(StageExec::d_bank)>;
+        static_assert(max_copies <= strata::ink::kInkStageMaxCopies);
+        std::array<InkStageCopy, max_copies> copies;
+        size_t count = 0;
+        const auto add = [&](const void* src, void* dst, size_t bytes) {
+            copies[count++] = {src, dst, bytes};
+        };
+        add(sf.d_cur, st_to.d_cur, hbytes);
         for (int b = 0; b < n_blocks; ++b) {
-            copy_between_stages(from_s, to_s, sf.d_blocks[b], st_to.d_blocks[b], hbytes);
+            add(sf.d_blocks[b], st_to.d_blocks[b], hbytes);
             block_ptrs[b] = st_to.d_blocks[b];
         }
         if (bank_stp && bank_stp->count > 0) {
             for (int b = 0; b < n_bank; ++b) {
-                copy_between_stages(from_s, to_s, sf.d_bank[b], st_to.d_bank[b], hbytes);
+                add(sf.d_bank[b], st_to.d_bank[b], hbytes);
                 bank_stp->p[b] = st_to.d_bank[b];
             }
-            copy_between_stages(from_s, to_s, sf.d_bank_out, st_to.d_bank_out, hbytes);
+            add(sf.d_bank_out, st_to.d_bank_out, hbytes);
             bank_stp->p[n_bank] = st_to.d_bank_out;
         }
-        copy_between_stages(from_s, to_s, sf.d_pos, st_to.d_pos, (size_t)M * sizeof(int32_t));
+        add(sf.d_pos, st_to.d_pos, (size_t)M * sizeof(int32_t));
         if (mode == 1) {
-            copy_between_stages(from_s, to_s, sf.d_slots, st_to.d_slots, (size_t)M * sizeof(int32_t));
+            add(sf.d_slots, st_to.d_slots, (size_t)M * sizeof(int32_t));
         }
+        copy_between_stages(from_s, to_s, copies.data(), count, mode == 0 && M >= 32);
         bind_stage(to_s);
     }
 
@@ -3480,7 +3481,11 @@ struct InkCudaRunner {
         }
 
         if (m.ls_active) {
-            use_cuda_graph = false;
+#if CUDART_VERSION >= 13050
+            const char* evolve = std::getenv("STRATA_INK_LS_EVOLVE");
+            evolve_ls_transfers = evolve && evolve[0] == '1' && m.n_stages == 2 &&
+                                  !m.stage_p2p[0][1] && !m.stage_p2p[1][0];
+#endif
             StageExec& s0 = ls_stages[0];
             s0.st = st; s0.cublas = cublas;
             INK_CK(cudaEventCreateWithFlags(&s0.ev_done, cudaEventDisableTiming));
@@ -3501,8 +3506,22 @@ struct InkCudaRunner {
             s0.d_x_bf16 = d_x_bf16; s0.d_w_scratch = d_w_scratch;
             s0.d_slots = d_slots; s0.d_pos = d_pos;
 
-            INK_CK(cudaHostAlloc(&h_ls_bounce, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
-            INK_CK(cudaHostAlloc(&h_ls_meta_bounce, MB * sizeof(int32_t), cudaHostAllocPortable));
+            const size_t state_bytes = (size_t)MB * kInkHidden * sizeof(float);
+#if CUDART_VERSION >= 13050
+            constexpr size_t bounce_limit = 32u * 1024u * 1024u;
+            constexpr size_t group_states = 6;
+#else
+            constexpr size_t bounce_limit = 16u * 1024u * 1024u;
+            constexpr size_t group_states = 4;
+#endif
+            h_ls_bounce_bytes = std::max(state_bytes, std::min(bounce_limit, state_bytes * group_states));
+            cudaError_t bounce_alloc = cudaHostAlloc(&h_ls_bounce, h_ls_bounce_bytes, cudaHostAllocPortable);
+            if (bounce_alloc == cudaErrorMemoryAllocation && h_ls_bounce_bytes > state_bytes) {
+                (void)cudaGetLastError();
+                h_ls_bounce_bytes = state_bytes;
+                bounce_alloc = cudaHostAlloc(&h_ls_bounce, h_ls_bounce_bytes, cudaHostAllocPortable);
+            }
+            INK_CK(bounce_alloc);
 
             for (int s = 1; s < m.n_stages; ++s) {
                 INK_CK(cudaSetDevice(m.stage_gpu[s]));
@@ -5757,7 +5776,8 @@ struct InkCudaRunner {
             else if (v == 41) dst_tap = d_taps[2];
             if (!dst_tap) return;
             if (m.ls_active && cur_stage != 0) {
-                copy_between_stages(cur_stage, 0, src, dst_tap, n_hid * 4);
+                const InkStageCopy tap{src, dst_tap, n_hid * sizeof(float)};
+                copy_between_stages(cur_stage, 0, &tap, 1);
                 INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
             } else {
                 INK_CK(cudaMemcpyAsync(dst_tap, src, n_hid * 4, cudaMemcpyDeviceToDevice, st));
@@ -6632,18 +6652,31 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)M * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)M * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        const bool allow_split_capture = split_decode_graph && !want_taps && !dbg_hash_on && !InkAttnProbe::get().on;
+        if (use_cuda_graph && !swa_in_host && (!m.ls_active || allow_split_capture) && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
                 cudaGraph_t gr = nullptr;
-                cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                const cudaStream_t origin = st;
+                cudaError_t ge = cudaStreamBeginCapture(origin, cudaStreamCaptureModeThreadLocal);
                 if (ge == cudaSuccess) {
-                    emit_48_visits(M, 0, slot0, p0, want_taps);
-                    ge = cudaStreamEndCapture(st, &gr);
+                    bool failed = false;
+                    try {
+                        struct CaptureScope {
+                            explicit CaptureScope(bool active) { ink_split_capture = active; }
+                            ~CaptureScope() { ink_split_capture = false; }
+                        } capture(m.ls_active);
+                        emit_48_visits(M, 0, slot0, p0, want_taps);
+                    } catch (const InkSplitCaptureError&) {
+                        failed = true;
+                    }
+                    if (m.ls_active && cur_stage != 0) bind_stage(0);
+                    ge = cudaStreamEndCapture(origin, &gr);
+                    if (failed && ge == cudaSuccess) ge = cudaErrorStreamCaptureInvalidated;
                     if (ge == cudaSuccess && gr) {
-                        ge = pdl::instantiate(&exec, gr, "decode");
+                        ge = m.ls_active ? cudaGraphInstantiate(&exec, gr, 0) : pdl::instantiate(&exec, gr, "decode");
                         cudaGraphDestroy(gr);
                         gr = nullptr;   // destroyed: the failure branch below must not destroy it a second time (cudaErrorInvalidValue left pending, read by the next cudaGetLastError as a fatal "invalid argument")
                     }
@@ -6659,6 +6692,7 @@ struct InkCudaRunner {
                     return;
                 }
                 graph_cache.push_back({key, exec});
+                if (m.ls_active) std::fprintf(stderr, "[InkCUDA] two-stage CUDA Graph captured for decode\n");
             }
             cudaError_t le = cudaGraphLaunch(exec, st);
             if (le != cudaSuccess) {
@@ -6666,6 +6700,7 @@ struct InkCudaRunner {
                 for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
                 graph_cache.clear();
                 use_cuda_graph = false;
+                if (m.ls_active) std::fprintf(stderr, "[InkCUDA] two-stage CUDA Graph launch failed (err=%d): eager decode\n", (int)le);
                 emit_48_visits(M, 0, slot0, p0, want_taps);
             }
             if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(1, m.d_sec4, m.d_experts, st);
@@ -7275,9 +7310,11 @@ struct InkCudaRunner {
         graph_cache.clear();
         if (m.ls_active) {
             auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            ls_transfer_tuner[0].release();
             if (ls_stages[0].ev_done) { cudaEventDestroy(ls_stages[0].ev_done); ls_stages[0].ev_done = nullptr; }
             for (int s = 1; s < m.n_stages; ++s) {
                 cudaSetDevice(m.stage_gpu[s]);
+                if (s == 1) ls_transfer_tuner[1].release();
                 StageExec& se = ls_stages[s];
                 se.ws.free_all();
                 fr(se.d_cur); fr(se.d_res); fr(se.d_bank_out);
@@ -7298,7 +7335,7 @@ struct InkCudaRunner {
             }
             cudaSetDevice(m.primary_gpu);
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
-            if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
+            h_ls_bounce_bytes = 0;
         }
         if (m.ep2_active && m.peer_gpu >= 0) {
             cudaSetDevice(m.peer_gpu);

@@ -4,9 +4,28 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
+import { applyInklingAutomaticPlacement } from '../server/inkling.mjs';
 
 const load = async (f, args) => { const done = await finishJob(f.control, f.control.operation('load', { model: 'iq2_xs', ...args }).id); return done; };
 const written = (f, done) => JSON.parse(readFileSync(f.control.resolveInstance(done.result.instanceId).configPath, 'utf8'));
+
+test('Inkling startup checks automatic CUDA candidates and honours explicit choices', () => {
+  const config = { arch: 'inkling2_loop', backend: 'cuda', gpu: [1, 0], layer_split: 'auto', args: ['--draft', 'off'] };
+  const eligible = { supported: true, recommended: true, explicit: false };
+  for (const bypass of [{ explicit: true }, { recommended: false }, { supported: false }]) {
+    const input = structuredClone(config);
+    assert.equal(applyInklingAutomaticPlacement(input, { ...eligible, ...bypass }), false);
+    assert.deepEqual(input, config);
+  }
+  const manualSplit = { ...config, layer_split: '18' };
+  assert.equal(applyInklingAutomaticPlacement(manualSplit, eligible), false);
+  const tuned = { ...config, env: { STRATA_INK_LS_EVOLVE: '0' } };
+  assert.equal(applyInklingAutomaticPlacement(tuned, eligible), true);
+  assert.deepEqual(tuned.gpu, [1, 0]);
+  assert.equal(tuned.gpu_order, 'as_given');
+  assert.deepEqual(tuned.args, ['--draft', 'off', '--auto-gpu-placement']);
+  assert.equal(tuned.env.STRATA_INK_LS_EVOLVE, '0');
+});
 
 test('roles chosen in the screen: Helpers first, Main LAST, Off left out, and "gpu_roles" beside the mirror', async () => {
   const f = nativeFixture();

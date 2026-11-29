@@ -1,5 +1,32 @@
 # Hakua Windows release qualification
 
+## 0.8.13 Windows candidate
+
+The Inkling CUDA engine groups independent split-stage state transfers through pinned system memory and submits them with the CUDA 13.5 batch copy API. The change applies to paths where the GPUs cannot use peer access. The engine retries a smaller pinned allocation when the larger allocation runs out of memory.
+
+The test PC used a GeForce RTX 5060 Ti 16 GB and RTX 3080 10 GB under Windows. The transfer test used eight state arrays and two metadata arrays. Each measurement was a median of five runs with forty one-way transfers per run. Each candidate had to reproduce the buffers in both directions. These times cover the transfers in the test, measured independently of model generation.
+
+| State rows | Individual copies | CUDA 13.5 batch | Speed ratio |
+| ---: | ---: | ---: | ---: |
+| 1 | 465.705 µs | 129.900 µs | 3.59× |
+| 32 | 3,764.615 µs | 3,533.195 µs | 1.07× |
+| 128 | 14,308.885 µs | 14,053.943 µs | 1.02× |
+| 512 | 68,096.040 µs | 59,862.000 µs | 1.14× |
+
+The candidate search retained and recombined tested transfer modes, buffer capacities and block sizes. A second round compared batch copies with kernels that pack the data into contiguous GPU buffers, and with kernels that write into mapped host memory. A 48 MiB candidate improved the largest shape by about 5% against the 32 MiB candidate during confirmation. Its weighted latency score was the same within 0.04%, so 32 MiB was selected. The prime seed budget was bounded under the Riemann hypothesis. Candidate correctness and latency were checked directly on the two GPUs. [Sakana AI's ShinkaEvolve](https://sakana.ai/shinka-evolve/) · [NIST prime-counting bounds](https://dlmf.nist.gov/27.12)
+
+The two-GPU CUDA Graph test performs one FP16 Tensor Core matrix multiply on each card and transfers independent buffers in both directions. On the same PC, an 80-iteration run took 277 µs per round with eager launches and 203 µs per round with graph replay. Both matrices matched the expected values. The test measures the graph mechanism and transfer path with fixed-size inputs. [CUDA Graph capture](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html)
+
+The native GGUF reader recognizes IQ1_S as 50 bytes per 256 weights. This restores the correct offsets for the expert tensors in mixed-quantization Inkling GGUFs. If the reader cannot determine an expert tensor's size, preparation reports the affected layer. The reader regression checks the fused gate and up projection dimensions used by fqoir's model. The model adapter returned the same gate, up and down bytes as the pinned llama.cpp reader for 24 sampled experts. On a separate set of 16 sampled projections, the largest relative L2 difference from the llama.cpp dequantized reference was 1.30% after applying the engine's activation quantization.
+
+An earlier 0.8.13 app build was tested as a per-user overwrite on the system drive. Its installed executable matched the copy extracted from the installer. Three saved settings and state files retained their exact bytes. All 13 installed-app self-test steps passed in an isolated profile. The adaptive engine and host changes below have separate validation pending.
+
+For an automatic two-card CUDA recommendation, the engine checks free VRAM and the full context's KV budget before placing the model. It keeps just the primary card when the model, KV cache and reserve fit there and the cards cannot transfer directly to one another. An explicit card assignment or split point keeps the requested placement. The native CLI exposes the check as `--auto-gpu-placement` with two candidate cards.
+
+For automatic two-card starts without peer access, the engine can use observed prefill transfers to choose the host-copy mode and number of ranges per group. The search takes three measurements for each of four candidates at the same transfer size and direction. It combines the best measured candidates and keeps the incumbent for differences under five percent. Decode captures use a fixed transfer mode. The setting is per run and writes no profile data. The native CLI enables the search with `STRATA_INK_LS_EVOLVE=1`.
+
+With the pre-adaptive CUDA 13.5 engine, the exact fqoir GGUF ran on both cards at 16,384 context with K8V4, one sequence, chunk 256, drafting off, CUDA Graph decode and a fresh prompt. It answered the arithmetic smoke test correctly. Pagoda's official 1,832-token input reached 354.90 input and 44.78 output tokens/s. The separate 8,171-token test recovered the exact code at position 4,088 at 343.09 input and 43.67 output tokens/s. Both generations reached the 8,192-token output limit with incomplete HTML. These are workload rates for that build. The approximately one-million-token prompt has been sized and remains unrun. See the [handoff](../_docs/2026-11-30_inkling-cuda135-handoff_Codex.md) for the build and test checkpoints.
+
 ## 0.8.12 Windows release
 
 The desktop installer now checks both the model directory and the repository directory used for ready-made packs before calculating working space. Choosing a catalogue model in an empty library could previously stop the preview with `name 'ready_dir' is not defined`. Preparing a custom model again also carries its saved source and display name through preview and installation.

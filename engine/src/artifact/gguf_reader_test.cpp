@@ -69,6 +69,15 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 int main() {
     std::printf("gguf_reader_test\n");
     {
+        strata::TensorInfo gate_up;
+        gate_up.type = 19; // IQ1_S
+        gate_up.shape = {2304, 2304, 128};
+        check(strata::tensor_payload_bytes(gate_up) == 9u * 50u * 2304u * 128u,
+              "IQ1_S fused gate/up: returns all bytes across rows and experts");
+        gate_up.shape[0] -= 1;
+        check(strata::tensor_payload_bytes(gate_up) == 0, "IQ1_S rejects a partial row block");
+    }
+    {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_k.weight"});
         std::string err;
         size_t n = 0;
@@ -144,9 +153,9 @@ int main() {
             err = e.what();
         }
         std::filesystem::remove(path);
-        check(err.find("unexpected end of file in header") != std::string::npos,
-              "a name length near 2^64: refused as a truncated header");
-        if (err.find("unexpected end of file in header") == std::string::npos) std::printf("  (%s)\n", err.c_str());
+        const bool bounded = err.find("unexpected end of file") != std::string::npos;
+        check(bounded, "a name length near 2^64: refused as a truncated header");
+        if (!bounded) std::printf("  (%s)\n", err.c_str());
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

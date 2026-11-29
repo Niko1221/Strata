@@ -8,6 +8,10 @@ Hakua / Strata is a Windows desktop app for running local language models. Use i
 
 Close Strata, including its tray icon, and run the Windows x64 installer under your usual Windows account. An update uses your existing model library, chats and settings. The offline bundle includes the installer and the standard and Inkling CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) · [Checksums and offline bundle](https://github.com/zapabob/Strata/releases/tag/v0.8.12) · [Installation guide](docs/HAKUA_INSTALL.md)
 
+## CUDA acceleration for Inkling
+
+The unpublished 0.8.13 candidate groups transfers between split GPUs when they pass through system memory. In an isolated transfer test on an RTX 5060 Ti and RTX 3080, CUDA 13.5 cut the median time from 466 to 130 microseconds for one token's worth of state and from 68.10 to 59.86 milliseconds for 512 tokens' worth. A separate two-GPU run with the fqoir Inkling GGUF recovered the exact midpoint code from an 8,171-token Pagoda input at 343 input and 43.67 output tokens per second. The HTML was incomplete at the output limit. [Measurement conditions](docs/HAKUA_RELEASE.md#0813-windows-candidate)
+
 ## Choose a model and context
 
 For a catalogue model such as **Qwen3.8-Flash-Next → Swift IQ2_XS**, open **Models**, choose a context length and review the download size before continuing. Version 0.8.12 fixes the shared installer error `name 'ready_dir' is not defined` when the model files have yet to be downloaded. For Inkling SC117, select the SQ-10, SQ-15 or SQ-20 profile that matches your weights.

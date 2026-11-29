@@ -17,6 +17,7 @@
 #include "strata/core/arch_probe.hpp"
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
+#include "strata/core/ink_gpu_placement.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -254,6 +255,39 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     return p;
 }
 
+static bool automatic_primary_fits(const InkModelFile& model, const VramPlanIn& in, const VramPlan& plan,
+                                   int peer, size_t planned_reserve) {
+    const BackendOpts& opts = *in.opts;
+    if (peer < 0 || in.sm_cc < 80 || plan.c64_host_kv || in.kv_offload_mode == 1 ||
+        opts.vram_experts_gb >= 0.0 || opts.ssd_experts || !opts.expert_cache_dir.empty() ||
+        !(opts.layer_split.empty() || opts.layer_split == "auto")) return false;
+
+    // Without direct peer access, a layer boundary sends activations through host memory.
+    int forward = 0, reverse = 0;
+    if (cudaDeviceCanAccessPeer(&forward, in.gpu_id, peer) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&reverse, peer, in.gpu_id) != cudaSuccess || forward || reverse) return false;
+
+    uint64_t trunk = 0, experts = 0;
+    if (model.kind == ModelSourceKind::Gguf && model.gguf_adapter) {
+        trunk = model.gguf_adapter->sec1_arena.size();
+        for (const auto& entry : model.expert_directory()) experts += (uint64_t(entry.body_bytes) + 63u) & ~uint64_t(63u);
+    } else if (model.kind == ModelSourceKind::Strata) {
+        const auto& sections = model.rd.header().sections;
+        trunk = sections[1].byte_length;
+        experts = sections[4].byte_length;
+    }
+
+    size_t free = 0, total = 0;
+    if (strata::ink::ink_cuda_mem_info(&free, &total, in.gpu_id) != cudaSuccess) return false;
+    const uint64_t per_position = 8ull * in.max_slots * plan.per_visit_pos;
+    const uint64_t extra_kv = per_position * std::max(0, std::max(256, opts.max_ctx) - plan.init_glob);
+    // Keep space for concurrent desktop allocations and one old global visit during KV growth.
+    const uint64_t growth_margin = per_position * std::max(256, opts.max_ctx) / 8u;
+    const uint64_t reserve = planned_reserve + strata::ink::InkCudaModel::wddm_safety_floor(total) +
+                             (512ull << 20) + (in.build_screen ? (441ull << 20) : 0ull);
+    return strata::core::ink_single_gpu_fits(free, trunk, experts, reserve, extra_kv + growth_margin);
+}
+
 // The prefill chunk once the experts are placed. `led_loaded` = free MiB after load. Prints the "[InkCUDA] prefill chunk" line when it was decided
 // from the free memory (as the shipped code did).
 static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_sf4_vram, bool ls_active, double led_loaded) {
@@ -452,7 +486,7 @@ public:
         } else {
             all_gpus.push_back(gpu_id_);
         }
-        const int peer_gpu_id = (all_gpus.size() >= 2) ? all_gpus[1] : -1;
+        int peer_gpu_id = (all_gpus.size() >= 2) ? all_gpus[1] : -1;
 
         ce = cudaSetDevice(gpu_id_);
         if (ce != cudaSuccess) {
@@ -598,12 +632,23 @@ public:
             }
         }
 
+        std::string layer_split = opts.layer_split;
+        if (opts.auto_gpu_placement && all_gpus.size() == 2) {
+            if (automatic_primary_fits(mf, plan_in, plan, peer_gpu_id, min_reserve_bytes)) {
+                all_gpus.resize(1);
+                peer_gpu_id = -1;
+                layer_split.clear();
+                std::fprintf(stderr, "[InkCUDA] Automatic placement: model and full KV budget fit on GPU %d\n", gpu_id_);
+            } else {
+                std::fprintf(stderr, "[InkCUDA] Automatic placement: retaining both GPU candidates\n");
+            }
+        }
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         if (!model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                          min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                          opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                         all_gpus, opts.layer_split, opts.threads, opts.expert_cache_dir,
+                                         all_gpus, layer_split, opts.threads, opts.expert_cache_dir,
                                          opts.expert_cache_min_mib)) {
             return false;
         }
@@ -675,9 +720,16 @@ public:
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
-            runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+#if CUDART_VERSION >= 13050
+            if (const char* graph = std::getenv("STRATA_INK_LS_GRAPH"); graph && graph[0] == '1') {
+                runner_->split_decode_graph = model_.ls_active && model_.n_stages == 2 && model_.n_host_experts == 0 &&
+                    model_.stage_cc[0] >= 80 && model_.stage_cc[1] >= 80 &&
+                    !model_.stage_p2p[0][1] && !model_.stage_p2p[1][0];
+            }
+#endif
+            runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && (!model_.ls_active || runner_->split_decode_graph);
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
-                // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
+                // Diagnostic mode runs CUDA kernels outside a graph.
                 runner_->use_cuda_graph = false;
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_NO_GRAPH=1: CUDA Graph capture off (eager launches)\n");
             }

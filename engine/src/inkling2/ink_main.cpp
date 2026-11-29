@@ -1096,6 +1096,8 @@ int main(int argc, char** argv) {
             cfg.bopts.ep_split = std::atof(next().c_str());
         } else if (a == "--layer-split") {
             cfg.bopts.layer_split = next();
+        } else if (a == "--auto-gpu-placement") {
+            cfg.bopts.auto_gpu_placement = true;
         } else if (a == "--threads") {
             cfg.bopts.threads = std::atoi(next().c_str());
         } else if (a == "--cpu") {
@@ -1131,6 +1133,7 @@ int main(int argc, char** argv) {
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n"
+                   "  --auto-gpu-placement  With two candidate CUDA GPUs, prefer the primary when the model and full KV budget fit on that card.\n"
                    "  --expert-cache-dir DIR  Single-CUDA-GPU scratch storage for Experts exceeding --ram-experts-gb.\n"
                    "  --expert-cache-min-mib N  Keep N MiB of host payload on scratch when available.\n",
                    INKLING_VERSION);
