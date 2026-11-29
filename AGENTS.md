@@ -76,6 +76,8 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   `python tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
+- После #67 новые улучшения форка по возможности оформляй в новые файлы или узкие адаптеры; в существующем ядре
+  оставляй только подключения и вызовы. Перед PR проверяй, что substantive logic не вернулась в core.
 
 ## Workflow v3
 
