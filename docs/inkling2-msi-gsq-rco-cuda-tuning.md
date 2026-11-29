@@ -43,14 +43,14 @@ Build `strata-inkling` from the CUDA branch, then run:
 
 ```bash
 bash terminal/tools/inkling_cuda_msi_sweep.sh \
-  "$HOME/strata-pr1-cuda-msi-20261128/engine/build/cuda-compile/src/inkling2/strata-inkling" \
+  "$HOME/strata-pr7449-cuda-validation-20261129/engine/build/cuda-compile/strata" \
   "$HOME/models/inkling-2-mini-gsq-rco/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf"
 ```
 
 The script:
 
 - verifies the exact original GGUF SHA-256 and refuses a different file;
-- requires at least 6 GiB `MemAvailable` before loading the host expert arena;
+- requires at least 12 GiB `MemAvailable` before starting either lane. The 11.86 GB host expert arena is not the full peak: trunk staging, temporary buffers, runtime and the OS also need RAM. There is deliberately no override for this guard; if the MSI cannot meet it, do not lower the threshold to force a run; redesign the host-expert storage path first;
 - runs sequentially, never concurrently;
 - compares `STRATA_INK_EXACT=1` (GPU copy-in) with `STRATA_INK_EXACT=0` (CPU cold experts);
 - fixes prompt=8, generation=8, context=256, KV=FP16 and worker pool=8;
