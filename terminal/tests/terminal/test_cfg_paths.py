@@ -292,6 +292,22 @@ class StaleConfigPaths(UpdaterCase):
 
     # ------------------------------------------------------------------ a file that is nowhere
 
+    def test_serve_refuses_with_exit_6_and_names_the_file_when_the_new_version_lacks_it(self):
+        from serve import server as serve_server
+        from strata_cli import cli
+        path = self.qwen_config("lost-serve")
+        self.two_updates()
+        (self.control / "0.1.46" / "data" / "expert-profile.bin").unlink()
+        (self.control / "0.1.45" / "data" / "expert-profile.bin").unlink()
+        err = io.StringIO()
+        with mock.patch.object(serve_server, "main", return_value=0) as server, contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["serve", "--profile", "lost-serve"]), 6)
+        server.assert_not_called()
+        self.assertIn(path.name + ": ", err.getvalue())
+        self.assertIn("expert-profile.bin", err.getvalue())
+        self.assertIn("removed by an update", err.getvalue())
+        self.assertIn("0.1.44", path.read_text(encoding="utf-8"), "nothing is guessed: the file is left as it was")
+
     def test_a_file_the_new_version_no_longer_has_stops_the_start_with_its_name(self):
         path = self.qwen_config("lost")
         self.two_updates()
