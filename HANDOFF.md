@@ -150,3 +150,40 @@ Implemented across commits `2009e4d0e` through `f930e34d3`:
 - **Browser Visual Audit (`preview:ui` `http://localhost:5272`)**: Verified window title (`Strata v0.1.0 · Engine 0.1.55`), `1440×900` vs `1440×680` uniform `More` collapse, Dark/Light theme switch inside `More`, redesigned `i-skills`/`i-models` icons, `Model` above `Version`, all 4 settings default `false`, and `390×844` zero horizontal overflow.
 - **Live Sandboxed RTX 5070 + `SQ-20` Run (`http://127.0.0.1:18791`)**: Loaded `Inkling-2-Mini SQ-20` (`Ready`, `29 tok/s`), verified `.photo-lightbox` image preview pre-send and post-send, verified opt-in auto-generated short title (`"KV-cache quantization explanation"`), verified live 4th telemetry chip (`CPU 19% · GPU 2% · VRAM 10.8/12 GB · RAM 32.3/63 GB` + `System load` popover), verified `.jumplatest--prompt` / `.jumplatest` scrolling, toggled setting back OFF, and unloaded cleanly. Note: clickable deliverable filename (`FileCard` `.fcard__link`) is covered by `tests/chat-ux-polish.test.mjs`, as the live KV-cache chat produced prose rather than a file deliverable.
 
+## 8. 5-Phase Liquid Glass & UI/UX Overhaul (`owner/app`)
+
+Completed and verified across commits `396946a54` through `12885eebd` on local branch `owner/app` (preserving Anron duotone SVG sprite icons and `GT Walsheim Pro` + monospace typography):
+
+- **Phase 1 — Foundation, Chrome & Liquid Material System (`396946a54`, `791790d81`, `6cc49999f`, `12885eebd`)**:
+  - Fixed `.st-btn` cascade and dark hover bug; unified 4 liquid button tiers and 7/7 capsule segmented tabs; restored Liquid Glass blur, inner specular highlight, and hairline treatments across menus, popovers, slashmenu, composer, and sticky headers while keeping overlay menus (`slashmenu`, mobile `nav` drawer) opaque to prevent background bleed-through.
+  - Fixed toast stacking (`--layer-toast`) positioned top-right clear of composer (`top: 68px; right: 20px`), adaptive dialog `max-height`, and WCAG AA focus rings (`--st-focus: var(--st-accent-text)` in Light mode, `--st-focus: var(--st-accent)` in Dark mode).
+  - Fixed `FloatingMenu`/`Popover` scroll + resize tracking and focus preservation, `More` menu placement, `CommandPalette` search icon + active `scrollIntoView`, collapsed-rail `Tasks` icon (`Sidebar.tsx` + `TaskTree.tsx`), and `Settings` active state.
+- **Phase 2 — Chat, Composer & Multi-Turn Ergonomics (`b096c09f6`, `0cab36fb6`)**:
+  - Added calm centered hero (`"Hello, I’m Strata."`) with 4 starter chips and toggleable `Activity` heatmap/chart panel using emerald accents (`UsageDashboard.tsx`).
+  - Normalized 36px `Send`/`Stop` sizing, moved `+` leftmost in composer, placed `Tools` after Thinking without silently forcing `bypass`, removed duplicate key listener, hid `FolderChip` in `Chat only` mode, unified `composer-attachments` pill chips, and placed `#composer-dictation-slot` above composer.
+  - Restyled conversation canvas (neutral-tinted user bubble, borderless assistant prose, inline `Copy`/`Ask again`, and outside-menu `response-stats` across all assistant turns).
+- **Phase 3 — Agentic Flows, Approvals, Questions, Plans & Deliverables (`0da76d0c1`, `0cab36fb6`)**:
+  - Added `data-risk="high"` visual treatment on destructive shell/delete/install `ApprovalCard` prompts.
+  - Quiet `QuestionCard` without autofocusing `.askq__own`, added `"Stop task"` action, and styled rounded-square multi-select checkboxes (`--check`).
+  - Added `Enter`/`Escape` keyboard step editing (IME-safe via `useImeKeys`) and `"Start as goal"` clarity tooltip on `PlanCard.tsx`; deduplicated empty `EditedFiles` diffs and disabled empty `"See all"` in `Deliverables.tsx`; exposed active-tab `.artifact-tab__close`; decluttered `SubagentRow.tsx`.
+- **Phase 4 — Models, Setup & Monitor (`f2db6bf89`, `0cab36fb6`)**:
+  - Moved `NativePresets` (`Saved settings`) behind Expert mode, removed abrupt Expert `scrollIntoView` jump, styled `Model files` and `Connect an API model` as secondary pills, added plain-English hints to `VersionPicker.tsx` (`"Highest quality pack"`, `"Balanced quality & speed"`, etc.), and added `"{0} used · {1} free"` tooltip on `PcFitCard.tsx`.
+  - Added `Overview | Detailed` segmented toggle and `"Save snapshot"` header action on `Monitor.tsx`, removed duplicate GPU temp bar, and expanded `monitor-context` full-width in Overview.
+- **Phase 5 — Serving, Skills, Tasks, Settings & 10-Locale Sync (`05b4dba1d`, `0cab36fb6`)**:
+  - Updated `Serving.tsx` (`Tools` `.st-toggle`, `"Connect an app"`, clickable request rows), `Skills.tsx` (empty validation hint, `"New skill"` / `"Add skill"` actions, bordered `.skill-row`, responsive mobile search), `Tasks.tsx` + `TaskEditor.tsx` (`"All tasks"` back button in `TaskDetail`, loaded-native-model AI-draft fix, `Bypass permissions` hint), `Settings.tsx` (cross-panel `"Search settings…"` filter), `SettingsStorage.tsx` (deduplicated rows), `SettingsTools.tsx` (token error text, `variant="danger"` delete, collapsible `"Safety & advanced"` disclosure), and `Shortcuts.tsx` (desktop-aware copy).
+  - Synchronized 40 new localization keys (`guic83`–`guic122`) across all 10 locales (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ru`, `pt`, `ko`, `he`).
+
+### 5-Phase Verification Summary (`12885eebd` unless noted)
+
+- **`python scripts/fr_sync.py check`**: exit `0` (`French catalogs complete`).
+- **`npm.cmd run audit`**: exit `0` (`ui audit: clean`, 50 icons in 57-symbol sprite, 5/5 motion tokens, kit copy synced, 7/7 capsules).
+- **`npm.cmd run typecheck`** & **`npm.cmd run build`**: exit `0` (`vite build`, 551 modules, 4.08s).
+- **Full `npm.cmd test`** (`app/host`): exit `0` — **2446 tests | 2298 passed | 0 failed | 148 skipped** (Harness/browser/pi-ai suites skipped when env vars unset).
+- **Rust `cargo test -- --test-threads=1`** (`app/desktop/src-tauri`, `TAURI_CONFIG='{"bundle":{"resources":[]}}'`, commit `6cc49999f`, no Rust changes afterwards): exit `0` — **57 passed | 0 failed**.
+- **UI Preview Probes (`http://localhost:5272`, `12885eebd`)**:
+  - `contrast.mjs`: **PASS** across all Light & Dark WCAG AA pairings (Light focus rings `5.12`, Dark focus rings `9.11–9.86`, buttons, chrome, bubbles).
+  - `measure.mjs`: **PASS** (`10px`, `16px`, `22px` normal & focus: `46–68 chars/line`).
+  - `luminance.mjs`: **PASS** across all 9 routes (`launch`, `chat`, `models`, `serving`, `monitor`, `tuning`, `workspace`, `skills`, `settings`).
+- **Live Sandboxed RTX 5070 + `SQ-20` & Preview Visual Audit (`http://127.0.0.1:18791`)**:
+  - Verified Light/Dark `390×844` & desktop responsive layouts, loaded `Inkling-2-Mini SQ-20`, ran multi-turn chats (`27.7–28.2 tok/s`), verified syntax highlighting, inline `Copy`, `Activity` heatmap, `FolderChip` visibility (`Chat only` vs `Ask first`), live `Monitor` `Overview | Detailed` + `Save snapshot`, `Settings` search filter, `Serving` + `Tasks` create/detail/delete, Dark slashmenu and mobile nav drawer without bleed-through, zero uncaught console errors, clean model unload, and clean daemon shutdown.
+
