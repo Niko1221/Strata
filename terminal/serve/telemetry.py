@@ -151,8 +151,10 @@ def amd_device_dir(index, sysfs=None):
 
 class _Amd:
     """#301: an AMD card's readings from the amdgpu driver's sysfs files (Linux; no ROCm library needed), with _Nvml's
-    interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total), and from its hwmon folder the temperature
-    (temp1_input, the edge sensor, m°C), power (power1_average or power1_input, µW) and its cap (power1_cap)."""
+    interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total), and from its hwmon folder the temperature,
+    its critical limit, power (power1_average or power1_input, µW) and its cap (power1_cap).  The temperature is the
+    sensor the driver labels junction (the hotspot, the one the card's thermal limit governs) - temp2_input - when there
+    is one, else edge (temp1_input), else an unlabeled temp1_input; never mem."""
 
     def __init__(self, index=0, sysfs=None):
         self.dev = amd_device_dir(index, sysfs)
@@ -203,6 +205,45 @@ class _Amd:
                 return f.read().strip()
         except (OSError, TypeError):
             return None
+
+    def _temperature(self):
+        """(die temperature °C, its limit °C) from the amdgpu hwmon channels: temp1 is edge, temp2 junction (the
+        hotspot, the sensor the card's thermal limit governs) and temp3 the memory (drivers/gpu/drm/amd/pm/amdgpu_pm.c).
+        The labels are what name them - an older kernel, an APU or a multi-AID Instinct card exposes a different subset -
+        so prefer junction, then edge, then an unlabeled temp1, and never mem.  A channel counts only with a positive
+        reading (0 m°C is what the driver leaves when it cannot read the sensor).  The limit is that same channel's
+        tempN_crit (the critical value), else tempN_emergency (the ASIC shutdown value); None when it has neither."""
+        try:
+            names = os.listdir(self.hwmon)
+        except (OSError, TypeError):
+            return None, None
+        channels = {}
+        for n in names:
+            m = re.fullmatch(r"temp(\d+)_input", n)
+            if m:
+                i = int(m.group(1))
+                channels[i] = (self._read(self.hwmon, "temp%d_label" % i) or "").strip().lower()
+
+        def value(i):
+            v = self._int(os.path.join(self.hwmon, "temp%d_input" % i))
+            return v if v is not None and v > 0 else None
+
+        chosen = None
+        for want in ("junction", "edge"):
+            chosen = next((i for i, label in sorted(channels.items()) if label == want and value(i) is not None), None)
+            if chosen is not None:
+                break
+        if chosen is None and 1 in channels and not channels[1] and value(1) is not None:
+            chosen = 1                       # a kernel with no label files at all: the legacy fixed edge channel
+        if chosen is None:
+            return None, None
+        limit = None
+        for suffix in ("crit", "emergency"):
+            v = self._int(os.path.join(self.hwmon, "temp%d_%s" % (chosen, suffix)))
+            if v is not None and v > 0:
+                limit = v / 1000.0
+                break
+        return value(chosen) / 1000.0, limit
 
     def _hops(self):
         """The PCIe devices between the root port and this card, the card last: the sysfs path names every
@@ -258,8 +299,9 @@ class _Amd:
                "mem_used": self._int(os.path.join(own, "mem_info_vram_used")),
                "mem_total": self._int(os.path.join(own, "mem_info_vram_total"))}
         if self.hwmon:
-            t = self._int(os.path.join(self.hwmon, "temp1_input"))
-            out["temp"] = t / 1000.0 if t is not None else None
+            t, t_limit = self._temperature()
+            out["temp"] = t
+            out["temp_limit"] = t_limit
             p = self._int(os.path.join(self.hwmon, "power1_average"))
             if p is None:
                 p = self._int(os.path.join(self.hwmon, "power1_input"))
@@ -1789,10 +1831,15 @@ class Telemetry:
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
+                # The limit belongs to the card whose temperature is shown (the hottest one), not to another card or a sum.
+                g["temp_limit"] = next((r.get("temp_limit") for _, r in reads
+                                        if g["temp"] is not None and r.get("temp") == g["temp"]
+                                        and r.get("temp_limit") is not None), None)
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
                 s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                              "mem_total": r.get("mem_total"), "temp": r.get("temp"),
+                              "temp_limit": r.get("temp_limit"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"),
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),

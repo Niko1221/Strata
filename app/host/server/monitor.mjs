@@ -97,7 +97,9 @@ function hardwareSnapshot() {
     vramUsedGb:memory.used,
     vramTotalGb:memory.total,
     ramUsedGb:systemReading?.ramUsedGb??null,ramTotalGb:systemReading?.ramTotalGb??hw.ramTotalGb,
-    gpuTempC:aggregate(readings,'temperatureC','max'),tempLimitC:hw.tempLimitC,
+    gpuTempC:aggregate(readings,'temperatureC','max'),
+    // a guessed 90/105 is not a reported limit: only the demo, or an engine's gpu_temp_limit, shows one
+    tempLimitC:demo?hw.tempLimitC:null,
     powerW:reportedPowerW(readings),powerLimitW:reportedPowerW(readings,'powerLimitW'),
     pcieRxMbs:aggregate(readings,'pcieRxMbs'),
     cpuTempC:demo?54:temperatures.cpuTempC,ssdTempC:demo?41:temperatures.ssdTempC,energyWh:round(energyWh(),3),
