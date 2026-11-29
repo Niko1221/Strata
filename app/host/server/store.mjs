@@ -1,6 +1,6 @@
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync, renameSync, unlinkSync } from 'node:fs';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -50,11 +50,20 @@ const DEFAULTS = {
 };
 
 function read() {
+  if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
   try {
-    if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
     const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
     return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
-  } catch {
+  } catch (err) {
+    // A half-written state.json (a crash mid-write) must not silently reset the host: modelsDir,
+    // the installed manifest and the serving key would all be gone with nothing on record. Keep
+    // the corrupt file for inspection, say so, and start from the defaults.
+    try {
+      renameSync(STATE_FILE, `${STATE_FILE}.corrupt`);
+    } catch {
+      /* could not move it (a locked file); leave it in place rather than hiding the evidence */
+    }
+    console.error('[strata] state.json was unreadable, kept aside as state.json.corrupt:', err.message);
     return structuredClone(DEFAULTS);
   }
 }
@@ -146,10 +155,21 @@ export function get() {
 }
 
 export function save() {
+  // temp + rename, like chat-store's writeAtomic: a crash mid-write must not leave a half JSON that
+  // read() would have to treat as corrupt
+  const temp = `${STATE_FILE}.tmp-${process.pid}`;
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    writeFileSync(temp, JSON.stringify(state, null, 2));
+    try {
+      renameSync(temp, STATE_FILE);
+    } catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) throw err;
+      writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));   // a scanner holding the target on Windows: fall back to the old in-place write rather than dropping the save
+      try { unlinkSync(temp); } catch { /* nothing to remove */ }
+    }
   } catch (err) {
     console.error('[strata] could not persist state:', err.message);
+    try { unlinkSync(temp); } catch { /* nothing to remove */ }
   }
 }
 
