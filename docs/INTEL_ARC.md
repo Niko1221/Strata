@@ -635,6 +635,27 @@ both `"drafting": "dflash2"` and `STRATA_INK_DRAFTER=dflash2` in the config's en
 leaves the engine at `dflash2=0`. `--bench` never loads it on this backend (the B70 CI gate that uses it therefore
 measures the plain path), so only the serve route exercises it.
 
+### Hy4-Flash (`strata-hy4`) on Windows
+
+The biggest shape engine builds here too: `engine\src\hy4flash\sycl\build_hy4_sycl_windows.bat` is the Windows form of
+the Linux `build_hy4_sycl.sh` - icx for all of it, the vendored zstd-dec instead of libzstd, no oneMKL. It needed one
+Windows flag, `/DNOMINMAX` (Windows' `min`/`max` macros otherwise break `sycl::max`/`std::max` in the kernels), and
+`/DZSTD_DISABLE_ASM=1`; `/arch:AVX2` is what gives the CPU expert pool its fast kernels (without it the pool reports
+`isa=scalar`). Result: `strata-hy4 0.1.67`, 18.7 MB, 0 errors.
+
+Files: `Hy4-Flash-SQ-64.strata` 62.03 GB, `Hy4-Flash-Engram-Q8.strata` 67.58 GB (streamed), `Hy4-Flash-Vision.strata`
+0.93 GB. The tokenizer comes out of the model with `--export-tokenizer`, and the Terminal server drives it with
+`"arch": "hy4flash"` (`--serve --native SQ --engram ENG`).
+
+**Measured on this PC (63.8 GB RAM, Arc Pro B70, 8K context):** the default pool puts 6,268 experts in VRAM
+(21.67 GiB) and 14,724 in RAM (35.42 GB, 0 cold), loads in 60 s - but the process commits about 70 GB on a 63.8 GB
+machine, so decode pages at **0.6-1.1 tok/s**. `--ram-experts-gb 28` leaves 24 GiB free (11,404 in RAM, 3,320 cold on
+the SSD, 7.42 GB) and gives **1.6 tok/s**; with `/arch:AVX2` as well, **2.0 tok/s** and correct answers (`391`,
+`$0.05`). So the "64 GB RAM" in the model table is a floor with no headroom on Windows: either the pool pages or part of
+it streams. It runs, but not at a speed for interactive use (the Coder IQ1_M is 73 tok/s and IQ3_S 17.7 on the same
+card). One bug seen: `--info` on an Engram file crashes (`0xC0000409`, no output) while `--info` on the model file works
+and the engine serves the Engram normally.
+
 ## Reporting a problem
 
 Open an issue with the card, the driver version, the `sycl-ls` output, the oneAPI version, the model and flags, and the engine's
