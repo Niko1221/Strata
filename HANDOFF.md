@@ -120,3 +120,33 @@ Audited via headless Chromium browser subagent across **Light & Dark themes** an
 2. `NativeModels.tsx`: collapse Expert controls (`KV`, `Low-RAM`, `Layer split`, `GPU roles`, `Drafter`) inside `"Advanced run settings"` disclosure without breaking `ui-r3` / `models-installed-pending` assertions.
 3. Optional header polish: `CPU/GPU temp` readout in `ChatToolbar` (`#7270`), `i-settings` icon in `.nav__bottom`, Settings search bar.
 4. Structural follow-ups: **BUG-1 PR 2** (`node:sqlite` WAL / JSONL chat journal + external media blobs), **BUG-4 (`#7414`)** via PR `#7453`, **BUG-9 (`#7053`)** Control progress localization, **BUG-11 (`#7058`/`#5380`)** V100 / dual-GPU fit alignment, **PR H-2 / UI-5** checkpoints & turn undo, **PR H-3** OS command sandbox, and **PR H-5** Stage 1/2 Harness refactor.
+
+---
+
+## 7. UX, Navigation & Auto-Settings Pass (`owner/app`)
+
+Implemented across commits `2009e4d0e` through `f930e34d3`:
+
+| Area | Commit | Summary |
+| --- | --- | --- |
+| **Models Picker Layout** | `2009e4d0e` | Placed `FamilySwitch` (`Model`) directly above `VersionPicker` inside `.native-choice`; full-width `.family-trigger` dropdown styled with kit tokens |
+| **Sidebar, Icons & Title** | `55413488a` | Moved app + engine version (`formatWindowTitle`) into document title and Tauri main window title (`POST /api/shell/title`); removed redundant `Models` nav link (active state moves to `.enginechip`); collapsed secondary nav links (`Skills`, `Monitor`, `Serving`) uniformly behind `More` when height `< 760px` or sidebar collapsed and showed all three directly above `min-height: 760px` expanded; replaced footer light/dark toggle with Settings shortcut button (`i-settings`, moving theme switch inside `More`); enlarged `i-skills` puzzle tabs and simplified `i-models` to the triangular node network |
+| **Chat UX Polish** | `b2b519657` | Made deliverable filenames and folder names clickable links (`FileCard` `.fcard__link` -> `openInApp`, `FilesSummary` `.fsum__link` -> `openFolder`) matching `Open`; added `.photo-lightbox` centered `<Dialog wide>` preview on clicking attached `.chat-photo__btn` thumbnails (`ChatPhotos.tsx`); added 4th hardware telemetry chip (`CPU / GPU / VRAM / RAM` + `System load` popover, `TelemetryPopover.tsx`); added `.jumplatest--prompt` (`Jump to your last prompt`) beside `.jumplatest` using `i-arrow-up` (`Chat.tsx`) |
+| **Opt-In Auto Settings** | `d3a4d9e20`, `6b3d5dab8` | Added four opt-in switches (all default `false`): `Auto-run Strata at startup` (`shell-prefs.mjs`, `POST /shell/autostart`, OS login helpers in `shell.rs`), `Check for updates automatically` (daily 24h quiet startup check in `App.tsx`), `Auto-load last used model` (`native-control.mjs` `lastLoaded` + `/api/native/auto-load`), and `Auto-generate short chat titles` (`server/chat-title.mjs` + `POST /api/chat/title` + first-turn hook in `store.ts`) |
+| **10-Locale Sync** | `942119656` | Added keys `s9190`–`s9202` across all 10 locale catalogs (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ru`, `pt`, `ko`, `he`) |
+| **UI Probe Scripts** | `f930e34d3` | Updated `scripts/contrast.mjs` and `scripts/luminance.mjs` dark-theme switch helper to open `More` when the standalone footer toggle is absent |
+
+### Verification Results (Section 7)
+
+- **`python scripts/fr_sync.py check`** (`app/host`): exit `0` — `French catalogs complete`.
+- **`npm.cmd run audit`** (`app/host`): exit `0` — `ui audit: clean` (50 icons across 57-symbol sprite, 5/5 motion tokens, kit copy synced).
+- **`npm.cmd run typecheck`** & **`npm.cmd run build`** (`app/host`): exit `0` (`vite build`, 551 modules).
+- **Full `npm.cmd test`** (`app/host`, commit `6b3d5dab8`): exit `0` — **2446 tests | 2298 passed | 0 failed | 148 skipped** (Harness/browser/pi-ai suites skipped when env vars unset).
+- **Rust `cargo test -- --test-threads=1`** (`app/desktop/src-tauri`, `TAURI_CONFIG='{"bundle":{"resources":[]}}'`, commit `942119656`, no Rust changes afterward): exit `0` — **57 passed | 0 failed** (parallel run hit pre-existing `desktoplog::tests::logs_are_pruned_and_saved_into_one_file` shared-env race once).
+- **UI Preview Probes (`http://localhost:5272`, commit `f930e34d3`)**:
+  - `contrast`: PASS across all Light & Dark WCAG AA text, focus-ring (`5.90` vs `3.0`), border, and hover checks.
+  - `measure`: PASS (`10px`, `16px`, `22px` normal & focus: 46–68 chars/line).
+  - `luminance`: PASS across all 9 routes (`launch`, `chat`, `models`, `serving`, `monitor`, `tuning`, `workspace`, `skills`, `settings`).
+- **Browser Visual Audit (`preview:ui` `http://localhost:5272`)**: Verified window title (`Strata v0.1.0 · Engine 0.1.55`), `1440×900` vs `1440×680` uniform `More` collapse, Dark/Light theme switch inside `More`, redesigned `i-skills`/`i-models` icons, `Model` above `Version`, all 4 settings default `false`, and `390×844` zero horizontal overflow.
+- **Live Sandboxed RTX 5070 + `SQ-20` Run (`http://127.0.0.1:18791`)**: Loaded `Inkling-2-Mini SQ-20` (`Ready`, `29 tok/s`), verified `.photo-lightbox` image preview pre-send and post-send, verified opt-in auto-generated short title (`"KV-cache quantization explanation"`), verified live 4th telemetry chip (`CPU 19% · GPU 2% · VRAM 10.8/12 GB · RAM 32.3/63 GB` + `System load` popover), verified `.jumplatest--prompt` / `.jumplatest` scrolling, toggled setting back OFF, and unloaded cleanly. Note: clickable deliverable filename (`FileCard` `.fcard__link`) is covered by `tests/chat-ux-polish.test.mjs`, as the live KV-cache chat produced prose rather than a file deliverable.
+
