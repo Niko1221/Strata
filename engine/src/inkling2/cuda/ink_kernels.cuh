@@ -1,3 +1,4 @@
+#include <climits>
 // engine/src/inkling2/cuda/ink_kernels.cuh - Fused Inkling2Loop Kernels + Dense Projections + Exact 2-Stage Screened Unembed
 //
 // MIT License
@@ -1374,6 +1375,38 @@ __global__ void __launch_bounds__(256) k_ink_gemv_f32(
     }
 }
 
+// STRATA_INK_CMP: FP32 GEMV for small N (<= 256 rows): one CTA per row, 8 warps over K (x1.3..x2.4 on a CMP 170HX; other summation order, ~2e-7)
+template <int MAX_M>
+__global__ void __launch_bounds__(256) k_ink_gemv_f32_rowcta(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    INK_PDL_WAIT();
+    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float4* wr = reinterpret_cast<const float4*>(W + (size_t)row * K);
+    const int K4 = K >> 2;
+    float acc[MAX_M] = {};
+    for (int k4 = threadIdx.x; k4 < K4; k4 += 256) {
+        const float4 wv = __ldg(wr + k4);
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) if (m < M) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(X + (size_t)m * K) + k4);
+            acc[m] = fmaf(wv.x, xv.x, acc[m]); acc[m] = fmaf(wv.y, xv.y, acc[m]); acc[m] = fmaf(wv.z, xv.z, acc[m]); acc[m] = fmaf(wv.w, xv.w, acc[m]);
+        }
+    }
+    __shared__ float s[MAX_M][8];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) if (m < M) { const float v = warp_sum(acc[m]); if (lane == 0) s[m][warp] = v; }
+    __syncthreads();
+    if (threadIdx.x < MAX_M && threadIdx.x < M) {
+        float v = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += s[threadIdx.x][w];
+        Y[(size_t)threadIdx.x * N + row] = v;
+    }
+#endif
+}
+
 // Multi-Projection Fused GEMV descriptor (shares 1 s_x load + 1 launch across up to 5 projections: wq+wr+gate+wk+wv!)
 // 128 threads/CTA (4 warps = 4 output rows/CTA) -> 2x more CTAs across 170 SMs (zero tail-wave stall -> 1,500+ GB/s!)
 struct InkMultiProj {
@@ -1477,6 +1510,90 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_bf16(
         }
     }
 }
+
+
+// ---- STRATA_INK_CMP (sm_80): multi-projection bf16 GEMV on the tensor cores ----
+// W bf16 exact in the mma fragments, X fp32 split into 2 bf16 terms in the kernel, fp32 accumulation: ~3e-6 relative error against the
+// FP32 GEMV (other summation order, not bit-exact), x1.6..x7 from 2 to 16 tokens on a CMP 170HX (FFMA 10 TFLOPS against mma 163 TFLOPS).
+__device__ __forceinline__ void ink_mma_bf16_16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ink_split2_bf16x2(float a, float b, uint32_t& hi, uint32_t& lo) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    const float2 hf = __bfloat1622float2(h);
+    const __nv_bfloat162 l = __floats2bfloat162_rn(a - hf.x, b - hf.y);
+    hi = *reinterpret_cast<const uint32_t*>(&h); lo = *reinterpret_cast<const uint32_t*>(&l);
+}
+template <int NTILE, int KW = 4, int UNR = 2, int KB = 32>   // KB: K values per block and row (32 -> 16 bytes per thread, 64 -> 32 bytes)
+__global__ void __launch_bounds__(32 * KW) k_ink_gemv_multi_bf16_tcx(InkMultiProj mp, const float* __restrict__ X, int M, int K) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    INK_PDL_WAIT();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * 16 + g;
+    const uint8_t* W0 = nullptr; const uint8_t* W1 = nullptr; float* Y0 = nullptr; float* Y1 = nullptr; int N0 = 0, N1 = 0, l0 = 0, l1 = 0;
+    const bool v0 = ink_resolve_multi_proj(mp, r0, W0, Y0, N0, l0);
+    const bool v1 = ink_resolve_multi_proj(mp, r0 + 8, W1, Y1, N1, l1);
+    const uint4* wr0 = v0 ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(W0) + (size_t)l0 * K) : nullptr;
+    const uint4* wr1 = v1 ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(W1) + (size_t)l1 * K) : nullptr;
+    float acc[NTILE][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    constexpr int SUB = KB / 32;            // uint4 per row and thread in a block
+    const int nkb = K / KB;
+#pragma unroll UNR
+    for (int kb = warp; kb < nkb; kb += KW) {
+        uint4 wa[SUB], wb[SUB];
+#pragma unroll
+        for (int s = 0; s < SUB; ++s) {
+            const int q = kb * (KB / 8) + s * 4 + t;   // k = KB kb + 32 s + 8 t
+            wa[s] = v0 ? __ldg(wr0 + q) : make_uint4(0, 0, 0, 0);
+            wb[s] = v1 ? __ldg(wr1 + q) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int nt = 0; nt < NTILE; ++nt) {
+            const int tok = nt * 8 + g;
+#pragma unroll
+            for (int s = 0; s < SUB; ++s) {
+                const int k = kb * KB + s * 32 + 8 * t;
+                float4 x0 = make_float4(0, 0, 0, 0), x1 = x0;
+                if (tok < M) { x0 = __ldg(reinterpret_cast<const float4*>(X + (size_t)tok * K + k)); x1 = __ldg(reinterpret_cast<const float4*>(X + (size_t)tok * K + k + 4)); }
+                uint32_t h0, l0_, h1, l1_, h2, l2, h3, l3;
+                ink_split2_bf16x2(x0.x, x0.y, h0, l0_); ink_split2_bf16x2(x0.z, x0.w, h1, l1_);
+                ink_split2_bf16x2(x1.x, x1.y, h2, l2);  ink_split2_bf16x2(x1.z, x1.w, h3, l3);
+                ink_mma_bf16_16816(acc[nt], wa[s].x, wb[s].x, wa[s].y, wb[s].y, h0, h1);
+                ink_mma_bf16_16816(acc[nt], wa[s].z, wb[s].z, wa[s].w, wb[s].w, h2, h3);
+                ink_mma_bf16_16816(acc[nt], wa[s].x, wb[s].x, wa[s].y, wb[s].y, l0_, l1_);
+                ink_mma_bf16_16816(acc[nt], wa[s].z, wb[s].z, wa[s].w, wb[s].w, l2, l3);
+            }
+        }
+    }
+    __shared__ float s_c[KW][NTILE][4][32];
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s_c[warp][nt][j][lane] = acc[nt][j];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) {
+        float c[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { float v = s_c[0][nt][j][lane];
+#pragma unroll
+            for (int w = 1; w < KW; ++w) v += s_c[w][nt][j][lane]; c[j] = v; }
+        const int ta = nt * 8 + 2 * t, tb = ta + 1;
+        if (v0) { if (ta < M) Y0[(size_t)ta * N0 + l0] = c[0]; if (tb < M) Y0[(size_t)tb * N0 + l0] = c[1]; }
+        if (v1) { if (ta < M) Y1[(size_t)ta * N1 + l1] = c[2]; if (tb < M) Y1[(size_t)tb * N1 + l1] = c[3]; }
+    }
+#endif
+}
+
+// sm_80 paths of STRATA_INK_CMP (tensor-core GEMV / screen / attention / small kernels): only on a compute capability 8.0 card
+inline bool ink_cmp_tc_on(int cc) { return cc == 80 && ink_cmp_on(); }
 
 // GGUF Q8_0 dense matrices on the int8 tensor cores, one kernel for every batch size (decode 1..64 slots and prefill chunks).
 //
@@ -2131,6 +2248,112 @@ __global__ void __launch_bounds__(256) k_ink_screen_pass1_multiM(
             }
         }
     }
+}
+
+// ---- STRATA_INK_CMP (sm_80): pass 1 of the int8 head screen on the tensor cores ----
+// int8 -> fp16 exact (PRMT + magic number), h split once into 2 fp16 terms, mma f16 -> fp32; the max of the lower bounds is reduced in the warp
+// before the atomic (one per warp and token instead of one per row). x2.6 (M=1) .. x19 (M=8) on a CMP 170HX; dot_hat within ~1.6e-6 relative.
+__device__ __forceinline__ void ink_mma_f16_16816b(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// 2 int8 (bytes j, j+1 of w) -> exact half2
+__device__ __forceinline__ uint32_t ink_i8x2_to_h2(uint32_t w, uint32_t sel) {
+    const uint32_t b = __byte_perm(w ^ 0x80808080u, 0x64646464u, sel);          // [k0^0x80, 0x64, k1^0x80, 0x64] -> halves 1024 + k + 128
+    const __half2 r = __hsub2(*reinterpret_cast<const __half2*>(&b), __half2half2(__ushort_as_half((unsigned short)0x6480u)));   // - 1152
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// h fp32 [M][K] -> hs [2][M][K] fp16 (high term, low term), once per call
+__global__ void k_ink_split2_f16(const float* __restrict__ h, __half* __restrict__ hs, int n) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float x = h[i]; const __half hi = __float2half_rn(x);
+        hs[i] = hi; hs[n + i] = __float2half_rn(x - __half2float(hi));
+    }
+#endif
+}
+template <int NTILE, int KW = 4>
+__global__ void __launch_bounds__(32 * KW) k_ink_screen_pass1_tc2(const int8_t* __restrict__ q8, const float* __restrict__ sc, const float* __restrict__ eps,
+                                                                   const __half* __restrict__ hs, const float* __restrict__ h_norm, float* __restrict__ dot_hat,
+                                                                   int* __restrict__ max_lb_bits, int M, int V) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * 16 + g, r1 = r0 + 8;
+    const uint4* w0 = reinterpret_cast<const uint4*>(q8 + (size_t)min(r0, V - 1) * kInkHidden);
+    const uint4* w1 = reinterpret_cast<const uint4*>(q8 + (size_t)min(r1, V - 1) * kInkHidden);
+    const size_t plane = (size_t)M * kInkHidden;
+    float acc[NTILE][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    const int nkb = kInkHidden / 64;
+#pragma unroll 2
+    for (int kb = warp; kb < nkb; kb += KW) {
+        const uint4 va = __ldg(w0 + kb * 4 + t), vb = __ldg(w1 + kb * 4 + t);
+        const uint32_t A[4] = {va.x, va.y, va.z, va.w}, B[4] = {vb.x, vb.y, vb.z, vb.w};
+        uint32_t a0[4], a1[4], a2[4], a3[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { a0[j] = ink_i8x2_to_h2(A[j], 0x7150u); a2[j] = ink_i8x2_to_h2(A[j], 0x7352u);
+                                      a1[j] = ink_i8x2_to_h2(B[j], 0x7150u); a3[j] = ink_i8x2_to_h2(B[j], 0x7352u); }
+#pragma unroll
+        for (int nt = 0; nt < NTILE; ++nt) {
+            const int tok = nt * 8 + g;
+            uint4 hh0 = make_uint4(0, 0, 0, 0), hh1 = hh0, hl0 = hh0, hl1 = hh0;
+            if (tok < M) {
+                const uint4* ph = reinterpret_cast<const uint4*>(hs + (size_t)tok * kInkHidden + kb * 64 + 16 * t);
+                const uint4* pl = reinterpret_cast<const uint4*>(hs + plane + (size_t)tok * kInkHidden + kb * 64 + 16 * t);
+                hh0 = __ldg(ph); hh1 = __ldg(ph + 1); hl0 = __ldg(pl); hl1 = __ldg(pl + 1);
+            }
+            const uint32_t H[8] = {hh0.x, hh0.y, hh0.z, hh0.w, hh1.x, hh1.y, hh1.z, hh1.w};
+            const uint32_t L[8] = {hl0.x, hl0.y, hl0.z, hl0.w, hl1.x, hl1.y, hl1.z, hl1.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ink_mma_f16_16816b(acc[nt], a0[j], a1[j], a2[j], a3[j], H[2 * j], H[2 * j + 1]);
+                ink_mma_f16_16816b(acc[nt], a0[j], a1[j], a2[j], a3[j], L[2 * j], L[2 * j + 1]);
+            }
+        }
+    }
+    __shared__ float s_c[KW][NTILE][4][32];
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s_c[warp][nt][j][lane] = acc[nt][j];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) {
+        float c[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { float v = s_c[0][nt][j][lane];
+#pragma unroll
+            for (int w = 1; w < KW; ++w) v += s_c[w][nt][j][lane]; c[j] = v; }
+        int ordm[2] = {INT_MIN, INT_MIN};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = (j < 2) ? r0 : r1, m = nt * 8 + 2 * t + (j & 1);
+            if (row < V && m < M) {
+                const float d = c[j] * sc[row];
+                dot_hat[(size_t)m * V + row] = d;
+                const float lb = d - eps[row] * h_norm[m];
+                const uint32_t b = __float_as_uint(lb);
+                ordm[j & 1] = max(ordm[j & 1], (int)(b ^ ((b >> 31) ? 0x7FFFFFFFu : 0u)));
+            }
+        }
+        if (max_lb_bits) {
+#pragma unroll
+            for (int jm = 0; jm < 2; ++jm) {
+                int v = ordm[jm];
+                v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4)); v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8)); v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
+                const int m = nt * 8 + 2 * t + jm;
+                if (g == 0 && m < M && v != INT_MIN) atomicMax(&max_lb_bits[m], v);
+            }
+        }
+    }
+#endif
 }
 
 // Keep single-M signature wrapper for ink_kernel_test compatibility

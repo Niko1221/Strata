@@ -89,6 +89,9 @@ struct InkMoeWorkspace {
     InkQ8_1_G64* hq_sk = nullptr;   // [P, 18]
     InkQ8_1_G32* xq_g32 = nullptr;  // [M, 72] (native GGUF DP4A activation reuse)
     InkQ8_1_G32* hq_g32 = nullptr;  // [P, 36]
+    __half*  x_h      = nullptr;    // [M, 2304] x clamped to fp16 (STRATA_INK_CMP tensor-core experts)
+    __half*  h_h      = nullptr;    // [P, 1152] h clamped to fp16 (written by the STRATA_INK_CMP tensor-core gate/up)
+    bool     compact  = false;
     void*    raw_buf  = nullptr;
     size_t   raw_bytes = 0;
     int      cap_M    = 0;
@@ -131,6 +134,10 @@ struct InkMoeWorkspace {
         const size_t o_hqsk    = bump(compact_sf4_only ? 256u : (P * (kInkInter / 64) * sizeof(InkQ8_1_G64)));
         const size_t o_xqg32   = bump(compact_sf4_only ? 256u : (M * (kInkHidden / 32) * sizeof(InkQ8_1_G32)));
         const size_t o_hqg32   = bump(compact_sf4_only ? 256u : (P * (kInkInter / 32) * sizeof(InkQ8_1_G32)));
+        const bool cmp_ws = !compact_sf4_only && ink_cmp_on();   // STRATA_INK_CMP only: fp16 x / h for the tensor-core expert kernels
+        const size_t o_xh      = cmp_ws ? bump(M * kInkHidden * 2) : 0;
+        const size_t o_hh      = cmp_ws ? bump(P * kInkInter * 2) : 0;
+        compact = compact_sf4_only;
 
         raw_bytes = off;
         {
@@ -161,6 +168,8 @@ struct InkMoeWorkspace {
         hq_sk      = (InkQ8_1_G64*)(base + o_hqsk);
         xq_g32     = (InkQ8_1_G32*)(base + o_xqg32);
         hq_g32     = (InkQ8_1_G32*)(base + o_hqg32);
+        x_h        = cmp_ws ? (__half*)(base + o_xh) : nullptr;
+        h_h        = cmp_ws ? (__half*)(base + o_hh) : nullptr;
     }
 
     void free_all() {
@@ -260,6 +269,178 @@ __global__ void __launch_bounds__(32) k_ink_router_select_topk8(
             float op = __shfl_xor_sync(0xFFFFFFFFu, mp, o);
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mp = op; }
         }
+        best_id[k] = mi;
+        best_p[k] = mp;
+        psum += mp;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (id[j] == mi) sc[j] = -1e30f;
+        }
+    }
+    // Opt-in TAIL SKIP (ink_tail_skip.cuh): every lane holds the same best_id / best_p, so drop_mask is warp-uniform.
+    uint32_t drop_mask = 0;     // slots skipped (no expert, weight 0)
+    uint32_t sub_mask = 0;      // slots swapped for a resident fallback expert
+    int sub_id[kInkTopK];
+    float kept_psum = psum;
+    // cold = not in VRAM: the virtual hot mask when given, else the real tier of the expert (2 = cold)
+    uint32_t cold_mask = 0;
+    if (ta.cnt || ta.cold_only || ta.mode_fb) {
+#pragma unroll
+        for (int k = 0; k < kInkTopK; ++k) {
+            bool cold = true;
+            if (ta.hot) cold = ta.hot[ta.ip * kInkExperts + best_id[k]] == 0;
+            else if (ta.ex) cold = static_cast<const InkExpertDev*>(ta.ex)[best_id[k]].tier == 2;
+            if (cold) cold_mask |= (1u << k);
+        }
+    }
+    if (ta.cnt && lane == 0 && (ta.ex || ta.hot)) {
+        unsigned long long* c = ta.cnt + (size_t)ta.visit * kInkTailStatW;
+        atomicAdd(c + 12, (unsigned long long)__popc(cold_mask));
+    }
+    if (ta.on) {
+        float dropped_share = 0.0f, dropped_p = 0.0f;
+        const float inv_ps = 1.0f / (psum + 1e-20f);
+        uint32_t cand = 0;
+#pragma unroll
+        for (int k = kInkTopK - 1; k >= 1; --k) {
+            if (k < ta.first_rank0) continue;
+            if (ta.cold_only && !(cold_mask & (1u << k))) continue;
+            const float s = best_p[k] * inv_ps;
+            if (s <= ta.thr && (ta.cap <= 0.0f || dropped_share + s <= ta.cap)) {
+                cand |= (1u << k);
+                dropped_share += s;
+                dropped_p += best_p[k];
+            }
+        }
+        if (ta.mask_out && lane == 0) ta.mask_out[tok] = (int)cand;   // calibration: the candidates are only recorded
+        if (!ta.calib) {
+            if (ta.mode_fb && ta.fb) {
+#pragma unroll
+                for (int k = 1; k < kInkTopK; ++k) {
+                    sub_id[k] = -1;
+                    if (cand & (1u << k)) {
+                        const int t = (int)ta.fb[ta.ip * kInkExperts + best_id[k]];
+                        bool tcold = true;
+                        if (ta.hot) tcold = ta.hot[ta.ip * kInkExperts + t] == 0;
+                        else if (ta.ex) tcold = static_cast<const InkExpertDev*>(ta.ex)[t].tier == 2;
+                        if (!tcold) { sub_mask |= (1u << k); sub_id[k] = t; }
+                        else drop_mask |= (1u << k);
+                    }
+                }
+            } else {
+                drop_mask = cand;
+            }
+            if (ta.renorm && drop_mask) {
+                float dp = 0.0f;
+#pragma unroll
+                for (int k = 1; k < kInkTopK; ++k) if (drop_mask & (1u << k)) dp += best_p[k];
+                kept_psum = psum - dp;
+            }
+        }
+        const uint32_t applied = drop_mask | sub_mask;
+        if (ta.cnt && lane == 0) {
+            unsigned long long* c = ta.cnt + (size_t)ta.visit * kInkTailStatW;
+            atomicAdd(c + 0, 1ull);
+            if (applied) {
+#pragma unroll
+                for (int k = 1; k < kInkTopK; ++k) if (applied & (1u << k)) atomicAdd(c + 1 + k, 1ull);
+                atomicAdd(c + 9, (unsigned long long)(dropped_share * 1.0e6f + 0.5f));
+                if (ta.ex || ta.hot) atomicAdd(c + 13, (unsigned long long)__popc(applied & cold_mask));
+            }
+        }
+        if (drop_mask) {
+            const int nd = __popc(drop_mask);
+            const int first = __ffs(drop_mask) - 1;
+#pragma unroll
+            for (int k = 1; k < kInkTopK; ++k) {
+                if (drop_mask & (1u << k)) {
+                    float* row = ta.y_pair + ((size_t)tok * kInkTopK + k) * kInkHidden;
+                    if (ta.comp && k == first) {   // the layer's mean drift of a skipped expert, once per skipped slot
+                        const float* cb = ta.comp + (size_t)ta.ip * kInkHidden;
+                        const float sc = ta.comp_scale * (float)nd;
+                        for (int d = lane; d < kInkHidden; d += 32) row[d] = cb[d] * sc;
+                    } else {
+                        for (int d = lane; d < kInkHidden; d += 32) row[d] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+    if (lane < kInkTopK) {
+        const float inv = route_scale / (kept_psum + 1e-20f);
+        if (ta.on && (drop_mask & (1u << lane))) {
+            topk_idx[(size_t)tok * kInkTopK + lane] = ta.cnt ? -(best_id[lane] + 2) : -1;   // with the counters on the id stays readable: -(id + 2)
+            topk_w[(size_t)tok * kInkTopK + lane] = 0.0f;
+        } else if (ta.on && (sub_mask & (1u << lane))) {
+            topk_idx[(size_t)tok * kInkTopK + lane] = sub_id[lane];   // a resident expert instead of the cold one, the original weight
+            topk_w[(size_t)tok * kInkTopK + lane] = best_p[lane] * inv;
+        } else {
+            topk_idx[(size_t)tok * kInkTopK + lane] = best_id[lane];
+            topk_w[(size_t)tok * kInkTopK + lane] = best_p[lane] * inv;
+        }
+    }
+}
+
+// STRATA_INK_CMP: k_ink_router_select_topk8 with the warp argmax done by __reduce_max_sync / __reduce_min_sync (sm_80): the same selection, bit for bit
+__global__ void __launch_bounds__(32) k_ink_router_select_topk8_cmp(
+    const float* __restrict__ r_logits, // [M, 128]
+    const float* __restrict__ gate_b,   // [128]
+    int32_t* __restrict__ topk_idx,     // [M, 8]
+    float* __restrict__ topk_w,         // [M, 8]
+    float route_scale,
+    int M,
+    InkTailArgs ta) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
+    const int tok = blockIdx.x;
+    if (tok >= M) return;
+    const int lane = threadIdx.x;
+    const float* lg = r_logits + (size_t)tok * kInkExperts;
+
+    float sc[4], pr[4];
+    int id[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = lane + 32 * j;
+        const float p = 1.0f / (1.0f + expf(-lg[e]));
+        id[j] = e;
+        pr[j] = p;
+        sc[j] = p + gate_b[e];
+    }
+
+    int best_id[kInkTopK];
+    float best_p[kInkTopK];
+    float psum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kInkTopK; ++k) {
+        float mv = -1e30f;
+        int mi = 1000000;
+        float mp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (sc[j] > mv || (sc[j] == mv && id[j] < mi)) {
+                mv = sc[j]; mi = id[j]; mp = pr[j];
+            }
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // no __reduce_*_sync before sm_80 (the kernel is only launched on sm_80)
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, o);
+            int   oi = __shfl_xor_sync(0xFFFFFFFFu, mi, o);
+            float op = __shfl_xor_sync(0xFFFFFFFFu, mp, o);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mp = op; }
+        }
+#else
+        {
+            const float mz = (mv == 0.0f) ? 0.0f : mv;   // -0 == +0 as in the float comparison of the original
+            const uint32_t u = __float_as_uint(mz);
+            const uint32_t key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            const uint32_t kmax = __reduce_max_sync(0xFFFFFFFFu, key);
+            const uint32_t imin = __reduce_min_sync(0xFFFFFFFFu, key == kmax ? (uint32_t)mi : 0xFFFFFFFFu);
+            mp = __shfl_sync(0xFFFFFFFFu, mp, (int)(imin & 31u));
+            mv = __shfl_sync(0xFFFFFFFFu, mv, (int)(imin & 31u));
+            mi = (int)imin;
+        }
+#endif
         best_id[k] = mi;
         best_p[k] = mp;
         psum += mp;
@@ -1854,6 +2035,38 @@ __device__ __forceinline__ void sk_paired2_dot_1152(
     }
 }
 
+
+// ---- sm_80 (CMP 170HX) exact integer decodes to fp16, no I2F / F2F conversions ----
+// E2M1 (2 nibbles of one byte): magnitude bits -> fp16 bits 9..11, sign -> bit 15; value * 2^14 is exact.
+__device__ __forceinline__ uint32_t ink_e2m1x2_h2bits_scaled(uint32_t t) {
+    return ((t << 9) & 0x00000E00u) | ((t << 12) & 0x00008000u) | ((t << 21) & 0x0E000000u) | ((t << 24) & 0x80000000u);
+}
+// E4M3FN (2 bytes): eeeemmm -> fp16 bits 7..13, sign -> bit 15; value * 2^8 is exact. mag 0x7F (NaN) -> +0 as the float path.
+__device__ __forceinline__ uint32_t ink_e4m3x2_h2bits_scaled(uint32_t u) {
+    uint32_t r = ((u & 0x7Fu) << 7) | ((u & 0x80u) << 8) | ((u & 0x7F00u) << 15) | ((u & 0x8000u) << 16);
+    if ((u & 0x7Fu) == 0x7Fu) r &= 0xFFFF0000u;
+    if ((u & 0x7F00u) == 0x7F00u) r &= 0x0000FFFFu;
+    return r;
+}
+__device__ __forceinline__ __half2 ink_h2_from_bits(uint32_t r) { return *reinterpret_cast<const __half2*>(&r); }
+// E2M1 x8 (one 32-bit word) -> 4 exact half2 with byte permutes: every E2M1 magnitude {0,.5,1,1.5,2,3,4,6} is an fp16 whose low byte is 0,
+// so one PRMT looks up the high bytes of 4 weights in an 8-byte table, two more PRMT place them, and the signs are moved in with PRMT + LOP3.
+// About 2.25 integer ops per weight instead of ~4.5 (shift/mask) or the I2F/F2F float path; the same fp16 bits.
+__device__ __forceinline__ void ink_e2m1x8_prmt(uint32_t w, __half2* h) {
+    // magnitudes: one PRMT into the table of high bytes for 4 weights; signs: one PRMT takes bit 3 (via w << 4) or bit 7 of each byte of w
+    // into bit 7 of the 4 output bytes; 4 PRMT place the high bytes into half2. 13 operations for 8 weights.
+    const uint32_t m = w & 0x77777777u, s4 = w << 4;
+    const uint32_t o1 = __byte_perm(0x3E3C3800u, 0x46444240u, m) | (__byte_perm(s4, w, 0x5140u) & 0x80808080u);
+    const uint32_t o2 = __byte_perm(0x3E3C3800u, 0x46444240u, m >> 16) | (__byte_perm(s4, w, 0x7362u) & 0x80808080u);
+    h[0] = ink_h2_from_bits(__byte_perm(o1, 0u, 0x1404u)); h[1] = ink_h2_from_bits(__byte_perm(o1, 0u, 0x3424u));
+    h[2] = ink_h2_from_bits(__byte_perm(o2, 0u, 0x1404u)); h[3] = ink_h2_from_bits(__byte_perm(o2, 0u, 0x3424u));
+}
+// One byte (2 nibbles) -> half2 bits, same table.
+__device__ __forceinline__ uint32_t ink_e2m1x2_prmt_bits(uint32_t b) {
+    const uint32_t p = __byte_perm(0x3E3C3800u, 0x46444240u, b & 0x77u);
+    const uint32_t sg = b & 0x88u;
+    return __byte_perm(p, 0u, 0x1404u) | (__byte_perm(sg << 4, sg, 0x4000u) & 0x80008000u);
+}
 // Fast inline __half2 weight decode (8 registers = 16 weights) + 2-accumulator LDS.128 dot across ALL n_e tokens!
 __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half2 (&w)[8]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
@@ -1861,12 +2074,20 @@ __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half
         __half2_raw r = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)b, __NV_E2M1);
         return *reinterpret_cast<const __half2*>(&r);
     };
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    // CMP 170HX / sm_80 (no hardware FP4 convert): place each E2M1 nibble's 3 magnitude bits at fp16 bits 9..11 and its sign at
+    // bit 15 (integer ops only, no I2F/F2F), then one HMUL2 by 2^14 restores the exact value (0.5..6 and +-0 are exact in fp16):
+    // bit for bit the same half2 as the float path below.
+    ink_e2m1x8_prmt(w0, &w[0]);
+    ink_e2m1x8_prmt(w1, &w[4]);
+    return;
 #else
     auto c2 = [](uint8_t b) -> __half2 {
         float2 f = e2m1x2_byte_to_f32x2(b);
         return __floats2half2_rn(f.x, f.y);
     };
 #endif
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 800)
     w[0] = c2((uint8_t)(w0 & 0xFFu));
     w[1] = c2((uint8_t)((w0 >> 8) & 0xFFu));
     w[2] = c2((uint8_t)((w0 >> 16) & 0xFFu));
@@ -1875,6 +2096,7 @@ __device__ __forceinline__ void sf4_decode16_h2(uint32_t w0, uint32_t w1, __half
     w[5] = c2((uint8_t)((w1 >> 8) & 0xFFu));
     w[6] = c2((uint8_t)((w1 >> 16) & 0xFFu));
     w[7] = c2((uint8_t)(w1 >> 24));
+#endif
 }
 
 __device__ __forceinline__ void mx8_decode16_h2(const uint4& wv, __half2 (&w)[8]) {
@@ -1883,6 +2105,9 @@ __device__ __forceinline__ void mx8_decode16_h2(const uint4& wv, __half2 (&w)[8]
         __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)u, __NV_E4M3);
         return *reinterpret_cast<const __half2*>(&r);
     };
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    const __half2 k2p8 = __half2half2(__ushort_as_half((unsigned short)0x5C00u));
+    auto c2 = [&](uint16_t u) -> __half2 { return __hmul2(ink_h2_from_bits(ink_e4m3x2_h2bits_scaled(u)), k2p8); };
 #else
     auto c2 = [](uint16_t u) -> __half2 {
         float2 f = e4m3x2_to_f32x2(u);
@@ -1911,6 +2136,446 @@ __device__ __forceinline__ float dot16_h2_2acc(const __half2 (&w)[8], const __ha
     a1 = __hfma2(w[7], x1[3], a1);
     const float2 f = __half22float2(__hadd2(a0, a1));
     return f.x + f.y;
+}
+
+
+// ---- STRATA_INK_CMP (sm_80): SF4 experts on the tensor cores for M >= 8 ----
+// E2M1 weight x E4M3 scale exact in fp16, x / h in clamped fp16 as the original staging does, mma f16 -> fp32.
+// x1.14 (M=8) .. x2.8 (M=64) against the scalar kernel, x2.7..x3.3 against k_ink_moe_fp16tc_v2, x1.15 against the 64-token prefill (M=2048), on a CMP 170HX.
+__device__ __forceinline__ void ink_mma_f16_16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t ink_h2u(__half2 h) { return *reinterpret_cast<const uint32_t*>(&h); }
+// E4M3 -> fp16 (exact, NaN -> 0 comme e4m3_to_f32)
+__device__ __forceinline__ __half ink_e4m3_to_half(uint32_t c) {
+    const uint32_t r = ink_e4m3x2_h2bits_scaled(c & 0xFFu);
+    return __hmul(__ushort_as_half((unsigned short)(r & 0xFFFFu)), __ushort_as_half((unsigned short)0x5C00u));
+}
+// 16 bytes (32 E2M1 weights) of a row + 2 scales -> 16 half2 = weight * scale (exact)
+__device__ __forceinline__ void ink_sf4_row32_scaled(const uint4 v, uint32_t sc2, __half2 (&h)[16]) {
+    ink_e2m1x8_prmt(v.x, &h[0]); ink_e2m1x8_prmt(v.y, &h[4]); ink_e2m1x8_prmt(v.z, &h[8]); ink_e2m1x8_prmt(v.w, &h[12]);
+    const __half2 s0 = __half2half2(ink_e4m3_to_half(sc2 & 0xFFu)), s1 = __half2half2(ink_e4m3_to_half((sc2 >> 8) & 0xFFu));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) h[i] = __hmul2(h[i], s0);
+#pragma unroll
+    for (int i = 8; i < 16; ++i) h[i] = __hmul2(h[i], s1);
+}
+
+// x fp32 -> clamped fp16 (the same conversion as the staging of the original kernels), once per call
+__global__ void k_ink_x_to_half_clamped(const float* __restrict__ x, __half* __restrict__ xh, int n2) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n2; i += gridDim.x * blockDim.x) {
+        const float2 f = reinterpret_cast<const float2*>(x)[i];
+        reinterpret_cast<__half2*>(xh)[i] = __floats2half2_rn(fminf(fmaxf(f.x, -65504.0f), 65504.0f), fminf(fmaxf(f.y, -65504.0f), 65504.0f));
+    }
+#endif
+}
+// No staging: x (gu) / h (dn) read as fp16 from a clamped global buffer (k_ink_x_to_half_clamped / written by gu), NT tiles of 8 tokens
+template <int NT, int WPC = 4>
+__global__ void __launch_bounds__(32 * WPC) k_ink_moe_gu_sf4_tcg(const uint8_t* __restrict__ sec4_base, const InkExpertDev* __restrict__ experts, InkMoeTables tb,
+                                                                const __half* __restrict__ x_h, float* __restrict__ h_f32, __half* __restrict__ h_h) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    INK_PDL_WAIT();
+    const int ai = blockIdx.y;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const int row0 = tb.off[e], n_total = tb.cnt[e];
+    const InkExpertDev ed = experts[e];
+    if (ed.tier > 1 || ed.gu_code != FMT_SF4) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int feat = (blockIdx.x * WPC + warp) * 8 + g;
+    const uint8_t* body = sec4_base + ed.body_off;
+    constexpr int W_P_ROW = kInkHidden / 2, W_S_ROW = kInkHidden / 16;
+    const uint8_t* base_p = body + 16;
+    const uint8_t* base_s = base_p + (size_t)(2 * kInkInter) * W_P_ROW;
+    const uint4* pg = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * feat) * W_P_ROW);
+    const uint4* pu = reinterpret_cast<const uint4*>(base_p + (size_t)(2 * feat + 1) * W_P_ROW);
+    const uint16_t* sg = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat) * W_S_ROW);
+    const uint16_t* su = reinterpret_cast<const uint16_t*>(base_s + (size_t)(2 * feat + 1) * W_S_ROW);
+    const float2 h01 = *reinterpret_cast<const float2*>(body);
+    const float w_outer = h01.x / h01.y;
+    for (int off_m = 0; off_m < n_total; off_m += NT * 8) {
+        const int n_e = min(NT * 8, n_total - off_m);
+        const __half* xr[NT];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) { const int m = nt * 8 + g; xr[nt] = (m < n_e) ? x_h + (size_t)tb.tok_idx[row0 + off_m + m] * kInkHidden : nullptr; }
+        float acc[NT][4];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+#pragma unroll 1
+        for (int seg = 0; seg < kInkHidden / 128; ++seg) {
+            const int q = seg * 4 + t;
+            const uint4 vg = __ldg(pg + q), vu = __ldg(pu + q);
+            const uint32_t scg = __ldg(sg + q), scu = __ldg(su + q);
+            __half2 hg[16], hu[16];
+            ink_sf4_row32_scaled(vg, scg, hg);
+            ink_sf4_row32_scaled(vu, scu, hu);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                uint4 xa = make_uint4(0, 0, 0, 0), xb = xa, xc = xa, xd = xa;
+                if (xr[nt]) { const uint4* p = reinterpret_cast<const uint4*>(xr[nt] + seg * 128 + 32 * t); xa = __ldg(p); xb = __ldg(p + 1); xc = __ldg(p + 2); xd = __ldg(p + 3); }
+                const uint32_t X[16] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w, xc.x, xc.y, xc.z, xc.w, xd.x, xd.y, xd.z, xd.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    ink_mma_f16_16816(acc[nt], ink_h2u(hg[2 * j]), ink_h2u(hu[2 * j]), ink_h2u(hg[2 * j + 1]), ink_h2u(hu[2 * j + 1]), X[2 * j], X[2 * j + 1]);
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int tk = nt * 8 + 2 * t + hh;
+                if (tk < n_e) {
+                    const float hv = situ_f32(acc[nt][hh] * w_outer, acc[nt][2 + hh] * w_outer);
+                    const size_t o = (size_t)(row0 + off_m + tk) * kInkInter + feat;
+                    h_f32[o] = hv;
+                    if (h_h) h_h[o] = __float2half_rn(fminf(fmaxf(hv, -65504.0f), 65504.0f));
+                }
+            }
+    }
+#endif
+}
+template <int NT, int WPC = 4>
+__global__ void __launch_bounds__(32 * WPC) k_ink_moe_dn_sf4_tcg(const uint8_t* __restrict__ sec4_base, const InkExpertDev* __restrict__ experts, InkMoeTables tb,
+                                                                const __half* __restrict__ h_h, const float* __restrict__ topk_w, float* __restrict__ y_pair) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    INK_PDL_WAIT();
+    const int ai = blockIdx.y;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const int row0 = tb.off[e], n_total = tb.cnt[e];
+    const InkExpertDev ed = experts[e];
+    if (ed.tier > 1 || ed.dn_code != FMT_SF4) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = (blockIdx.x * WPC + warp) * 16 + g, r1 = r0 + 8;
+    const uint8_t* body = sec4_base + ed.body_off;
+    constexpr int W_P_ROW = kInkInter / 2, W_S_ROW = kInkInter / 16;
+    const uint8_t* base_p = body + ed.dn_off;
+    const uint8_t* base_s = base_p + (size_t)kInkHidden * W_P_ROW;
+    const uint4* p0 = reinterpret_cast<const uint4*>(base_p + (size_t)r0 * W_P_ROW);
+    const uint4* p1 = reinterpret_cast<const uint4*>(base_p + (size_t)r1 * W_P_ROW);
+    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(base_s + (size_t)r0 * W_S_ROW);
+    const uint16_t* s1 = reinterpret_cast<const uint16_t*>(base_s + (size_t)r1 * W_S_ROW);
+    const float2 h23 = *reinterpret_cast<const float2*>(body + 8);
+    const float w_outer = h23.x / h23.y;
+    for (int off_m = 0; off_m < n_total; off_m += NT * 8) {
+        const int n_e = min(NT * 8, n_total - off_m);
+        const __half* xr[NT];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) { const int m = nt * 8 + g; xr[nt] = (m < n_e) ? h_h + (size_t)(row0 + off_m + m) * kInkInter : nullptr; }
+        float acc[NT][4];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+#pragma unroll 1
+        for (int seg = 0; seg < kInkInter / 128; ++seg) {
+            const int q = seg * 4 + t;
+            const uint4 va = __ldg(p0 + q), vb = __ldg(p1 + q);
+            const uint32_t sa = __ldg(s0 + q), sb = __ldg(s1 + q);
+            __half2 ha[16], hb[16];
+            ink_sf4_row32_scaled(va, sa, ha);
+            ink_sf4_row32_scaled(vb, sb, hb);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                uint4 xa = make_uint4(0, 0, 0, 0), xb = xa, xc = xa, xd = xa;
+                if (xr[nt]) { const uint4* p = reinterpret_cast<const uint4*>(xr[nt] + seg * 128 + 32 * t); xa = __ldg(p); xb = __ldg(p + 1); xc = __ldg(p + 2); xd = __ldg(p + 3); }
+                const uint32_t X[16] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w, xc.x, xc.y, xc.z, xc.w, xd.x, xd.y, xd.z, xd.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    ink_mma_f16_16816(acc[nt], ink_h2u(ha[2 * j]), ink_h2u(hb[2 * j]), ink_h2u(ha[2 * j + 1]), ink_h2u(hb[2 * j + 1]), X[2 * j], X[2 * j + 1]);
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int tk = nt * 8 + 2 * t + hh;
+                if (tk < n_e) {
+                    const int pid = tb.pairs[row0 + off_m + tk];
+                    const float rw = topk_w[pid];
+                    y_pair[(size_t)pid * kInkHidden + r0] = acc[nt][hh] * w_outer * rw;
+                    y_pair[(size_t)pid * kInkHidden + r1] = acc[nt][2 + hh] * w_outer * rw;
+                }
+            }
+    }
+#endif
+}
+
+// ---- STRATA_INK_CMP: SF4 expert prefill as a grouped GEMM (64 tokens x 128 rows per CTA, x in shared memory) ----
+__device__ __forceinline__ void ink_cp_async16_pf(void* smem, const void* gmem, bool pred) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    (void)smem; (void)gmem; (void)pred; __trap();
+#else
+    const unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
+    const int sz = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(gmem), "r"(sz));
+#endif
+}
+__device__ __forceinline__ void ink_cp_commit() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N> __device__ __forceinline__ void ink_cp_wait() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+
+constexpr int kPfTok = 64, kPfKC = 128, kPfStride = kPfKC + 8;   // halves
+
+
+// 2 tiles of 16 rows per warp (half the shared-memory x traffic): +9..10 % on the expert prefill
+// GU=true: W gate/up [2304 x 2304], output h (SiTU); GU=false: W down [2304 x 1152], output y_pair * topk_w
+// grid: (rows/128, tiles of up to 64 tokens, nact); tiles past the expert's token count return at once
+template <bool GU>
+__global__ void __launch_bounds__(256) k_ink_moe_sf4_pf_tc2(const uint8_t* __restrict__ sec4_base, const InkExpertDev* __restrict__ experts, InkMoeTables tb,
+                                                          const __half* __restrict__ act_h, const float* __restrict__ topk_w,
+                                                          float* __restrict__ out_f32, __half* __restrict__ out_h) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    constexpr int K = GU ? kInkHidden : kInkInter;
+    const int ai = blockIdx.z;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const int row0 = tb.off[e], n_total = tb.cnt[e];
+    const int tok0 = blockIdx.y * kPfTok;
+    if (tok0 >= n_total) return;
+    const InkExpertDev ed = experts[e];
+    if (ed.tier > 1 || (GU ? ed.gu_code : ed.dn_code) != FMT_SF4) return;
+    const int n_e = min(kPfTok, n_total - tok0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const uint8_t* body = sec4_base + ed.body_off;
+    constexpr int W_P_ROW = K / 2, W_S_ROW = K / 16;
+    const uint8_t* base_p = GU ? body + 16 : body + ed.dn_off;
+    const uint8_t* base_s = base_p + (size_t)(GU ? 2 * kInkInter : kInkHidden) * W_P_ROW;
+    int ra[2], rb[2];   // 2 tiles of 16 rows per warp
+    const uint4* pa[2]; const uint4* pb[2]; const uint16_t* sa[2]; const uint16_t* sb[2];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+        const int tile = (blockIdx.x * 8 + warp) * 2 + rt;
+        if (GU) { const int feat = tile * 8 + g; ra[rt] = 2 * feat; rb[rt] = 2 * feat + 1; }
+        else    { ra[rt] = tile * 16 + g; rb[rt] = ra[rt] + 8; }
+        pa[rt] = reinterpret_cast<const uint4*>(base_p + (size_t)ra[rt] * W_P_ROW);
+        pb[rt] = reinterpret_cast<const uint4*>(base_p + (size_t)rb[rt] * W_P_ROW);
+        sa[rt] = reinterpret_cast<const uint16_t*>(base_s + (size_t)ra[rt] * W_S_ROW);
+        sb[rt] = reinterpret_cast<const uint16_t*>(base_s + (size_t)rb[rt] * W_S_ROW);
+    }
+    float w_outer;
+    { const float2 hh = *reinterpret_cast<const float2*>(body + (GU ? 0 : 8)); w_outer = hh.x / hh.y; }
+
+    __shared__ alignas(16) __half s_x[2][kPfTok][kPfStride];
+    // copy of one K block: 64 tokens x 128 halves = 1024 x 16 bytes, 4 per thread
+    auto load_chunk = [&](int buf, int kc) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = threadIdx.x + i * 256;      // 0..1023
+            const int tk = idx >> 4, c16 = idx & 15;     // token, morceau de 8 halves
+            const bool ok = tk < n_e;
+            const size_t src_row = ok ? (GU ? (size_t)tb.tok_idx[row0 + tok0 + tk] : (size_t)(row0 + tok0 + tk)) : 0;
+            ink_cp_async16_pf(&s_x[buf][tk][c16 * 8], act_h + src_row * K + kc * kPfKC + c16 * 8, ok);
+        }
+        ink_cp_commit();
+    };
+    float acc[2][8][4];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) acc[rt][nt][0] = acc[rt][nt][1] = acc[rt][nt][2] = acc[rt][nt][3] = 0.0f;
+    constexpr int NKC = K / kPfKC;
+    load_chunk(0, 0);
+    for (int kc = 0; kc < NKC; ++kc) {
+        const int q = kc * 4 + t;
+        uint4 va[2], vb[2]; uint32_t s_a[2], s_b[2];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) { va[rt] = __ldg(pa[rt] + q); vb[rt] = __ldg(pb[rt] + q); s_a[rt] = __ldg(sa[rt] + q); s_b[rt] = __ldg(sb[rt] + q); }
+        if (kc + 1 < NKC) { load_chunk((kc + 1) & 1, kc + 1); ink_cp_wait<1>(); } else { ink_cp_wait<0>(); }
+        __syncthreads();
+        __half2 ha[2][16], hb[2][16];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) { ink_sf4_row32_scaled(va[rt], s_a[rt], ha[rt]); ink_sf4_row32_scaled(vb[rt], s_b[rt], hb[rt]); }
+        const __half* xs = &s_x[kc & 1][0][0];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const uint4* xp = reinterpret_cast<const uint4*>(xs + (nt * 8 + g) * kPfStride + 32 * t);
+            const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            const uint32_t X[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    ink_mma_f16_16816(acc[rt][nt], ink_h2u(ha[rt][2 * j]), ink_h2u(hb[rt][2 * j]), ink_h2u(ha[rt][2 * j + 1]), ink_h2u(hb[rt][2 * j + 1]), X[2 * j], X[2 * j + 1]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int tk = nt * 8 + 2 * t + hh;
+            if (tk < n_e) {
+                if (GU) {
+                    const int feat = ra[rt] >> 1;
+                    const float hv = situ_f32(acc[rt][nt][hh] * w_outer, acc[rt][nt][2 + hh] * w_outer);
+                    const size_t o = (size_t)(row0 + tok0 + tk) * kInkInter + feat;
+                    out_f32[o] = hv;
+                    out_h[o] = __float2half_rn(fminf(fmaxf(hv, -65504.0f), 65504.0f));
+                } else {
+                    const int pid = tb.pairs[row0 + tok0 + tk];
+                    const float rw = topk_w[pid];
+                    out_f32[(size_t)pid * kInkHidden + ra[rt]] = acc[rt][nt][hh] * w_outer * rw;
+                    out_f32[(size_t)pid * kInkHidden + rb[rt]] = acc[rt][nt][2 + hh] * w_outer * rw;
+                }
+            }
+        }
+#endif
+}
+
+// STRATA_INK_CMP: the MX8 form of k_ink_moe_sf4_pf_tc2 (a separate kernel, so the SF4 one keeps its code), for layers that are all MX8.
+
+// MX8: 32 E4M3 bytes of a row (2 uint4) + 1 UE8M0 scale -> 16 half2 = weight * 2^(e-127) (E4M3 bits -> fp16 x 2^8, then the power of 2)
+__device__ __forceinline__ uint32_t ink_ue8m0_x2p8_half2(uint32_t e) {
+    if (e == 255u) return 0u;
+    const int n = (int)e - 119;
+    uint32_t b;
+    if (n > 15) b = 0x7C00u;
+    else if (n >= -14) b = (uint32_t)(n + 15) << 10;
+    else if (n >= -24) b = 1u << (n + 24);
+    else b = 0u;
+    return b | (b << 16);
+}
+__device__ __forceinline__ void ink_mx8_row32_scaled(const uint4 v0, const uint4 v1, uint32_t e8, __half2 (&h)[16]) {
+    const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    const uint32_t sb = ink_ue8m0_x2p8_half2(e8 & 0xFFu);
+    const __half2 s = *reinterpret_cast<const __half2*>(&sb);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        h[2 * i]     = __hmul2(ink_h2_from_bits(ink_e4m3x2_h2bits_scaled(w[i] & 0xFFFFu)), s);
+        h[2 * i + 1] = __hmul2(ink_h2_from_bits(ink_e4m3x2_h2bits_scaled(w[i] >> 16)), s);
+    }
+}
+
+template <bool GU>
+__global__ void __launch_bounds__(256) k_ink_moe_mx8_pf_tc2(const uint8_t* __restrict__ sec4_base, const InkExpertDev* __restrict__ experts, InkMoeTables tb,
+                                                          const __half* __restrict__ act_h, const float* __restrict__ topk_w,
+                                                          float* __restrict__ out_f32, __half* __restrict__ out_h) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)   // sm_80 kernel (STRATA_INK_CMP): never launched below sm_80
+    __trap();
+#else
+    constexpr int K = GU ? kInkHidden : kInkInter;
+    const int ai = blockIdx.z;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const int row0 = tb.off[e], n_total = tb.cnt[e];
+    const int tok0 = blockIdx.y * kPfTok;
+    if (tok0 >= n_total) return;
+    const InkExpertDev ed = experts[e];
+    if (ed.tier > 1 || (GU ? ed.gu_code : ed.dn_code) != FMT_MX8) return;
+    const int n_e = min(kPfTok, n_total - tok0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const uint8_t* body = sec4_base + ed.body_off;
+    constexpr int W_P_ROW = K, W_S_ROW = K / 32;
+    const uint8_t* base_p = GU ? body : body + ed.dn_off;
+    const uint8_t* base_s = base_p + (size_t)(GU ? 2 * kInkInter : kInkHidden) * W_P_ROW;
+    int ra[2], rb[2];   // 2 tiles of 16 rows per warp
+    const uint4* pa[2]; const uint4* pb[2]; const uint8_t* sa[2]; const uint8_t* sb[2];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+        const int tile = (blockIdx.x * 8 + warp) * 2 + rt;
+        if (GU) { const int feat = tile * 8 + g; ra[rt] = 2 * feat; rb[rt] = 2 * feat + 1; }
+        else    { ra[rt] = tile * 16 + g; rb[rt] = ra[rt] + 8; }
+        pa[rt] = reinterpret_cast<const uint4*>(base_p + (size_t)ra[rt] * W_P_ROW);
+        pb[rt] = reinterpret_cast<const uint4*>(base_p + (size_t)rb[rt] * W_P_ROW);
+        sa[rt] = base_s + (size_t)ra[rt] * W_S_ROW;
+        sb[rt] = base_s + (size_t)rb[rt] * W_S_ROW;
+    }
+    const float w_outer = 1.0f;
+
+    __shared__ alignas(16) __half s_x[2][kPfTok][kPfStride];
+    // copy of one K block: 64 tokens x 128 halves = 1024 x 16 bytes, 4 per thread
+    auto load_chunk = [&](int buf, int kc) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = threadIdx.x + i * 256;      // 0..1023
+            const int tk = idx >> 4, c16 = idx & 15;     // token, morceau de 8 halves
+            const bool ok = tk < n_e;
+            const size_t src_row = ok ? (GU ? (size_t)tb.tok_idx[row0 + tok0 + tk] : (size_t)(row0 + tok0 + tk)) : 0;
+            ink_cp_async16_pf(&s_x[buf][tk][c16 * 8], act_h + src_row * K + kc * kPfKC + c16 * 8, ok);
+        }
+        ink_cp_commit();
+    };
+    float acc[2][8][4];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) acc[rt][nt][0] = acc[rt][nt][1] = acc[rt][nt][2] = acc[rt][nt][3] = 0.0f;
+    constexpr int NKC = K / kPfKC;
+    load_chunk(0, 0);
+    for (int kc = 0; kc < NKC; ++kc) {
+        const int q = kc * 8 + 2 * t;   // 32 E4M3 bytes per thread: k = 128 kc + 32 t
+        uint4 va[2], va1[2], vb[2], vb1[2]; uint32_t s_a[2], s_b[2];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) { va[rt] = __ldg(pa[rt] + q); va1[rt] = __ldg(pa[rt] + q + 1); vb[rt] = __ldg(pb[rt] + q); vb1[rt] = __ldg(pb[rt] + q + 1);
+                                        s_a[rt] = __ldg(sa[rt] + kc * 4 + t); s_b[rt] = __ldg(sb[rt] + kc * 4 + t); }
+        if (kc + 1 < NKC) { load_chunk((kc + 1) & 1, kc + 1); ink_cp_wait<1>(); } else { ink_cp_wait<0>(); }
+        __syncthreads();
+        __half2 ha[2][16], hb[2][16];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) { ink_mx8_row32_scaled(va[rt], va1[rt], s_a[rt], ha[rt]); ink_mx8_row32_scaled(vb[rt], vb1[rt], s_b[rt], hb[rt]); }
+        const __half* xs = &s_x[kc & 1][0][0];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const uint4* xp = reinterpret_cast<const uint4*>(xs + (nt * 8 + g) * kPfStride + 32 * t);
+            const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            const uint32_t X[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    ink_mma_f16_16816(acc[rt][nt], ink_h2u(ha[rt][2 * j]), ink_h2u(hb[rt][2 * j]), ink_h2u(ha[rt][2 * j + 1]), ink_h2u(hb[rt][2 * j + 1]), X[2 * j], X[2 * j + 1]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt)
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int tk = nt * 8 + 2 * t + hh;
+            if (tk < n_e) {
+                if (GU) {
+                    const int feat = ra[rt] >> 1;
+                    const float hv = situ_f32(acc[rt][nt][hh] * w_outer, acc[rt][nt][2 + hh] * w_outer);
+                    const size_t o = (size_t)(row0 + tok0 + tk) * kInkInter + feat;
+                    out_f32[o] = hv;
+                    out_h[o] = __float2half_rn(fminf(fmaxf(hv, -65504.0f), 65504.0f));
+                } else {
+                    const int pid = tb.pairs[row0 + tok0 + tk];
+                    const float rw = topk_w[pid];
+                    out_f32[(size_t)pid * kInkHidden + ra[rt]] = acc[rt][nt][hh] * w_outer * rw;
+                    out_f32[(size_t)pid * kInkHidden + rb[rt]] = acc[rt][nt][2 + hh] * w_outer * rw;
+                }
+            }
+        }
+#endif
+}
+
+inline bool ink_cmp_moe_tc_on() {
+    if (!ink_cmp_on()) return false;
+    static int cc_cache[16] = {};
+    int dev = 0; cudaGetDevice(&dev); dev = dev < 0 ? 0 : (dev > 15 ? 15 : dev);
+    if (!cc_cache[dev]) { int ma = 0, mi = 0; cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev); cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev); cc_cache[dev] = ma * 10 + mi; }
+    return cc_cache[dev] == 80;
 }
 
 // ---- Ultra-Lean 128B-Coalesced uint4 High-Occupancy SF4/MX8 Gate+Up+SITU Kernel ----
@@ -3424,6 +4089,8 @@ __device__ __forceinline__ uint32_t sf4_byte_to_h2bits(uint32_t b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     __half2_raw r = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(uint8_t)b, __NV_E2M1);
     return *reinterpret_cast<const uint32_t*>(&r);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    return ink_e2m1x2_prmt_bits(b);
 #else
     const float2 f = e2m1x2_byte_to_f32x2((uint8_t)b);
     const __half2 h = __floats2half2_rn(f.x, f.y);
@@ -3435,6 +4102,9 @@ __device__ __forceinline__ uint32_t mx8_u16_to_h2bits(uint32_t u) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(uint16_t)u, __NV_E4M3);
     return *reinterpret_cast<const uint32_t*>(&r);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    const __half2 h = __hmul2(ink_h2_from_bits(ink_e4m3x2_h2bits_scaled(u & 0xFFFFu)), __half2half2(__ushort_as_half((unsigned short)0x5C00u)));
+    return *reinterpret_cast<const uint32_t*>(&h);
 #else
     const float2 f = e4m3x2_to_f32x2((uint16_t)u);
     const __half2 h = __floats2half2_rn(f.x, f.y);
@@ -4341,7 +5011,8 @@ inline void launch_ink_moe_router(
             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     const InkTailArgs ta = tail_ok ? ink_tail_args_now(ws.y_pair, tail_ex) : InkTailArgs{};   // on = 0: the kernel runs as before
-    k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ta);
+    if (ink_cmp_moe_tc_on()) k_ink_router_select_topk8_cmp<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ta);
+    else k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ta);
     ink_moe_mark(0);
 }
 
@@ -4428,6 +5099,28 @@ inline void launch_ink_moe_dispatch_only(
                 sm120::moe_mx8_gu_tc(sec4_base, experts, ws.tb, ws.xq_mx8, ws.xsc_mx8, ws.hq_mx8, ws.hsc_mx8, mt, tile_rows, st, &sm_sel);
                 sm120::moe_mx8_dn_tc(sec4_base, experts, ws.tb, ws.hq_mx8, ws.hsc_mx8, ws.topk_w, ws.y_pair, mt, tile_rows, st, &sm_sel);
             }
+        } else if (M >= 8 && !ws.compact && ws.x_h && info.has_sf4 && !info.has_mx8 && !info.has_sk && !info.has_gguf && !info.mixed_gu_dn && ink_cmp_moe_tc_on()) {
+            const int n2 = M * kInkHidden / 2;
+            k_ink_x_to_half_clamped<<<std::min(512, (n2 + 255) / 256), 256, 0, st>>>(x_f32, ws.x_h, n2);
+            const dim3 ggu(kInkInter / 32, max_act), gdn(kInkHidden / 64, max_act);
+            if (M < 96) {
+                k_ink_moe_gu_sf4_tcg<1, 4><<<ggu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.x_h, ws.h_f32, ws.h_h); ink_moe_mark(2);
+                k_ink_moe_dn_sf4_tcg<1, 4><<<gdn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_h, ws.topk_w, ws.y_pair); ink_moe_mark(3);
+            } else if (M < 512) {
+                k_ink_moe_gu_sf4_tcg<2, 4><<<ggu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.x_h, ws.h_f32, ws.h_h); ink_moe_mark(2);
+                k_ink_moe_dn_sf4_tcg<2, 4><<<gdn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_h, ws.topk_w, ws.y_pair); ink_moe_mark(3);
+            } else {
+                const int nty = (M + kPfTok - 1) / kPfTok;
+                k_ink_moe_sf4_pf_tc2<true><<<dim3(kInkInter / 128, nty, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, ws.x_h, nullptr, ws.h_f32, ws.h_h); ink_moe_mark(2);
+                k_ink_moe_sf4_pf_tc2<false><<<dim3(kInkHidden / 256, nty, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_h, ws.topk_w, ws.y_pair, nullptr); ink_moe_mark(3);
+            }
+        } else if (M >= 512 && !ws.compact && ws.x_h && ws.h_h && info.has_mx8 && !info.has_sf4 && !info.has_sk && !info.has_gguf && !info.mixed_gu_dn && ink_cmp_moe_tc_on()) {
+            // STRATA_INK_CMP: all-MX8 layers in prefill on the grouped GEMM (the MX8 kernel above)
+            const int n2 = M * kInkHidden / 2;
+            k_ink_x_to_half_clamped<<<std::min(512, (n2 + 255) / 256), 256, 0, st>>>(x_f32, ws.x_h, n2);
+            const int nty = (M + kPfTok - 1) / kPfTok;
+            k_ink_moe_mx8_pf_tc2<true><<<dim3(kInkInter / 128, nty, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, ws.x_h, nullptr, ws.h_f32, ws.h_h); ink_moe_mark(2);
+            k_ink_moe_mx8_pf_tc2<false><<<dim3(kInkHidden / 256, nty, max_act), 256, 0, st>>>(sec4_base, experts, ws.tb, ws.h_h, ws.topk_w, ws.y_pair, nullptr); ink_moe_mark(3);
         } else if (use_fp16_tc && use_pf_tile) {
             const int mt = ink_moe_max_tiles(M, kInkPrefillTileRows);
             const unsigned grid = (unsigned)std::min(std::max(1, mt * 18), 4096);
@@ -4462,6 +5155,15 @@ inline void launch_ink_moe_dispatch_only(
                 k_ink_moe_gu_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 ink_moe_mark(2);
                 k_ink_moe_dn_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
+                ink_moe_mark(3);
+            } else if (M < 8 && !ws.compact && ws.h_h && info.has_sf4 && !info.has_mx8 && ink_cmp_moe_tc_on()) {
+                // STRATA_INK_CMP, 2 <= M < 8: an expert almost always gets <= 2 tokens -> instance <2> (half the shared memory, twice the occupancy,
+                // the same arithmetic) for gate/up, then down on the tensor cores (faster from M = 2); x1.13 overall
+                k_ink_moe_gu_sf4_mx8<2><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
+                ink_moe_mark(2);
+                const int nh2 = M * kInkTopK * kInkInter / 2;
+                k_ink_x_to_half_clamped<<<std::min(256, (nh2 + 255) / 256), 256, 0, st>>>(ws.h_f32, ws.h_h, nh2);
+                k_ink_moe_dn_sf4_tcg<1, 4><<<dim3(kInkHidden / 64, max_act), 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_h, ws.topk_w, ws.y_pair);
                 ink_moe_mark(3);
             } else {
                 k_ink_moe_gu_sf4_mx8<4><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);

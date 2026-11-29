@@ -83,8 +83,18 @@ __device__ __forceinline__ uint32_t pack_h2_sat(float lo, float hi) {   // proba
 }
 // 2 E4M3 bytes -> 2 halves (exact)
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t two) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+    // sm_80 (no FP8 convert instruction): eeeemmm -> fp16 bits 7..13, sign -> bit 15, then x 2^8 (exact, subnormals included)
+    const uint32_t u = two & 0xFFFFu;
+    uint32_t r = ((u & 0x7Fu) << 7) | ((u & 0x80u) << 8) | ((u & 0x7F00u) << 15) | ((u & 0x8000u) << 16);
+    if ((u & 0x7Fu) == 0x7Fu) r &= 0xFFFF0000u;          // magnitude 0x7F (NaN) -> +0, as e4m3_to_f32 on this arch
+    if ((u & 0x7F00u) == 0x7F00u) r &= 0x0000FFFFu;
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&r), __half2half2(__ushort_as_half((unsigned short)0x5C00u)));
+    return *reinterpret_cast<const uint32_t*>(&h);
+#else
     const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(two & 0xFFFFu), __NV_E4M3);
     return (uint32_t)r.x | ((uint32_t)r.y << 16);
+#endif
 }
 
 // One cell of the global visit: the block's KV head of key `key` (the same addressing as ink_kv_load4).

@@ -269,7 +269,14 @@ inline bool df2_5090_c1_mix_wanted(int dev, int max_slots) noexcept {
 namespace rtx5090 {
 inline bool enabled() { return sm120_cfg_current().fast; }
 inline bool exact_mode_on() { return sm120_cfg_current().exact; }
-inline bool pf_attn_on() { return sm120_cfg_current().pf_attn; }
+inline bool pf_attn_on() {
+    // STRATA_INK_CMP=1 on a compute capability 8.0 card: the tensor-core prefill attention too
+    static const int cmp = [] {
+        const char* e = std::getenv("STRATA_INK_CMP"); if (!e || e[0] != '1') return 0;
+        int dev = 0, ma = 0, mi = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev); cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+        return (ma == 8 && mi == 0) ? 1 : 0; }();
+    return sm120_cfg_current().pf_attn || cmp == 1;
+}
 inline bool moe_opt_on() { return sm120_cfg_current().moe_opt; }
 inline bool dense_opt_on() { return sm120_cfg_current().dense_opt; }
 inline bool dspark_opt_on() { return sm120_cfg_current().dspark_opt; }

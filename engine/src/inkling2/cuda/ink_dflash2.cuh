@@ -23,6 +23,8 @@
 
 #include "ink_dflash2_path.cuh"
 #include "ink_dflash2_kernels.cuh"
+#include "ink_cmp_screen_i8.cuh"
+#include "ink_cmp_df2_merge.cuh"
 #include "../../image/vae/safetensors_lite.hpp"
 
 namespace strata::ink {
@@ -43,6 +45,7 @@ struct InkDFlash2 {
     double conf_pow = std::getenv("STRATA_INK_DFLASH2_CONF_POW") ? std::atof(std::getenv("STRATA_INK_DFLASH2_CONF_POW")) : 1.0;   // < 1 trusts the selector more
     bool w4 = false;   // 4-bit block weights (tight-VRAM cards; STRATA_INK_DFLASH2_W4=0|1)
     bool f32 = false;  // NV-OLDER: a card below sm_80: the BF16 matrices are held as FP32 and multiplied with cuBLAS FP32 (see df2_f32_path), the head screen is a dp4a kernel
+    bool screen_cmp = false;   // STRATA_INK_CMP on sm_80: mma.s8 screen kernel for R7p <= 16 (the cuBLAS INT8 GEMM reaches ~330 GB/s at these shapes on a CMP 170HX)
     bool screen_cublas = false;   // the head screen runs through the cuBLAS INT8 GEMM (sm_80+; STRATA_INK_DFLASH2_SCREEN=cublas|kernel decides)
     float *d_ix_f = nullptr, *d_icn_f = nullptr;   // f32 form of the ingest inputs
     Df2Variant var;
@@ -100,6 +103,7 @@ struct InkDFlash2 {
     size_t stage_stride = 0;
     int stage_idx = 0;
     bool single_tile_b1 = false;
+    bool single_tile_cmp = false;   // STRATA_INK_CMP: the whole vocabulary in one tile (one screen + one tile_part of nchunk x R7 blocks instead of 8 launches of 49)
     cublasHandle_t df2_cublas = nullptr;
     uint8_t* d_cublas_ws = nullptr;
     cudaGraphExec_t draft_b1_graph = nullptr;
@@ -173,6 +177,7 @@ struct InkDFlash2 {
             if (std::string(e) == "1") f32 = true;
         }
         df2_f32_path() = f32;
+        screen_cmp = !f32 && m.sm_cc == 80 && ink_cmp_on();
         vt_nom = ((V_gemm + 7) / 8 + 3) & ~3;
         std::vector<unsigned char> host;
         auto get = [&](const std::string& name, size_t want_bytes, bool prefix_ok = false) -> bool {
@@ -494,7 +499,8 @@ struct InkDFlash2 {
         d_hq8 = sal<int8_t>((size_t)R7p * kHidden);
         d_hsc = sal<float>((size_t)R7p);
         single_tile_b1 = (!f32 && max_slots == 1 && screen_cublas && ink_5090_draftpol_on(m.primary_gpu) && ((V_gemm + kTopChunk - 1) / kTopChunk) <= 64);
-        d_tile = sal<int32_t>((size_t)R7p * (single_tile_b1 ? V_gemm : vt_nom));
+        single_tile_cmp = screen_cmp && ((V_gemm + kTopChunk - 1) / kTopChunk) <= 64;
+        d_tile = sal<int32_t>((size_t)R7p * ((single_tile_b1 || single_tile_cmp) ? V_gemm : vt_nom));
         d_part = sal<float2>((size_t)R7 * 64 * kTopK);
         d_part_lse = sal<float2>((size_t)R7 * 64);
         d_cand = sal<int32_t>((size_t)R7 * 2 * kTopK);
@@ -805,7 +811,13 @@ struct InkDFlash2 {
         const int32_t ialpha = 1, ibeta = 0;
         cublasHandle_t cb = df2_cublas ? df2_cublas : r.cublas;
         int chunk_base = 0;
-        if (B == 1 && single_tile_b1 && screen_cublas) {
+        if (single_tile_cmp && R7p <= 16 && kHidden % 64 == 0) {   // 1-2 slots: one tile; above, the 8-tile cuBLAS screen is as fast (measured)
+            if (R7p <= 8) cmpscr::k_screen_i8_ks<1, 4, 4><<<(V_gemm + 63) / 64, 512, 0, r.st>>>(m.unembed_screen.q8, d_hq8, d_tile, V_gemm, R7p, kHidden);
+            else          cmpscr::k_screen_i8_ks<2, 4, 2><<<(V_gemm + 63) / 64, 512, 0, r.st>>>(m.unembed_screen.q8, d_hq8, d_tile, V_gemm, R7p, kHidden);
+            const int nchunk = (V_gemm + kTopChunk - 1) / kTopChunk;
+            k_df2_tile_part<<<dim3(nchunk, R7), 256, 0, r.st>>>(d_tile, m.unembed_screen.sc, d_hsc, 0, V_gemm, V, cap, 0, d_part, d_part_lse);
+            chunk_base = nchunk;
+        } else if (B == 1 && single_tile_b1 && screen_cublas) {
             INK_CUBLAS_CK(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, V_gemm, R7p, kHidden, &ialpha, m.unembed_screen.q8, CUDA_R_8I,
                                        kHidden, d_hq8, CUDA_R_8I, kHidden, &ibeta, d_tile, CUDA_R_32I, V_gemm, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             const int nchunk = (V_gemm + kTopChunk - 1) / kTopChunk;
@@ -816,7 +828,10 @@ struct InkDFlash2 {
                 const int v0 = ti * vt_nom;
                 const int vt = std::max(0, std::min(vt_nom, V_gemm - v0));
                 if (vt <= 0) continue;
-                if (screen_cublas) {
+                if (screen_cmp && R7p <= 16 && kHidden % 64 == 0) {
+                    if (R7p <= 8) cmpscr::k_screen_i8_ks<1, 4, 4><<<(vt + 63) / 64, 512, 0, r.st>>>(m.unembed_screen.q8 + (size_t)v0 * kHidden, d_hq8, d_tile, vt, R7p, kHidden);
+                    else          cmpscr::k_screen_i8_ks<2, 4, 2><<<(vt + 63) / 64, 512, 0, r.st>>>(m.unembed_screen.q8 + (size_t)v0 * kHidden, d_hq8, d_tile, vt, R7p, kHidden);
+                } else if (screen_cublas) {
                     INK_CUBLAS_CK(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, vt, R7p, kHidden, &ialpha, m.unembed_screen.q8 + (size_t)v0 * kHidden, CUDA_R_8I,
                                                kHidden, d_hq8, CUDA_R_8I, kHidden, &ibeta, d_tile, CUDA_R_32I, vt, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 } else {
@@ -827,7 +842,8 @@ struct InkDFlash2 {
                 chunk_base += nchunk;
             }
         }
-        k_df2_top16_merge<<<R7, 512, 0, r.st>>>(d_part, d_part_lse, chunk_base, V, cap, d_cand, d_tail);
+        if (screen_cmp) k_df2_top16_merge_cmp<<<R7, 512, 0, r.st>>>(d_part, d_part_lse, chunk_base, V, cap, d_cand, d_tail);
+        else k_df2_top16_merge<<<R7, 512, 0, r.st>>>(d_part, d_part_lse, chunk_base, V, cap, d_cand, d_tail);
         if (B == 1 && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
             k_df2_select_5090<<<1, 512, 0, r.st>>>(d_meta, d_cand, d_tail, d_gsel, pred, succ, kDraft, V, cap, d_ids, d_conf, d_fork);
         } else {
