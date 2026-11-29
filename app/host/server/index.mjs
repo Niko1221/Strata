@@ -784,7 +784,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
     // Does this server read pictures? Asked before the agent is built, so a picture is never sent to one that cannot.
     const own = modelProviders.withSecrets().find(c => c.id === choice.connectionId);
-    if (own && own.protocol === 'openai-chat') await visionProbe.check(own, choice.modelId);
+    if (own && own.protocol === 'openai-chat' && !isInklingOsConnection(own)) await visionProbe.check(own, choice.modelId);
   }
   else {
     try { instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId); }
