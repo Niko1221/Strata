@@ -235,13 +235,15 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         setJobId(result.id);
     }
     else {
+        delete (downloadValues as Record<string, unknown>).allowPressure;
         const planned = await api.post<Record<string, any>>('/api/native/plan', downloadValues);
         if (planned?.plan?.disk_short) {
             setPlan(planned);
             return;
         }
         setDrafterGb(planned?.drafting?.needed ? Number(planned.drafting.gb) || null : null);
-        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: { ...downloadValues, ...macArgs } });
+        if (allowPressure) Object.assign(downloadValues, { allowPressure: true });
+        const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: downloadValues });
         setJobId(result.id);
     } }); }
     /* Unload / Use in chat: a refusal (a chat is still using the model) is said here, beside the button, not far below the page. */
