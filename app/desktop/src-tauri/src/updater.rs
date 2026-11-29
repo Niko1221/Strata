@@ -439,6 +439,11 @@ fn handle(mut stream: TcpStream, app: &AppHandle, token: &str, host_port: u16, p
             };
             respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated }))
         }
+        ("POST", p) if p.starts_with("/shell/autostart") => {
+            let enabled = matches!(crate::shell::query_value(p, "enabled").as_deref(), Some("1") | Some("true"));
+            let updated = crate::shell::apply_autostart(enabled).is_ok();
+            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated, "enabled": enabled }))
+        }
         // The host asks for a desktop notification (an approval is waiting): title and body are in the query, bounded and cleaned here.
         ("POST", p) if p.starts_with("/shell/notify") => {
             let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);

@@ -4,7 +4,8 @@ import { useNative } from '../lib/native';
 import { Component, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSurfaceFocus } from '../lib/focus';
 import { closeSettings, useLocation } from '../lib/router';
-import { bootOnce, bootstrap, getState, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../lib/update-check';
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
@@ -44,6 +45,24 @@ function AppShell() {
         document.title = windowTitle;
         void api.post('/api/shell/title', { title: windowTitle }).catch(() => undefined);
     }, [windowTitle]);
+    const autoUpdateCheck = useStore((s) => s.autoUpdateCheck);
+    const lastAutoUpdateCheckAt = useStore((s) => s.lastAutoUpdateCheckAt);
+    const connection = useStore((s) => s.connection);
+    const installedVersions = useInstalledVersions();
+    const didAutoUpdateCheck = useRef(false);
+    useEffect(() => {
+        if (!autoUpdateCheck || connection !== 'live' || didAutoUpdateCheck.current)
+            return;
+        if (Date.now() - lastAutoUpdateCheckAt < 24 * 60 * 60 * 1000)
+            return;
+        didAutoUpdateCheck.current = true;
+        const controller = new AbortController();
+        void fetchUpdateCheck(controller.signal).then((result) => {
+            publishUpdateCheck(result, installedVersions);
+            markAutoUpdateChecked(Date.now());
+        }).catch(() => undefined);
+        return () => controller.abort();
+    }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt, installedVersions]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
     const firstRunOpen = useStore((s) => s.setupOpen);

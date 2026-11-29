@@ -114,6 +114,11 @@ export interface AppState {
   numberQuotes: boolean;
   /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
   hideFailedTools: boolean;
+  /** Opt-in: quietly check once per day on startup for a newer Strata release. */
+  autoUpdateCheck: boolean;
+  lastAutoUpdateCheckAt: number;
+  /** Opt-in: replace the provisional first-message chat title with a short LLM-generated title. */
+  autoChatTitle: boolean;
   /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
   whileBusy: WhileBusy;
   /** What a new conversation starts with (Settings → General): mode, reasoning effort, thinking limit. */
@@ -204,6 +209,9 @@ export interface Prefs {
   numberQuotes: boolean;
   /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
   hideFailedTools?: boolean;
+  autoUpdateCheck?: boolean;
+  lastAutoUpdateCheckAt?: number;
+  autoChatTitle?: boolean;
   /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
   whileBusy: WhileBusy;
   /** What a new conversation starts with: its mode, reasoning effort and thinking limit. */
@@ -259,6 +267,9 @@ const PREFS_DEFAULTS: Prefs = {
   doneSound: false,
   approvalNotify: false,
   numberQuotes: false,
+  autoUpdateCheck: false,
+  lastAutoUpdateCheckAt: 0,
+  autoChatTitle: false,
   whileBusy: 'wait',
   chatDefaults: CHAT_DEFAULTS,
   shareTelemetry: false,
@@ -329,6 +340,9 @@ function loadPrefs(): Prefs {
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
+        autoUpdateCheck: parsed.autoUpdateCheck === true,
+        lastAutoUpdateCheckAt: Number.isFinite(Number(parsed.lastAutoUpdateCheckAt)) ? Number(parsed.lastAutoUpdateCheckAt) : 0,
+        autoChatTitle: parsed.autoChatTitle === true,
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         chatDefaults: validChatDefaults(parsed.chatDefaults),
@@ -375,6 +389,9 @@ let state: AppState = {
   approvalNotify: prefs.approvalNotify,
   numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
+  autoUpdateCheck: prefs.autoUpdateCheck === true,
+  lastAutoUpdateCheckAt: prefs.lastAutoUpdateCheckAt ?? 0,
+  autoChatTitle: prefs.autoChatTitle === true,
   whileBusy: prefs.whileBusy,
   parked: {},
   quotes: {},
@@ -616,6 +633,9 @@ function savePrefs() {
     approvalNotify: state.approvalNotify,
     numberQuotes: state.numberQuotes,
     hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
+    autoUpdateCheck: state.autoUpdateCheck,
+    lastAutoUpdateCheckAt: state.lastAutoUpdateCheckAt,
+    autoChatTitle: state.autoChatTitle,
     whileBusy: state.whileBusy,
     chatDefaults: state.chatDefaults,
     shareTelemetry: state.shareTelemetry,
@@ -876,6 +896,21 @@ export function setNumberQuotes(numberQuotes: boolean) {
 export function setHideFailedTools(hideFailedTools: boolean) {
   hideFailedToolsChosen = true;
   set({ hideFailedTools: hideFailedTools === true });
+  savePrefs();
+}
+
+export function setAutoUpdateCheck(autoUpdateCheck: boolean) {
+  set({ autoUpdateCheck: autoUpdateCheck === true });
+  savePrefs();
+}
+
+export function markAutoUpdateChecked(at = Date.now()) {
+  set({ lastAutoUpdateCheckAt: at });
+  savePrefs();
+}
+
+export function setAutoChatTitle(autoChatTitle: boolean) {
+  set({ autoChatTitle: autoChatTitle === true });
   savePrefs();
 }
 
@@ -2237,6 +2272,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     .map((m) => ({ role: m.role, content: m.content,photos:m.photos }))
     // Bounded so a long conversation cannot send an unbounded body.
     .slice(-40);
+  const provisionalTitle = shortTitle(body);
+  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
 
   patchSession(sessionId, (s) => reattach ? ({
     ...s,
@@ -2467,6 +2504,23 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           }));
           // The final text is in `state`: write it once now instead of waiting for the coalescing timer.
           flushSessions();
+          if (state.autoChatTitle && shouldAutoTitle) {
+            const sessNow = state.sessions.find(s => s.id === sessionId);
+            const reply = sessNow?.messages.find(m => m.id === assistantId);
+            if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && reply.content.trim()) {
+              void api.post<{ title: string | null }>('/api/chat/title', {
+                prompt: body,
+                answer: reply.content.slice(0, 800),
+                nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
+                remoteModel: state.remoteModel,
+              }).then(res => {
+                const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
+                const latest = state.sessions.find(s => s.id === sessionId);
+                if (nextTitle && latest && latest.title === provisionalTitle)
+                  renameSession(sessionId, nextTitle);
+              }).catch(() => {});
+            }
+          }
         }
       },
       turnAbort.signal,

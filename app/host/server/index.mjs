@@ -24,6 +24,7 @@ import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, com
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
+import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
  *
@@ -160,6 +161,7 @@ function shellState() {
     tray: desktop && process.platform !== 'linux',
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
+    autoStart: saved.autoStart === true,
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
   };
 }
@@ -1121,6 +1123,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
   if(path==='/api/native/prompt-cache-spread'&&method==='POST')return json(res,200,native.savePromptCacheSpread((await readBody(req))?.enabled??null));
+  if(path==='/api/native/auto-load'&&method==='GET')return json(res,200,native.autoLoad());
+  if(path==='/api/native/auto-load'&&method==='POST')return json(res,200,native.saveAutoLoad((await readBody(req))?.enabled===true));
   if(path==='/api/native/directory'&&method==='POST')return json(res,200,native.setDownloadDirectory((await readBody(req)).directory));
   /* Settings > Storage > Models folder: pick (or type) a folder, say what it means, then start the choice. Copying is Control's (strata models move). */
   if(path==='/api/native/models-folder/plan'&&method==='POST'){
@@ -2239,6 +2243,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
     try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
+    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
     return json(res, 200, shellState());
   }
   if (path === '/api/shell/notify' && method === 'POST') {
@@ -2256,6 +2261,51 @@ async function api(req, res, path, method, url) {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || !['manual', 'plan', 'bypass'].includes(b.mode)) return error(res, 400, 'sessionId and mode (manual, plan or bypass) are required');
     try { return json(res, 200, await agent.setMode(b.sessionId, b.mode)); } catch (e) { return error(res, e.code === 'mode-unavailable' ? 409 : 502, e.message); }
+  }
+  if (path === '/api/chat/title' && method === 'POST') {
+    const b = await readBody(req);
+    const prompt = String(b?.prompt ?? '').trim();
+    if (!prompt) return error(res, 400, 'prompt is required');
+    const answer = String(b?.answer ?? '').trim();
+    const messages = buildTitleMessages(prompt, answer);
+    let instance = null;
+    if (native.hasLive() || b?.nativeModelId) {
+      try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
+    }
+    if (instance) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({ model: instance.apiModelId, messages, temperature: 0.2, reasoning_effort: 'none', max_tokens: 24, stream: false }),
+        });
+        if (!r.ok) return json(res, 200, { title: null });
+        const payload = await r.json().catch(() => null);
+        const content = payload?.choices?.[0]?.message?.content ?? '';
+        return json(res, 200, { title: cleanGeneratedTitle(content) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    if (b?.remoteModel?.connectionId && b?.remoteModel?.modelId) {
+      try {
+        let collected = '';
+        await modelProviders.stream({
+          selection: b.remoteModel,
+          message: messages[1].content,
+          history: [],
+          thinking: 'off',
+          systemPrompt: messages[0].content,
+          signal: AbortSignal.timeout(10000),
+          onFrame: frame => { if (frame.type === 'delta' && typeof frame.text === 'string') collected += frame.text; },
+        });
+        return json(res, 200, { title: cleanGeneratedTitle(collected) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    return json(res, 200, { title: null });
   }
   /* A page that has just loaded asks which chats have a turn running (a reload does not stop a turn), and takes one over again: the catch-up
      of what was said while no page was there, then the live frames, as on /api/chat/stream. A turn that ended while the page was away
@@ -2606,7 +2656,7 @@ server.listen(PORT, HOST, () => {
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
-  if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (control && (process.env.STRATA_PACKAGED === '1' || native.autoLoad().enabled)) Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
