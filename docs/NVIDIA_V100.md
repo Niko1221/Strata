@@ -58,9 +58,15 @@ kernel it replaces, and its switch puts the old kernel back. Other cards, sm_72 
 | Part | sm_70 | sm_75 | Back to the old kernel |
 | --- | --- | --- | --- |
 | Prompt experts (SF4 / MX8 packs such as SQ-20) | `k_ink_moe_wmma_f16_bn128` | `k_ink_moe_wmma_f16_bn128` | `STRATA_INK_WMMA_BN128=0` |
+| Decode and verify experts (SF4 / MX8, under 24 tokens) | `k_ink_moe_gu_dec_h` / `k_ink_moe_dn_dec_h` | `k_ink_moe_gu_dec_h` / `k_ink_moe_dn_dec_h` | `STRATA_INK_DMOE=0` |
+| Head screen (1 to 4 rows) | `k_ink_screen_pass1_multiM_h` | old kernel | `STRATA_INK_SCREEN_H=0` |
+| Verify GEMV, FP16 projections, 2 or 3 tokens | `k_ink_gemv_multi_bf16_ps` once its start-up check matches, else `k_ink_gemv_multi_bf16_mlp` | old kernel | `STRATA_INK_GEMV_PS=0` (the mlp kernel), `STRATA_INK_GEMV_MLP=0` (both) |
 
 Measured with SQ-20, `strata-inkling --bench`, 3 runs each against the same commit without the change. Prompt reading at 8192 tokens:
 one V100-PCIE-32GB 1,959 -> 2,452 tok/s (CUDA 12.9); one Tesla T4 367 -> 447 tok/s (CUDA 13.0, a third of the experts in RAM).
+Decode on the V100 with the DFlash 2 drafter (as shipped): 81.6 -> 100.5 tok/s at 8192 tokens, 87.0 -> 116.3 at 512; without the
+drafter at 8192 tokens 52.2 -> 59.5. On the T4 the decode expert kernels take 17-21% less time per call (nsys); the card's thermal
+throttling hides that end to end.
 
 ## Default `sm_70` table & `volta-forever` detection
 
