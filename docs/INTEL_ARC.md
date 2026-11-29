@@ -635,6 +635,17 @@ both `"drafting": "dflash2"` and `STRATA_INK_DRAFTER=dflash2` in the config's en
 leaves the engine at `dflash2=0`. `--bench` never loads it on this backend (the B70 CI gate that uses it therefore
 measures the plain path), so only the serve route exercises it.
 
+**GGUF files serve directly (measured 2026-11-29).** The shipped `strata-inkling.exe` reads `.strata v1.1`, `.gguf` and
+HF safetensors through the same `InkModelFile` path (`ink_main.cpp` -> the SYCL plugin), and the backend keeps GGUF
+experts native instead of transcoding them: GSQ-RCO IQ3_S (11.43 GB, `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`, commit
+`3570516`, SHA-256 `8a3515…`) printed `native lossless GGUF_RAW SG16+XMX kernels active for 3072/3072 experts (zero
+S_K transcode)`, loaded in **7.05 s**, `VRAM experts=3072/3072 (8.87 GiB, 3 slabs)`, `DevAlloc=14.02 GiB`, KV 1184
+MiB at 32K, one slot. A 45-token prompt's greedy code answer (210 tokens, correct) came out at **21.0 tok/s** with no
+drafter. `--info` on the same file: `arch=inkling2_loop format=gguf build=GGUF-IQ1_S layers=24 visits=48 hidden=2304
+vocab=200058 experts=128` (the file's own build label says IQ1_S although the repository calls the quant IQ3_S).
+The standalone `ink_sy_main.cpp` CLI (Linux's `strata-inkling-sycl`) was the one `.strata`-only entry point; it now opens
+through `InkModelFile` and dispatches to `load_from_model_file` like the plugin does.
+
 ### Hy4-Flash (`strata-hy4`) on Windows
 
 The biggest shape engine builds here too: `engine\src\hy4flash\sycl\build_hy4_sycl_windows.bat` is the Windows form of
