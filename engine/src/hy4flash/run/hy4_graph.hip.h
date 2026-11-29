@@ -28,6 +28,11 @@
 #endif
 
 #ifndef TUNE_DEFAULT
+#if HY4_CUDA
+#define HY4_ROUTER_TOPK (skd::cmp_tc_on() ? k_router_topk_w32r : k_router_topk_w32)  // STRATA_HY4_CMP=1: the REDUX top-16 (bit-identical)
+#else
+#define HY4_ROUTER_TOPK k_router_topk_w32
+#endif
 #define TUNE_DEFAULT 834  // default HY4_TUNE bitmask when the environment variable is not set (see Runner::tune_init)
 #endif
 
@@ -1505,6 +1510,9 @@ public:
                 h_experts[i].gu_code = e.gu_code;
                 h_experts[i].dn_code = e.dn_code;
                 h_experts[i].pad = (e.tier >= 2) ? 1 : 0;  // CPU (2), cold-SSD (3), or peer-GPU (4) skipped by GPU 0; tier 0 (VRAM) & tier 1 (pinned host) run on GPU 0
+#if HY4_CUDA
+                skd::cmp_moe_note_codes(e.gu_code, e.dn_code);
+#endif
             }
             d_experts = dalloc<ExpertDev>(41 * 512);
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
@@ -2726,7 +2734,7 @@ public:
                 const uint4* exl = route_now ? (const uint4*)(d_experts + (size_t)(il - 1) * 512) : nullptr;
                 uint4* rec = route_now ? (uint4*)slot_rec : nullptr;
                 const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-                if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec);
+                if (tune & TN_TOPK) hipLaunchKernelGGL(HY4_ROUTER_TOPK, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec);
                 else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, exl, rec);
             }
             size_t nz = (size_t)T * 1536;
@@ -2977,7 +2985,7 @@ public:
         else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        if (tune & TN_TOPK) hipLaunchKernelGGL(HY4_ROUTER_TOPK, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
         else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
         lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
         if (!peer_runs.empty()) hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
@@ -3037,7 +3045,7 @@ public:
         else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        if (tune & TN_TOPK) hipLaunchKernelGGL(HY4_ROUTER_TOPK, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
         else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
         lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
         hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);

@@ -15769,6 +15769,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_CMP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/sk_cmp_core_cuda.hip.h",
+     "line": 23,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4flash/run",
+   "note": "strata-hy4 CUDA, compute capability 8.0 only: =1 turns on the decode / verify paths tuned on the CMP 170HX (tensor-core GEMV for S8/S4 trunk and drafter weights, tensor-core S4/S5/S6/S8 experts, MLA q/v projections, REDUX top-16 router). Unset: the release path. Other cards are not affected.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_KERNELS",
    "backends": [
     "metal"
