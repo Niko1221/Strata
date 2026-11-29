@@ -11,9 +11,9 @@ it honours nothing more than one token per window.  --no-mask: an older engine (
 then an unknown key it skips).  Every MQ answer is appended to $FAKE_LOG when set.
 The --batch N loop: the engine's own shape - a reader thread takes STOP / BSTOP / BYIELD aside, the main
 loop runs a batch window every slot_delay seconds while slots are active, and a solo GEN answers its MQ
-lines.  A masked GEN is logged as `MASKGEN N` (N: the active slots it saw, notes/pr3800-batch-spec.md 3-2:
-the invariant is N == 0) and `GENEND` at its DONE; a BGEN that carries a mask key is refused with ERR
-(spec 3-1: the batch admission read never answers the MQ such a window would ask for).
+lines.  A masked GEN is logged as `MASKGEN N` (N: the active slots it saw; the invariant is N == 0) and
+`GENEND` at its DONE; a BGEN that carries a mask key is refused with ERR (the batch admission read never
+answers the MQ such a window would ask for).
 """
 import sys
 if sys.platform == "win32":
@@ -44,9 +44,9 @@ def is_ge2(x: int) -> bool:
 def batched_main(stdin, mask_ok: bool, ctx: int, slots: int, gen_delay: float, slot_delay: float) -> int:
     """The --batch N loop: the engine's own shape - a reader thread takes STOP / BSTOP / BYIELD aside, the main
     loop runs a batch window every slot_delay seconds while slots are active, and a solo GEN answers its MQ
-    lines.  A masked GEN is logged as `MASKGEN N` (N: the active slots it saw, notes/pr3800-batch-spec.md 3-2:
-    the invariant is N == 0) and `GENEND` at its DONE; a BGEN that carries a mask key is refused with ERR
-    (spec 3-1: the batch admission read never answers the MQ such a window would ask for)."""
+    lines.  A masked GEN is logged as `MASKGEN N` (N: the active slots it saw; the invariant is N == 0) and
+    `GENEND` at its DONE; a BGEN that carries a mask key is refused with ERR (the batch admission read never
+    answers the MQ such a window would ask for)."""
     log = os.environ.get("FAKE_LOG")
     active = {}                       # slot -> [tokens left, max_new, produced]
     stopped = set()                   # BSTOPped slots: they end "cancel"

@@ -1419,9 +1419,9 @@ class StrataEngine:
     @property
     def supports_mask(self) -> bool:
         """The engine takes a token mask per window (INFO token_mask=1, serve/constrain.py). With batch slots a
-        masked request runs on the solo path only (generate_batched sends the mask on GEN, never on BGEN;
-        notes/pr3800-batch-spec.md). DeepSeek --parallel (multi) is out of that spec: its own request-id line
-        protocol answers no MQ there, so it stays off.
+        masked request runs on the solo path only (generate_batched sends the mask on GEN, never on BGEN: the
+        batch admission read never answers the MQ such a window would ask for). DeepSeek --parallel (multi) is
+        out of that arrangement: its own request-id line protocol answers no MQ there, so it stays off.
         token_mask=2 also means it can mask a whole MTP window (MQ with drafts -> MKN); the server answers both."""
         return str((getattr(self, "info", None) or {}).get("token_mask", 0)) in ("1", "2") \
             and not getattr(self, "multi", 0)
@@ -1615,7 +1615,7 @@ class StrataEngine:
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
         quiet for half a second: between two PP lines of a read whose chunks take longer than that.
         `mask_answer(line)` answers an `MQ` line (the masked solo leg of generate_batched answers its masks here:
-        the engine waits on stdin for it, notes/pr3800-batch-spec.md 4-3); without it an MQ line is read past as before.
+        the engine waits on stdin for its answer); without it an MQ line is read past as before.
 
         `want_lp`: a batch admission's token is the only one this reader ever sees with an `LP` line after it (a
         slot's `BT` lines carry none), so a request asking for logprobs there is a `max_tokens` 1 one: read the
@@ -1734,7 +1734,7 @@ class StrataEngine:
         is still talking (PP / T lines of a read or a decode it was told to stop but has not yet) is never given up on;
         only one that says nothing for that long is.
         `mask_answer(line)` answers an `MQ` a stopped masked leg still waits on (MF: nothing more is wanted); without
-        it the engine waits on stdin and the drain runs to its timeout (notes/pr3800-batch-spec.md 3-3)."""
+        it the engine waits on stdin and the drain runs to its timeout."""
         wait_s = self.DRAIN_TIMEOUT_S if timeout is None else timeout
         end = time.monotonic() + wait_s
         lines_q = self.lines if lines_q is None else lines_q
@@ -2178,9 +2178,9 @@ class StrataEngine:
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         c = (sampling or {}).get(constrain.KEY) if self.supports_mask and not embeddings else None
-        # a masked request runs on the solo path only (notes/pr3800-batch-spec.md 4-2): a mask is never sent on a
+        # a masked request runs on the solo path only: a mask is never sent on a
         # BGEN - the engine parses the mask key for BGEN too and would wait on stdin for the MQ answer the batch
-        # admission read never gives, so engine and server would wait on each other (spec 3-1).
+        # admission read never gives, so engine and server would wait on each other.
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2243,8 +2243,8 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
-                solo = solo or c is not None            # a masked request runs on the solo path only (notes/pr3800-batch-spec.md 4-2): a mask is never
-                                                        # sent on a BGEN - the engine would wait on stdin for the MQ answer a batch admission never reads (spec 3-1)
+                solo = solo or c is not None            # a masked request runs on the solo path only: a mask is never
+                                                        # sent on a BGEN - the engine would wait on stdin for the MQ answer a batch admission never reads
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch and c is None:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
@@ -2339,7 +2339,7 @@ class StrataEngine:
                 if c is not None:
                     # masked and not alone: the batch windows never answer an MQ (the engine waits on stdin, the
                     # slot read answers nothing), so this request waits for the engine to be empty again and runs
-                    # on the solo path above (notes/pr3800-batch-spec.md 3-2).  The control lines go back to the
+                    # on the solo path above.  The control lines go back to the
                     # others while it waits (holding them here would stop the very requests it waits for).
                     if holding:
                         self.ctl.release()
@@ -2426,7 +2426,7 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     # never a mask key on this line: a masked request never reaches the admission (it waits for the
                     # solo path above); the engine's shared GEN/BGEN parser would read a mask here and wait on stdin
-                    # for an MQ answer this batch read does not give (notes/pr3800-batch-spec.md 3-1)
+                    # for an MQ answer this batch read does not give
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
                             else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")

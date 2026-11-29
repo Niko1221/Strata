@@ -440,7 +440,7 @@ class FakeEngine(Http):
 @need
 @unittest.skipIf(os.name == "nt", "the fake engine is started through a POSIX shell script")
 class FakeEngineBatch(unittest.TestCase):
-    """The mask over a batch engine (fake --batch 2): notes/pr3800-batch-spec.md 案B, serve side.  A masked
+    """The mask over a batch engine (fake --batch 2): the solo-only plan, serve side.  A masked
     request runs on the solo path only - never a mask on a BGEN (the fake refuses one with ERR), no promote /
     BYIELD / mid-leg STOP, the MQ answered on the control lines - and it waits while a batch slot is active."""
 
