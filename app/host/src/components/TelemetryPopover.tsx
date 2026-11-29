@@ -32,6 +32,7 @@ export function ChatTelemetry({ session }: {
     session: Session | null;
 }) {
     const monitor = useStore(s => s.monitor);
+    const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
     // The context shown is the one the loaded model runs with (the engine's own --max-context), not a catalog or settings default.
     const native = useNative();
@@ -61,9 +62,24 @@ export function ChatTelemetry({ session }: {
     const around = (template: string, before: string, node: ReactNode) => { const [head, tail = ''] = tr(template, [before, PLACE]).split(PLACE); return <>{head}{node}{tail}</>; };
     const approx = m.estimated ? tr('≈ ') : tr('');
     const dur = (n: number) => elapsed(n);
+    const hw = monitor?.hardware;
+    const cpuLoad = hw?.cpuLoad ?? null;
+    const gpuLoad = hw?.gpuLoad ?? null;
+    const vramUsedGb = hw?.vramUsedGb ?? null;
+    const vramTotalGb = hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
+    const ramUsedGb = hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
+    const ramTotalGb = hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
+    const gpuTempC = hw?.gpuTempC ?? null;
+    const hasSystemMetrics = cpuLoad !== null || gpuLoad !== null || vramUsedGb !== null || vramTotalGb > 0 || ramUsedGb !== null || ramTotalGb > 0;
+    const fmtGb = (used: number | null, total: number) => used !== null && total > 0 ? `${used.toFixed(1)}/${Math.round(total)} GB` : total > 0 ? `${Math.round(total)} GB` : tr('—');
+    const cpuChip = cpuLoad !== null ? `${Math.round(cpuLoad)}%` : tr('—');
+    const gpuChip = gpuLoad !== null ? `${Math.round(gpuLoad)}%` : tr('—');
+    const vramChip = fmtGb(vramUsedGb, vramTotalGb);
+    const ramChip = fmtGb(ramUsedGb, ramTotalGb);
     return <div className="telemetry xs muted" aria-label={tr("Chat statistics")}>
     <Chip icon="gauge" label={tr("{0}{1} tok/s{2}", [approx, speed === null ? tr('—') : Math.round(speed), m.streaming ? tr('') : tr(' · last reply')])} live={around(m.streaming ? "{0}{1} tok/s" : "{0}{1} tok/s · last reply", approx, <Num value={speed} format={int}/>)} title={tr("Session statistics")}>{tr(m.estimated ? <p className="xs muted">{tr("Live estimate from response length and elapsed time. Final usage comes from the engine.")}</p> : null)}<Row label={tr("Thinking time")} value={<Num value={m.thinkMs} format={dur}/>}/><Row label={tr("Writing time")} value={<Num value={m.writeMs} format={dur}/>}/><Row label={tr("Tool time")} value={<Num value={m.toolMs} format={dur}/>}/><Row label={tr("Average time to first token")} value={m.ttft === null ? tr('Not reported') : <Num value={m.ttft} format={dur}/>}/><Row label={tr("Latest response speed")} value={speed === null ? tr('Not reported') : <>{<Num value={speed} format={int}/>}{tr(' tokens/s')}</>}/><Row label={tr("Prompt reading")} value={m.promptSpeed === null ? tr('Not reported') : <>{<Num value={m.promptSpeed} format={int}/>}{tr(' tokens/s')}</>}/><Row label={tr("Turns / tool calls")} value={<><Num value={m.turns} format={int}/> / <Num value={m.steps} format={int}/></>}/></Chip>
     <Chip icon="memory" label={tr("{0}{1} total tokens", [approx, compactTokens(m.total)])} live={around("{0}{1} total tokens", approx, <Num value={m.total} format={compactTokens}/>)} title={tr("Token usage")}><Row label={tr("Total in this chat")} value={<Num value={m.total} format={compactTokens}/>}/><Row label={tr("Input tokens")} value={<Num value={m.input} format={compactTokens}/>}/><Row label={tr("Output tokens")} value={<Num value={m.output} format={compactTokens}/>}/></Chip>
     <Chip visual={<ContextRing percent={m.pct}/>} label={tr(m.pct === null ? '—' : `${Math.round(m.pct)}% of context`)} live={m.pct === null ? undefined : <><Num value={m.pct} format={int}/>{tr('% of context')}</>} title={tr("Context length")}><Row label={tr("Context used")} value={m.pct === null ? tr('Not reported') : <><Num value={m.pct} format={int}/>%</>}/><div className="context-meter" role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={m.pct ?? undefined}><span style={{ width: `${m.pct ?? 0}%` }}/></div><Row label={tr("Current context")} value={<Num value={m.used} format={compactTokens}/>}/><Row label={tr("Context limit")} value={<Num value={m.max} format={compactTokens}/>}/><Row label={tr("Space remaining")} value={m.used !== null && m.max !== null ? <Num value={Math.max(0, m.max - m.used)} format={compactTokens}/> : '—'}/>{tr(room !== null ? <Row label={tr("Room left before older messages are summarized")} value={<Num value={room} format={compactTokens}/>}/> : null)}</Chip>
+    {tr(hasSystemMetrics ? <Chip icon="activity" label={tr("CPU {0} · GPU {1} · VRAM {2} · RAM {3}", [cpuChip, gpuChip, vramChip, ramChip])} title={tr("System load")}><Row label={tr("CPU load")} value={cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}/><Row label={tr("GPU load")} value={gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}/><Row label={tr("VRAM used")} value={vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}/><Row label={tr("System RAM")} value={ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>{tr(gpuTempC !== null ? <Row label={tr("GPU temperature")} value={`${Math.round(gpuTempC)}°C`}/> : null)}</Chip> : null)}
   </div>;
 }

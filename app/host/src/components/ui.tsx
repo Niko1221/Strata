@@ -15,7 +15,7 @@ import { dismissActionError, dismissToast, holdToast, releaseToast, useStore } f
 import { isTopSurface, useSurfaceFocus } from '../lib/focus';
 import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /* -------------------------------------------------------------------- icon */
-export type IconName = 'pause' | 'play' | 'activity' | 'plus' | 'shield' | 'computer'
+export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
 // Authored for the shell: see docs/design-system-notes.md.
  | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
 export function Icon({ name, size, className, style, }: {

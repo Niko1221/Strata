@@ -1359,6 +1359,20 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
   font-weight: 600;
   color: var(--st-ink);
 }
+.fsum__link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.fsum__link:hover {
+  color: var(--st-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .fsum__open {
   flex: none;
   height: 28px;

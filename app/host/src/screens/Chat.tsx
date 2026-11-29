@@ -265,6 +265,22 @@ export function ChatScreen() {
        reply arrives is not. The pill only appears once you are far enough up that
        the newest message is genuinely off screen. */
     const [awayFromBottom, setAwayFromBottom] = useState(false);
+    const [lastPromptOff, setLastPromptOff] = useState<'up' | 'down' | null>(null);
+    const promptOffset = (el: HTMLElement | null): 'up' | 'down' | null => {
+        if (!el)
+            return null;
+        const prompts = el.querySelectorAll('.st-msg--user');
+        const last = prompts.item(prompts.length - 1);
+        if (!last)
+            return null;
+        const vr = el.getBoundingClientRect();
+        const mr = last.getBoundingClientRect();
+        if (mr.bottom < vr.top + 24)
+            return 'up';
+        if (mr.top > vr.bottom - 24)
+            return 'down';
+        return null;
+    };
     /* A reply that finishes while you are reading further up has no way to say so
        — the text simply stops arriving off screen. The pill pulses once, on
        opacity alone, so the cue is noticed without anything moving. */
@@ -302,6 +318,19 @@ export function ChatScreen() {
         el.scrollTo({ top: el.scrollHeight, behavior: smooth ? scrollBehavior() : 'auto' });
         setAwayFromBottom(false);
     }, []);
+    const scrollToLastPrompt = useCallback(() => {
+        const el = scroller.current;
+        if (!el)
+            return;
+        const prompts = el.querySelectorAll('.st-msg--user');
+        const last = prompts.item(prompts.length - 1);
+        if (!last)
+            return;
+        pinned.current = false;
+        const vr = el.getBoundingClientRect();
+        const mr = last.getBoundingClientRect();
+        el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - 16), behavior: scrollBehavior() });
+    }, []);
     /**
      * Keeps a pinned transcript pinned.
      *
@@ -326,6 +355,7 @@ export function ChatScreen() {
             }
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
+            setLastPromptOff(promptOffset(el));
         });
         ro.observe(inner);
         // The scroller itself shrinks when a question appears above the message box (the approval dock): keep the end in view then too.
@@ -358,6 +388,7 @@ export function ChatScreen() {
         }
         if (pinned.current || sent)
             scrollToLatest();
+        setLastPromptOff(promptOffset(el));
     }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
     // Scroll position is remembered per conversation, so returning to one puts you
     // back where you were reading rather than at the top or the bottom.
@@ -531,6 +562,7 @@ export function ChatScreen() {
             const distance = distanceFromBottom(el);
             pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
+            setLastPromptOff(promptOffset(el));
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0)
@@ -547,8 +579,9 @@ export function ChatScreen() {
               <QueuedMessages chatId={session.id}/>
             </div>
           </div>
-          <div className="jumplatest-row">{tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
-                <Icon name="chevron" size={18}/></button>) : null)}</div>
+          <div className="jumplatest-row">{tr(lastPromptOff || awayFromBottom ? (<div className="jumplatest-group">{tr(lastPromptOff ? (<button type="button" className="jumplatest jumplatest--prompt" data-dir={lastPromptOff} aria-label={tr("Jump to your last prompt")} title={tr("Jump to your last prompt")} onClick={() => scrollToLastPrompt()}>
+                <Icon name="arrow-up" size={18}/></button>) : null)}{tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
+                <Icon name="chevron" size={18}/></button>) : null)}</div>) : null)}</div>
           <Composer composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
         </DropZone>
         {tr(!setupVisible && selectedRun && session ? <Suspense fallback={null}><TimeSkipPanel key={selectedRun.id} run={selectedRun} sessionId={session.id} inline={inlinePreview} expanded={expanded} onCompare={setExpanded} onPreview={openPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }}/></Suspense> : null)}

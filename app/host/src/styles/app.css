@@ -7419,10 +7419,13 @@ textarea {
 /* a popover with nothing under its title (Subagents, none recorded) is one row: no rule and no space below it */
 .telepop__head:last-child { align-items: center; padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
 
-/* the way back to the newest message: a small round arrow, shown only while scrolled up */
-.jumplatest-row { position: relative; height: 0; flex: none; z-index: 3; }
+/* the way back to the newest message or last prompt: compact round arrows floating above the composer */
+.jumplatest-row { position: relative; height: 0; flex: none; z-index: 3; display: flex; justify-content: center; overflow: visible; }
+.jumplatest-group { position: absolute; bottom: 12px; display: inline-flex; align-items: center; gap: 8px; }
+.jumplatest-group .jumplatest { position: static; margin: 0; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
 .jumplatest { position: absolute; bottom: 12px; left: 50%; margin: 0 0 0 -19px; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
 .jumplatest svg { flex: none; }
+.jumplatest--prompt[data-dir="down"] svg { transform: rotate(180deg); }
 
 /* ---- chat statistics: figures that move keep their width ---- */
 .telemetry__chip, .telepop__value { font-variant-numeric: tabular-nums; }
@@ -7504,9 +7507,16 @@ textarea {
 /* Deliverables: file cards, the Edited summary and grouped activity lines (round 8, item 12) */
 .fcard { position: relative; display: flex; align-items: center; gap: 12px; margin: 8px 0; padding: 10px 10px 10px 14px; border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: var(--st-surface); }
 .fcard__type { flex: none; min-width: 46px; padding: 3px 7px; border: 1px solid var(--st-line); border-radius: 6px; text-align: center; font-size: var(--st-fs-xs); font-weight: 800; letter-spacing: .04em; color: var(--st-ink-soft); }
-.fcard__name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.fcard__name strong { font-size: var(--st-fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fcard__name span { color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; }
+.fcard__name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; align-items: flex-start; }
+.fcard__link { max-width: 100%; border: 0; padding: 0; background: transparent; color: var(--st-ink); font: inherit; text-align: left; cursor: pointer; display: flex; }
+.fcard__link strong { font-size: var(--st-fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fcard__link:hover:not(:disabled) { color: var(--st-accent-text); text-decoration: underline; text-underline-offset: 2px; }
+.fcard__link:disabled { opacity: .6; cursor: progress; }
+.fcard__link:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; border-radius: var(--st-r-sm); }
+.fcard__name > span { color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; }
+.photo-lightbox .dialog-body { display: grid; place-items: center; padding: var(--st-s-4); }
+.photo-lightbox__frame { display: grid; place-items: center; max-width: 100%; }
+.photo-lightbox__frame img { display: block; max-width: min(84vw, 900px); max-height: 76dvh; width: auto; height: auto; object-fit: contain; border-radius: var(--st-r-md); }
 .fcard__split { display: inline-flex; flex: none; }
 .fcard__open, .fcard__more { height: 32px; border: 1px solid var(--st-line); background: var(--st-surface); color: var(--st-ink); font: 600 var(--st-fs-sm) var(--st-font); cursor: pointer; }
 .fcard__open { padding: 0 16px; border-radius: 8px 0 0 8px; }

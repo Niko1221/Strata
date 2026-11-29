@@ -31,11 +31,12 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   const more = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>, failed: string) => { setMenu(false); try { await fn(); } catch (e) { problem(failed, e); } };
+  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
-    <span className="fcard__name"><strong title={file.path}>{file.name}</strong><span>{fileSize(file.size)}</span></span>
+    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{fileSize(file.size)}</span></span>
     <span className="fcard__split">
-      <button type="button" className="fcard__open" disabled={busy} onClick={() => { setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); }}>{tr("Open")}</button>
+      <button type="button" className="fcard__open" disabled={busy} onClick={openInApp}>{tr("Open")}</button>
       <button ref={more} type="button" className="fcard__more" aria-haspopup="menu" aria-expanded={menu} aria-label={tr("More ways to open {0}", [file.name])} onClick={() => setMenu(v => !v)}><Icon name="chevron" size={14} className="fcard__chev"/></button>
     </span>
     {tr(menu ? <FloatingMenu anchor={more.current} title={tr("File actions")} width={220} onClose={() => setMenu(false)}>
@@ -76,7 +77,7 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
   if (rootPath) places.push({ key: 'working', label: delivery ? 'Working folder' : 'Delivered to', name: rootName, full: rootPath, open: rootPath });
   return <section className="fsum" aria-label={tr("Files")}>
     {places.length ? <ul className="fsum__places">{places.map(p => <li key={p.key}>
-      <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><span className="fsum__name" title={p.full}>{p.name}</span>
+      <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><button type="button" className="fsum__name fsum__link" title={p.full} aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{p.name}</button>
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
     </li>)}</ul> : null}
     <button type="button" className="fsum__toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
