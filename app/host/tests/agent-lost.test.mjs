@@ -70,6 +70,14 @@ test('the sentences name the file and the size, say what to do, and the nudge as
   for (const n of [again, last]) assert.equal(n.text, n.key.replace(/\{(\d)\}/g, (_, i) => n.values[i]), 'the key and its values make the sentence');
 });
 
+test('a count of one reads as one token in every sentence that gives a count', () => {
+  const calls = [{ name: 'write', target: '/w/pagoda.html', bytes: 52_300 }];
+  assert.match(cutNotice({ tokens: 1 }).text, /^The reply reached its length limit \(1 token\) and was cut off\. Say “continue”/);
+  assert.match(cutNotice({ tokens: 1, retrying: true }).text, /^That reply reached its length limit \(1 token\) and was cut off\. I asked/);
+  assert.match(cutNotice({ calls, tokens: 1 }).text, /reached its length limit \(1 token\) while writing pagoda\.html/);
+  assert.match(cutNudge({ calls, tokens: 1 }), /output limit \(1 token\) while you were writing \/w\/pagoda\.html/);
+});
+
 // ------------------------------------------------------------------------------------------------ the projector
 
 const chunk = (c, attemptId = 'a1') => ({ type: 'assistant-stream', frame: { type: 'chunk', attemptId, chunk: c } });
