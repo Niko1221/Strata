@@ -11817,7 +11817,7 @@ def main() -> int:
     ap.add_argument("--kv", choices=["int8", "q4_0", "q4u32", "q4u32w", "q4lm8v", "k8v4", "fp16", "fp8", "k8v8"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of "
-                         "int8); q4u32 (the 4-bit uniform grid with the step fitted per 32 values: 54.5% of int8's "
+                         "int8); q4u32 (the 4-bit uniform grid with the step fitted per 32 values: 54.5%% of int8's "
                          "bytes, level with it in prompt speed on RDNA4 where the matrix-core prompt path runs "
                          "STRATA_HIP_WMMA), q4u32w (q4u32 with the exact-cell window, 256/64: 1,016 MiB at 128K "
                          "against 1,584 for int8; a mean KL of 0.06949 against the plain grid's 0.078700 over "
