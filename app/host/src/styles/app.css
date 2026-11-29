@@ -6424,6 +6424,12 @@ textarea {
    padding:12px 16px;
    
 }
+@supports (field-sizing: content) {
+  .composer .st-composer textarea {
+    field-sizing: content;
+    height: auto;
+  }
+}
 
 .composer {
    padding-top:10px;
