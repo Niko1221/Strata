@@ -1,0 +1,17 @@
+# Model identity
+
+## Hy4-Flash (native .strata packs)
+sha256 recorded at download time (.done markers):
+sha256 ab0cf9b3f9c64bd25f6212d4508e7443ab8b9bc133fbccc7bdfb83510a20c2c1  67584905216  Hy4-Flash-Engram-Q8.strata
+sha256 b2cc38fe4bded35df82a701f9e868ea09c6fcd9be52c8446289e394f804417b2  62030467072  Hy4-Flash-SQ-64.strata
+sha256 3b1c5755a220c69892b3d2dbad506b8593a30be24b17a390ecbd1642c0c1e14c  89577742336  Hy4-Flash-SQ-96.strata
+sha256 ef09bceff8f01b8d226d2dc56aef09cec719b21b45783ee9b5d64e7241b72a09  934092800  Hy4-Flash-Vision.strata
+
+Source: Hy4-Flash SQ-64 + Engram-Q8 + Vision packs (vendor distribution; SQ-96 kept on disk but NOT used in these runs).
+
+## Qwen3.8-Flash-Next IQ3_S (GGUF)
+Hugging Face repo: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF (IQ3_S split, downloaded via LM Studio; .done markers verify tensor dirs, no upstream sha256 published at download time)
+ 54817524224  Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+ 28800138432  Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+   907543008  mmproj-Qwen3.8-Flash-Next-BF16.gguf
+sha256 of the two GGUF parts can be recomputed with: sha256sum <file> (83.6 GB total; skipped to keep this PR light).

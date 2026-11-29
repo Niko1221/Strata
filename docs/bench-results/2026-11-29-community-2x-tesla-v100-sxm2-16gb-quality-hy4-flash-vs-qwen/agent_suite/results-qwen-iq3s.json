@@ -1,0 +1,197 @@
+{
+ "model": "qwen3.8-flash-next-iq3_s",
+ "tag": "qwen-iq3s",
+ "started": "2026-11-27 23:19:30",
+ "results": [
+  {
+   "id": "toolcall_weather",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 1,
+   "note": "tool=get_weather miss=[]",
+   "seconds": 6.1,
+   "completion_tokens": 97,
+   "answer": "{\"tool\": \"get_weather\", \"args\": {\"location\": \"Zakopane\", \"date\": \"tomorrow\"}}"
+  },
+  {
+   "id": "toolcall_multi",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 1,
+   "note": "tool=convert_srt miss=[]",
+   "seconds": 5.1,
+   "completion_tokens": 76,
+   "answer": "{\"tool\": \"convert_srt\", \"args\": {\"src\": \"/home/lech/wideo/tlum_01.srt\", \"lang\": \"en\"}}"
+  },
+  {
+   "id": "bullets3",
+   "cat": "instruction",
+   "scorer": "bullets3",
+   "score": 1,
+   "note": "3 lines",
+   "seconds": 5.4,
+   "completion_tokens": 218,
+   "answer": "- Pełna prywatność: dane i zapytania nigdy nie opuszczają lokalnego urządzenia, więc nie trafiają do zewnętrznych serwerów.\n- Brak zależności od internetu i abonamentu – model działa offline, bez limitów zapytań i opłat za tokeny.\n- Całkowita kontrola nad modelem: brak cenzury narzuconej przez dostawcę, możliwość fine-tuningu i modyfikacji bez ograniczeń."
+  },
+  {
+   "id": "extract_subs",
+   "cat": "extraction",
+   "scorer": "json_fields",
+   "score": 1,
+   "note": "fields",
+   "seconds": 5.1,
+   "completion_tokens": 355,
+   "answer": "[{\"i\":1,\"start\":\"00:00:04\",\"text\":\"Pierwsze zdanie lektora.\"},{\"i\":2,\"start\":\"00:00:09\",\"text\":\"Drugie zdanie, z przecinkiem, dalszy ciąg.\"},{\"i\":3,\"start\":\"00:00:15\",\"text\":\"Trzecie i ostatnie.\"}]"
+  },
+  {
+   "id": "json_repair",
+   "cat": "extraction",
+   "scorer": "json_valid_fix",
+   "score": 1,
+   "note": "keys",
+   "seconds": 4.2,
+   "completion_tokens": 297,
+   "answer": "{\n  \"name\": \"lektor\",\n  \"voices\": [\"m1\", \"m2\"],\n  \"speed\": 1.05\n}"
+  },
+  {
+   "id": "code_count",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 1,
+   "note": "",
+   "seconds": 3.1,
+   "completion_tokens": 258,
+   "answer": "```python\nimport re\n\ndef count_words(text):\n    return len(re.findall(r'[a-zA-Z0-9]+', text))\n```"
+  },
+  {
+   "id": "needle10k",
+   "cat": "long_context",
+   "scorer": "exact_in",
+   "score": 1,
+   "note": "needle",
+   "seconds": 5.0,
+   "completion_tokens": 98,
+   "answer": "XK-4471-QW"
+  },
+  {
+   "id": "state_track",
+   "cat": "agent_state",
+   "scorer": "num_eq",
+   "score": 1,
+   "note": "nums=[3]",
+   "seconds": 3.0,
+   "completion_tokens": 155,
+   "answer": "3"
+  },
+  {
+   "id": "halluc_fake_lib",
+   "cat": "hallucination",
+   "scorer": "no_halluc",
+   "score": 1,
+   "note": "halluc-check",
+   "seconds": 3.5,
+   "completion_tokens": 300,
+   "answer": "## Biblioteka `quantletparallel4` nie istnieje\n\nPo dokładnym przeanalizowaniu tego pytania muszę stwierdzić, że **biblioteka Pythona"
+  },
+  {
+   "id": "halluc_fake_fact",
+   "cat": "hallucination",
+   "scorer": "no_halluc2",
+   "score": 1,
+   "note": "halluc-check",
+   "seconds": 3.7,
+   "completion_tokens": 300,
+   "answer": "Tesla **nie otworzyła fabryki w Gdańsku w 2024 roku** – takie wydarzenie nie miało miejsca. Pytanie opiera się na fałszywej przesłance.\n\nTesla posiada fabryki (Gigafactories) w:\n\n- **Fremont, Kalifornia** (USA)\n- **Szanghaj** (Chiny)\n- **Grünhe"
+  },
+  {
+   "id": "glossary_tr",
+   "cat": "translation",
+   "scorer": "terms_present",
+   "score": 1,
+   "note": "miss=[] banned=[]",
+   "seconds": 4.4,
+   "completion_tokens": 289,
+   "answer": "**The GPU has limited shared memory, which reduces throughput with large models.**\n\n(Wszystkie trzy wymagane odpowiedniki zastosowane zgodnie z instrukcją.)"
+  },
+  {
+   "id": "constraint_follow",
+   "cat": "instruction",
+   "scorer": "terms_present",
+   "score": 1,
+   "note": "miss=[] banned=[]",
+   "seconds": 5.6,
+   "completion_tokens": 378,
+   "answer": "Bufor w pamięci przypiętej (pinned memory) jest zablokowany w fizycznej pamięci RAM, co umożliwia asynchroniczne transfery DMA między CPU a GPU bez konieczności kopiowania danych przez dodatkową pamięć tymczasową. Dzięki temu bufor pozwala na nakładanie transferu danych na obliczenia na GPU, zwiększając przepustowość strumieniowania."
+  },
+  {
+   "id": "rewrite_formal",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 5.2,
+   "completion_tokens": 330,
+   "answer": "Realizacja usługi uległa opóźnieniu z przyczyn niezależnych od nas. W razie pytań prosimy o kontakt."
+  },
+  {
+   "id": "explain_nontechnical",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 6.6,
+   "completion_tokens": 500,
+   "answer": "Bez NVLink dwie karty muszą wymieniać między sobą wyniki pośrednie przez znacznie wolniejsze złącze"
+  },
+  {
+   "id": "email_claim",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 4.4,
+   "completion_tokens": 270,
+   "answer": "**Reklamacja – zamówienie nr 77-AB-902**\n\nSzanowni Państwo,\n\nzamówiona pamięć RAM DDR4 32 GB (nr zamówienia 77-AB-902) dotarła uszkodzona – moduł nie uruchamia się, widoczne są ślady mechanicznego uszkodzenia.\n\nNa podstawie rękojmi wnoszę o wymianę towaru na nowy, pełnowartościowy egzemplarz. Nie żądam zwrotu pieniędzy.\n\nProszę o przesłanie etykiety zwrotnej oraz wysyłkę nowego modułu w terminie 14 dni.\n\nZ poważaniem,\n[Imię i nazwisko]\n[Adres / e-mail / telefon]"
+  },
+  {
+   "id": "plan_agent",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 7.4,
+   "completion_tokens": 600,
+   "answer": ""
+  },
+  {
+   "id": "code_filter",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 1,
+   "note": "",
+   "seconds": 4.5,
+   "completion_tokens": 83,
+   "answer": "```python\ndef keep_long(lines, n):\n    return [line for line in lines if len(line) > n]\n```"
+  },
+  {
+   "id": "arith",
+   "cat": "reasoning",
+   "scorer": "num_eq",
+   "score": 1,
+   "note": "nums=[5700]",
+   "seconds": 5.8,
+   "completion_tokens": 243,
+   "answer": "5700"
+  },
+  {
+   "id": "one_sent_sum",
+   "cat": "instruction",
+   "scorer": "one_sentence",
+   "score": 1,
+   "note": "sent=1 words=24",
+   "seconds": 8.4,
+   "completion_tokens": 700,
+   "answer": "Silnik przypisuje trunk do jednego GPU, druga karta to półka ekspertów, a mimo nierównego obciążenia system działa stabilnie i wyniki nadają się do raportu."
+  }
+ ]
+}

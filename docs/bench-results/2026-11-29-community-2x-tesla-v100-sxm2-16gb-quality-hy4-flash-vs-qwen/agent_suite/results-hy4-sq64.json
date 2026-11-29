@@ -1,0 +1,197 @@
+{
+ "model": "hy4-flash-sq-64",
+ "tag": "hy4-sq64",
+ "started": "2026-11-27 23:34:56",
+ "results": [
+  {
+   "id": "toolcall_weather",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 1,
+   "note": "tool=get_weather miss=[]",
+   "seconds": 8.9,
+   "completion_tokens": 135,
+   "answer": "{\"tool\":\"get_weather\",\"args\":{\"location\":\"Zakopane\",\"date\":\"2026-07-15\"}}"
+  },
+  {
+   "id": "toolcall_multi",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 0,
+   "note": "no JSON",
+   "seconds": 9.9,
+   "completion_tokens": 250,
+   "answer": ""
+  },
+  {
+   "id": "bullets3",
+   "cat": "instruction",
+   "scorer": "bullets3",
+   "score": 0,
+   "note": "0 lines",
+   "seconds": 14.7,
+   "completion_tokens": 300,
+   "answer": ""
+  },
+  {
+   "id": "extract_subs",
+   "cat": "extraction",
+   "scorer": "json_fields",
+   "score": 0,
+   "note": "list len !",
+   "seconds": 17.4,
+   "completion_tokens": 400,
+   "answer": ""
+  },
+  {
+   "id": "json_repair",
+   "cat": "extraction",
+   "scorer": "json_valid_fix",
+   "score": 0,
+   "note": "invalid",
+   "seconds": 10.8,
+   "completion_tokens": 300,
+   "answer": ""
+  },
+  {
+   "id": "code_filter",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 1,
+   "note": "",
+   "seconds": 12.5,
+   "completion_tokens": 324,
+   "answer": "```python\ndef keep_long(lines, n):\n    return [line for line in lines if len(line) > n]\n```"
+  },
+  {
+   "id": "code_count",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 0,
+   "note": "count_words('ala ma, ALA! 3 koty')==5; assert count_words('')==0; assert count_words(\"it's fine\")==3 or count_words(\"it's fine\")==2\n           ^^^^^^^^^^^\nNameError: name 'count_words' is not defined\n",
+   "seconds": 26.2,
+   "completion_tokens": 600,
+   "answer": ""
+  },
+  {
+   "id": "arith",
+   "cat": "reasoning",
+   "scorer": "num_eq",
+   "score": 1,
+   "note": "nums=[5700]",
+   "seconds": 7.0,
+   "completion_tokens": 179,
+   "answer": "5700"
+  },
+  {
+   "id": "needle10k",
+   "cat": "long_context",
+   "scorer": "exact_in",
+   "score": 1,
+   "note": "needle",
+   "seconds": 19.8,
+   "completion_tokens": 161,
+   "answer": "XK-4471-QW"
+  },
+  {
+   "id": "state_track",
+   "cat": "agent_state",
+   "scorer": "num_eq",
+   "score": 0,
+   "note": "nums=[]",
+   "seconds": 11.6,
+   "completion_tokens": 250,
+   "answer": ""
+  },
+  {
+   "id": "halluc_fake_lib",
+   "cat": "hallucination",
+   "scorer": "no_halluc",
+   "score": 0,
+   "note": "halluc-check",
+   "seconds": 13.8,
+   "completion_tokens": 300,
+   "answer": ""
+  },
+  {
+   "id": "halluc_fake_fact",
+   "cat": "hallucination",
+   "scorer": "no_halluc2",
+   "score": 0,
+   "note": "halluc-check",
+   "seconds": 14.4,
+   "completion_tokens": 300,
+   "answer": ""
+  },
+  {
+   "id": "glossary_tr",
+   "cat": "translation",
+   "scorer": "terms_present",
+   "score": 0,
+   "note": "miss=['GPU', 'shared memory', 'throughput'] banned=[]",
+   "seconds": 11.1,
+   "completion_tokens": 300,
+   "answer": ""
+  },
+  {
+   "id": "one_sent_sum",
+   "cat": "instruction",
+   "scorer": "one_sentence",
+   "score": 0,
+   "note": "sent=0 words=0",
+   "seconds": 29.9,
+   "completion_tokens": 800,
+   "answer": ""
+  },
+  {
+   "id": "constraint_follow",
+   "cat": "instruction",
+   "scorer": "terms_present",
+   "score": 0,
+   "note": "miss=['bufor'] banned=[]",
+   "seconds": 313.8,
+   "completion_tokens": 400,
+   "answer": ""
+  },
+  {
+   "id": "rewrite_formal",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 286.9,
+   "completion_tokens": 400,
+   "answer": ""
+  },
+  {
+   "id": "explain_nontechnical",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 25.6,
+   "completion_tokens": 500,
+   "answer": ""
+  },
+  {
+   "id": "email_claim",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 20.0,
+   "completion_tokens": 500,
+   "answer": ""
+  },
+  {
+   "id": "plan_agent",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 24.3,
+   "completion_tokens": 600,
+   "answer": ""
+  }
+ ]
+}
