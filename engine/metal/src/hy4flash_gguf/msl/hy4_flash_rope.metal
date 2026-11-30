@@ -7,7 +7,7 @@
 //   out[2k]        = x[2k] * cos(theta_k) - x[2k+1] * sin(theta_k)
 //   out[2k+1]      = x[2k] * sin(theta_k) + x[2k+1] * cos(theta_k)
 //
-// The angles must come from the SAME f32 recurrence ggml-cpu uses (rope_yarn with ext_factor 0, freq_scale 1,
+// The angles must come from the SAME f32 recurrence the reference's CPU path uses (rope_yarn with ext_factor 0, freq_scale 1,
 // attn_factor 1, so mscale = 1 and theta_base is multiplied by theta_scale once per pair); powf(theta_scale, k) is a
 // different number after a few dozen steps.  Each thread therefore repeats the recurrence from the position instead
 // of carrying it between threads: at most 31 multiplies here (n_rot = 64), and the value is then independent of how
@@ -26,7 +26,7 @@ struct Hy4FlashRopeArgs {
     uint off;          // first rotated element of a row (head_dim - n_rot for q, 0 for k_pe)
     uint x_stride;     // floats between tokens of x (n_head * head_dim when packed)
     uint y_stride;
-    float theta_scale; // powf(base, -2 / n_rot), computed on the host exactly as ggml does
+    float theta_scale; // powf(base, -2 / n_rot), computed on the host exactly as the reference does
     // M-RoPE only (hy4_flash_rope_mrope): `pos` is [3][pos_stride] instead of [n_tok], and mlen1 / mlen2 are
     // 3 * mrope_section[1] and 3 * mrope_section[2].  Zero on the text path, which never reads them.
     uint pos_stride;

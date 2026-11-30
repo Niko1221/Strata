@@ -142,7 +142,7 @@ std::string VisionTower::open(mtl::Context& cx, const VisionShard& s, int lib) {
         const gguf::Tensor* t = s.find(name);
         if (t == nullptr) return "the vision shard lacks " + name;
         if (t->type != 0 && t->type != 30)
-            return name + " is ggml type " + std::to_string(t->type) + ", and the tower reads only F32 and BF16";
+            return name + " is GGUF type " + std::to_string(t->type) + ", and the tower reads only F32 and BF16";
         const int64_t n_out = (int64_t) t->shape.back(), n_in = prod(t->shape) / n_out;
         if (n_in % kGemvUnit != 0)
             return name + " contracts over " + std::to_string(n_in) + ", which is not a multiple of " +

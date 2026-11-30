@@ -5,9 +5,9 @@
 // RULE E (this engine's rule; it replaced a first draft, "rule D", after the measurement below).  An activation row of
 // K floats (K a multiple of 32) is cut into K/32 blocks.  For a block:
 //     amax = max_i |x_i|                                 (float32)
-//     id   = 127 / amax            (0 when amax == 0)    (float32, one correctly rounded division)
+//     id   = 127 / amax            (a block with amax < 1e-30 is FLUSHED: d = 0, s = 0, every q = 0; 127/amax would overflow float32)
 //     q_i  = round_half_away_from_zero(x_i * id)          (int8, |q_i| <= 127)
-//     d    = amax / 127            (0 when amax == 0)    (float32, STORED AS float32)
+//     d    = amax / 127            (0 when the block is flushed)                (float32, STORED AS float32)
 //     s    = d * (float) sum_i q_i                       (float32, STORED AS float32; the sum of the ROUNDED integers)
 // and the block is { float d; float s; int8 q[32]; } = 40 bytes.
 //
@@ -50,6 +50,8 @@ struct ActBlock {
 static_assert(sizeof(ActBlock) == 40 && alignof(ActBlock) == 4, "the activation block is 40 bytes");
 
 constexpr int kActBlock = 32;
+/// A block whose largest magnitude is below this is flushed to zero (d = 0, s = 0, q = 0).
+constexpr float kActFlush = 1e-30f;
 constexpr std::size_t kActBlockBytes = sizeof(ActBlock);
 
 /// Bytes of `rows` activation rows of `k` values; `k` must be a multiple of 32.
@@ -65,7 +67,8 @@ STRATA_OWN_HD inline float round_half_away(float v) {
 inline void quantize_act_block(const float* x, ActBlock* out) {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(x[i]));
-    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const bool live = amax >= kActFlush;   // below it the block is flushed to zero (see the rule)
+    const float id = live ? 127.0f / amax : 0.0f;
     int sum_q = 0;
     for (int i = 0; i < 32; ++i) {
         float r = round_half_away(x[i] * id);
@@ -74,7 +77,7 @@ inline void quantize_act_block(const float* x, ActBlock* out) {
         out->q[i] = static_cast<std::int8_t>(r);
         sum_q += static_cast<int>(r);
     }
-    out->d = amax > 0.0f ? amax / 127.0f : 0.0f;
+    out->d = live ? amax / 127.0f : 0.0f;
     out->s = out->d * static_cast<float>(sum_q);
 }
 

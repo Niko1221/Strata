@@ -36,7 +36,8 @@ __device__ __forceinline__ void quantize_block_regs(const float (&v)[32], ActBlo
     float amax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
-    const float id = amax > 0.0f ? __fdiv_rn(127.0f, amax) : 0.0f;
+    const bool live = amax >= kActFlush;   // below kActFlush the block is flushed to zero (127 / amax would overflow)
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
     int q[32];
     int packed[8];
 #pragma unroll
@@ -51,7 +52,7 @@ __device__ __forceinline__ void quantize_block_regs(const float (&v)[32], ActBlo
         }
         packed[w] = static_cast<int>(word);
     }
-    const float d = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
+    const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
     const float s = act_sum_field(v, q, d);
     // d, s, then the 32 int8: 40 bytes, 4-byte aligned (the engine's buffers are at least that).
     int* o = reinterpret_cast<int*>(out);

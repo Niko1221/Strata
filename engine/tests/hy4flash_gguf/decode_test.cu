@@ -214,7 +214,14 @@ void test_quantiser() {
     for (int i = 0; i < 32; ++i) x[96 + i] = (i % 3 ? 1.f : -1.f) * std::ldexp(1.0f, -140);  // subnormal floats
     for (int i = 0; i < 32; ++i) x[128 + i] = i == 0 ? 1e30f : 1.0f;
     for (int i = 0; i < 32; ++i) x[160 + i] = 127.5f * (i % 2 ? 1.f : -1.f) / 127.f * (i + 1) / 32.f; // x*id near k+0.5
+    // flush rule: amax < 1e-30 -> d = s = 0, all q = 0; at the threshold the block is live
+    for (int i = 0; i < 32; ++i) x[192 + i] = (i % 2 ? -1.f : 1.f) * 1e-35f;
+    for (int i = 0; i < 32; ++i) x[224 + i] = i == 0 ? 1e-30f : 0.5e-30f * (i % 2 ? -1.f : 1.f);
+    for (int i = 0; i < 32; ++i) x[256 + i] = i == 3 ? std::nextafter(1e-30f, 0.f) : 0.25e-30f;
     const auto ref = host_quant(x, K, 3);
+    CHECK(ref[6].d == 0.f && ref[6].s == 0.f && ref[6].q[0] == 0 && ref[6].q[1] == 0, "amax 1e-35 must flush");
+    CHECK(ref[7].d > 0.f && ref[7].q[0] == 127, "amax at the threshold is live");
+    CHECK(ref[8].d == 0.f && ref[8].s == 0.f, "amax just below the threshold must flush");
     Dev img(own::act_size(K, 3));
     quant_dev(x, K, 3, img);
     const auto got = img.get<own::ActBlock>(ref.size());

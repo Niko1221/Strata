@@ -37,6 +37,10 @@
 namespace strata::hy4_flash {
 namespace {
 
+/// Portable popcount (MSVC has no __builtin_popcount).
+inline int popcount_u32(uint32_t v) { int n = 0; while (v) { v &= v - 1; ++n; } return n; }
+
+
 using strata::kernels::launch_pdl;
 using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
@@ -1564,7 +1568,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                                lrow.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
                     cudaFree(tmp);
                     long set = 0;
-                    for (uint32_t w : mrow) set += __builtin_popcount(w);
+                    for (uint32_t w : mrow) set += popcount_u32(w);
                     long valid = 0, bad = 0, unsorted = 0;
                     int prev = -1;
                     for (int32_t slot : lrow) {
@@ -1596,7 +1600,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                 cudaMemcpy(row.data(), sel_mask + (long long) (n_tok - 1) * mask_words,
                            row.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
                 long set = 0;
-                for (uint32_t w : row) set += __builtin_popcount(w);
+                for (uint32_t w : row) set += popcount_u32(w);
                 std::fprintf(stderr, "sel diag: query %d of %d, n_kv %d, n_sel %d -> %ld slots set\n",
                              n_tok - 1, n_tok, n_kv, n_sel, set);
             }

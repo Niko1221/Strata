@@ -365,7 +365,9 @@ void window_loop() {
         if(window_exec.failed.load())return;
         if(found)spins=0;
         else if(spins<spin_cap){++spins;
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_MSC_VER)
+            _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
         } else {spins=0;std::this_thread::yield();}

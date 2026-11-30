@@ -1,4 +1,7 @@
 #include "pgemm/prompt_gemm.hpp"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <set>
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
@@ -915,7 +918,7 @@ struct ExpertSlices {
     std::atomic<unsigned long long> cpu_branch_us{0};   ///< published by the worker, read after `done`
     std::atomic<uint32_t> cpu_branch_epoch{0};          ///< which epoch `cpu_branch_us` belongs to
     unsigned long long split_samples=0,split_solves=0,split_fallbacks=0;
-    bool cpu_gpu_quant=true; // match the GPU activation contract; native Q8_K is an audit control
+    bool cpu_gpu_quant=true; // CPU rows always use the GPU activation block (rule E)
     cudaStream_t cpu_copy=nullptr;
     std::atomic<unsigned long long> cpu_jobs{0}, cpu_result_bytes{0};
     std::atomic<unsigned long long> cpu_compute_us{0};
@@ -1416,8 +1419,6 @@ struct ExpertSlices {
 
         const char* cache_first = std::getenv("STRATA_HY4_FLASH_CPU_CACHE_FIRST");
         cpu_cache_first = !cache_first || std::atoi(cache_first) != 0;
-        const char* native = std::getenv("STRATA_HY4_FLASH_CPU_NATIVE_Q8K");
-        cpu_gpu_quant = !native || std::atoi(native) == 0;
         if (const char* split = std::getenv("STRATA_HY4_FLASH_CPU_SPLIT")) {
             const std::string policy(split);
             if (policy == "fixed") cpu_split = CpuSplit::Fixed;
@@ -1442,7 +1443,7 @@ struct ExpertSlices {
         cpu_experts = std::make_unique<CpuExperts>(workers);
         cpu_cost.on = cpu_split == CpuSplit::Auto;
         std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s\n",
-                     cpu_max,workers,cpu_gpu_quant?"Q8_1-compatible":"native-Q8_K",(int)cpu_cache_first,
+                     cpu_max,workers,"rule-E",(int)cpu_cache_first,
                      cpu_split==CpuSplit::Fixed?"fixed":cpu_split==CpuSplit::Ratio?"ratio":"auto");
         if (cpu_split != CpuSplit::Fixed)
             std::fprintf(stderr,"HY4_FLASH_CPU_SPLIT mode=%s gpu_frac=%.2f cpu_range=0..%d\n",

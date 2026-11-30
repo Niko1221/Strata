@@ -25,7 +25,7 @@
 #include "mtl_rt.h"
 #include "mtp.h"
 #include "prefill_tol.h"
-#include "ref_quant.h"
+#include "own_quant.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -809,7 +809,7 @@ int main(int argc, char** argv) {
             for (int t = 0; t < n; ++t) {
                 int k = 0;
                 for (size_t c = 0; c < n_kv; ++c)
-                    if (ref::f16_to_f32(mask[(size_t) t * n_kv + c]) == 0.0f) {
+                    if (hy4q::f16_to_f32(mask[(size_t) t * n_kv + c]) == 0.0f) {
                         if (k >= strata::hy4_flash::Forward::kSelCap) {
                             std::fprintf(stderr, "strata_hy4_flash_metal: position %d selects more than %d cells\n", t,
                                          strata::hy4_flash::Forward::kSelCap);
