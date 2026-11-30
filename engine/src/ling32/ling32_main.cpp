@@ -101,7 +101,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 // ------------------------------------------------------------------------------------------------ the run
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
-    int gen = 0, ctx = 8192, chunk = 256, device = 0, topk = 64;
+    int gen = 0, ctx = 8192, chunk = 1024, device = 0, topk = 64;
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
     int top_k = 0;
@@ -110,17 +110,17 @@ struct RunOpts {
     std::string lookahead_json;
     bool kda_seq = false;               // --kda seq: the sequential recurrence for prompts too
     bool profile = false;               // --profile: GPU time per section
-    int tc_min_n = 0;                   // --tc N (0 = off)
-    bool graph = false;                 // --graph
+    int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
+    bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
-    int tc_mode = 0;                    // --tc-mode N
+    int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
-    int tc_moe_min_n = 0;               // --tc-moe N (0 = off)
+    int tc_moe_min_n = 128;             // --tc-moe N (0 = off): routed experts of batches of >= N tokens grouped by expert on the tensor cores
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
-    int mla_kernel = 0;                 // --mla-kernel old|simt|tc|tcfast
+    int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     bool latent_f16 = false;           // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
@@ -539,6 +539,8 @@ int main(int argc, char** argv) {
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
+        else if (a == "--no-graph") o.graph = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
