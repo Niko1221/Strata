@@ -722,6 +722,20 @@ bool mma_allowed(const MlaLatentArgs& a) {
 // caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
+// Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does 1/n of the keys, so
+// the time of a call goes with waves(n) / n, waves = ceil(tiles * n / resident); a larger count must win by 3 % to pay for its extra merge traffic.
+int pick_splits_tc(long tiles, long resident, int units) {
+    const int hi = units < kMaxSplit ? units : kMaxSplit;
+    int best = 1;
+    double best_cost = 1e30;
+    for (int n = 1; n <= hi; ++n) {
+        const long waves = (tiles * n + resident - 1) / resident;
+        const double cost = static_cast<double>(waves) / static_cast<double>(n);
+        if (cost < best_cost * 0.97) { best_cost = cost; best = n; }
+    }
+    return best;
+}
+
 Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
     const Resolved rs = resolve_strides(a);
@@ -747,9 +761,11 @@ Chosen choose(const MlaLatentArgs& a) {
     const int units = ceil_div(max_idx, kUnit);
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
-    else {
-        const long target = 2L * d.sm;   // two waves at one block per SM: more chunks cost more merge traffic than they gain (measured against the wave-aware variant)
-        ns = static_cast<int>(target / tiles);   // floor: never more blocks than the target (a few blocks over one wave cost a whole second wave: seen on the 110-SM sm_120 card)
+    else if (c.variant == kVarTcFast) {
+        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+    } else {
+        const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
+        ns = static_cast<int>((target + tiles - 1) / tiles);
         if (ns > kMaxSplit) ns = kMaxSplit;
         if (ns > units) ns = units;
     }
