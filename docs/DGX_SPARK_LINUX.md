@@ -230,10 +230,22 @@ and routing data in one NCCL group. On the coordinator a CUDA event orders
 each received result before its reduction, with a bounded host check every
 eight visits. The worker checks each send. Use matching engine builds on both hosts.
 
+The default MPI configuration uses the generic CUDA expert kernels. On two
+GB10 GPUs, set `STRATA_INK_MPI_FAST=1` and pass `-x STRATA_INK_MPI_FAST`
+to Open MPI to use the fast CUDA kernels on both ranks. Each rank converts
+its resident MX8 experts when the model's fast profile calls for it. Rank 0
+still reduces results in router order. The two-host fast profile disables
+compact weights, in-place FP8 trunk weights and the single-device fast
+prefill path. Set the same weight conversion and exact-mode options on both hosts.
+
 To check sequential cache reuse and four concurrent requests on one and two hosts, use an
 MPI launcher wrapper that forwards arguments to the executable without
 adding model options. Both binaries must use the same source revision and
 CUDA build settings. Run the hardware check under a wall-time limit.
+For the generic comparison, set `STRATA_INK_SM120=0` on the single host.
+For the fast comparison, set `STRATA_INK_SM120=1`, `STRATA_INK_SM120_COMPACT=0`,
+`STRATA_INK_SM120_FP8_INPLACE=0` and `STRATA_INK_SM120_PREFILL=0` on
+the single host and enable `STRATA_INK_MPI_FAST=1` on both MPI ranks.
 
 ```sh
 c++ -std=c++17 -Iengine/include -Iengine/src/inkling2/cuda \

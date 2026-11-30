@@ -74,8 +74,8 @@ public:
         mpi_.broadcast_control(msg);
     } catch (const std::exception& e) { abort(e); }
 
-    template <typename Workspace, typename Model>
-    void serve_peer(Model& model) try {
+    template <typename Workspace, typename Dispatch>
+    void serve_peer(Dispatch dispatch) try {
         Workspace ws{};
         ws.alloc(capacity_);
         float* input = dalloc<float>(size_t(capacity_) * kInkHidden);
@@ -89,8 +89,7 @@ public:
             transfer(input, ws, rows);
             // Unowned slots are ignored by the expert kernels. Clear them before transfer.
             INK_CK(cudaMemsetAsync(ws.y_pair, 0, slot_values(rows) * sizeof(float), stream_));
-            launch_ink_moe_dispatch_only(stream_, model.d_sec4, model.d_experts[layer],
-                model.moe_info[layer], input, rows, ws, msg[2] != 0);
+            dispatch(stream_, layer, input, rows, ws, msg[2] != 0);
             network_.send(ws.y_pair, slot_values(rows), 0, stream_);
             network_.synchronize(stream_);
         }
