@@ -342,6 +342,169 @@ __global__ void __launch_bounds__(256) k_vproj(const float* __restrict__ ctx, co
     }
 }
 
+
+// The whole attention of a draft layer in one kernel: q_abs = wk^T q_nope, scores over the window rows + the block rows (non-causal, no rotary), softmax, the context
+// sum_k p_k c_k, the value projection with wv and the head gate -> av[b][h * vh + d].  One block = one head and QPB of the B block queries (the key rows are read once per block);
+// blockDim = KL (<= 512, a multiple of 32).  Dynamic smem: QPB * (KL + KL + rope + nmax) floats.
+template <int QPB>
+__global__ void __launch_bounds__(512) k_attn_fused(const float* __restrict__ q, int q_ld, const float* __restrict__ wk, const float* __restrict__ wv, const float* __restrict__ lat,
+                                                    const float* __restrict__ latblk, const int* __restrict__ d_len, int W, const float* __restrict__ gate, int gate_ld, int B, int H, int nope,
+                                                    int rope, int KL, int vh, int nmax, float scale, float* __restrict__ av) {
+    extern __shared__ float sm[];
+    float* qa = sm;                       // [QPB][KL]  q_abs
+    float* cx = qa + QPB * KL;            // [QPB][KL]  context
+    float* qpe = cx + QPB * KL;           // [QPB][rope]
+    float* sc = qpe + QPB * rope;         // [QPB][nmax]
+    const int h = blockIdx.x, b0 = blockIdx.y * QPB, tid = threadIdx.x, nth = blockDim.x, lane = tid & 31, warp = tid >> 5, nwarp = nth >> 5;
+    const int nw = window_rows(d_len, W), n = nw + B, start = *d_len - nw, Wd = KL + rope;
+    // q_nope in smem (reuse cx as scratch for [QPB][nope])
+    float* qn = cx;
+    for (int i = tid; i < QPB * nope; i += nth) {
+        const int bq = i / nope, d = i - bq * nope;
+        qn[i] = q[static_cast<size_t>(b0 + bq) * q_ld + h * (nope + rope) + d];
+    }
+    for (int i = tid; i < QPB * rope; i += nth) {
+        const int bq = i / rope, d = i - bq * rope;
+        qpe[i] = q[static_cast<size_t>(b0 + bq) * q_ld + h * (nope + rope) + nope + d];
+    }
+    __syncthreads();
+    // q_abs[b][k] = sum_d wk[h][d][k] * q_nope[b][d]
+    if (tid < KL) {
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        const float* w = wk + static_cast<size_t>(h) * nope * KL + tid;
+#pragma unroll 4
+        for (int d = 0; d < nope; ++d) {
+            const float x = w[static_cast<size_t>(d) * KL];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += x * qn[b * nope + d];
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) qa[b * KL + tid] = acc[b];
+    }
+    __syncthreads();
+    // scores
+    for (int k = warp; k < n; k += nwarp) {
+        const float* row = k < nw ? lat + static_cast<size_t>(start + k) * Wd : latblk + static_cast<size_t>(k - nw) * Wd;
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int i = lane; i < KL; i += 32) {
+            const float x = row[i];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += qa[b * KL + i] * x;
+        }
+        for (int i = lane; i < rope; i += 32) {
+            const float x = row[KL + i];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += qpe[b * rope + i] * x;
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) {
+            const float v = warp_sum(acc[b]);
+            if (lane == 0) sc[b * nmax + k] = v * scale;
+        }
+    }
+    __syncthreads();
+    // softmax: warp b of the block takes query b
+    if (warp < QPB) {
+        float* row = sc + warp * nmax;
+        float mx = -FLT_MAX;
+        for (int k = lane; k < n; k += 32) mx = fmaxf(mx, row[k]);
+        mx = warp_max(mx);
+        float sum = 0.0f;
+        for (int k = lane; k < n; k += 32) { const float e = expf(row[k] - mx); row[k] = e; sum += e; }
+        sum = warp_sum(sum);
+        const float inv = 1.0f / sum;
+        for (int k = lane; k < n; k += 32) row[k] *= inv;
+    }
+    __syncthreads();
+    // context: thread = latent dim
+    if (tid < KL) {
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int k = 0; k < n; ++k) {
+            const float x = k < nw ? lat[static_cast<size_t>(start + k) * Wd + tid] : latblk[static_cast<size_t>(k - nw) * Wd + tid];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += sc[b * nmax + k] * x;
+        }
+        __syncthreads();   // qn (aliased with cx) is no longer needed by anyone: blockDim == KL, every thread is here
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) cx[b * KL + tid] = acc[b];
+    }
+    __syncthreads();
+    // value projection + head gate: warp per output dim
+    float gt[QPB];
+#pragma unroll
+    for (int b = 0; b < QPB; ++b) gt[b] = sigmoidf_(gate[static_cast<size_t>(b0 + b) * gate_ld + h]);
+    for (int d = warp; d < vh; d += nwarp) {
+        const float* wr = wv + (static_cast<size_t>(h) * vh + d) * KL;
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int k = lane; k < KL; k += 32) {
+            const float w = wr[k];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += w * cx[b * KL + k];
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) {
+            const float v = warp_sum(acc[b]);
+            if (lane == 0) av[static_cast<size_t>(b0 + b) * H * vh + h * vh + d] = v * gt[b];
+        }
+    }
+}
+
+// zc[b] = RMSNorm(z[b]; ln) + cp   (the draft layer's input norm and the broadcast add of cond_proj(g_anchor)); grid B, block 256
+__global__ void __launch_bounds__(256) k_rms_add(const float* __restrict__ z, const float* __restrict__ ln, const float* __restrict__ cp, float* __restrict__ zc, int D, float eps) {
+    __shared__ float sm[32];
+    const float* zr = z + static_cast<size_t>(blockIdx.x) * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) ss += zr[d] * zr[d];
+    const float tot = block_sum(ss, sm);
+    const float rr = rsqrtf(tot / static_cast<float>(D) + eps);
+    float* o = zc + static_cast<size_t>(blockIdx.x) * D;
+    for (int d = threadIdx.x; d < D; d += 256) o[d] = zr[d] * rr * ln[d] + cp[d];
+}
+
+// hidden-correction input of slot k in one kernel: cat = [RMSNorm(z_k; hc_z) | RMSNorm(embed(token); hc_e)]; the embedding row is decoded from the S8_K table here; one block of 256
+__global__ void __launch_bounds__(256) k_hc_in(const uint8_t* __restrict__ emb, const int* __restrict__ tokp, const float* __restrict__ zk, const float* __restrict__ gz, const float* __restrict__ ge,
+                                               float* __restrict__ cat, int D, float eps) {
+    __shared__ float e[kMaxD];
+    __shared__ float sm[32];
+    const int nsb = D / 256, tok = *tokp;
+    const uint8_t* row = emb + static_cast<size_t>(tok) * nsb * 262;
+    float se = 0.0f, sz = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) {
+        const uint8_t* blk = row + static_cast<size_t>(d >> 8) * 262;
+        const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+        const float x = static_cast<float>(static_cast<int8_t>(blk[6 + (d & 255)])) * (Dh * (static_cast<float>(blk[2 + ((d & 255) >> 6)]) / 255.0f));
+        e[d] = x;
+        se += x * x;
+        sz += zk[d] * zk[d];
+    }
+    const float te = block_sum(se, sm), tz = block_sum(sz, sm);
+    const float re = rsqrtf(te / static_cast<float>(D) + eps), rz = rsqrtf(tz / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += 256) { cat[d] = zk[d] * rz * gz[d]; cat[D + d] = e[d] * re * ge[d]; }
+}
+
+// hidden-correction output of slot k in one kernel: zh = z_k + tmp (tmp = hc_down(...)); hout = RMSNorm(zh; final_norm); conf_k = sigmoid(conf_w . hout + conf_b); one block of 256
+__global__ void __launch_bounds__(256) k_hc_out(const float* __restrict__ zk, const float* __restrict__ tmp, const float* __restrict__ fn, const float* __restrict__ cw, const float* __restrict__ cb,
+                                                float* __restrict__ hout, SpecDevState* st, int slot, int D, float eps) {
+    __shared__ float zh[kMaxD];
+    __shared__ float sm[32];
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) { const float v = zk[d] + tmp[d]; zh[d] = v; ss += v * v; }
+    const float tot = block_sum(ss, sm);
+    const float rr = rsqrtf(tot / static_cast<float>(D) + eps);
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) { const float h = zh[d] * rr * fn[d]; hout[d] = h; dot += cw[d] * h; }
+    const float t = block_sum(dot, sm);
+    if (threadIdx.x == 0) st->conf[slot] = sigmoidf_(t + cb[0]);
+}
+
 __global__ void k_conf(const float* __restrict__ hout, const float* __restrict__ cw, const float* __restrict__ cb, int D, SpecDevState* st, int slot) {
     __shared__ float sm[32];
     float s = 0.0f;
@@ -474,13 +637,79 @@ void gemv_small(const DevMat& M, const float* act, int N, float* out, int os, bo
     else k_gemv_s4_small<16><<<grid, 256, 0, st>>>(M.p, M.rows, M.cols, act, N, out, os, acc ? 1 : 0);
 }
 
+// [gate; up] stacked ([2I, K], S4_K) times N <= NT tokens with the SwiGLU as the epilogue: block r reads row r of the gate half (warps 0-3) and of the up half (warps 4-7), K split over 4
+// warps each; out[t * os + r] = silu(gate . x_t) * (up . x_t) -- no intermediate, one launch
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_s4_gu(const uint8_t* __restrict__ W, int I, int K, const float* __restrict__ act, int N, float* __restrict__ out, int os) {
+    constexpr int KS = 4;
+    __shared__ float part[8][NT];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int half = warp / KS, sp = warp % KS;
+    const int row = blockIdx.x + half * I, nsb = K / 256;
+    const int sb0 = nsb * sp / KS, sb1 = nsb * (sp + 1) / KS;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    const uint8_t* rowp = W + static_cast<size_t>(row) * nsb * gpu::dev::Sk<4>::kBytes + static_cast<size_t>(sb0) * gpu::dev::Sk<4>::kBytes;
+    gpu::dev::row_dot<4, NT, false>(rowp, sb1 - sb0, act + static_cast<size_t>(sb0) * 256, K, N, 0, lane, acc);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) part[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT && threadIdx.x < N) {
+        const int t = threadIdx.x;
+        float g = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int q = 0; q < KS; ++q) { g += part[q][t]; u += part[KS + q][t]; }
+        out[static_cast<size_t>(t) * os + blockIdx.x] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+void gemv_gu_swiglu(const DevMat& M, int I, const float* act, int N, float* out, int os, cudaStream_t st) {
+    if (N <= 8) k_gemv_s4_gu<8><<<I, 256, 0, st>>>(M.p, I, M.cols, act, N, out, os);
+    else k_gemv_s4_gu<16><<<I, 256, 0, st>>>(M.p, I, M.cols, act, N, out, os);
+}
+
+// the five draft layers' cond_proj(g_anchor) in one launch (N = 1): grid (rows / 2, 5)
+struct Multi5 { const uint8_t* W[5]; float* out[5]; };
+__global__ void __launch_bounds__(256) k_gemv_s4_multi5(Multi5 m, int rows, int K, const float* __restrict__ act5, int D_act) {
+    constexpr int KS = 4, RPB = 2;
+    __shared__ float part[8];
+    const int prob = blockIdx.y;
+    const float* act = act5 + static_cast<size_t>(prob) * D_act;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rl = warp / KS, sp = warp % KS;
+    const int row = blockIdx.x * RPB + rl, nsb = K / 256;
+    const int sb0 = nsb * sp / KS, sb1 = nsb * (sp + 1) / KS;
+    float acc[1] = {0.0f};
+    if (row < rows) {
+        const uint8_t* rowp = m.W[prob] + static_cast<size_t>(row) * nsb * gpu::dev::Sk<4>::kBytes + static_cast<size_t>(sb0) * gpu::dev::Sk<4>::kBytes;
+        gpu::dev::row_dot<4, 1, false>(rowp, sb1 - sb0, act + static_cast<size_t>(sb0) * 256, K, 1, 0, lane, acc);
+    }
+    const float v = warp_sum(acc[0]);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (threadIdx.x < RPB) {
+        const int rr = blockIdx.x * RPB + threadIdx.x;
+        if (rr < rows) m.out[prob][rr] = part[threadIdx.x * KS] + part[threadIdx.x * KS + 1] + part[threadIdx.x * KS + 2] + part[threadIdx.x * KS + 3];
+    }
+}
+
+// the anchor rows g^(i)[grow] of the five layers, side by side: ga5[i][d]
+__global__ void k_gather_row5(const float* __restrict__ g, size_t layer_stride, const int* __restrict__ row, int D, float* __restrict__ ga5) {
+    const int i = blockIdx.y;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < D; d += gridDim.x * blockDim.x) ga5[static_cast<size_t>(i) * D + d] = g[i * layer_stride + static_cast<size_t>(*row) * D + d];
+}
+
 }  // namespace
 
 // ================================================================================================ the drafter
 struct DflyDrafter::Buf {
     float *c = nullptr, *g = nullptr, *kvt = nullptr, *lat[5] = {};
     float *e = nullptr, *cat = nullptr, *z0 = nullptr, *z = nullptr, *zn = nullptr, *zc = nullptr, *qkg = nullptr, *latblk = nullptr, *qabs = nullptr, *scores = nullptr,
-          *ctx = nullptr, *av = nullptr, *gg = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr;
+          *ctx = nullptr, *av = nullptr, *gg = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr, *cp5 = nullptr, *ga5 = nullptr;
     float *pe = nullptr, *cat2 = nullptr, *hg = nullptr, *ha = nullptr, *zh = nullptr, *hout = nullptr, *slog = nullptr, *cand_v = nullptr, *hout_all = nullptr, *slog_dbg = nullptr;
     int* cand_i = nullptr;
     int* ids_dbg = nullptr;
@@ -512,7 +741,7 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
     for (int i = 0; ok && i < 5; ++i) ok = al(b.lat[i], size_t(cap_) * Wd);
     ok = ok && al(b.e, D_) && al(b.cat, 2 * D_) && al(b.z0, D_) && al(b.z, size_t(B_) * D_) && al(b.zn, size_t(B_) * D_) && al(b.zc, size_t(B_) * D_) && al(b.qkg, size_t(B_) * (Hq + Wd + H_)) &&
          al(b.latblk, size_t(B_) * Wd) && al(b.qabs, size_t(B_) * H_ * KL_) && al(b.scores, size_t(H_) * B_ * nmax_) && al(b.ctx, size_t(B_) * H_ * KL_) &&
-         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * 2 * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
+         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * 2 * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.cp5, size_t(5) * D_) && al(b.ga5, size_t(5) * D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
          al(b.hg, 2 * D_) && al(b.ha, D_) && al(b.zh, D_) && al(b.hout, D_) && al(b.slog, Vs_) && al(b.cand_v, 64) && al(b.hout_all, size_t(B_) * D_) && al(b.slog_dbg, size_t(B_) * Vs_);
     ok = ok && cu(cudaMalloc(reinterpret_cast<void**>(&b.q8), size_t(B_) * (std::max(5120, std::max(I_, 4096)) / 64) * sizeof(gpu::Q8Blk)), "cudaMalloc (drafter q8)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&b.cand_i), 64 * sizeof(int)), "cudaMalloc (drafter)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&d_st_), sizeof(SpecDevState)), "cudaMalloc", err) &&
          cu(cudaMalloc(reinterpret_cast<void**>(&d_cfg_), sizeof(SpecCfgDev)), "cudaMalloc", err) && cu(cudaMalloc(reinterpret_cast<void**>(&q_tok_), size_t(B_) * 64 * sizeof(int)), "cudaMalloc", err) &&
@@ -533,7 +762,7 @@ void DflyDrafter::destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         Buf& b = *b_;
         f(b.c); f(b.g); f(b.kvt); for (auto*& p : b.lat) f(p);
-        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.qkg); f(b.latblk); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.aa); f(b.cp); f(b.ga);
+        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.qkg); f(b.latblk); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.aa); f(b.cp); f(b.ga); f(b.cp5); f(b.ga5);
         f(b.pe); f(b.cat2); f(b.hg); f(b.ha); f(b.zh); f(b.hout); f(b.slog); f(b.cand_v); f(b.hout_all); f(b.slog_dbg); f(b.cand_i); if (b.q8) { cudaFree(b.q8); b.q8 = nullptr; }
         delete b_;
         b_ = nullptr;
@@ -544,6 +773,17 @@ void DflyDrafter::destroy() {
 
 void DflyDrafter::reset() { k_reset_state<<<1, 32, 0, st_>>>(d_st_); }
 void DflyDrafter::commit() { k_commit<<<1, 32, 0, st_>>>(d_st_); }
+void DflyDrafter::set_sampling(float temp, float top_p, int top_k, uint64_t seed) {
+    params.temp = temp;
+    params.top_p = top_p;
+    params.top_k = top_k;
+    params.seed = seed;
+    SpecCfgDev hc{};
+    hc.temp = temp; hc.top_p = top_p; hc.top_k = top_k; hc.block = params.block; hc.cut = params.cut; hc.ctx_window = params.ctx_window; hc.rerank = params.rerank ? 1 : 0; hc.seed = seed;
+    cudaMemcpy(d_cfg_, &hc, sizeof hc, cudaMemcpyHostToDevice);   // blocking: nothing of the previous cycle is in flight when a request starts
+    const unsigned long long zero = 0;
+    cudaMemcpy(&d_st_->ctr, &zero, sizeof zero, cudaMemcpyHostToDevice);   // the Philox stream of a request restarts: the same seed gives the same tokens
+}
 void DflyDrafter::set_nacc(int nacc, int hrow, int grow) { k_set_nacc<<<1, 32, 0, st_>>>(d_st_, nacc, hrow, grow); }
 
 void DflyDrafter::update(const float* taps, int rows) {
@@ -575,6 +815,8 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     const int Wwin = params.ctx_window > 0 ? nmax_ - B_ : 0;
     const float scale = 1.0f / std::sqrt(static_cast<float>(nope_ + rope_));
     const int tiles = (nmax_ + kKeyTile - 1) / kKeyTile;
+    // the fused attention needs the block queries in groups of 4, KL a multiple of 32 up to 512 and the scores in shared memory (the 96-row window; --spec-ctx 0 / large windows use the kernels below)
+    const bool fused_attn = params.fuse && B % 4 == 0 && KL_ % 32 == 0 && KL_ >= 128 && KL_ <= 512 && nope_ <= KL_ && (4 * (2 * KL_ + rope_ + nmax_)) * 4 <= 46000;
     auto gemv = [&](const DevMat& M, const float* act, int N, float* out, int os, bool acc) {
         if (params.split) gemv_small(M, act, N, out, os, acc, st_); else gpu::gemv_sk(M.p, M.code, M.rows, M.cols, act, false, N, out, os, acc, st_);
     };
@@ -598,45 +840,63 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     k_anchor_cat<<<1, 256, 0, st_>>>(b.e, hfin, &d_st_->hrow, W.enorm, W.hnorm, b.cat, D, eps);
     gemv(W.eh, b.cat, 1, b.z0, D, false);
     k_slot_add<<<(B * D + 255) / 256, 256, 0, st_>>>(b.z0, W.slot, b.z, B, D);
-    mark("anchor (eh_proj)");
+    // cond_proj(g_anchor[i]) of the five layers does not depend on z: one gather and one GEMV launch for all of them
+    const bool cond_batched = params.split && W.L[0].cond.code == 4 && D % 256 == 0;
+    if (cond_batched) {
+        k_gather_row5<<<dim3((D + 255) / 256, 5), 256, 0, st_>>>(b.g, static_cast<size_t>(rows_max_) * D, &d_st_->grow, D, b.ga5);
+        Multi5 m5;
+        for (int i = 0; i < 5; ++i) { m5.W[i] = W.L[i].cond.p; m5.out[i] = b.cp5 + static_cast<size_t>(i) * D; }
+        k_gemv_s4_multi5<<<dim3((D + 1) / 2, 5), 256, 0, st_>>>(m5, D, D, b.ga5, D);
+    }
+    mark("anchor (eh_proj + cond_proj of all layers)");
     for (int i = 0; i < 5; ++i) {
         const DflyLayerW& L = W.L[i];
-        gpu::rmsnorm(b.z, L.ln1, eps, b.zn, B, D, st_);
-        k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
-        gemv(L.cond, b.ga, 1, b.cp, D, false);
-        k_add_bcast<<<(B * D + 255) / 256, 256, 0, st_>>>(b.zn, b.cp, b.zc, B, D);
+        if (!cond_batched) {
+            k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
+            gemv(L.cond, b.ga, 1, b.cp, D, false);
+        }
+        k_rms_add<<<B, 256, 0, st_>>>(b.z, L.ln1, cond_batched ? b.cp5 + static_cast<size_t>(i) * D : b.cp, b.zc, D, eps);
         mark("layer: norm + cond_proj");
         gemv8(L.qkg, b.zc, B, b.qkg, Ltot, false);                         // [q | kv_a | gate logits] of the 8 slots in one pass
         const float* qp = b.qkg;
         k_latent<<<B, 256, 0, st_>>>(b.qkg + Hq, Ltot, L.kvln, b.latblk, nullptr, KL_, rope_, eps);
         const float* gatep = b.qkg + Hq + Wd;
         mark("layer: q / kv_a / g projections");
+        if (fused_attn) {
+            constexpr int QPB = 4;
+            const size_t smem = (static_cast<size_t>(QPB) * (2 * KL_ + rope_ + nmax_)) * sizeof(float);
+            k_attn_fused<QPB><<<dim3(H_, B / QPB), KL_, smem, st_>>>(qp, Ltot, L.wk, L.wv, b.lat[i], b.latblk, &d_st_->len, Wwin, gatep, Ltot, B, H_, nope_, rope_, KL_, vh_, nmax_, scale, b.av);
+        } else {
         k_qabs<<<dim3(B, H_), 256, nope_ * 4, st_>>>(qp, Ltot, L.wk, b.qabs, H_, nope_, rope_, KL_);
         k_scores<<<dim3(H_, tiles), 256, B * Wd * 4, st_>>>(b.qabs, qp, Ltot, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, nope_, rope_, KL_, nmax_, scale, b.scores);
         k_softmax<<<H_ * B, 256, 0, st_>>>(b.scores, &d_st_->len, Wwin, B, nmax_);
         k_ctx<<<dim3(H_, B), 256, 0, st_>>>(b.scores, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, KL_, rope_, nmax_, b.ctx);
         k_vproj<<<dim3(B, H_), 256, KL_ * 4, st_>>>(b.ctx, L.wv, gatep, Ltot, b.av, H_, vh_, KL_);
+        }
         mark("layer: attention kernels");
         gemv8(L.dense, b.av, B, b.z, D, true);
         mark("layer: dense");
         gpu::rmsnorm(b.z, L.ln2, eps, b.zn, B, D, st_);
-        gemv8(L.gu, b.zn, B, b.gg, 2 * I_, false);                         // [gate | up] in one pass
-        gpu::swiglu(b.gg, 2 * I_, b.gg + I_, 2 * I_, 0.0f, true, b.aa, I_, B, I_, st_);
+        if (params.split && !params.q8 && L.gu.code == 4 && B <= 16) {
+            gemv_gu_swiglu(L.gu, I_, b.zn, B, b.aa, I_, st_);                // [gate | up] and the SwiGLU in one pass
+        } else {
+            gemv8(L.gu, b.zn, B, b.gg, 2 * I_, false);
+            gpu::swiglu(b.gg, 2 * I_, b.gg + I_, 2 * I_, 0.0f, true, b.aa, I_, B, I_, st_);
+        }
         mark("layer: gate / up / swiglu");
         gemv8(L.down, b.aa, B, b.z, D, true);
         mark("layer: down");
     }
     // left-to-right sweep: hidden correction, confidence, screen head, pick
     for (int k = 0; k < K; ++k) {
-        gpu::embed_s8k(m_->embed.p, D, ids + k, 1, b.pe, st_);
-        gpu::rmsnorm(b.z + static_cast<size_t>(k) * D, W.hc_z, eps, b.cat2, 1, D, st_);
-        gpu::rmsnorm(b.pe, W.hc_e, eps, b.cat2 + D, 1, D, st_);
-        gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
-        gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
-        k_copy_f<<<(D + 255) / 256, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, D);
-        gemv(W.hc_down, b.ha, 1, b.zh, D, true);
-        gpu::rmsnorm(b.zh, W.final_norm, eps, b.hout, 1, D, st_);
-        k_conf<<<1, 256, 0, st_>>>(b.hout, W.conf_w, W.conf_b, D, d_st_, k);
+        k_hc_in<<<1, 256, 0, st_>>>(m_->embed.p, ids + k, b.z + static_cast<size_t>(k) * D, W.hc_z, W.hc_e, b.cat2, D, eps);
+        if (params.split && W.hcgu.code == 4) gemv_gu_swiglu(W.hcgu, D, b.cat2, 1, b.ha, D, st_);
+        else {
+            gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
+            gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
+        }
+        gemv(W.hc_down, b.ha, 1, b.zh, D, false);
+        k_hc_out<<<1, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, W.final_norm, W.conf_w, W.conf_b, b.hout, d_st_, k, D, eps);
         mark("sweep: hidden correction");
         gemv(W.screen, b.hout, 1, b.slog, Vs_, false);
         mark("sweep: screen head gemv");

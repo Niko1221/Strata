@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <string>
@@ -164,6 +165,40 @@ int main(int argc, char** argv) {
     dr.debug_cache(4, ctx, c4);
     dump(out + "/cache0.f32", c0);
     dump(out + "/cache4.f32", c4);
+    if (argc > 5 && std::string(argv[5]) == "bench") {   // real-shape timing of draft(K) and update(N) as captured graphs, and the per-stage profile
+        dr.debug_keep = false;
+        auto time_graph = [&](const char* what, const std::function<void()>& body) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
+            body();
+            cudaStreamEndCapture(st, &g);
+            cudaGraphInstantiate(&ex, g, 0ULL);
+            for (int r = 0; r < 5; ++r) cudaGraphLaunch(ex, st);
+            cudaStreamSynchronize(st);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            cudaEventRecord(e0, st);
+            for (int r = 0; r < 50; ++r) cudaGraphLaunch(ex, st);
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("BENCH %s as a graph: %.3f ms\n", what, ms / 50);
+        };
+        for (int K : {1, 3}) {
+            std::printf("%s", dr.profile_report(dh, dids, K, 10).c_str());
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "draft(K=%d)", K);
+            time_graph(nm, [&] { dr.draft(dh, dids, K); });
+        }
+        for (int N : {1, 2, 3, 4, 9}) {
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "update(N=%d)", N);
+            time_graph(nm, [&] { dr.update(dtaps, N); });
+        }
+    }
     std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS (kernel parts; the drafter forward is compared by dfly_check.py)", g_fail);
     return g_fail ? 1 : 0;
 }
