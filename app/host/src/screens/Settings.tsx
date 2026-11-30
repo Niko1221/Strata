@@ -90,7 +90,7 @@ export function SettingsScreen() {
         }}>
       {tr(PANELS.map(panel => <button key={panel.name} role="tab" id={`settings-tab-${panelId(panel.name)}`} aria-controls={`settings-panel-${panelId(panel.name)}`} aria-selected={!needle && active === panel.name} tabIndex={active === panel.name ? 0 : -1} className="settingsindex__item" onClick={() => { setSearch(''); activate(panel.name); }}><Icon name={panel.icon as IconName} size={17}/>{tr(panel.name)}</button>))}
     </nav>
-    <div className="settings-pane" ref={scrollRef}>
+    <div className="settings-pane">
       <div className="settings-search-wrap">
         <div className="settings-search">
           <Icon name="search" size={16}/>
@@ -98,6 +98,7 @@ export function SettingsScreen() {
           {tr(search ? <Btn size="sm" variant="ghost" onClick={() => setSearch('')}>{tr("Clear")}</Btn> : null)}
         </div>
       </div>
+      <div className="settings-scroll" ref={scrollRef}>
       {tr(needle ? <div className="stack stack--lg settings-body">
         {tr(matchedPanels.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Sections")}</h2><div className="st-card settings-search-sections">{tr(matchedPanels.map(p => <Btn key={p.name} size="sm" variant="secondary" icon={p.icon as IconName} onClick={() => { setSearch(''); activate(p.name); }}>{tr(p.name)}</Btn>))}</div></section> : null)}
         {tr(matchedFields.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Matching settings")}</h2><div className="st-card st-card--flush">{tr(matchedFields.map(f => <Field key={`${f.section}:${f.label}`} label={tr(f.label)} hint={tr(f.hint)}>{tr(f.control)}</Field>))}</div></section> : null)}
@@ -117,6 +118,7 @@ export function SettingsScreen() {
           </section>))}
         </div> : null)}
       </div>))}
+      </div>
     </div>
   </div>;
 }

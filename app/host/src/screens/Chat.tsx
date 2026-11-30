@@ -763,6 +763,15 @@ function readerHasSelection(scroller: HTMLElement): boolean {
     return !!sel && !sel.isCollapsed && !!sel.anchorNode && scroller.contains(sel.anchorNode) && sel.toString().trim().length > 0;
 }
 const NO_QUOTES: Quote[] = [];
+function cleanQuotePreview(raw: string): string {
+    return raw
+        .split('\n')
+        .filter(line => !/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line))
+        .map(line => line.replace(/^\s*\|\s*|\s*\|\s*$/g, '').replace(/\s*\|\s*/g, ' · '))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
 /** The message that goes out: the quoted passages in their fixed form, then the person's words. A command such as /plan goes out as typed. */
 function quotedMessage(quotes: readonly Quote[], text: string, numbered = false): string {
     if (!quotes.length || text.startsWith('/')) return text;
@@ -793,7 +802,15 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     textareaRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
     const draftKey = `strata.chat-draft.${session?.id ?? 'new'}`;
-    const [draft, setDraftState] = useState(() => sessionStorage.getItem(draftKey) ?? '');
+    const readSavedDraft = (key: string) => {
+        const saved = sessionStorage.getItem(key);
+        if (saved && !saved.trim()) {
+            sessionStorage.removeItem(key);
+            return '';
+        }
+        return saved ?? '';
+    };
+    const [draft, setDraftState] = useState(() => readSavedDraft(draftKey));
     const draftRef = useRef(draft);
     draftRef.current = draft;
     const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
@@ -826,7 +843,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         });
     }, [textareaRef]);
     useEffect(() => {
-        setDraftState(sessionStorage.getItem(draftKey) ?? '');
+        setDraftState(readSavedDraft(draftKey));
         setAttachedFiles([]);
         scheduleResize();
         return () => {
@@ -940,12 +957,12 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
           {tr(fileError ? <ErrorNotice message={fileError} action={tr("Dismiss")} onRetry={() => setFileError('')}/> : null)}
           {tr(chatMode !== 'chat' ? <FolderChip chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/> : null)}
           <GoalBar chatId={session?.id}/>
-          {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
+          {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{cleanQuotePreview(q.text) || q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
           {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
           <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined}>
           {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== a.id))}/></div>))}</div> : null)}
           {tr(photos.length ? <ChatPhotos photos={photos} onRemove={id => removeChatPhoto(id, session?.id)}/> : null)}
-          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => ime.current.reset()} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
+          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => { ime.current.reset(); if (draftRef.current && !draftRef.current.trim()) setDraft(''); }} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
             // A picture on the clipboard (a screenshot, a copied image) is attached like a dropped file; text pastes as usual.
             const files = pastedFiles(e.clipboardData);
             if (!files.length)

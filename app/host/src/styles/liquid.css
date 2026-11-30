@@ -6314,21 +6314,287 @@ input[type='checkbox']:checked,
     grid-template-columns: minmax(0, 1fr);
   }
 }
-.settings-search-wrap {
-  position: sticky;
-  top: -2px;
-  z-index: 3;
-  margin-top: -2px;
-  padding-top: 4px;
-  padding-bottom: 12px;
-  background: var(--st-stage-bg);
+.settings-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
 }
-[data-theme='dark'] .settings-search-wrap {
-  background: var(--st-surface);
+.settings-search-wrap {
+  position: static;
+  flex: none;
+  margin-top: 0;
+  padding-top: 0;
+  padding-bottom: 12px;
+  background: transparent;
+}
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 [data-theme='dark'] .dialog-surface .st-card {
   background: color-mix(in srgb, var(--st-ink) 3.5%, var(--st-surface));
   border-color: var(--st-glass-rim);
+}
+
+/* ============================================================================
+   54. Second-Pass Deep Audit Refinements: Composer, Wizards, Modals & Responsive
+   ========================================================================== */
+
+/* --- 1. Restore Composer Placeholder Width & Crisp Light/Dark Contrast --- */
+.composer .st-composer textarea {
+  width: 100%;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+.composer .st-composer textarea::placeholder {
+  color: var(--st-ink-muted);
+  opacity: 0.85;
+}
+
+/* --- 2. Right-Pointing Wizard Chevrons & Prose Sans-Serif Textareas --- */
+.wizard-next {
+  transform: rotate(-90deg);
+}
+.skill-desc-input.st-input,
+.skill-triggers-input.st-input,
+.task-editor-panel textarea.st-input {
+  font-family: inherit;
+  border-radius: 12px;
+}
+.skill-instructions.st-input {
+  padding-bottom: 16px;
+  border-radius: 12px;
+}
+
+/* --- 3. Sidebar Search Capsule, Hover Task Actions, Unread Dot & Engine Card --- */
+.ws__head .nav-search {
+  border: 1px solid var(--st-hairline-strong);
+  border-radius: var(--st-r-pill);
+  background: var(--st-surface);
+}
+.ws__head .nav-search .st-input,
+.ws__head .nav-search .st-input:focus {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding-inline: 0;
+  min-height: 28px;
+  height: 28px;
+}
+.task-tree-row .session-overflow,
+.task-tree .navsessions .row .session-overflow {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--st-t-micro) var(--st-ease-standard);
+}
+.task-tree-row:hover .session-overflow,
+.task-tree-row:focus-within .session-overflow,
+.task-tree .navsessions .row:hover .session-overflow,
+.task-tree .navsessions .row:focus-within .session-overflow {
+  opacity: 1;
+  pointer-events: auto;
+}
+.navsession__unread,
+.ws__session .navsession__unread,
+.ws__session:hover .navsession__unread {
+  background: var(--st-info);
+}
+.enginechip[aria-current='page'],
+.enginechip[data-active='true'] {
+  background: color-mix(in srgb, var(--st-ink) 8%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-ink) 16%, var(--st-line));
+  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+  color: var(--st-ink);
+}
+.nav__scroll {
+  padding-bottom: 12px;
+}
+
+/* --- 4. De-Greening Dropdowns, Wizards, Checkboxes, Badges & Code Dots --- */
+:root {
+  accent-color: var(--st-toggle-on-bg);
+}
+.provider-model-row input,
+.provider-fields input[type='checkbox'],
+.native-image-reading input,
+.native-gpu-options input,
+.models-choice input,
+.run-default-choice input,
+.run-expert__options input,
+.run-gpu-options input,
+.onboard-picture input,
+.onboard-calibration input,
+.task-editor-panel input[type='checkbox'] {
+  accent-color: var(--st-toggle-on-bg);
+}
+[data-theme='dark'] input[type='checkbox']:checked,
+[data-theme='dark'] .native-image-reading input[type='checkbox']:checked,
+[data-theme='dark'] .native-gpu-options input[type='checkbox']:checked {
+  background: color-mix(in srgb, var(--st-ink) 74%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-ink) 82%, var(--st-surface));
+}
+.select__opt[aria-selected='true'] {
+  background: color-mix(in srgb, var(--st-ink) 7%, var(--st-surface));
+  color: var(--st-ink);
+}
+.select__opt[aria-selected='true'] svg,
+.model-picker-option[aria-checked='true'] .model-picker-state,
+.model-picker-option[aria-checked='true'] svg,
+.model-picker-family[aria-checked='true'] svg {
+  color: var(--st-ink);
+}
+.tunnel-progress > li[data-complete='true']::after {
+  background: var(--st-hairline-strong);
+}
+.tunnel-progress [data-current='true'] button > span,
+.tunnel-progress [data-complete='true'] button > span {
+  border-color: var(--st-toggle-on-edge);
+  background: var(--st-toggle-on-bg);
+  color: var(--st-toggle-knob-on);
+}
+.tunnel-choices > button[aria-checked='true'] {
+  border-color: color-mix(in srgb, var(--st-ink) 26%, var(--st-line));
+  background: color-mix(in srgb, var(--st-ink) 5%, var(--st-surface));
+}
+.tunnel-choices [aria-checked='true'] .tunnel-choice-dot {
+  border-color: var(--st-toggle-on-edge);
+  background: var(--st-toggle-on-bg);
+  color: var(--st-toggle-knob-on);
+}
+.native-manage-row[data-selected] {
+  border-color: color-mix(in srgb, var(--st-ink) 22%, var(--st-line));
+  background: color-mix(in srgb, var(--st-ink) 5%, var(--st-surface));
+}
+.st-pill--accent,
+.bchip--good,
+.request-status[data-state='done'] {
+  background: color-mix(in srgb, var(--st-ink) 7%, var(--st-surface));
+  border-color: var(--st-hairline-strong);
+  color: var(--st-ink-soft);
+}
+.task-icon[data-state='active'] {
+  background: color-mix(in srgb, var(--st-ink) 6%, var(--st-surface));
+  border-color: var(--st-hairline);
+  color: var(--st-ink-soft);
+}
+.text-action {
+  color: var(--st-ink-soft);
+  text-decoration-color: var(--st-hairline-strong);
+}
+.text-action:hover:not(:disabled) {
+  color: var(--st-ink);
+  text-decoration-color: var(--st-ink-soft);
+}
+.st-code__lang::before {
+  background: var(--st-ink-muted);
+}
+.st-msg--assistant .st-bubble blockquote,
+.st-bubble blockquote {
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 3px solid color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
+  border-inline-start: 3px solid color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
+  max-width: 100%;
+}
+
+/* --- 5. Dialog Proportions, Labeled Chat Defaults & Empty-State Buttons --- */
+.chat-defaults-grid {
+  display: grid;
+  gap: 10px;
+  width: min(260px, 100%);
+  margin-left: auto;
+}
+.chat-defaults-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.chat-defaults-row > span {
+  min-width: 0;
+}
+.dialog-surface--sheet {
+  min-height: 0;
+  height: auto;
+  max-height: min(760px, calc(100dvh - 48px));
+}
+.dialog-surface:has(.protocol-switch) {
+  width: min(700px, calc(100dvw - 32px));
+}
+.dialog-head:has(.protocol-switch) {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.dialog-head:has(.protocol-switch) h2 {
+  flex: 1 0 auto;
+  white-space: nowrap;
+}
+.dialog-surface--compact:has(#branch-chat-name) {
+  width: min(460px, calc(100dvw - 32px));
+}
+.provider-empty + .st-btn,
+.tools-empty + .st-btn {
+  width: auto;
+  justify-self: start;
+  align-self: flex-start;
+}
+
+/* --- 6. Monitor Overview Context Layout & 920px–1100px Responsive Grids --- */
+.monitor-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.monitor-context-requests:not(:has(.monitor-requests)) .monitor-context {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 32px;
+}
+.monitor-context-requests:not(:has(.monitor-requests)) .monitor-context h2 {
+  grid-column: 1 / -1;
+  margin-bottom: 4px;
+}
+.monitor-context-requests:not(:has(.monitor-requests)) .monitor-context__gauge {
+  grid-row: 2 / 6;
+  grid-column: 1;
+  margin: 0 8px;
+}
+.monitor-context-requests:not(:has(.monitor-requests)) .monitor-context > :not(h2):not(.monitor-context__gauge) {
+  grid-column: 2;
+  max-width: 560px;
+}
+@media (max-width: 1120px) {
+  .monitor-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .native-model-layout,
+  .native-model-layout--fit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 1080px) {
+  .main__head:has(.tasks-note) {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-block: 10px;
+  }
+  .main__head:has(.tasks-note) .main__titles {
+    flex: 1 1 100%;
+  }
+}
+@media (max-width: 680px) {
+  .monitor-context-requests:not(:has(.monitor-requests)) .monitor-context {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .monitor-context-requests:not(:has(.monitor-requests)) .monitor-context__gauge {
+    margin: 8px auto 14px;
+  }
 }
 
 
