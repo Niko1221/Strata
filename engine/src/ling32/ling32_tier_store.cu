@@ -837,6 +837,8 @@ void ExpertStore::end_forward() { p_->end_forward(); }
 void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }
 TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
+void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(1, w); }
+void ExpertStore::set_miss_stage(bool stage) { std::lock_guard<std::mutex> lk(p_->mu); p_->so.zero_copy = !stage; }
 uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }
 uint64_t ExpertStore::pinned_bytes() const { return p_->pinned_alloc; }
 

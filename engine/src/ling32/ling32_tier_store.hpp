@@ -44,6 +44,8 @@ public:
 
     TierStats stats() const;
     void reset_stats();
+    void set_prefetch_width(int w);   // experts per layer prefetched for a decode token (a run-time knob of the measurements)
+    void set_miss_stage(bool stage);  // false: a miss used by one token is read in place; true: always copied into a slot first
     std::string report() const;
     uint64_t gpu_bytes() const;     // what the store allocated on the card
     uint64_t pinned_bytes() const;  // pinned host memory (warm prefix + ring + staging)

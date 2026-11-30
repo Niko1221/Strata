@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -652,6 +653,13 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "q8") e2.act_q8 = true;
+                else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
+                else if (part == "mstage" || part == "mzc") { if (store) store->set_miss_stage(part == "mstage"); }
+                else if (part == "pfnull") {   // the lookahead predictors run, nothing is prefetched: the engine's own cost of the feature
+                    if (!store) { std::fprintf(stderr, "strata-ling32: config 'pfnull' needs a tiered run\n"); return 2; }
+                    pf_on = false;
+                    e2.lookahead = true;
+                }
                 else if (part == "pfon" || part == "pfoff") {   // tiers: lookahead prefetch on / off (the A/B switch, in one process, same caches)
                     if (!store) { std::fprintf(stderr, "strata-ling32: config '%s' needs a tiered run\n", part.c_str()); return 2; }
                     pf_on = part == "pfon";
