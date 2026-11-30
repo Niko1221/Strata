@@ -18,6 +18,16 @@
 
 namespace fnx {
 
+inline std::string cuda_nccl_line(std::string line) {
+    auto identifier = [](char c) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    for (size_t at = 0; (at = line.find("RCCL", at)) != std::string::npos; at += 4)
+        if ((at == 0 || !identifier(line[at - 1])) && (at + 4 == line.size() || !identifier(line[at + 4])))
+            line.replace(at, 4, "NCCL");
+    return line;
+}
+
 namespace rccl_detail {
 // The host prompt ring rounds the first sender's part, adds the other
 // unrounded part, then rounds the result. Rounding both inputs for an FP16

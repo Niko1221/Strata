@@ -169,10 +169,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             });
 #if FNX_CUDA_PEER && !FNX_HIP
             if (!rd.line.empty()) {
-                std::string line = rd.line;
-                for (size_t at = 0; (at = line.find("RCCL", at)) != std::string::npos; at += 4)
-                    line.replace(at, 4, "NCCL");
-                std::fprintf(stderr, "fnx: %s\n", line.c_str());
+                std::fprintf(stderr, "fnx: %s\n", cuda_nccl_line(rd.line).c_str());
             }
 #else
             if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());

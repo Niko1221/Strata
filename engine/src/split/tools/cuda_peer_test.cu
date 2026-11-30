@@ -526,6 +526,9 @@ void prompts(int mode, bool direct, int rows, bool capture, bool small = false) 
 }
 
 void policies() {
+    if (fnx::cuda_nccl_line("RCCL: FNX_PF_RCCL_F32; RCCL_DEFAULT_ON; /tmp/FOORCCL") !=
+        "NCCL: FNX_PF_RCCL_F32; RCCL_DEFAULT_ON; /tmp/FOORCCL")
+        throw std::runtime_error("CUDA log changed an environment variable or library path");
     int probes = 0;
     auto probe = [&](std::string &why) {
         ++probes;
