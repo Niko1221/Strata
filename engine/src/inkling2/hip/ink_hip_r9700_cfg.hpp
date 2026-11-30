@@ -18,12 +18,12 @@ namespace strata::inkling2::hip::r9700 {
 struct Config {
     bool enabled = false;        // Master gate passed (env ON + verified real R9700 32GB on this ordinal)
     bool exact = false;          // STRATA_INK_R9700_EXACT=1 -> 100% lossless bit-identical to OFF at temp=0
-    bool fp8_trunk = false;      // FAST only: per-row FP8_E4M3FN dense trunk + 383 TF wmma_fp8_f32 / hipBLASLt FP8
+    bool fp8_trunk = false;      // FAST only: per-row FP8_E4M3FN dense trunk + 383 TF wmma_fp8_f32 / hipBLASLt FP8. Dead when the Q8 trunk built (q8_trunk_ready): the BF16 trunk it would convert is freed, so this is only the fallback
     bool fp8_moe = false;        // FAST only: native gfx1201 wmma_fp8_f32 SF4/MX8 MoE + BM=16 persistent queue
     bool tree_fp8_moe = false;   // FAST only: double-buffered BM=16 FP8 WMMA MoE in forward_tree_verify (B=2..16)
     bool fp8_decode = false;     // FAST only: the FP8 trunk and FP8 MoE also run for B <= 16 (decode / verify rows); off = they run for prompt reading (B > 16) only, decode keeps the shipped kernels
     bool fused_rel_attn = false; // FAST only: fused d_rel=16 wmma_f16 inside FlashAttn (deletes 1.61 GiB sc_rel_bias_)
-    bool fixed_swa_ring = false; // Decouple swa_ring_=1024 via intra-chunk KV reads (saves 40 GiB at C64)
+    bool fixed_swa_ring = false; // Opt-in (STRATA_INK_R9700_FIXED_SWA=1, FAST only, KLD 0.0144 at width 16): ring = window, no margin. Never on in EXACT
     bool nt_mall = false;        // Non-temporal load_u128_nt expert streams (64 MiB MALL bypass; lossless)
     bool spec_opt = false;       // WinPath16 (M=16), INT4 screen head, PLD+tool spine, on-GPU sampled tree, C64 bspec
     bool async_ckpt = false;     // Single-pass prefill + async prompt checkpoint + BCO prewarm + radix prefix
@@ -40,9 +40,9 @@ struct Config {
     bool coda_sf4 = false;       // Opt-in only: load-time MX8 -> SF4 transcode on non-tapped coda layers L20..22
     bool gqa4_attn = false;      // FAST only: GQA-4 shared-KV prefill / decode / tree FlashAttn + fused RelPos
     bool kcoal_moe = false;      // FAST only: hybrid K-coalesced m_e<=8 active-expert MoE + per-32 FP8 WMMA MoE
-    bool q4_screen = false;      // FAST only: full-200K Q4_g32 unembed screen + exact S6_K top-512 rescore
+    bool q4_screen = false;      // FAST only: full-200K Q4_g32 unembed screen (2 candidates per 832-id slice, 512 in all) + S6_K rescore of those. Greedy rows and drafting only: a sampling row takes the exact rows
     bool df2_fast = false;       // FAST only: R9700 DFlash 2 fast path (concat wg/wu, v_perm SF4, Q4 head, C64 batch)
-    int  prefill_chunk = 0;      // Effective prefill chunk (0 = default, up to 16384 on R9700)
+    int  prefill_chunk = 0;      // FAST prefill chunk: 16384 for one user (was 8192 in 0.2.23), 2048 for --parallel 2.. unless STRATA_INK_R9700_CHUNK is set (then up to 16384 at >= 16). EXACT: 0 = the baseline 512
     int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
 };
 
@@ -67,7 +67,10 @@ inline int parse_env_int(const char* name, int default_val) noexcept {
 
 // The FAST set is on by default for a verified R9700 (gfx1201, >= 28 GiB, name R9700; every other card refuses silently); STRATA_INK_R9700=0 turns it off, STRATA_INK_R9700_EXACT=1 asks
 // for the exact form. What the default set contains (all measured with DFlash 2 on p620, owner review 11-27): the FP8 trunk and FP8 MoE for prompt rows only (the layers the drafter taps and
-// the drafter's window before the prompt's end stay exact), the fused RelPos attention and prefill chunk 8192. Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in.
+// the drafter's window before the prompt's end stay exact), the fused RelPos attention and a bigger prefill chunk (0.2.23: 8192, see the note below). Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in.
+// Since the R9700 SQ-20 merge (after 0.2.23) the default set is bigger and two defaults changed meaning: STRATA_INK_R9700_CHUNK defaults to 16384 (one user; 2048 at --parallel 2.., see Config::prefill_chunk) and
+// STRATA_INK_R9700_FP8_TAIL defaults to 0 under FAST when the Q8 trunk and KCOAL_MOE are on (was 2304: the drafter's tap window now reads FP8 prompt rows too). STRATA_INK_R9700_FP8_TRUNK
+// does nothing while the Q8 trunk is built. Q8_TRUNK, GQA4, FUSED_ATTN, KCOAL_MOE, Q4_SCREEN, DF2_FAST, CODA_SF4, SPEC and CAND are on by default.
 inline constexpr bool kDefaultOn = true;
 
 inline bool master_explicit() noexcept {
