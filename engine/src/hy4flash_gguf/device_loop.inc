@@ -48,8 +48,8 @@ struct LoopResources {
     LoopOutput* output=nullptr;LoopOutput* dout=nullptr;
     float* pinned=nullptr;
     ~LoopResources(){
-        if(host)__atomic_store_n(&host->error,1u,__ATOMIC_RELEASE);
-        if(output)__atomic_store_n(&output->cancel,1u,__ATOMIC_RELEASE);
+        if(host)own::store_release(&host->error,1u);
+        if(output)own::store_release(&output->cancel,1u);
         if(body){cudaStreamCaptureStatus status;
             if(cudaStreamIsCapturing(body,&status)==cudaSuccess&&status==cudaStreamCaptureStatusActive){cudaGraph_t g=nullptr;cudaStreamEndCapture(body,&g);}}
         if(stream)cudaStreamSynchronize(stream);if(copy)cudaStreamSynchronize(copy);
@@ -124,15 +124,15 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         // CUPTI-instrumented GraphLaunch can block: a dedicated launch thread
         // leaves this thread available to serve Engram requests from the graph.
         strata::core::HostGraphLaunch launch(r.exec,r.stream,device,true,[&]{
-            __atomic_store_n(&r.host->error,1u,__ATOMIC_RELEASE);
-            __atomic_store_n(&r.output->cancel,1u,__ATOMIC_RELEASE);
+            own::store_release(&r.host->error,1u);
+            own::store_release(&r.output->cancel,1u);
             w.slices.window_fail("device loop aborted");
         });
         ck(launch.status());std::fprintf(stderr,"HY4_FLASH_DEVICE_LOOP launched T=%d base=%d\n",T,base);
         uint32_t served=0,emitted=0;auto progress=std::chrono::steady_clock::now();
         for(;;) {
-            if(cancel())__atomic_store_n(&r.output->cancel,1u,__ATOMIC_RELEASE);
-            const auto request=__atomic_load_n(&r.host->request,__ATOMIC_ACQUIRE);
+            if(cancel())own::store_release(&r.output->cancel,1u);
+            const auto request=own::load_acquire(&r.host->request);
             if(request!=served) {
                 int pos[8];for(int t=0;t<T;++t)pos[t]=r.host->base+t;
                 for(int il=0;il<nb;++il)if(g.layers[il].engram_table>=0) {
@@ -149,9 +149,9 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
                     ck(cudaMemcpyAsync(w.async_engram_rows[il].p,rows,(size_t)T*cols*dim*4,cudaMemcpyHostToDevice,r.copy));
                     ck(cudaMemcpyAsync(w.async_engram_valid[il].p,val,(size_t)T*cols*4,cudaMemcpyHostToDevice,r.copy));
                 }
-                ck(cudaStreamSynchronize(r.copy));__atomic_store_n(&r.host->ready,request,__ATOMIC_RELEASE);served=request;progress=std::chrono::steady_clock::now();
+                ck(cudaStreamSynchronize(r.copy));own::store_release(&r.host->ready,request);served=request;progress=std::chrono::steady_clock::now();
             }
-            const auto available=__atomic_load_n(&r.output->count,__ATOMIC_ACQUIRE);
+            const auto available=own::load_acquire(&r.output->count);
             while(emitted<available)emit(r.output->tokens[emitted++]);
             if(w.slices.window_exec.failed.load())throw std::runtime_error("loop expert service failed");
             const auto status=launch.query();if(status==cudaSuccess)break;if(status!=cudaErrorNotReady)ck(status);
