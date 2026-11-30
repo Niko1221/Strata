@@ -189,41 +189,41 @@ struct GemvHeads {
 class DenseGemvF32 {
 public:
     DenseGemvF32() = default;
-    DenseGemvF32(mtl::Context& cx, int lib, int ggml_type, uint32_t n_in, uint32_t n_out, uint32_t row_bytes,
+    DenseGemvF32(mtl::Context& cx, int lib, int gguf_type, uint32_t n_in, uint32_t n_out, uint32_t row_bytes,
                  GemvHeads heads = {}, bool allow_mm = false)
-        : type_(ggml_type),
+        : type_(gguf_type),
           // a per-head weight (append_heads, grid = {row groups, H}) takes gemv_head_tile, which gives the narrow
           // band NR 2 for the one geometry its guard admits.  Same tile for every T.  NOTE for anyone reading a
           // kernel timeline: this decides the PIPELINE NAME of the affected shape, so attn_k_b appears as
           // gemv_30_8_2_4_1 rather than gemv_30_8_1_4_1.
-          tile_(heads.any() ? strata_hy4_flash_metal::gemv_head_tile(ggml_type, n_in, n_out)
-                            : strata_hy4_flash_metal::gemv_tile(ggml_type, n_in, n_out)),
+          tile_(heads.any() ? strata_hy4_flash_metal::gemv_head_tile(gguf_type, n_in, n_out)
+                            : strata_hy4_flash_metal::gemv_tile(gguf_type, n_in, n_out)),
           n_in_(n_in), n_out_(n_out), row_bytes_(row_bytes), heads_(heads) {
         const bool h = heads.any();
-        if (h && !strata_hy4_flash_metal::gemv_f32_raw_x(ggml_type)) {
+        if (h && !strata_hy4_flash_metal::gemv_f32_raw_x(gguf_type)) {
             // gemv.metal offsets the s16 plane like x, which is only right for formats that never read it
-            std::fprintf(stderr, "hy4_flash dense gemv: per-head dispatch needs a raw-x format, got ggml type %d\n",
-                         ggml_type);
+            std::fprintf(stderr, "hy4_flash dense gemv: per-head dispatch needs a raw-x format, got GGUF type %d\n",
+                         gguf_type);
             std::abort();
         }
         for (int t = 0; t < strata_hy4_flash_metal::kHy4FlashGemvMaxTok; ++t) {
             mtl::Constants c;
             c.i(0, t + 1);
             if (h) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
-            p_[t] = cx.pipeline(lib, tile_.engine_name(ggml_type), c);
+            p_[t] = cx.pipeline(lib, tile_.engine_name(gguf_type), c);
         }
         // prefill's MMA (hy4_flash_mm.metal): the formats it decodes, K in steps of 32, and x rows / head slices that
         // start on a float4 (every hy4-flash dense matrix qualifies; anything else keeps the GEMV)
-        mm_ok_ = allow_mm && (ggml_type == 0 || ggml_type == 8 || ggml_type == 30) && n_in % 32 == 0 &&
+        mm_ok_ = allow_mm && (gguf_type == 0 || gguf_type == 8 || gguf_type == 30) && n_in % 32 == 0 &&
                  heads.x % 4 == 0;
         if (mm_ok_ && prefill_mm_enabled()) {   // =0 does not even compile them
             mtl::Constants c;
             if (h) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
             MmRange& rg = MmRange::get();
-            mm_slot_ = rg.slot(cx, "type " + std::to_string(ggml_type) + " " + std::to_string(n_in) + "x" +
+            mm_slot_ = rg.slot(cx, "type " + std::to_string(gguf_type) + " " + std::to_string(n_in) + "x" +
                                        std::to_string(n_out) + (h ? " (per head)" : ""));
             if (mm_slot_ >= 0) c.b(13, true).u(14, (uint32_t) mm_slot_);
-            pm_ = cx.pipeline(lib, (prefill_mm_half() ? "hy4_flash_mmh_" : "hy4_flash_mm_") + std::to_string(ggml_type), c);
+            pm_ = cx.pipeline(lib, (prefill_mm_half() ? "hy4_flash_mmh_" : "hy4_flash_mm_") + std::to_string(gguf_type), c);
         } else {
             mm_ok_ = false;
         }

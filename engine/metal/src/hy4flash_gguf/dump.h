@@ -29,7 +29,7 @@ public:
     std::string open(const std::string& dir, const std::vector<int32_t>& tokens);
     bool on() const { return !dir_.empty(); }
 
-    /// Appends `n_pos` positions of a per-position node.  `ne` is the shape of ONE position in ggml order with
+    /// Appends `n_pos` positions of a per-position node.  `ne` is the shape of ONE position in GGUF dimension order with
     /// the position axis left out, and `pos_axis` says where the position axis goes in the full shape (the
     /// reference's own choice per node, which check_block.py's POS_AXIS mirrors): 1 for a [..., T] node whose
     /// leading dims are its own, 2 for a plain [n, T] row.

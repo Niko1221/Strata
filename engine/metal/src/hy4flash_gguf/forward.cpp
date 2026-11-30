@@ -227,7 +227,7 @@ struct EngramArgs {
     float sqrt_n, eps;
 };
 
-/// ggml's own theta_scale: powf(base, -2 / n_rot) in f32 (hy4_flash_rope.metal's note).
+/// the reference's theta_scale: powf(base, -2 / n_rot) in f32 (hy4_flash_rope.metal's note).
 float theta_scale_of(float base, int n_rot) { return std::pow(base, -2.0f / (float) n_rot); }
 
 }  // namespace

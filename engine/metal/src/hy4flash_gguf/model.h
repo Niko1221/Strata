@@ -3,7 +3,7 @@
 // THE TWO GGUF READERS HAVE DIFFERENT JOBS, and mixing them up crashes the process:
 //   * `strata::GgufModel` (include/strata/artifact/gguf_reader.hpp, header-only) reads the METADATA of BOTH
 //     shards.  It is the only one that may touch shard 2, whose single tensor is the 59 GiB Engram table in
-//     F8_E4M3 (ggml type 43).
+//     F8_E4M3 (GGUF type 43).
 //   * `gguf::File` (metal/src/gguf_lite.h) gives the TENSOR OFFSETS, and only for SHARD 1: its
 //     block geometry is own_quant.h's (hy4q::block_bytes), which knows 43 for the size only; the Engram table is read by
 //     strata::GgufModel and never by this reader.
@@ -45,7 +45,7 @@ struct ExpertSlices {
     int32_t block_id = -1;
     uint64_t off[3] = {0, 0, 0};      ///< gate / up / down: expert 0's byte offset from the start of the file
     uint64_t stride[3] = {0, 0, 0};   ///< one expert's bytes (expert e starts at off + e * stride)
-    int32_t type[3] = {-1, -1, -1};   ///< the ggml type, which differs per block: 22 blocks store gate/up as
+    int32_t type[3] = {-1, -1, -1};   ///< the GGUF type, which differs per block: 22 blocks store gate/up as
                                       ///< Q3_K and 19 as Q4_K, down is Q4_K throughout, the MTP block BF16
     int32_t n_experts = 0;
 };

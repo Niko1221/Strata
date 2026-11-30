@@ -747,7 +747,7 @@ std::string Mtp::Impl::embed(const int32_t* tokens, int q0, int T) {
 /// and the pooled key of every group they complete.  The block's own `anorm` / `state` rows stay for a full row.
 void Mtp::Impl::encode_rows(std::vector<mtl::Dispatch>& ds, int q0, int T) {
     const uint32_t uT = (uint32_t) T, un = (uint32_t) n;
-    // [rms(embd) * enorm ; rms(h) * hnorm] -> eh_proj (llama.cpp's ggml_concat(enorm(tok), hnorm(h)))
+    // [rms(embd) * enorm ; rms(h) * hnorm] -> eh_proj (llama.cpp's concat(enorm(tok), hnorm(h)))
     rms(ds, emb, 0, un, ENORM, joined, 0, 2 * un, un, T);
     rms(ds, hist, 4 * (size_t) q0 * n, un, HNORM, joined, 4 * (size_t) n, 2 * un, un, T);
     gvs(EH).append(ds, *wr[EH].buf, wr[EH].off, joined, 2 * un, state, un, 0, uT);
