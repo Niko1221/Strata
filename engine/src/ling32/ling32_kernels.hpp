@@ -16,6 +16,20 @@ struct ExpertDesc {
 
 namespace strata::ling32::gpu {
 
+// Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
+struct DeviceGuard {
+    int prev = -1;
+    explicit DeviceGuard(int d) {
+        cudaGetDevice(&prev);
+        if (prev != d) cudaSetDevice(d); else prev = -1;
+    }
+    ~DeviceGuard() {
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
 // One 64-wide Q8_1 block: int8 q[64], d = amax / 127, s = d * sum(q).  72 B (the CPU BlockQ8_1_G64 is padded to 128 B).
 struct Q8Blk {
     int8_t qs[64];
@@ -46,11 +60,18 @@ void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int
 void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s);
 
 // ---- KDA (ling32_layers.cu).  proj: [N, ps] with q | k | v | f | g stacked along the features (ps = 5C); conv_hist [3][C][3] is read and updated.
+// hist_ext (speculative verify): when set, [3 which][C][ext_len] receives the raw sequence [old 3 history values, the N projection rows] so that the history after any
+// accepted prefix can be rebuilt (kda_rollback); ext_len >= 3 + N
 void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv, const float* vconv, float* conv_hist, float* qn, float* kn, float* vc, int N, int H, int hd,
-              cudaStream_t s);
+              cudaStream_t s, float* hist_ext = nullptr, int ext_len = 0);
 // S [H, hd, hd] is read and updated in place; out [N, H*hd] is the gated, normed head output (before o_proj).
+// kda_prep + kda_step + the history update in one kernel (the sequential recurrence only: decode and verify batches)
+void kda_step_fused(float* S, const float* proj, int proj_stride, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias,
+                    const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s, float* snap = nullptr, float* hist_ext = nullptr, int ext_len = 0);
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
-              const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s);
+              const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s,
+              float* snap = nullptr);
+// snap (speculative verify, N > 1, sequential recurrence only): [N - 1][H*hd*hd] receives S after token t for t = 0 .. N - 2 (S itself ends after token N - 1)
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 
 // ---- absorbed MLA.  cache: fp16 (or fp32 with cache_f32) [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)]; rope_f32: float32 angles like a float32 framework.

@@ -72,6 +72,9 @@ struct MlaLatentArgs {
     const int* kv_pos = nullptr;          // [slot] absolute position of each slot (device)
     const int* q_pos = nullptr;           // [token] absolute position of each query (device)
     int window = 0;                       // sliding window (0 = off)
+    bool n_kv_cap_by_qpos = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)   (verify windows that must equal one-token calls; needs q_pos)
+    const uint32_t* sel_mask = nullptr;   // optional per-token bitmask over slots [token][mask_words] (bit set = selectable); combines with every other rule
+    int mask_words = 0;
     int max_kv = 0;                       // reserved upper bound of the dense slot range / n_sel (sizes the grid); required
 
     // ---- sparse selection (optional): token t attends only to the slots sel[t * sel_tok + i], i < n_sel (negative = padding).
@@ -109,6 +112,9 @@ struct MlaLatentPlan {
 
 // Chooses chunking and kernel for the device the call will run on (the current device).  Returns cudaSuccess or cudaErrorInvalidValue.
 cudaError_t mla_latent_plan(const MlaLatentArgs& a, MlaLatentPlan* plan);
+
+// The chunk count the planner picks for a 512 + 64 geometry (callers that size their own scratch, like the Hy4 adapter, use it).
+int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType type, MlaPrecision precision, bool bit_exact_per_query);
 
 // Full attention: partial kernel + merge (for n_split == 1 the partial kernel writes the final result directly).  `out` required.
 cudaError_t mla_latent_attn(const MlaLatentArgs& a, cudaStream_t stream);

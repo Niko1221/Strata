@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <random>
 #include <vector>
 
@@ -62,6 +64,7 @@ int main(int argc, char** argv) {
         {"decode  N=1   ctx=1024 ", 1, 1023, 20, 200},   {"verify  N=16  ctx=4096 ", 16, 4080, 5, 100},
         {"verify  N=16  ctx=16384", 16, 16368, 3, 50},   {"prefill N=256 ctx=256  ", 256, 0, 2, 10},
         {"prefill N=256 ctx=4096 ", 256, 3840, 1, 5},
+        {"prefill N=256 ctx=16384", 256, 16128, 1, 3},
     };
     // fp16 copy of the cache for the fp16 rows
     std::vector<__half> hc16(hc.size());
@@ -70,11 +73,14 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&dc16, hc16.size() * 2));
     CK(cudaMemcpy(dc16, hc16.data(), hc16.size() * 2, cudaMemcpyHostToDevice));
     const bool has_tc = prop.major >= 8;
+    const bool noold = argc > 1 && std::string(argv[1]) == "noold";   // noold [shape-substring]: skip the original kernel (for profilers)
+    const char* only = argc > 2 ? argv[2] : nullptr;
     for (const Shape& s : shapes) {
+        if (only && !std::strstr(s.name, only)) continue;
         CK(cudaMemcpy(dpos, &s.pos0, 4, cudaMemcpyHostToDevice));
         const int L = s.pos0 + s.N;
         auto old_run = [&] { strata::ling32::gpu::mla_attn(dqa, dq, dc, dpos, dctx_old, s.N, H, NOPE, P, R, scale, true, 0); };
-        const double t_old = time_ms(old_run, s.reps_old);
+        const double t_old = noold ? 1.0 : time_ms(old_run, s.reps_old);
         old_run(); CK(cudaDeviceSynchronize());
         std::vector<float> o((size_t)s.N * H * R), n(o.size());
         CK(cudaMemcpy(o.data(), dctx_old, o.size() * 4, cudaMemcpyDeviceToHost));

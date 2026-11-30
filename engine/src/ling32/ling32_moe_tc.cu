@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <cstdio>
@@ -24,12 +25,8 @@ constexpr int kTn = 16;      // tokens per tile (one wmma n-fragment)
 constexpr int kTm = 64;      // weight rows per block (4 warps x 16)
 constexpr int kLd = 72;
 constexpr int kCl = kTm + 4;
-constexpr size_t kMoeSmem = Stage<8>::kStages * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2;   // the largest case: three activation terms   // the S8_K stages (the largest) + the fp16 weight and activation tiles
-#if defined(STRATA_USE_HIP)
-static_assert(Stage<4>::kStages * Stage<4>::kBytes + kTm * kLd * 2 >= kTn * kCl * 4, "epilogue tile fits the staging + tile area");
-#else
+constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2 + 16 * 4;   // the largest case: three activation terms   // two S8_K stages (the largest) + the fp16 weight and activation tiles
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
-#endif
 
 // grouping of the P = tokens * top_k pairs by expert; tiles of up to kTn pairs of one expert
 __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__ idx, int P, int n_exp, int* __restrict__ perm, int* __restrict__ exp_start, int* __restrict__ exp_cnt,
@@ -66,6 +63,7 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
     }
 }
 
+#if !defined(STRATA_USE_HIP)   // the CUDA kernels (PTX mma); AMD uses ling32_wmma2.inc
 template <int CODE, bool DN, int MODE>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
     constexpr int SB = Stage<CODE>::kBytes;
@@ -75,6 +73,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     __half* Xh = Ws + kTm * kLd;
     __half* Xl = Xh + kTn * kLd;
     __half* Xm = Xl + kTn * kLd;
+    float* Sx = reinterpret_cast<float*>(Xm + kTn * kLd);   // per token: the inverse power-of-two scale of the current group
     float* Cb = reinterpret_cast<float*>(smem);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wr = tid >> 1, half_ = (tid & 1) * 32;
@@ -84,16 +83,12 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     const int tk = tid >> 3, kk = (tid & 7) * 8;
     const bool t_ok = tk < nt;
     const int xrow = t_ok ? (DN ? pairs[tk] : pairs[tk] / top_k) : 0;
-#if defined(STRATA_USE_HIP)
-    wacc_t tot = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};   // 16 tokens (columns) x this warp's 16 weight rows; element i = row warp * 16 + wmma_row_of(i)
-#else
     const int gq = lane >> 2, tq = lane & 3;
     const int rA = warp * 16 + gq, rB = rA + 8;
     const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
     float tot[2][4];
 #pragma unroll
     for (int j = 0; j < 2; ++j) tot[j][0] = tot[j][1] = tot[j][2] = tot[j][3] = 0.0f;
-#endif
     float4 xc[2], xn[2];
     auto fetch_x = [&](int gi, float4 (&xv)[2]) {
         if (t_ok) {
@@ -104,15 +99,10 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
             xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
-#if !defined(STRATA_USE_HIP)
     stage_issue<CODE>(stg[0], wbase, row0, rows, nsb, 0, tid);
     cp_async_commit();
-#endif
     fetch_x(0, xc);
     for (int sb = 0; sb < nsb; ++sb) {
-#if defined(STRATA_USE_HIP)
-        stage_issue<CODE>(stg[0], wbase, row0, rows, nsb, sb, tid);
-#else
         if (sb + 1 < nsb) {
             stage_issue<CODE>(stg[(sb + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
             cp_async_commit();
@@ -120,26 +110,12 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
         } else {
             cp_async_wait<0>();
         }
-#endif
         __syncthreads();
         const uint8_t* blk = stage_row<CODE>(stg[sb & 1], wbase, grow, wr, nsb, sb);
-#if defined(STRATA_USE_HIP)
-        const uint8_t* blkR[8];
-        float DhR[8];
-        bool okR[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = warp * 16 + wmma_row_of(i, lane);
-            okR[i] = row0 + r < rows;
-            blkR[i] = stage_row<CODE>(stg[sb & 1], wbase, okR[i] ? row0 + r : row0, r, nsb, sb);
-            DhR[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(blkR[i][0] | (blkR[i][1] << 8))));
-        }
-#else
         const uint8_t* blkA = stage_row<CODE>(stg[sb & 1], wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = stage_row<CODE>(stg[sb & 1], wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
         const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(blkA[0] | (blkA[1] << 8))));
         const float DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(blkB[0] | (blkB[1] << 8))));
-#endif
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             if (gi + 1 < nsb * 4) fetch_x(gi + 1, xn);
@@ -151,29 +127,23 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
                 wd[c] = decode8_int<CODE>(w);
             }
             {
+                float am = 0.0f;
+                const float vv[8] = {xc[0].x, xc[0].y, xc[0].z, xc[0].w, xc[1].x, xc[1].y, xc[1].z, xc[1].w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(vv[j]));
+#pragma unroll
+                for (int m = 4; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 8));
+                float sc, isc;
+                group_pow2(am, sc, isc);
+                if ((tid & 7) == 0) Sx[tk] = isc;
                 uint2 hi0, mid0, lo0, hi1, mid1, lo1;
-                split_x4<(MODE & 1) != 0>(xc[0], hi0, mid0, lo0);
-                split_x4<(MODE & 1) != 0>(xc[1], hi1, mid1, lo1);
+                split_x4<(MODE & 1) != 0>(make_float4(xc[0].x * sc, xc[0].y * sc, xc[0].z * sc, xc[0].w * sc), hi0, mid0, lo0);
+                split_x4<(MODE & 1) != 0>(make_float4(xc[1].x * sc, xc[1].y * sc, xc[1].z * sc, xc[1].w * sc), hi1, mid1, lo1);
                 *reinterpret_cast<uint4*>(Xh + tk * kLd + kk) = make_uint4(hi0.x, hi0.y, hi1.x, hi1.y);
                 *reinterpret_cast<uint4*>(Xl + tk * kLd + kk) = make_uint4(lo0.x, lo0.y, lo1.x, lo1.y);
                 if (MODE & 1) *reinterpret_cast<uint4*>(Xm + tk * kLd + kk) = make_uint4(mid0.x, mid0.y, mid1.x, mid1.y);
             }
             __syncthreads();
-#if defined(STRATA_USE_HIP)
-            wacc_t cg = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-            for (int k16 = 0; k16 < 4; ++k16) {
-                const wfrag_t a = wmma_load(Ws + (warp * 16 + (lane & 15)) * kLd + k16 * 16, lane);
-                const int off = (lane & 15) * kLd + k16 * 16;
-                wacc_t c = (MODE & 2) ? wacc_t{0, 0, 0, 0, 0, 0, 0, 0} : cg;
-                c = wmma_f16(a, wmma_load(Xh + off, lane), c);
-                if (MODE & 1) c = wmma_f16(a, wmma_load(Xm + off, lane), c);
-                c = wmma_f16(a, wmma_load(Xl + off, lane), c);
-                cg = (MODE & 2) ? cg + c : c;
-            }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) tot[i] += (okR[i] ? group_scale<CODE>(blkR[i], DhR[i], g) : 0.0f) * cg[i];
-#else
             float cg[2][4];
 #pragma unroll
             for (int j = 0; j < 2; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
@@ -204,23 +174,17 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
             const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                tot[j][0] += effA * cg[j][0];
-                tot[j][1] += effA * cg[j][1];
-                tot[j][2] += effB * cg[j][2];
-                tot[j][3] += effB * cg[j][3];
+                const float c0 = Sx[j * 8 + 2 * tq], c1 = Sx[j * 8 + 2 * tq + 1];
+                tot[j][0] += (effA * c0) * cg[j][0];
+                tot[j][1] += (effA * c1) * cg[j][1];
+                tot[j][2] += (effB * c0) * cg[j][2];
+                tot[j][3] += (effB * c1) * cg[j][3];
             }
-#endif
             __syncthreads();
             xc[0] = xn[0];
             xc[1] = xn[1];
         }
     }
-#if defined(STRATA_USE_HIP)
-    Cb = reinterpret_cast<float*>(smem + NST * SB);   // over the weight / activation tiles
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 8; ++i) Cb[(lane & 15) * kCl + warp * 16 + wmma_row_of(i, lane)] = tot[i];
-#else
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         Cb[(j * 8 + 2 * tq) * kCl + rA] = tot[j][0];
@@ -228,7 +192,6 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
         Cb[(j * 8 + 2 * tq) * kCl + rB] = tot[j][2];
         Cb[(j * 8 + 2 * tq + 1) * kCl + rB] = tot[j][3];
     }
-#endif
     __syncthreads();
     for (int i = tid; i < kTn * kTm; i += 128) {
         const int c = i / kTm, r = i % kTm;
@@ -258,6 +221,8 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
     default: tile_body<8, DN, MODE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
     }
 }
+
+#endif   // !STRATA_USE_HIP
 
 #if defined(STRATA_USE_HIP)
 #define W2_SUNROLL 2
@@ -289,8 +254,7 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
 template <bool DN, int MODE>
 static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
-    static const bool v2 = [] { const char* e = std::getenv("STRATA_L32_WMMA1"); return !(e && e[0] == '1'); }();   // STRATA_L32_WMMA1=1: the LDS-staged version 1
-    if (v2) {
+    {
         size_t dl, dm;
         const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
@@ -302,10 +266,13 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
 #undef L32_W2_LAUNCH
         return;
     }
-#endif
-    static bool attr = false;
-    if (!attr) { cudaFuncSetAttribute(moe_tc_kernel<DN, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMoeSmem)); attr = true; }
+#else
+    static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(moe_tc_kernel<DN, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMoeSmem)); attr_done.fetch_or(1u << dev); }
     moe_tc_kernel<DN, MODE><<<dim3((rows + kTm - 1) / kTm, tiles_for(w, P)), 128, kMoeSmem, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out);
+#endif
 }
 
 template <bool DN>

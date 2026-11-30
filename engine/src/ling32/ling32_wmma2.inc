@@ -5,11 +5,20 @@
 // rows (one tiny kernel before the GEMM, so no conversion in the main loop) and are read into the B fragments from global memory (L2 hits: the activation tile is
 // shared by every row block).  Same arithmetic as gemm_sk_tc_kernel: products of exact integers and a 22 (or 33) bit split of the float activation, fp32 accumulation.
 
+// The activation rows are split per 64-wide group: the group is scaled by a power of two that brings its maximum into [2^10, 2^11) (exact), the hi / (mid) / lo fp16 terms come from the scaled values, and the exact
+// inverse scale of the group goes to isc[row * K / 64 + group]; the GEMM multiplies it into the group's fp32 sum together with the weight group scale (group_pow2 in ling32_dev.cuh: the same arithmetic as the CUDA kernels).
 template <bool THREE>
-__global__ void __launch_bounds__(256) split_x_kernel(const float* __restrict__ x, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, size_t n4) {
+__global__ void __launch_bounds__(256) split_x_kernel(const float* __restrict__ x, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, float* __restrict__ isc_out, size_t n4) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    float4 f = i < n4 ? reinterpret_cast<const float4*>(x)[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float am = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 16));   // 16 lanes x 4 floats = one 64-group
+    float sc, isc;
+    group_pow2(am, sc, isc);
     if (i >= n4) return;
-    const float4 f = reinterpret_cast<const float4*>(x)[i];
+    if ((threadIdx.x & 15) == 0) isc_out[i >> 4] = isc;
+    f.x *= sc; f.y *= sc; f.z *= sc; f.w *= sc;
     uint2 hi, mid, lo;
     split_x4<THREE>(f, hi, mid, lo);
     reinterpret_cast<uint2*>(xh)[i] = hi;
@@ -107,7 +116,7 @@ constexpr int kW2Tok = 16 * kW2NT;       // tokens per block
 // One wave: 32 weight rows (rows row0 .. row0 + 31 of the matrix W, K wide) times NT tiles of 16 activation rows.  xrow[nt] = this lane's activation row (hi part) of tile nt, the lo / mid parts
 // sit dl / dm halves further.  ntv = how many of the NT tiles are real.  tot[t][nt][i]: row row0 + 16 t + wmma_row_of(i), token (lane & 15) of tile nt.
 template <int CODE, int MODE, int NT>
-__device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows, int K, int row0, int ntv, const __half* const (&xrow)[NT], size_t dl, size_t dm, wacc_t (&tot)[2][NT], int lane) {
+__device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows, int K, int row0, int ntv, const __half* const (&xrow)[NT], const float* const (&iscrow)[NT], size_t dl, size_t dm, wacc_t (&tot)[2][NT], int lane) {
     constexpr int KB = Sk<CODE>::kBytes;
     const int nsb = K >> 8;
     const uint8_t* wrow[2];   // the row this lane decodes for A tile t
@@ -179,16 +188,18 @@ __device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows,
 #pragma unroll
                 for (int i = 0; i < 8; ++i) eff[i] = group_scale<CODE>(W + roff[t][i] + static_cast<size_t>(sb) * KB, Dh[t][i], g);
 #pragma unroll
-                for (int nt = 0; nt < NT; ++nt)
+                for (int nt = 0; nt < NT; ++nt) {
+                    const float is = nt < ntv ? iscrow[nt][sb * 4 + g] : 1.0f;   // the inverse power-of-two scale of this token's group
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) tot[t][nt][i] += eff[i] * cg[t][nt][i];
+                    for (int i = 0; i < 8; ++i) tot[t][nt][i] += (eff[i] * is) * cg[t][nt][i];
+                }
             }
         }
     }
 }
 
 template <int CODE, int MODE>
-__global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restrict__ W, int rows, int K, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
+__global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restrict__ W, int rows, int K, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ isc,
                                                          int N, float* __restrict__ out, int out_stride, int accumulate) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * kW2Waves + warp) * kW2Rows;
@@ -196,13 +207,15 @@ __global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restri
     const int tok0 = blockIdx.y * kW2Tok;
     const int ntv = min(kW2NT, (N - tok0 + 15) >> 4);   // valid 16-token tiles of this block
     const __half* xrow[kW2NT];                          // this lane's activation row (token) in each 16-token tile
+    const float* iscrow[kW2NT];                         // and its inverse group scales
 #pragma unroll
     for (int nt = 0; nt < kW2NT; ++nt) {
         const int tk = tok0 + nt * 16 + (lane & 15);
         xrow[nt] = xh + static_cast<size_t>(tk < N ? tk : N - 1) * K;
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
     }
     wacc_t tot[2][kW2NT];
-    w2_core<CODE, MODE, kW2NT>(W, rows, K, row0, ntv, xrow, static_cast<size_t>(xl - xh), xm ? static_cast<size_t>(xm - xh) : 0, tot, lane);
+    w2_core<CODE, MODE, kW2NT>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), xm ? static_cast<size_t>(xm - xh) : 0, tot, lane);
 #pragma unroll
     for (int nt = 0; nt < kW2NT; ++nt) {
         const int tk = tok0 + nt * 16 + (lane & 15);
@@ -230,9 +243,11 @@ __device__ __forceinline__ void w2_expert_body(const uint8_t* wbase, int rows, i
     if (row0 >= rows) return;
     const int pn = (lane & 15) < nt_pairs ? (lane & 15) : 0;
     const int pr = pairs[pn];
-    const __half* xrow[1] = {xh + static_cast<size_t>(DN ? pr : pr / top_k) * K};
+    const size_t arow = static_cast<size_t>(DN ? pr : pr / top_k);
+    const __half* xrow[1] = {xh + arow * K};
+    const float* iscrow[1] = {reinterpret_cast<const float*>(xh + 3 * dl) + arow * (K >> 6)};   // the scales sit after the hi / lo / mid arrays
     wacc_t tot[2][1];
-    w2_core<CODE, MODE, 1>(wbase, rows, K, row0, 1, xrow, dl, dm, tot, lane);
+    w2_core<CODE, MODE, 1>(wbase, rows, K, row0, 1, xrow, iscrow, dl, dm, tot, lane);
     if ((lane & 15) < nt_pairs) {
 #pragma unroll
         for (int t = 0; t < 2; ++t)
@@ -272,6 +287,8 @@ struct W2Scratch {
 static std::map<cudaStream_t, W2Scratch>& w2_map() { static std::map<cudaStream_t, W2Scratch> m; return m; }
 static std::mutex& w2_mu() { static std::mutex m; return m; }
 
+static size_t w2_scratch_halves(size_t cap) { return 3 * cap + cap / 32 + 64; }   // hi | lo | mid | the inverse group scales (floats, one per 64 values)
+
 template <int MODE>
 static const __half* w2_split_impl(const float* x, size_t rows_n, int K, cudaStream_t s, size_t* dl, size_t* dm) {
     const size_t per = rows_n * K;
@@ -282,12 +299,13 @@ static const __half* w2_split_impl(const float* x, size_t rows_n, int K, cudaStr
         if (!sc->p || per > sc->cap) {
             if (sc->p) cudaFree(sc->p);
             sc->cap = std::max<size_t>(per, static_cast<size_t>(1024) * 8192);
-            if (cudaMalloc(reinterpret_cast<void**>(&sc->p), sc->cap * 3 * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
+            if (cudaMalloc(reinterpret_cast<void**>(&sc->p), w2_scratch_halves(sc->cap) * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
         }
     }
     __half *xh = sc->p, *xl = xh + sc->cap, *xm = xl + sc->cap;
+    float* isc = reinterpret_cast<float*>(xh + 3 * sc->cap);
     const size_t n4 = per / 4;
-    split_x_kernel<(MODE & 1) != 0><<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(x, xh, xl, xm, n4);
+    split_x_kernel<(MODE & 1) != 0><<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(x, xh, xl, xm, isc, n4);
     *dl = sc->cap;
     *dm = 2 * sc->cap;
     return xh;
@@ -298,5 +316,5 @@ static void launch_w2(const uint8_t* W, int rows, int K, const float* x, int N, 
     size_t dl, dm;
     const __half* xh = w2_split_impl<MODE>(x, static_cast<size_t>(N), K, s, &dl, &dm);
     const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), (N + kW2Tok - 1) / kW2Tok);
-    gemm_sk_w2_kernel<CODE, MODE><<<grid, 128, 0, s>>>(W, rows, K, xh, xh + dl, (MODE & 1) ? xh + dm : nullptr, N, out, out_stride, accumulate ? 1 : 0);
+    gemm_sk_w2_kernel<CODE, MODE><<<grid, 128, 0, s>>>(W, rows, K, xh, xh + dl, (MODE & 1) ? xh + dm : nullptr, reinterpret_cast<const float*>(xh + 3 * dl), N, out, out_stride, accumulate ? 1 : 0);
 }

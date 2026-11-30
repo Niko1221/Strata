@@ -40,6 +40,8 @@ struct Case {
     int page_size = 0;
     int n_sel = 0;            // sparse
     bool pos_window = false;
+    bool qcap = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)  (needs pos_window)
+    bool mask = false;        // per-token slot bitmask
     int window = 100;
     bool nkv_dev_array = false, nkv_dev_scalar = false;
     bool sinks = false;
@@ -61,6 +63,8 @@ struct Host {
     std::vector<int8_t> q8;
     std::vector<__half> q8s;
     std::vector<int> page_table, sel, kv_pos, q_pos, nkv;
+    std::vector<uint32_t> mask;
+    int mask_words = 0;
     int64_t qa_tok, qa_head, qr_tok, qr_head, lat_stride, pe_stride, scale_stride;
     int rows = 0;  // physical rows
     int64_t qr_off = 0;
@@ -78,9 +82,11 @@ static double pe_val(const Case& c, const Host& h, int row, int i) {
 }
 
 static int nkv_of(const Case& c, const Host& h, int t) {
-    if (c.nkv_dev_array) return h.nkv[t];
-    if (c.nkv_dev_scalar) return h.nkv[0];
-    return c.L - c.T + t + 1;
+    int n = c.L - c.T + t + 1;
+    if (c.nkv_dev_array) n = h.nkv[t];
+    else if (c.nkv_dev_scalar) n = h.nkv[0];
+    if (c.qcap) n = std::min(n, h.q_pos[t] + 1);
+    return n;
 }
 
 // float64 reference of one case; returns ctx [T][H][R]; if probs != null also the weights (probe mode: the first L entries of each row)
@@ -98,6 +104,7 @@ static void reference(const Case& c, const Host& h, std::vector<double>& ctx, st
         for (int i = 0; i < cnt; ++i) {
             int slot = c.n_sel ? h.sel[(size_t)t * c.n_sel + i] : i;
             if (slot < 0 || slot >= nk) continue;
+            if (c.mask && !((h.mask[(size_t)t * h.mask_words + (slot >> 5)] >> (slot & 31)) & 1u)) continue;
             if (c.pos_window) {
                 const int p = h.kv_pos[slot], q = h.q_pos[t];
                 if (p > q || (c.window > 0 && q - p >= c.window)) continue;
@@ -213,6 +220,11 @@ static void gen(const Case& c, Host& h) {
     }
     h.qr_off = qr_off;
     // visibility inputs
+    if (c.mask) {
+        h.mask_words = (nslots + 31) / 32;
+        h.mask.resize((size_t)c.T * h.mask_words);
+        for (auto& w : h.mask) { w = 0; for (int b = 0; b < 32; ++b) if (rng() % 10 < 7) w |= (1u << b); }
+    }
     if (c.pos_window) {
         h.kv_pos.resize(nslots); h.q_pos.resize(c.T);
         int p = 0;
@@ -262,7 +274,9 @@ static Result run_case(const Case& c, Host& h, bool* graph_ok = nullptr) {
     a.kv_base = c.L - c.T;
     if (c.nkv_dev_array) { a.n_kv_dev = dnk; a.n_kv_dev_stride = 1; }
     if (c.nkv_dev_scalar) { a.n_kv_dev = dnk; a.n_kv_dev_stride = 0; }
-    a.kv_pos = dkp; a.q_pos = dqp; a.window = c.pos_window ? c.window : 0;
+    a.kv_pos = dkp; a.q_pos = dqp; a.window = c.pos_window ? c.window : 0; a.n_kv_cap_by_qpos = c.qcap;
+    uint32_t* dmask = to_dev(h.mask);
+    a.sel_mask = dmask; a.mask_words = h.mask_words;
     a.max_kv = c.L + 8;
     a.sel = dsel; a.n_sel = c.n_sel; a.sel_tok = c.n_sel;
     a.out = dout; a.out_tok = (int64_t)c.H * c.R; a.out_head = c.R;
@@ -307,7 +321,7 @@ static Result run_case(const Case& c, Host& h, bool* graph_ok = nullptr) {
                 c.probe ? (std::string("  max|p-pref| ") + std::to_string(r.pmax)).c_str() : "");
     ++g_cases;
     if (!(r.rel <= c.tol_rel * g_tol_mult) || (g_check_argmax && r.argmax_bad > 0)) { ++g_fail; std::printf("   ^^^ FAIL\n"); }
-    for (void* p : {(void*)dqa, (void*)dqr, (void*)dsink, dlat, dpe, dsc, (void*)dpt, (void*)dsel, (void*)dkp, (void*)dqp, (void*)dnk, (void*)dout, ws}) if (p) cudaFree(p);
+    for (void* p : {(void*)dqa, (void*)dqr, (void*)dsink, dlat, dpe, dsc, (void*)dpt, (void*)dsel, (void*)dkp, (void*)dqp, (void*)dnk, (void*)dout, ws, (void*)dmask}) if (p) cudaFree(p);
     return r;
 }
 
@@ -318,9 +332,10 @@ static Result go(Case c) {
 }
 
 // batched call vs the one-token calls: bit-identical rows
-static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, int L) {
+static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, int L, bool vis = false) {
     Case c;
     c.name = name; c.H = H; c.T = T; c.L = L; c.type = type; c.sep_pe = (type == MlaCacheType::kQ8_0); c.bit_exact = true;
+    c.pos_window = vis; c.nkv_dev_array = vis;   // vis: per-query n_kv array + kv_pos / q_pos / sliding window
     Host h;
     gen(c, h);
     auto build = [&](int t0, int nt, std::vector<float>& out) {
@@ -337,13 +352,15 @@ static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, in
         a.q_rope = dqr + (size_t)t0 * h.qr_tok; a.qr_tok = h.qr_tok; a.qr_head = h.qr_head;
         a.lat = dlat; a.type = type; a.lat_stride = h.lat_stride; a.lat_scales = dsc; a.scale_stride = h.scale_stride; a.pe = dpe; a.pe_stride = h.pe_stride;
         a.kv_base = L - T + t0; a.max_kv = L + 8;
+        int *dkp = to_dev(h.kv_pos), *dqp = to_dev(h.q_pos), *dnk = to_dev(h.nkv);
+        if (vis) { a.kv_pos = dkp; a.q_pos = dqp + t0; a.window = c.window; a.n_kv_dev = dnk + t0; a.n_kv_dev_stride = 1; }
         a.out = dout; a.out_tok = (int64_t)H * c.R; a.out_head = c.R; a.bit_exact_per_query = true; a.precision = g_prec;
         MlaLatentPlan plan; CK(mla_latent_plan(a, &plan));
         void* ws = nullptr; if (plan.workspace_bytes) { CK(cudaMalloc(&ws, plan.workspace_bytes)); a.workspace = ws; a.workspace_bytes = plan.workspace_bytes; }
         CK(mla_latent_attn(a, 0)); CK(cudaDeviceSynchronize());
         out.resize((size_t)nt * H * c.R);
         CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
-        for (void* p : {(void*)dqa, (void*)dqr, dlat, dpe, dsc, (void*)dout, ws}) if (p) cudaFree(p);
+        for (void* p : {(void*)dqa, (void*)dqr, dlat, dpe, dsc, (void*)dout, ws, (void*)dkp, (void*)dqp, (void*)dnk}) if (p) cudaFree(p);
     };
     std::vector<float> batch, one, all;
     build(0, T, batch);
@@ -355,6 +372,63 @@ static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, in
     std::printf("%-44s bit-exact rows %d/%d%s\n", name, T - bad, T, bad ? "   ^^^ FAIL" : "");
     ++g_cases;
     if (bad) ++g_fail;
+}
+
+// The captured-graph contract of the Ling engine: one graph, replayed at several positions that are only written to a device scalar.
+static void graph_test() {
+    Case c;
+    c.name = "graph replay"; c.H = 32; c.T = 2; c.L = 3000;
+    Host h;
+    gen(c, h);
+    float *dqa = to_dev(h.qa), *dqr = to_dev(h.qr), *dlat = to_dev(h.lat32);
+    int* dpos;
+    CK(cudaMalloc(&dpos, 4));
+    float* dout;
+    const size_t out_n = (size_t)c.T * c.H * c.R;
+    CK(cudaMalloc(&dout, out_n * 4));
+    MlaLatentArgs a;
+    a.n_head = c.H; a.n_tok = c.T; a.scale = (float)(1.0 / std::sqrt(192.0));
+    a.q_abs = dqa; a.qa_tok = h.qa_tok; a.qa_head = h.qa_head; a.q_rope = dqr; a.qr_tok = h.qr_tok; a.qr_head = h.qr_head;
+    a.lat = dlat; a.type = MlaCacheType::kF32; a.lat_stride = h.lat_stride;
+    a.kv_base_dev = dpos; a.max_kv = c.L + 8;
+    a.out = dout; a.out_tok = (int64_t)c.H * c.R; a.out_head = c.R;
+    a.precision = g_prec; a.use_pdl = true;
+    MlaLatentPlan plan;
+    CK(mla_latent_plan(a, &plan));
+    void* ws = nullptr;
+    if (plan.workspace_bytes) { CK(cudaMalloc(&ws, plan.workspace_bytes)); a.workspace = ws; a.workspace_bytes = plan.workspace_bytes; }
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    CK(mla_latent_attn(a, st));
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+    double worst = 0;
+    for (int pos0 : {0, 700, 2100, c.L - c.T}) {
+        CK(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice));
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> out(out_n);
+        CK(cudaMemcpy(out.data(), dout, out_n * 4, cudaMemcpyDeviceToHost));
+        Case cc = c;
+        cc.L = pos0 + c.T;   // token t sees pos0 + t + 1 slots
+        cc.name = "graph replay ref pos0=" + std::to_string(pos0);
+        std::vector<double> ref;
+        reference(cc, h, ref, nullptr);
+        for (int row = 0; row < c.T * c.H; ++row) {
+            double e2 = 0, n2 = 0;
+            for (int k = 0; k < c.R; ++k) { const double d = out[(size_t)row * c.R + k] - ref[(size_t)row * c.R + k]; e2 += d * d; n2 += ref[(size_t)row * c.R + k] * ref[(size_t)row * c.R + k]; }
+            worst = std::max(worst, std::sqrt(e2 / n2));
+        }
+    }
+    std::printf("%-44s %-14s ns=%-2d  worst rel over 4 replays (pos0 written to a device scalar): %.2e%s\n", "graph capture + replay (pdl requested)", plan.name, plan.n_split, worst,
+                worst <= 3e-5 * g_tol_mult ? "" : "   ^^^ FAIL");
+    ++g_cases;
+    if (!(worst <= 3e-5 * g_tol_mult)) ++g_fail;
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+    for (void* p : {(void*)dqa, (void*)dqr, (void*)dlat, (void*)dpos, (void*)dout, ws}) if (p) cudaFree(p);
 }
 
 static void quick() {
@@ -373,6 +447,11 @@ static void quick() {
     { Case c; c.name = "paged f16 ps=16 sep pe"; c.type = MlaCacheType::kF16; c.sep_pe = true; c.page_size = 16; c.L = 777; go(c); }
     { Case c; c.name = "sparse f32 n_sel=200"; c.n_sel = 200; c.L = 1500; c.T = 3; go(c); }
     { Case c; c.name = "sparse f16 paged n_sel=100"; c.type = MlaCacheType::kF16; c.n_sel = 100; c.page_size = 32; c.L = 900; go(c); }
+    { Case c; c.name = "n_kv capped by q_pos + 1 (decode-equivalent window)"; c.pos_window = true; c.qcap = true; c.window = 0; c.L = 900; c.T = 6; go(c); }
+    { Case c; c.name = "slot bitmask, dense"; c.mask = true; c.L = 1200; c.T = 3; go(c); }
+    { Case c; c.name = "slot bitmask + sparse list + window (f16)"; c.type = MlaCacheType::kF16; c.mask = true; c.n_sel = 150; c.pos_window = true; c.L = 1300; c.T = 3; go(c); }
+    { Case c; c.name = "window=40 deep in a long cache (tile skipping)"; c.pos_window = true; c.window = 40; c.L = 3000; c.T = 5; go(c); }
+    { Case c; c.name = "window=40, f16, paged, mask"; c.type = MlaCacheType::kF16; c.pos_window = true; c.window = 40; c.page_size = 32; c.mask = true; c.L = 2500; c.T = 3; go(c); }
     { Case c; c.name = "kv_pos + window=100"; c.pos_window = true; c.L = 1100; c.T = 4; go(c); }
     { Case c; c.name = "n_kv per-query device array"; c.nkv_dev_array = true; c.L = 1000; c.T = 8; go(c); }
     { Case c; c.name = "n_kv device scalar"; c.nkv_dev_scalar = true; c.L = 1000; c.T = 2; go(c); }
@@ -390,6 +469,10 @@ static void quick() {
     bit_exact_test("bit-exact batch vs one-token f32 T=16", MlaCacheType::kF32, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token f16 T=16", MlaCacheType::kF16, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token q8 T=8", MlaCacheType::kQ8_0, 32, 8, 900);
+    bit_exact_test("bit-exact N=9 vs N=1, f32, 4096 rows", MlaCacheType::kF32, 32, 9, 4096);
+    bit_exact_test("bit-exact f16 per-query n_kv + window", MlaCacheType::kF16, 32, 12, 1500, true);
+    bit_exact_test("bit-exact f32 per-query n_kv + window", MlaCacheType::kF32, 32, 12, 1500, true);
+    graph_test();
 }
 
 int main(int argc, char** argv) {
@@ -399,6 +482,7 @@ int main(int argc, char** argv) {
     std::printf("device %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     struct M { MlaPrecision p; const char* n; double tol; bool am; };
     std::vector<M> modes = {{MlaPrecision::kSimt, "simt", 1.0, true}};
+    modes.push_back({MlaPrecision::kAuto, "auto", 3.0, true});
     if (prop.major >= 8) { modes.push_back({MlaPrecision::kTcSplit, "tc-split", 3.0, true}); modes.push_back({MlaPrecision::kTcFast, "tc-fast", 1e3, false}); }
     for (const M& m : modes) {
         g_prec = m.p; g_tol_mult = m.tol; g_check_argmax = m.am;

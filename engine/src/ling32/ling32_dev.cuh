@@ -277,6 +277,15 @@ __device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g
     return Dh * (static_cast<float>(blk[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f);
 }
 
+// Scale of an activation group: a power of two that brings the group maximum to [2^10, 2^11), so that the fp16 terms hi / mid / lo (which are normal numbers from 2^-14 up) keep their
+// relative precision whatever the magnitude of the activations (the plain fp16 split loses everything below ~2^-14 and the lo term below ~2^-25).  The exact inverse is applied to the fp32 group sum.
+__device__ __forceinline__ void group_pow2(float am, float& sc, float& isc) {
+    int e = static_cast<int>((__float_as_uint(am) >> 23) & 255u) - 127;   // am >= 0: the exponent field (denormals and zero land below -100 and are clamped)
+    e = max(e, -100);
+    sc = __uint_as_float(static_cast<unsigned>(127 + 10 - e) << 23);
+    isc = __uint_as_float(static_cast<unsigned>(127 + e - 10) << 23);
+}
+
 // 4 floats -> hi, mid, lo fp16 (mid only when THREE: 33 bits, the float exactly) as 4 halves each
 template <bool THREE>
 __device__ __forceinline__ void split_x4(const float4& a, uint2& hi, uint2& mid, uint2& lo) {

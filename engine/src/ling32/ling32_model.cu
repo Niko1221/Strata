@@ -124,6 +124,34 @@ struct LoaderImpl {
         return true;
     }
 
+    // S_K matrices of equal codec and width stacked row-wise in one slab; the parts stay addressable as views
+    bool mat_stack2(const std::vector<std::string>& names, const std::vector<int>& rows, int cols, DevMat& whole, const std::vector<DevMat*>& views) {
+        std::vector<const TensorInfo*> ts;
+        size_t total = 0;
+        int code = 0, all_rows = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const TensorInfo* t = find(names[i]);
+            if (!t || !shape_is(*t, {rows[i], cols})) return false;
+            if (!fmt_is_sk(t->fmt) || (code && fmt_sk_code(t->fmt) != code)) { err = "the stacked tensors " + names[i] + " differ in codec or are not S_K"; return false; }
+            code = fmt_sk_code(t->fmt);
+            ts.push_back(t);
+            total += t->bytes;
+            all_rows += rows[i];
+        }
+        const size_t at = slot(total);
+        size_t off = 0;
+        const uint8_t* base = dev(at);
+        for (size_t i = 0; i < ts.size(); ++i) {
+            if (!upload_raw(*ts[i], 1, at + off)) return false;
+            *views[i] = DevMat{base ? base + off : nullptr, code, rows[i], cols};
+            off += ts[i]->bytes;
+            ++m.trunk_tensors_loaded;
+        }
+        m.trunk_bytes += total;
+        whole = DevMat{base, code, all_rows, cols};
+        return true;
+    }
+
     // the five KDA input projections stacked in one slab (equal codec required)
     bool mat_stack(const std::vector<std::string>& names, int rows, int cols, DevMat& out) {
         std::vector<const TensorInfo*> ts;
@@ -248,6 +276,7 @@ struct LoaderImpl {
         const Cfg& c = m.cfg;
         for (int il = c.first_k_dense; il < c.n_layers; ++il)
             for (int k = 0; k < 2; ++k) {
+                if (!((opt.lookahead_ks >> k) & 1)) continue;
                 const std::string base = std::string("lookahead_router_k") + (k ? "4" : "2") + ".layers." + std::to_string(il);
                 const uint64_t before = cursor;
                 if (!mat(base + ".weight", c.n_exp, c.D, m.layers[il].moe.look[k], 2) || !f32(base + ".bias", c.n_exp, m.layers[il].moe.look_bias[k], 2)) return false;
@@ -256,14 +285,76 @@ struct LoaderImpl {
         return true;
     }
 
-    bool dfly() {
-        for (const auto& kv : f.man().trunk) {
-            if (kv.first.rfind("model.dfly.", 0) != 0) continue;
-            const TensorInfo& t = kv.second;
-            const size_t at = slot(t.bytes);
-            if (!upload_raw(t, 1, at)) return false;
-            if (!dry) m.dfly[t.name] = {dev(at), t};
+    // kv_b_proj [H*(nope+v), kv_lora] (S4_K, BF16 or F32) -> float32 wk [H, nope, kv_lora] and wv [H, v, kv_lora]
+    bool dfly_kvb(const std::string& name, DflyLayerW& L) {
+        const Cfg& c = m.cfg;
+        const TensorInfo* t = find(name);
+        if (!t || !shape_is(*t, {int64_t(c.H) * (c.nope + c.vhead), c.kv_lora})) return false;
+        const size_t kb = size_t(c.H) * c.nope * c.kv_lora * 4, vb = size_t(c.H) * c.vhead * c.kv_lora * 4;
+        const size_t ak = slot(kb), av = slot(vb);
+        if (!dry) {
+            std::vector<float> src;
+            if (!f.read_float(*t, 1, src, err)) return false;
+            std::vector<float> wk(kb / 4), wv(vb / 4);
+            const size_t rowlen = c.kv_lora, per_head = size_t(c.nope + c.vhead);
+            for (int h = 0; h < c.H; ++h) {
+                std::memcpy(wk.data() + size_t(h) * c.nope * rowlen, src.data() + (h * per_head) * rowlen, size_t(c.nope) * rowlen * 4);
+                std::memcpy(wv.data() + size_t(h) * c.vhead * rowlen, src.data() + (h * per_head + c.nope) * rowlen, size_t(c.vhead) * rowlen * 4);
+            }
+            if (!put_bytes(ak, wk.data(), kb) || !put_bytes(av, wv.data(), vb)) return false;
         }
+        L.wk = reinterpret_cast<const float*>(dev(ak));
+        L.wv = reinterpret_cast<const float*>(dev(av));
+        ++m.trunk_tensors_loaded;
+        return true;
+    }
+
+    bool i32(const std::string& name, int64_t numel, const int32_t*& out, int section) {
+        const TensorInfo* t = find(name, section);
+        if (!t) return false;
+        if (t->fmt != Fmt::I32 || t->numel() != numel) { err = "tensor " + name + " is not I32 [" + std::to_string(numel) + "]"; return false; }
+        const size_t at = slot(t->bytes);
+        if (!upload_raw(*t, section, at)) return false;
+        out = reinterpret_cast<const int32_t*>(dev(at));
+        return true;
+    }
+
+    // The DFly drafter: model.dfly.* (Section 1) and the 64K screen head (Section 2).  Tensor names and shapes: pack doc 05 section 3, checked against the real index.
+    bool dfly() {
+        const Cfg& c = m.cfg;
+        DflyWeights& W = m.dfl;
+        const int D = c.D;
+        const Manifest& man = f.man();
+        if (!man.find("model.dfly.fc_proj.weight") || !man.find2("dfly_screen_head.weight")) { err = "this file has no DFly drafter (model.dfly.* / dfly_screen_head.*)"; return false; }
+        W.taps = man.dfly_taps.empty() ? std::vector<int>{5, 17, 23, 29, 41} : man.dfly_taps;
+        W.n_taps = static_cast<int>(W.taps.size());
+        if (W.n_taps != 5) { err = "the DFly drafter needs 5 tap layers"; return false; }
+        for (int t : W.taps) if (t < 0 || t >= c.n_layers) { err = "DFly tap layer outside the model"; return false; }
+        const TensorInfo* sp = man.find("model.dfly.slot_pos_emb");
+        const TensorInfo* gp = man.find("model.dfly.layers.0.gate_proj.weight");
+        const TensorInfo* sh = man.find2("dfly_screen_head.weight");
+        if (!sp || sp->shape.size() != 2 || !gp || gp->shape.size() != 2 || sh->shape.size() != 2) { err = "DFly tensors have unexpected shapes"; return false; }
+        W.B = static_cast<int>(sp->shape[0]);
+        W.inter = static_cast<int>(gp->shape[0]);
+        W.Vs = static_cast<int>(sh->shape[0]);
+        const std::string p = "model.dfly.";
+        if (!mat(p + "fc_proj.weight", D, W.n_taps * D, W.fc) || !mat(p + "eh_proj.weight", D, 2 * D, W.eh) || !mat_stack2({p + "hc_gate_proj.weight", p + "hc_up_proj.weight"}, {D, D}, 2 * D, W.hcgu, {&W.hc_gate, &W.hc_up}) || !mat(p + "hc_down_proj.weight", D, D, W.hc_down) || !mat("dfly_screen_head.weight", W.Vs, D, W.screen, 2))
+            return false;
+        if (!f32(p + "fc_proj.bias", D, W.fc_b) || !f32(p + "w_fuse", int64_t(DflyWeights::kLayers) * W.n_taps, W.w_fuse) || !f32(p + "enorm.weight", D, W.enorm) || !f32(p + "hnorm.weight", D, W.hnorm) ||
+            !f32(p + "slot_pos_emb", int64_t(W.B) * D, W.slot) || !f32(p + "hc_z_norm.weight", D, W.hc_z) || !f32(p + "hc_e_norm.weight", D, W.hc_e) || !f32(p + "final_norm.weight", D, W.final_norm) ||
+            !f32(p + "conf_proj.weight", D, W.conf_w) || !f32(p + "conf_proj.bias", 1, W.conf_b) || !i32("dfly_screen_head.vocab_ids", W.Vs, W.screen_ids, 2))
+            return false;
+        for (int i = 0; i < DflyWeights::kLayers; ++i) {
+            DflyLayerW& L = W.L[i];
+            const std::string q = p + "layers." + std::to_string(i) + ".";
+            if (!f32(p + "cond_norms." + std::to_string(i) + ".weight", D, W.cond_norms[i])) return false;
+            if (!f32(q + "input_layernorm.weight", D, L.ln1) || !f32(q + "post_attention_layernorm.weight", D, L.ln2) || !f32(q + "kv_a_layernorm.weight", c.kv_lora, L.kvln) ||
+                !mat(q + "cond_proj.weight", D, D, L.cond) ||
+                !mat_stack2({q + "q_proj.weight", q + "kv_a_proj_with_mqa.weight", q + "g_proj.weight"}, {c.mla_q_dim(), c.mla_latent_vals(), c.H}, D, L.qkg, {&L.q, &L.kva, &L.g}) ||
+                !mat(q + "dense.weight", D, c.H * c.vhead, L.dense) || !mat_stack2({q + "gate_proj.weight", q + "up_proj.weight"}, {W.inter, W.inter}, D, L.gu, {&L.gate, &L.up}) || !mat(q + "down_proj.weight", D, W.inter, L.down) || !dfly_kvb(q + "kv_b_proj.weight", L))
+                return false;
+        }
+        W.loaded = true;
         return true;
     }
 
@@ -402,6 +493,7 @@ struct LoaderImpl {
                 if (e != cudaSuccess) { cudaGetLastError(); err = cuda_err(e, "cudaHostAlloc (pinned chunk of the routed experts)"); return false; }
 #endif
                 m.exp_chunks_.push_back({h, true});
+                std::fprintf(stderr, "ling32: pinned chunk %zu (%.2f GiB) registered\n", ch.size() - n_dev + 1, cap / 1073741824.0);
                 void* dp = h;
                 if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess) { cudaGetLastError(); dp = h; }
                 ch.push_back({static_cast<uint8_t*>(dp), static_cast<uint8_t*>(h), cap, true});
@@ -412,6 +504,7 @@ struct LoaderImpl {
             remaining -= n;
         }
         // 3. upload in groups of consecutive slabs that fit the staging buffer
+        std::fprintf(stderr, "ling32: planned %zu chunks, uploading\n", ch.size());
         const uint64_t sbase = f.section_offset(4);
         std::vector<const uint8_t*> tab(nexp);
         size_t i0 = 0;
@@ -438,6 +531,7 @@ struct LoaderImpl {
                 tab[ord[k]] = c.dev + de.off;
             }
             i0 = i1;
+            if (((first >> 30) / 4) != ((m.experts[ord[i0 < nexp ? i0 : nexp - 1]].off >> 30) / 4)) std::fprintf(stderr, "ling32: uploaded %.1f GiB\n", (first + span) / 1073741824.0);
         }
         m.seg_tab_host_ = std::move(tab);
         m.experts_segmented = true;
@@ -696,6 +790,7 @@ void GpuModel::release() {
     layers.clear();
     experts.clear();
     dfly.clear();
+    dfl = DflyWeights{};
     embed = head = DevMat{};
     final_norm = nullptr;
 }
