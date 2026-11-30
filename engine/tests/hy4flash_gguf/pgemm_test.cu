@@ -3,9 +3,9 @@
 //  1. FORMAT-SPEC golden vectors: the host dequantiser written from the spec reproduces the six real files bit for bit,
 //     plus synthetic edge blocks (sc = m = 63, nibbles 0 / 15, Q6_K scales -128 / 127 and q = -32 / 31, subnormal and
 //     maximal half d).
-//  2. The device activation quantiser (rule D) produces the host reference's bytes, including the all-zero block and a
+//  2. The device activation quantiser (rule E) produces the host reference's bytes, including the all-zero block and a
 //     +/- tie at the maximum; quantize_scatter writes the plain call's bytes.
-//  3. Products against the float64 semantics of rule D: max |kernel - oracle| <= 1e-5 * (sum |terms| + tiny) for dense
+//  3. Products against the float64 semantics of rule E: max |kernel - oracle| <= 1e-5 * (sum |terms| + tiny) for dense
 //     (n = 1), routed experts (n = 8..64, empty groups, row counts 1..300, permuted ids, strided / misaligned experts) and
 //     grouped per-head shapes (K = 192 and 512), for Q4_K, Q6_K and Q8_0.
 //  4. Bit identity: one row alone vs among others, every tile configuration and both integer paths (tensor core / dp4a),
@@ -467,7 +467,7 @@ static void run_case(const Case& c, uint64_t seed, bool identity_tests) {
 // ------------------------------------------------------------------------------------------------ quantiser
 
 static void test_quantizer() {
-    std::printf("[2] activation quantiser (rule D) vs the host reference\n");
+    std::printf("[2] activation quantiser (rule E) vs the host reference\n");
     Rng r(77);
     for (int64_t cols : {32, 192, 1536, 100, 8192}) {
         const int64_t rows = 41, ld = cols + 7, src_rows = 60;
@@ -565,7 +565,7 @@ static std::vector<int> counts_random(Rng& r, int n, int maxc, int empty_every) 
 }
 
 static void test_products() {
-    std::printf("[3] products vs the float64 semantics of rule D (|kernel - oracle| <= 1e-5 * sum|terms|)\n");
+    std::printf("[3] products vs the float64 semantics of rule E (|kernel - oracle| <= 1e-5 * sum|terms|)\n");
     uint64_t seed = 1000;
     Rng cr(4242);
     for (int type : {8, 12, 14}) {

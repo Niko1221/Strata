@@ -1,15 +1,16 @@
-// Why rule D (own/act_format.hpp): the error of a Q4_K weight row times an activation row, against the exact float64
+// Why rule E (own/act_format.hpp; the first draft was rule D, kept below as a comparison row): the error of a Q4_K weight row times an activation row, against the exact float64
 // product (no activation quantisation = the truth), for the four activation block rules of FORMAT-SPEC.md section 6 and
 // the engine's own:
 //   A  half d = amax/127, id = 1/d,  q = round(x id), s = half(d * sum q)         (the CPU reference)
 //   B  id = 127/amax, d = 1/id, half d, s = half(sum of the original floats)      (the pinned CUDA prompt quantiser)
 //   C  as B, s = half(d * sum q)                                                    (the PR's "quantised sum")
-//   D  id = 127/amax, d = amax/127 in float32, s = float sum of the original floats (this engine; act_format.hpp)
+//   D  id = 127/amax, d = amax/127 in float32, s = float sum of the original floats (the first draft of the engine's rule)
+//   E  as D, s = d * (sum of the rounded integers) in float32                      (the engine's rule, act_format.hpp)
 // The weights are the real Q4_K blocks of the golden vectors (q4k_gate.bin, q4k_down.bin), as 16 rows of K = 256 and two
 // rows of K = 1536 (six blocks). Everything after the activation rounding is float64, so the table isolates the rule.
 // Error = |dot - truth| / (sum_i |w_i x_i|), so cancellation in the truth does not blow it up; the rms of the plain
 // relative error |dot - truth| / |truth| is printed too.
-// Pass: for every (activation family, K), rms(D) <= 1.05 * min(rms(A), rms(B), rms(C)).
+// Pass: for every (activation family, K), rms(E) <= 1.05 * min(rms(A), rms(B), rms(C), rms(D)).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -64,22 +65,24 @@ static Stored rule_BC(const float* x, bool quantised_sum) {
     r.s = quantised_sum ? pgref::round_half(d * static_cast<float>(sum)) : pgref::round_half(fs);
     return r;
 }
+/// D (the first draft of the engine's rule, kept as a comparison row): float d, s = the float sum of the ORIGINAL values.
+static Stored rule_E(const float* x);
 static Stored rule_D(const float* x) {
+    Stored r = rule_E(x);   // same q and d
+    float s = 0.f;
+    for (int i = 0; i < 32; ++i) s += x[i];
+    r.s = s;
+    return r;
+}
+
+/// E: the engine's rule (act_format.hpp, quantize_act_block): float d, s = d * (sum of the rounded integers) in float32.
+static Stored rule_E(const float* x) {
     strata::hy4_flash::own::ActBlock b;
     strata::hy4_flash::own::quantize_act_block(x, &b);
     Stored r{};
     r.d = b.d;
     r.s = b.s;
     for (int i = 0; i < 32; ++i) r.q[i] = b.q[i];
-    return r;
-}
-
-/// E (a candidate, not in the engine): rule D's float d and the same q, but s = d * (sum of the rounded integers) in float32.
-static Stored rule_E(const float* x) {
-    Stored r = rule_D(x);
-    int sum = 0;
-    for (int i = 0; i < 32; ++i) sum += r.q[i];
-    r.s = static_cast<double>(static_cast<float>(r.d) * static_cast<float>(sum));
     return r;
 }
 
@@ -175,7 +178,7 @@ int main() {
 
     // The rule the engine uses (index into the table: 0 A, 1 B, 2 C, 3 D, 4 E). Must be within 5 % of the best rms of
     // every other rule (including the candidate E) in every row.
-    constexpr int kEngineRule = 3;
+    constexpr int kEngineRule = 4;   // E
     constexpr int kRules = 5;
     const char* rname = "ABCDE";
     int failures = 0;

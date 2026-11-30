@@ -117,7 +117,7 @@ struct Dot {
     double val = 0, mag = 0;
 };
 
-/// The float64 semantics of rule D for one weight row (K values, in its blocks) times one activation row (K/32 ActBlocks).
+/// The float64 semantics of rule E for one weight row (K values, in its blocks) times one activation row (K/32 ActBlocks).
 /// Q8_0 / Q6_K: sum_i w_i * (d_a q_i). Q4_K: sum_i (d sc q_i) * (d_a qa_i)  -  dmin m_j * s_a per 32-block, s_a the float s.
 /// `mag` is the sum of the absolute values of the terms (the min term as |dmin m s|).
 inline Dot oracle_dot(int type, const uint8_t* w, int64_t K, const strata::hy4_flash::own::ActBlock* a) {
@@ -135,13 +135,15 @@ inline Dot oracle_dot(int type, const uint8_t* w, int64_t K, const strata::hy4_f
                 const auto& ab = a[kb * 8 + j];
                 const int g = j / 2, h = j % 2;
                 double sum = 0, asum = 0;
+                int sumq = 0;
                 for (int l = 0; l < 32; ++l) {
                     const int q = h == 0 ? (qs[32 * g + l] & 15) : (qs[32 * g + l] >> 4);
                     const double t = d * s * q * (static_cast<double>(ab.d) * ab.q[l]);
                     sum += t;
+                    sumq += ab.q[l];
                     asum += std::fabs(t);
                 }
-                const double mt = dmin * m * static_cast<double>(ab.s);
+                const double mt = dmin * m * (static_cast<double>(ab.d) * sumq);   // rule E: s = d * sum of the rounded integers (float64)
                 r.val += sum - mt;
                 r.mag += asum + std::fabs(mt);
             }
@@ -158,7 +160,7 @@ inline Dot oracle_dot(int type, const uint8_t* w, int64_t K, const strata::hy4_f
     return r;
 }
 
-/// Quantise `rows` rows of K floats by rule D (host reference).
+/// Quantise `rows` rows of K floats by rule E (host reference).
 inline std::vector<strata::hy4_flash::own::ActBlock> quantize_rows(const float* x, const int32_t* ids, int64_t K,
                                                                    int64_t ld, int64_t rows) {
     std::vector<strata::hy4_flash::own::ActBlock> out(static_cast<std::size_t>(rows * ((K + 31) / 32)));

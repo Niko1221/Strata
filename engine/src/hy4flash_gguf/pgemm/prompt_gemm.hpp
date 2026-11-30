@@ -29,7 +29,7 @@ bool supported(int ggml_type);
 bool fits(int ggml_type, std::int64_t w_rows);
 
 /// Bytes of `rows` quantised activation rows of `cols` values: `ceil(cols / 32)` blocks of 40 bytes (own/act_format.hpp,
-/// rule D) per row, no padding. `xq` must be 4-byte aligned (the engine's arenas are 16).
+/// rule E) per row, no padding. `xq` must be 4-byte aligned (the engine's arenas are 16).
 std::size_t q8_bytes(std::int64_t rows, std::int64_t cols);
 
 /// Bytes of one `[rows, cols]` weight matrix in `type` (rows x cols/block x block bytes).

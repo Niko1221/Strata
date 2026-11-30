@@ -1,5 +1,5 @@
 // Strata's own prompt GEMM for the Hy4-Flash GGUF engine (clean-room: written from FORMAT-SPEC.md, act_format.hpp
-// (rule D) and the call contracts of prompt_gemm.hpp; no third-party kernel source was read).
+// (rule E) and the call contracts of prompt_gemm.hpp; no third-party kernel source was read).
 //
 // Shape of the computation. For each weight matrix z (w_rows x w_cols, in GGUF Q4_K / Q6_K / Q8_0 blocks, read in
 // place and never past its end) and each activation row r in [bounds[z], bounds[z+1]):
@@ -378,7 +378,7 @@ pg_kernel(const Params p) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The activation quantiser (rule D). One warp per 32-value block; the sum is added in index order, exactly like
+// The activation quantiser (rule E: s = d * the exact integer sum of the rounded quants). One warp per 32-value block; same bytes as
 // own::quantize_act_block, so the bytes equal the host reference's.
 
 __device__ __forceinline__ float round_half_away_dev(float v) {
@@ -398,9 +398,9 @@ __device__ __forceinline__ QBlock quant_block(float v, int lane) {
     float r = round_half_away_dev(__fmul_rn(v, id));
     r = fminf(127.f, fmaxf(-127.f, r));
     const int q = static_cast<int>(r);
-    float s = 0.f;
+    int sq = q;   // the sum of the rounded integers: exact in any order
 #pragma unroll
-    for (int i = 0; i < 32; ++i) s = __fadd_rn(s, __shfl_sync(0xffffffffu, v, i));
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
     std::uint32_t w = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -409,7 +409,7 @@ __device__ __forceinline__ QBlock quant_block(float v, int lane) {
     }
     QBlock out;
     out.d = amax > 0.f ? __fdiv_rn(amax, 127.f) : 0.f;
-    out.s = s;
+    out.s = __fmul_rn(out.d, __int2float_rn(sq));
     out.qword = w;
     return out;
 }
