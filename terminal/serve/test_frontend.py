@@ -342,6 +342,74 @@ class FencedJsonCallInWrapper(unittest.TestCase):
         self.assertEqual((calls, text), ([], raw))
 
 
+class ParseToolsOff(unittest.TestCase):
+    """#4839: `parse_tools=False` (tool_choice "none"): the parser reads no call - every dialect's opener that
+    arrives stays the answer's text, nothing counts as declared - while thinking (`</think>`) separation is untouched."""
+    CALL = ("<tool_call>\n<function=search>\n<parameter=q>\n2+2\n</parameter>\n</function>\n</tool_call>")
+    TOOLS = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+
+    @staticmethod
+    def feed_all(parser, text, chunk=5):
+        events = []
+        for i in range(0, len(text), chunk):
+            events += parser.feed(text[i:i + chunk])
+        events += parser.finish()
+        return events
+
+    def test_output_parser_reads_no_calls(self):
+        from serve.frontend import OutputParser, JsonOutputParser
+        for cls in (OutputParser, JsonOutputParser):
+            for extra in ({}, {"recover": True}, {"recover": True, "deferred": True, "declared_only": False}):
+                for thinking in (True, False):
+                    with self.subTest(cls=cls.__name__, extra=extra, thinking=thinking):
+                        p = cls(thinking=thinking, tools=self.TOOLS, stream_tools=True, parse_tools=False, **extra)
+                        self.assertEqual((p.schemas, p.aliases, p.deferred, p.recover, p.declared_only),
+                                         ({}, {}, False, False, True))
+                        text = ("I thought it over.\n</think>\n\n" if thinking else "") + "Here: " + self.CALL
+                        events = self.feed_all(p, text)
+                        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start")], [])
+                        if thinking:      # the thinking separation keeps working identically
+                            self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"),
+                                             "I thought it over.\n")
+                        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Here: " + self.CALL)
+
+    def test_trailing_newlines_are_not_held(self):
+        """Without a call that could follow, the answer's trailing newlines go out with it (streamed equals whole)."""
+        from serve.frontend import OutputParser
+        held = OutputParser(thinking=False, tools=self.TOOLS, recover=True).feed("done\n\n")
+        self.assertEqual("".join(e.text for e in held if e.kind == "content"), "done")   # parsing: the newlines wait
+        p = OutputParser(thinking=False, tools=self.TOOLS, recover=True, parse_tools=False)
+        events = p.feed("done\n\n")
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "done\n\n")
+        self.assertTrue(p.clean)
+
+    def test_tool_call_openers(self):
+        from serve.frontend import CALL_START, OutputParser, JsonOutputParser, Hy4OutputParser, InklingOutputParser
+        from serve import hy4_dialect, inkling_dialect
+        self.assertEqual(OutputParser.tool_call_openers(), (CALL_START,))
+        self.assertEqual(JsonOutputParser.tool_call_openers(), (CALL_START,))
+        self.assertEqual(Hy4OutputParser.tool_call_openers(), (hy4_dialect.CALLS, hy4_dialect.CALL))
+        self.assertEqual(InklingOutputParser.tool_call_openers(),
+                         (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT))
+
+    def test_hy4_and_inkling_openers_stay_text(self):
+        from serve.frontend import Hy4OutputParser, InklingOutputParser
+        p = Hy4OutputParser(thinking=False, tools=self.TOOLS, recover=True, parse_tools=False)
+        raw = ("<tool_calls:opensource><tool_call:opensource>search<arg_key:opensource>q</arg_key:opensource>"
+               "<arg_value:opensource>2+2</arg_value:opensource></tool_call:opensource></tool_calls:opensource>")
+        events = self.feed_all(p, raw)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start")], [])
+        self.assertIn("search", "".join(e.text for e in events if e.kind == "content"))
+        p = InklingOutputParser(tools=self.TOOLS, parse_tools=False)
+        raw = ('<|message_model|>search<|content_invoke_tool_json|>{"name":"search","args":{"q":"2+2"}}'
+               "<|end_message|><|content_model_end_sampling|>")
+        events = self.feed_all(p, raw)
+        self.assertEqual([e.kind for e in events if e.kind in ("tool_call", "tool_start")], [])
+        text = "".join(e.text for e in events if e.kind in ("content", "reasoning"))
+        self.assertIn("search", text)
+        self.assertIn("2+2", text)
+
+
 class EmptyConversation(unittest.TestCase):
     def test_no_message_is_an_error_a_message_is_not(self):
         with self.assertRaises(ValueError):
