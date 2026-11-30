@@ -27,7 +27,7 @@ template <> struct CsType<true> { using type = __half; };
 
 constexpr size_t tc_smem_bytes(bool f16c, int mt, bool split) {
     const size_t ro = 16 * mt;
-    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * ro * 16 * 4 + ro * kPS * 2 * (split ? 2 : 1) + ro * 4 + 2 * ro * 4 + 2 * kBN * 4 + 20;
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * ro * 16 * 4 + ro * kPS * 2 * (split ? 2 : 1) + ro * 4 + 2 * ro * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
 }
 
 __device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -72,6 +72,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     int* Prow = reinterpret_cast<int*>(Fin + 2 * RO);                                                // [2][16]
     int* Pany = Prow + 2 * kBN;                                                                      // [2] does the tile have a visible row
     int* Pnext = Pany + 2;                                                                           // [3] next tile index of the two buffers, [2] the first tile
+    int* PreRow = Pnext + 3;   // [kPreCap] pre-resolved rows of the whole block
 
     pdl_wait();
     const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
@@ -83,6 +84,15 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     const int end = a.sel ? min(a.n_sel, a.max_idx) : min(nkv, a.max_idx);
     auto tile_start = [&](int tau) { return (s + (tau / (kUnit / kBN)) * a.nsplit) * kUnit + (tau % (kUnit / kBN)) * kBN; };
     const bool nonempty = tile_start(0) < end;
+    // rows of every tile of this block, resolved once up front when that needs global loads and the table fits
+    const int units_total = (end + kUnit - 1) / kUnit;
+    const int n_blk_units = units_total > s ? (units_total - s + a.nsplit - 1) / a.nsplit : 0;
+    const bool pre_ok = (a.kv_pos || a.sel || a.sel_mask || a.page_table) && n_blk_units * kUnit <= kPreCap;
+    auto rowv = [&](int idx) -> int {
+        if (idx >= end) return -1;
+        if (!pre_ok) return resolve_row(a, t, nkv, qpos, idx, end);
+        return PreRow[(((idx >> 6) - s) / a.nsplit) * kUnit + (idx & (kUnit - 1))];
+    };
 
     float acc[MT][8][4];
 #pragma unroll
@@ -115,10 +125,15 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
                     split_h2(v.x, v.y, qh[m][ks][part], ql[m][ks][part]);
                 }
             }
+        if (pre_ok) {
+            for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
+                PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
+            __syncthreads();
+        }
         if (tid < 32) {
             int tau0 = 0;
-            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any(a, t, nkv, qpos, tile_start(tau0), end, tid)) tau0 += 4;
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(tau0) + tid, end) : -1;
+            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any_f(a, rowv, tile_start(tau0), tid)) tau0 += 4;
+            const int pr = tid < kBN ? rowv(tile_start(tau0) + tid) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
             if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
@@ -133,10 +148,10 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
         if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
             int tn = tau + 1;
-            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any(a, t, nkv, qpos, tile_start(tn), end, tid)) tn += 4;
+            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any_f(a, rowv, tile_start(tn), tid)) tn += 4;
             const int jn = tile_start(tn);
             if (jn < end) {
-                const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+                const int pr = tid < kBN ? rowv(jn + tid) : -1;
                 if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
                 const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
                 if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
