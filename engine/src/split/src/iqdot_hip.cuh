@@ -1,3 +1,9 @@
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the arithmetic and block access of
+// vec_dot_iq3_s_q8_1, vec_dot_iq3_xxs_q8_1 and vec_dot_iq2_s_q8_1 of ggml-cuda/vecdotq.cuh (about 50 of 100 lines). Only the sign expansion
+// (iq_sign_bytes, iq_negate) is ours.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // The i-quant routed experts' decode dots for HIP (included by kernels.cu after qdot.cuh, ggml vecdotq.cuh's arithmetic): ggml's vec_dot_iq3_s / iq3_xxs / iq2_s_q8_1 with the sign
 // expansion done in a few integer operations instead of ggml's HIP __vcmpne4 / __vsub4 (a loop of four byte compares and a saturating byte subtract each).
 // The same integers come out, so the answers are bit for bit the ggml dot's (checked on every grid entry by tools/iqdot_test.cu and by the engine's identity runs).

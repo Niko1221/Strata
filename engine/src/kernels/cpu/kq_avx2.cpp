@@ -1,3 +1,9 @@
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: hsum_float_8, bytes_from_nibbles_32,
+// bytes_from_bits_32 and the per-block Q4_K / Q5_1 / Q8_0 integer chains of the AVX2 branches of ggml-cpu/arch/x86/quants.c (about 50 of 300 lines). The
+// loop over several tokens inside the loop over blocks is ours.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several
 // tokens at once, BIT-EXACT against ggml-cpu's own dot products.
 //

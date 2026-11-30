@@ -164,7 +164,7 @@ if(_vit_metal)
 endif()
 
 # the own-tower-only reader, the unit tests, and with a picture list the comparison with mtmd's preparation (oracle_prep.cpp is built by tools/vision
-# with STRATA_VISION_ORACLES=ON, the only build that still compiles llama.cpp's mtmd) and the embedding comparison
+# with STRATA_VISION_ORACLES=ON and an external llama.cpp checkout, the only build that still compiles llama.cpp's mtmd) and the embedding comparison
 add_executable(strata-vision-own own_main.cpp)
 target_link_libraries(strata-vision-own PRIVATE strata_vit_own)
 add_executable(strata-vision-own-test test_gguf_geometry.cpp)

@@ -8,7 +8,7 @@
 #     include path and gives them the CUDA runtime names on Metal, as include/strata/hip_compat does on HIP - over
 #     the Metal device runtime src/gpu/runtime.cpp (metal-cpp) and the kernel library src/engine/*.
 #
-#   cmake -S metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR=... [-DSTRATA_GGML_DIR=...]
+#   cmake -S metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR=... [-DSTRATA_ORACLE_GGML_DIR=... (tests only)]
 #   ninja -C build-metal
 cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "the oldest macOS the binaries run on")
@@ -102,13 +102,12 @@ enable_testing()
 add_test(NAME runtime_hello COMMAND runtime_hello)
 
 # The engine: ggml (the native expert formats' type traits and ggml-cpu) from the tree vendored in third_party/strata-ggml (frozen at the
-# commit the PC build pins, 3cf03257).  -DSTRATA_GGML_DIR=<llama.cpp checkout> builds from that checkout instead (an override kept for two releases).
+# commit the PC build pins, 3cf03257).  -DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout> builds the TEST oracle from that checkout instead (a test oracle only: it needs STRATA_BUILD_TESTS=ON).
 option(STRATA_METAL_ENGINE "Build the engine (strata) for Metal" ON)
-set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from instead of the vendored third_party/strata-ggml (empty: the vendored tree)")
 if(NOT STRATA_METAL_ENGINE)
   return()
 endif()
-include(${STRATA_ROOT}/cmake/strata_ggml.cmake)        # -DSTRATA_GGML_DIR, or the vendored third_party/strata-ggml
+include(${STRATA_ROOT}/cmake/strata_ggml.cmake)        # -DSTRATA_ORACLE_GGML_DIR (tests only), or the vendored third_party/strata-ggml
 include(${STRATA_ROOT}/cmake/backends/metal.cmake)
 # OWN-2N: the CPU expert rows and the --mtp-q4 requantizer on the Strata quant layer (src/quant, its Arm NEON tier, no ggml-cpu
 # call from the pool) instead of ggml-cpu's type traits.  ON by default since 0.2.16 (bit-exact against ggml-cpu's NEON dots under Apple Clang,
@@ -119,7 +118,7 @@ option(STRATA_BUILD_TESTS "Build the quant layer's self-test and ggml oracle tes
 if(NOT STRATA_OWN_CPU_QUANT OR STRATA_BUILD_TESTS)
   strata_ggml_resolve("${STRATA_ROOT}")
   if(NOT EXISTS "${_strata_ggml_root}/ggml/CMakeLists.txt")
-    message(FATAL_ERROR "ggml sources not found in '${_strata_ggml_root}' (third_party/strata-ggml, or the -DSTRATA_GGML_DIR checkout)")
+    message(FATAL_ERROR "ggml sources not found in '${_strata_ggml_root}' (third_party/strata-ggml, or the -DSTRATA_ORACLE_GGML_DIR checkout)")
   endif()
   strata_metal_ggml()
 else()

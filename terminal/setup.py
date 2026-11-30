@@ -546,8 +546,8 @@ MODELS = {
     # Gyro (agentionai): "ram_gb" is the memory the weights need in total, VRAM and RAM together ("mem_total"): Gyro-S
     # 27.6 GB, Gyro-M 35 GB (the rest of the download is the n-gram table, read from the SSD).  Neither is anyone's
     # default: setup and the MCP server mention them where the other sizes do not fit.  Images: the same mmproj as every
-    # Flash-Next model; strata-vision reads only the vocabulary and header of the Gyro GGUF (tools/vision/gguf_meta.h),
-    # whose TQK6 / TQK7 tensors llama.cpp does not know.
+    # Flash-Next model; strata-vision never opens the Gyro GGUF (the engine reads the vocabulary), whose TQK6 / TQK7
+    # tensors llama.cpp does not know.
     "Gyro-S": {"about": "the smallest option, for PCs with little memory (27.6 GB of VRAM + RAM together); lower quality "
                         "than the 2-3-bit sizes, and the 2-bit Q2_0 decodes faster",
                "download_gb": 58.5, "ram_gb": 27.6, "arena_gb": 25.8, "families": ("gyro",), "mem_total": True,
@@ -4307,50 +4307,30 @@ def check_shards(shards):
 #: gguf-py and llama.cpp's HF converter, vendored at the llama.cpp pin (third_party/strata-gguf-py/UPSTREAM.md): the preparation tools import
 #: them, so no llama.cpp download is needed to pack a model. The Terminal and Control packages carry this folder (packaging/package_terminal.py).
 VENDORED_GGUF_PY = engine_src() / "third_party" / "strata-gguf-py"
-#: llama.cpp's sources (llama, mtmd, the whole ggml) at the same pin (third_party/strata-llama/UPSTREAM.md): since 0.2.16 only the picture reader's test oracles
-#: build from them (tools/vision, STRATA_VISION_ORACLES=ON); no reader program does
-VENDORED_LLAMA = engine_src() / "third_party" / "strata-llama"
 
 
 def gguf_py_dir() -> Path:
-    """The folder that holds llama.cpp's `gguf` package: STRATA_GGUF_PY=<folder> (an override, kept for two releases), else the vendored copy.
-    The preparation tools read and write GGUF with their own tools/strata_gguf.py and no longer need it; only llama.cpp's HF converter
-    (NVFP4-local) imports it, and tools/_paths.py finds the vendored copy for that."""
-    own = os.environ.get("STRATA_GGUF_PY")
-    if own and (Path(own) / "gguf").is_dir():
-        return Path(own)
+    """The vendored gguf-py folder (llama.cpp's `gguf` package, for the NVFP4-local converter only: tools/_paths.py finds it).  The preparation
+    tools read and write GGUF with their own tools/strata_gguf.py.  There is no override (STRATA_GGUF_PY went with the two-release overrides)."""
     return VENDORED_GGUF_PY
 
 
-def gguf_py_env() -> dict:
-    """The environment the preparation tools get for the GGUF library: STRATA_GGUF_PY only when the user named a gguf-py folder (then the tools
-    use llama.cpp's gguf-py instead of tools/strata_gguf.py); empty by default, so the tools use their own."""
-    own = os.environ.get("STRATA_GGUF_PY")
-    return {"STRATA_GGUF_PY": str(gguf_py_dir())} if own and (Path(own) / "gguf").is_dir() else {}
-
-
 def llama_override():
-    """A llama.cpp checkout named by STRATA_GGML_DIR (an override of the vendored ggml, kept for two releases), else None: the engine then builds
-    from third_party/strata-ggml and nothing is downloaded."""
-    own = os.environ.get("STRATA_GGML_DIR")
-    return Path(own) if own and (Path(own) / "ggml" / "CMakeLists.txt").exists() else None
-
-
-def ggml_defs(llama) -> list:
-    """The CMake definition that points an engine build at a llama.cpp checkout: only for the override; the vendored tree is the default."""
-    return [f"-DSTRATA_GGML_DIR={llama}"] if llama else []
+    """Always None: no llama.cpp checkout takes part in an engine build (the STRATA_GGML_DIR override is gone).  The name stays until its callers
+    (build_engine's `llama` argument and the tests that patch it) are cleaned."""
+    return None
 
 
 def llama_cpp_if_here():
-    """The llama.cpp override tree (None by default). The preparation tools have their own GGUF code, so nothing is fetched to prepare a model."""
+    """Always None (see llama_override)."""
     if (gguf_py_dir() / "gguf").is_dir():
-        ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py for the preparation tools)")
-    return llama_override()
+        ok(f"gguf-py {LLAMA_CPP_COMMIT[:7]} (the NVFP4-local converter)")
+    return None
 
 
 def get_llama_cpp():
-    """Kept for callers that still name it: the llama.cpp override tree (STRATA_GGML_DIR) or None. Nothing is downloaded any more."""
-    return llama_override()
+    """Always None: nothing is downloaded and no llama.cpp tree is used (see llama_override)."""
+    return None
 
 
 def req_name(line: str) -> str:
@@ -5793,7 +5773,7 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
                  f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *ggml_defs(llama), *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
+                 *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
     if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
              f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
@@ -7036,7 +7016,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
         cmake_build(engine_src(), bdir, "strata",
                     ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_Q6K_EXPERTS=ON",
                      f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
-                     f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), *ggml_defs(llama),
+                     f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc),
                      *host_compiler_defs(True), *engine_defs(archs, toolkit),
                      *isa_floor_defs(floor, bdir, meta)],
                     vcvars, "build-strata-cuda12.bat" if t12 else "build-strata.bat")
@@ -10204,7 +10184,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     pack = data / "packs" / tag.lower()            # only the tokenizer: the engine reads the GGUF itself
     if not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
-            env=dict(os.environ, **gguf_py_env()))
+            env=dict(os.environ))
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
@@ -11382,7 +11362,7 @@ def prepare_pack_only(a) -> int:
     step(1, "preparing the model for this graphics card")
     llama = llama_override()
     ok("model file reader ready")
-    env = dict(os.environ, **gguf_py_env())
+    env = dict(os.environ)
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
              *fam.get("pack_args", [])], env=env)
@@ -11603,7 +11583,7 @@ def mac_control_setup(a) -> int:
 
     step(6, "preparing the model for Strata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, **gguf_py_env())
+    env = dict(os.environ)
     shards = [files[0], files[0]] if family in ("gyro", "swift") else files      # Gyro (one file) and Swift (n-gram table in shard 1)
     pack_todo = not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists()
     prep_lock = mac_prepare_lock(native) if repacked and (pack_todo or not (native.exists() and done(native))) else None
@@ -12785,7 +12765,7 @@ def main() -> int:
     # ---- 6. the pack and the MTP draft layer
     step(6, "preparing the model for Strata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, **gguf_py_env())
+    env = dict(os.environ)
     prepared = bool(ready and MODELS[model].get("prepare"))
     if prepared and not prepared_done(model, models_dir):
         say("  NVIDIA's checkpoint is turned into a Strata pack on this PC (once; 20-40 minutes, reads the 102 GB, writes about")

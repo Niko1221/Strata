@@ -1,3 +1,8 @@
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the IQ2_XS grid table (iq2xs_grid), copied
+// from ggml/src/ggml-common.h (about 135 of 139 lines); the file format's codebook is not ours to change.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // iq2xs_host_tables.inc - IQ2_XS's grid and sign tables as plain host arrays (from ggml-common.h, MIT), for the
 // CPU decode in iq_multi_parity (the SYCL ggml-common.h holds them as device globals only)
 static const uint64_t host_iq2xs_grid[512] = {0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
