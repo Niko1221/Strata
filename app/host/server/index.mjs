@@ -460,7 +460,8 @@ for the choice being made.`,
       });
     }
   }
-  return [...bundled, ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
+  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
 }
 
 let skillState = skills().map((s) => ({
@@ -1861,20 +1862,24 @@ async function api(req, res, path, method, url) {
   if (skillDelete && method === 'DELETE') {
     const skill = skillState.find(s => s.id === decodeURIComponent(skillDelete[1]));
     if (!skill) return error(res, 404, 'Skill not found.');
-    if (skill.source === 'bundled') return error(res, 400, 'Built-in skills cannot be deleted. You can turn them off instead.');
-    const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
-    if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
-    const slug = skill.id.replace(/^(?:my|ws)-/, '');
-    const targetDir = slug ? resolve(baseDir, slug) : '';
-    const allowedRoot = resolve(baseDir);
-    if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
-    if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
     const saved = store.get();
+    const nextRemoved = Array.isArray(saved.removedSkills) ? [...saved.removedSkills] : [];
+    if (skill.source === 'bundled') {
+      if (!nextRemoved.includes(skill.id)) nextRemoved.push(skill.id);
+    } else {
+      const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
+      if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
+      const slug = skill.id.replace(/^(?:my|ws)-/, '');
+      const targetDir = slug ? resolve(baseDir, slug) : '';
+      const allowedRoot = resolve(baseDir);
+      if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
+      if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+    }
     const nextPrefs = { ...(saved.skillPreferences ?? {}) };
     delete nextPrefs[skill.id];
     const nextEdits = { ...(saved.skillEdits ?? {}) };
     delete nextEdits[skill.id];
-    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits });
+    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
     skillState = skillState.filter(s => s.id !== skill.id);
     syncAgentSkills();
     hub.send('skills', skillState);

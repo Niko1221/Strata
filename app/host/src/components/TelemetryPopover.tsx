@@ -108,14 +108,6 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
         return () => clearInterval(t);
     }, [working]);
     const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
-    const [compaction, setCompaction] = useState<CompactionModel | null>(null);
-    useEffect(() => {
-        let alive = true;
-        api.get<{ model?: CompactionModel | null }>('/api/agent/compaction').then(v => { if (alive) setCompaction(v?.model ?? null); }).catch(() => { if (alive) setCompaction(null); });
-        return () => { alive = false; };
-    }, [m.max]);
-    const remoteChat = session?.messages.filter(x => x.role === 'assistant').at(-1)?.remoteModel === true;
-    const room = roomBeforeSummary(m.used, m.max, remoteChat ? null : compaction);
     if (m.max === null && !m.hasReplies)
         return null;
     const int = (n: number) => String(Math.round(n));
@@ -166,6 +158,8 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const ramUsedGb = toGb(nhw?.ram_used) ?? hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
     const ramTotalGb = toGb(nhw?.ram_total) || hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
     const gpuTempC = (typeof nhw?.gpu_temp === 'number' ? nhw.gpu_temp : null) ?? hw?.gpuTempC ?? null;
+    const vramPct = vramUsedGb !== null && vramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * vramUsedGb) / vramTotalGb)) : null;
+    const ramPct = ramUsedGb !== null && ramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * ramUsedGb) / ramTotalGb)) : null;
     return <>
       <button
         ref={ref}
@@ -203,32 +197,64 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
         ) : null}
       </button>
       {tr(open ? (
-        <Popover anchor={ref.current} title={tr("Context length")} width={340} onClose={() => setOpen(false)}>
-          <Row label={tr("Context used")} value={m.pct === null ? (m.max ? `${Math.round(pct)}%` : tr('Not reported')) : <><Num value={m.pct} format={int}/>%</>}/>
-          <div className="context-meter" role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
-            <span style={{ width: `${pct}%` }}/>
+        <Popover anchor={ref.current} title={tr("Context length")} width={312} onClose={() => setOpen(false)}>
+          <div className="ctx-pop-hero">
+            <div className="ctx-pop-hero__head">
+              <span className="ctx-pop-hero__usage">
+                <strong><Num value={usedVal} format={compactTokens}/></strong>
+                {m.max !== null ? <span className="ctx-pop-hero__max">{' / '}<Num value={m.max} format={compactTokens}/></span> : null}
+              </span>
+              <span className="ctx-pop-hero__pct">
+                {m.pct === null ? (m.max ? `${Math.round(pct)}%` : tr('Not reported')) : <><Num value={m.pct} format={int}/>%</>}
+              </span>
+            </div>
+            <div className="context-meter" data-tone={tone} role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+              <span style={{ width: `${usedVal > 0 ? Math.max(2, pct) : 0}%` }}/>
+            </div>
           </div>
-          <Row label={tr("Current context")} value={<Num value={usedVal} format={compactTokens}/>}/>
-          <Row label={tr("Context limit")} value={<Num value={m.max} format={compactTokens}/>}/>
-          <Row label={tr("Space remaining")} value={m.max !== null ? <Num value={Math.max(0, m.max - usedVal)} format={compactTokens}/> : tr('—')}/>
-          {tr(room !== null ? <Row label={tr("Room left before older messages are summarized")} value={<Num value={room} format={compactTokens}/>}/> : null)}
-          {tr(m.hasReplies || showSpeeds ? (
-            <div className="telepop__group">
-              <div className="telepop__subhead">{tr("Session statistics")}</div>
-              <Row label={tr("Latest response speed")} value={liveDecodeTps === null ? tr('Not reported') : <><Num value={liveDecodeTps} format={fmtTps}/>{tr(' tokens/s')}</>}/>
-              <Row label={tr("Prompt reading")} value={livePromptTps === null ? tr('Not reported') : <><Num value={livePromptTps} format={int}/>{tr(' tokens/s')}</>}/>
-              <Row label={tr("Total in this chat")} value={<Num value={m.total} format={compactTokens}/>}/>
-              <Row label={tr("Thinking time")} value={<Num value={m.thinkMs} format={dur}/>}/>
-              <Row label={tr("Writing time")} value={<Num value={m.writeMs} format={dur}/>}/>
+          {tr(m.hasReplies ? (
+            <div className="ctx-pop-tiles">
+              <div className="ctx-pop-tile">
+                <span className="ctx-pop-tile__label">{tr("Thinking time")}</span>
+                <strong className="ctx-pop-tile__val"><Num value={m.thinkMs} format={dur}/></strong>
+              </div>
+              <div className="ctx-pop-tile">
+                <span className="ctx-pop-tile__label">{tr("Writing time")}</span>
+                <strong className="ctx-pop-tile__val"><Num value={m.writeMs} format={dur}/></strong>
+              </div>
             </div>
           ) : null)}
-          <div className="telepop__group">
+          <div className="telepop__group ctx-pop-system">
             <div className="telepop__subhead">{tr("System load")}</div>
-            <Row label={tr("CPU load")} value={cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}/>
-            <Row label={tr("GPU load")} value={gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}/>
-            <Row label={tr("VRAM used")} value={vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>
-            <Row label={tr("System RAM")} value={ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>
-            {tr(gpuTempC !== null ? <Row label={tr("GPU temperature")} value={`${Math.round(gpuTempC)}°C`}/> : null)}
+            <div className="ctx-pop-tiles">
+              <div className="ctx-pop-tile">
+                <span className="ctx-pop-tile__label">{tr("GPU load")}</span>
+                <strong className="ctx-pop-tile__val">
+                  {gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}
+                  {gpuTempC !== null ? <small className="ctx-pop-tile__sub">{' · '}{Math.round(gpuTempC)}°C</small> : null}
+                </strong>
+              </div>
+              <div className="ctx-pop-tile">
+                <span className="ctx-pop-tile__label">{tr("CPU load")}</span>
+                <strong className="ctx-pop-tile__val">{cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}</strong>
+              </div>
+            </div>
+            <div className="ctx-pop-bars">
+              <div className="ctx-pop-bar">
+                <div className="ctx-pop-bar__head">
+                  <span>{tr("VRAM used")}</span>
+                  <strong>{vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}</strong>
+                </div>
+                {vramPct !== null ? <div className="ctx-pop-bar__track" aria-hidden="true"><i style={{ width: `${Math.max(3, vramPct)}%` }}/></div> : null}
+              </div>
+              <div className="ctx-pop-bar">
+                <div className="ctx-pop-bar__head">
+                  <span>{tr("System RAM")}</span>
+                  <strong>{ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}</strong>
+                </div>
+                {ramPct !== null ? <div className="ctx-pop-bar__track" aria-hidden="true"><i style={{ width: `${Math.max(3, ramPct)}%` }}/></div> : null}
+              </div>
+            </div>
           </div>
         </Popover>
       ) : null)}

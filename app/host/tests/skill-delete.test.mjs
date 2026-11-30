@@ -21,12 +21,14 @@ test('#7209: archiveSkillFolder moves deleted skills into skills-removed without
   }
 });
 
-test('#7209: DELETE /api/skills/:id supports created and workspace skills while refusing bundled skills', () => {
+test('#7209: DELETE /api/skills/:id removes bundled, created, and workspace skills from the library', () => {
   const serverSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   const skillsTsx = readFileSync(new URL('../src/screens/Skills.tsx', import.meta.url), 'utf8');
-  assert.match(serverSrc, /if \(skill\.source === 'bundled'\) return error\(res, 400,/);
+  assert.match(serverSrc, /if \(skill\.source === 'bundled'\)\s*\{\s*if \(!nextRemoved\.includes\(skill\.id\)\) nextRemoved\.push\(skill\.id\);/);
+  assert.match(serverSrc, /bundled\.filter\(s => !removed\.has\(s\.id\)\)/);
   assert.match(serverSrc, /skill\.source === 'created' \? CREATED_SKILLS : skill\.source === 'workspace' \? join\(WORKSPACE, 'skills'\) : null/);
   assert.match(serverSrc, /archiveSkillFolder\(targetDir, join\(store\.DATA_DIR, SKILLS_REMOVED\)\)/);
+  assert.doesNotMatch(skillsTsx, /s\.source !== 'bundled' \? <IconBtn name="trash"/, 'every skill row in the library offers Delete');
   assert.match(skillsTsx, /deleteSkill\(target\.id\)/);
   assert.match(skillsTsx, /"Delete skill\?"/);
 });

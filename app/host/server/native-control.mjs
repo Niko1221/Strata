@@ -997,14 +997,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   if(job.kind==='update-strata'&&args.seamless===true){
    job.step='downloading';job.summary='Downloading update…';emit();
-   const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
-   updateLog(`Control step finished (seamless): ${updateSummary(done)}`);
-   const notes=[updateSummary(done)];
-   const controlChanged=(done.results??[]).some(x=>x.status==='updated');
+   const notes=[];
    const engineWaiting=!!snapshot.engine?.updateAvailable?.engine;
    let verdict={available:false};
+   let checkProblem=null;
    if(appUpdater){
-    let checkProblem=null;
     try{verdict=await appUpdater.check();}
     catch(error){
      if(job.abort.signal.aborted)throw error;
@@ -1012,7 +1009,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      checkProblem=unavailable?'the app updater is not available':'the check did not work';
      updateLog(`app check: ${checkProblem} (${String(error?.message??error).slice(0,300)})`);
      if(unavailable&&appUpdater.unavailable)notes.push(appUpdater.unavailable);
-     else if(!controlChanged&&!engineWaiting){notes.length=0;notes.push(unavailable?APP_UPDATER_NOT_READY:APP_CHECK_FAILED);}
+     else notes.push(unavailable?APP_UPDATER_NOT_READY:APP_CHECK_FAILED);
     }
     if(!checkProblem)updateLog(`app check: ${verdict.available?`version ${verdict.version} is available`:'no newer app version'}`);
     if(verdict.available&&typeof appUpdater.download==='function'){
@@ -1029,15 +1026,16 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      });
     }
    }
-   if(!controlChanged&&!engineWaiting&&!verdict.available){
-    return {summary:notes.filter(Boolean).join(' '),result:done};
-   }
    job.step='applying';job.summary='Pausing model and applying update…';emit();
    const savedResume=writeUpdateResume();
    let unloaded=false;
    try{
     if(typeof args.pauseAgentsOnce==='function')await args.pauseAgentsOnce();
     if(instances.size){unloaded=true;for(const id of [...instances.keys()])await unload(id,true);}
+    const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
+    updateLog(`Control step finished (seamless): ${updateSummary(done)}`);
+    const controlChanged=(done.results??[]).some(x=>x.status==='updated');
+    if(controlChanged||!notes.length)notes.unshift(updateSummary(done));
     if(engineWaiting){
      const engDone=await control.update({engine:true,control:false,force:true,onEvent,signal:job.abort.signal});
      done.results=[...(done.results??[]),...(engDone.results??[])];
@@ -1055,7 +1053,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     }
     try{rmSync(resumePath,{force:true});}catch{}
     lastRead=0;await refresh(true).catch(()=>{});
-    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(savedResume&&unloaded){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    if(!controlChanged&&!engineWaiting&&!verdict.available){
+     return {summary:notes.filter(Boolean).join(' '),result:done};
+    }
     return {summary:updateSummary(done)==='Everything is already up to date.'?notes.filter(Boolean).join(' '):updateSummary(done),result:{...done,reloadWindow:true}};
    }catch(error){
     if(!appInstalledFor.has(job.id)){

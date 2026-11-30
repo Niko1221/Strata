@@ -3688,5 +3688,9 @@
   "s9211": "Close browser",
   "s9212": "Starting browser…",
   "s9213": "Recent steps",
-  "s9214": "Live Browser"
+  "s9214": "Live Browser",
+  "s9215": "Remove \"{0}\" from your library?",
+  "s9216": "Share on local network",
+  "s9217": "Switch between installed engine versions or remove unused ones.",
+  "s9218": "A model is running. Unload it in Models first, then try again."
 }

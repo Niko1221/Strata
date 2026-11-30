@@ -3688,5 +3688,9 @@
   "s9211": "Cerrar navegador",
   "s9212": "Iniciando navegador…",
   "s9213": "Pasos recientes",
-  "s9214": "Navegador en vivo"
+  "s9214": "Navegador en vivo",
+  "s9215": "¿Quitar \"{0}\" de tu biblioteca?",
+  "s9216": "Compartir en la red local",
+  "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
+  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo."
 }
