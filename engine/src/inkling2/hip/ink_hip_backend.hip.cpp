@@ -1674,7 +1674,9 @@ public:
             if (hipMemGetInfo(&fr_now, &tot_now) == hipSuccess) {
                 uint64_t eff_fr = fr_now, eff_tot = tot_now;
                 effective_uma_memory(mem_info_.is_uma, fr_now, tot_now, eff_fr, eff_tot);
-                const size_t keep = ((r9700_ && !r9700_->cfg.exact && max_slots_ >= 16) ? 0u : mem_info_.reserve_bytes) + kv_est + scratch_est + (768ULL << 20);
+                // The OS / desktop reserve stays in (it was 0 for R9700 FAST at --parallel >= 16): on a card that other programs share, the arena must leave it free. The KV estimate
+                // of 1536 tokens per slot (FP8 KV, >= 16 slots) is kept: it is what lets all experts stay in the card, and a KV pool that outgrows it ends the run with the pool's own error.
+                const size_t keep = mem_info_.reserve_bytes + kv_est + scratch_est + (768ULL << 20);
                 const size_t by_free = eff_fr > keep ? static_cast<size_t>(eff_fr - keep) : 0u;
                 if (by_free < vram_budget) {
                     std::fprintf(stderr, "[ink-hip] expert arena budget %.2f GiB -> %.2f GiB: only %.2f GiB of the card is free now (other programs hold the rest)\n",
