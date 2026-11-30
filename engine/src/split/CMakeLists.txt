@@ -6,16 +6,20 @@
 # and the attention tiles (src/hip/mma.h, moe_mma.cuh), the driver's stream memory operations through hipStreamWrite/WaitValue32
 # (src/hip/cuda.h), the rest through the tree's hip_compat shim plus src/hip/fnx_hip.h.
 #
-# No card ever writes into another card's memory: the buffers the cards exchange sums through live in page-locked host
-# memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_no_peer.py fails the
-# build's tests if a peer API call appears in this directory.
+# No card writes into another card's memory on NVIDIA unless the build asks for it (STRATA_SPLIT_CUDA_PEER below): the
+# buffers the cards exchange sums through live in page-locked host memory (src/engine.cu, src/prefill.cu), and
+# tests/split/test_split_engine.py fails if a peer API call appears here outside src/hip/peer.h (AMD) and src/hip/peer_cuda.h.
 #
 #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
 #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
 #                        the engine refuses a card of any other architecture
+#   STRATA_SPLIT_CUDA_PEER  NVIDIA, OFF by default: compiles src/hip/peer_cuda.h in, so the decode exchange is pushed into the other
+#                        cards' memory after a start probe of every pair (FNX_PEER=0 forces the host exchange); it needs CUDA P2P
+#                        between the cards. OFF, the binary has no peer symbol (tools/packaging/build_split_cuda.sh checks).
 set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
 set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
+option(STRATA_SPLIT_CUDA_PEER "strata-split on NVIDIA: the probed peer push for decode (src/hip/peer_cuda.h); OFF: no peer symbol" OFF)
 
 set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
@@ -102,7 +106,7 @@ foreach(_p RANGE 0 8)
 endforeach()
 
 # DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with
-# the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
+# the peer API, which this engine calls only in src/hip/peer.h and, built with STRATA_SPLIT_CUDA_PEER, peer_cuda.h) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
 # must be configured with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared (the engine links the shared runtime so the no-peer check can read its symbols)
 set(_sp_df2 OFF)
 if(TARGET strata_kernels AND TARGET strata_core)
@@ -138,6 +142,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
+  if(STRATA_SPLIT_CUDA_PEER)
+    target_compile_definitions(${_t} PRIVATE FNX_CUDA_PEER=1)
+  endif()
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17)

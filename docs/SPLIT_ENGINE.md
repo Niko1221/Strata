@@ -60,9 +60,10 @@ up, the server starts the layer split itself (as above) and the load says so in 
 
 sFNX as published needs the cards to write into each other (CUDA peer access): GeForce drivers refuse that, and its start checks need the
 IOMMU in identity mode, which most Linux PCs do not have by default. Here the buffers the cards exchange sums through live in page-locked
-host memory that both cards read and write with ordinary loads and stores. The engine calls no peer API on NVIDIA (with `FNX_PF_NCCL=1`, NCCL makes
-its own choice: see below): `terminal/tests/split/test_split_engine.py` fails if one appears in `engine/src/split`, and `tools/packaging/build_split_cuda.sh`
-fails if the built engine can call one. The IOMMU and BAR1 start checks are removed because the path they protect no longer exists.
+host memory that both cards read and write with ordinary loads and stores. The engine calls no peer API on NVIDIA (with `FNX_PF_NCCL=1`, NCCL makes its own
+choice; a build with `-DSTRATA_SPLIT_CUDA_PEER=ON` pushes into the other cards' memory: both below): `terminal/tests/split/test_split_engine.py`
+fails if one appears in `engine/src/split` outside `hip/peer.h` (AMD) and `hip/peer_cuda.h` (compiled only into that build), and
+`tools/packaging/build_split_cuda.sh` fails if the default build can call one. The IOMMU and BAR1 start checks are removed because the path they protect no longer exists.
 
 ### NCCL for the prompt sums on NVIDIA (opt-in)
 
@@ -73,7 +74,7 @@ or `0`, nothing is loaded and nothing changes.
 
 - **What it needs:** any `libnccl.so.2` the dynamic loader finds, for example NVIDIA's NCCL 2.x on `LD_LIBRARY_PATH`. The start line says which:
   `fnx: The prompt sums use NCCL (libnccl.so.2).`
-- **Peer access:** the engine still calls no peer API, but NCCL chooses its own way between the cards: host memory where the driver refuses peer
+- **Peer access:** the engine itself calls no peer API (unless built with the peer push, below), but NCCL chooses its own way between the cards: host memory where the driver refuses peer
   access (GeForce cards on NVIDIA's driver), its own peer mappings where the driver offers P2P (NVLink, workstation cards, a P2P-enabled driver).
   `NCCL_P2P_DISABLE=1` keeps it in host memory.
 - **Answers:** NCCL rounds every card's part to fp16 before it adds, so answers can differ from the host exchange's after some tokens, as with
@@ -100,6 +101,40 @@ PC. Between the two NCCL routes every answer was the same, token for token. On t
 `strata-split-2`) NCCL through host memory read 8K and 32K prompts about 4 % faster than the host exchange. The default path is unchanged:
 the engine built without this change read every prompt in the same time (within 0.3 %), gave the same tokens and printed the same lines.
 
+### The peer push for decode on NVIDIA (opt-in, at build time)
+
+A build with `-DSTRATA_SPLIT_CUDA_PEER=ON` (`PEER=1 tools/packaging/build_split_cuda.sh`; never the packaged binaries) runs the AMD path's peer
+push (below) on NVIDIA: kernels store the decode window sums and the attention merge straight into the other cards' memory instead of going
+through page-locked host memory. At start the engine checks that CUDA allows peer access between every pair of cards, enables it, and probes
+every directed pair (4 MiB stored and compared in full on both sides, 200 flag round trips). It says in one line which exchange it uses: if
+anything fails, the host exchange for the whole run. `FNX_PEER=0` forces the host exchange. Without the option nothing of this is compiled in:
+the binary has no peer symbol and runs exactly as before.
+
+- **What it needs:** CUDA peer access between every pair of cards (NVLink, workstation cards, or a P2P-enabled driver on GeForce cards). NVIDIA's
+  driver refuses it on GeForce cards; there the line is `fnx: The cards cannot push into each other's memory here (card 0 cannot access card 1):
+  using the host exchange for this run.`
+- **Decode only:** the prompt keeps its exchange (the host exchange, or NCCL with `FNX_PF_NCCL=1`). `FNX_PEER_PARTS=1` pushes only the window
+  sums, `2` only the attention merge (default `3`, both).
+- **Answers:** the same sums in the same order, so the same tokens as the host exchange.
+- **Validated** by the contributor on one PC only: three RTX 3090 on PCIe (no NVLink) with a P2P-enabled driver. Not run: NVLink, workstation
+  cards, two or four cards, Windows.
+
+Measured on the PC above (three RTX 3090 on PCIe, no NVLink) with a P2P-enabled build of the 615.71.09 driver, NVIDIA's NCCL 2.32.6,
+256 tokens generated, two prompts of each length; one peer build, with `FNX_PEER=0` and with its default. A round is one forward pass
+with its drafts (lower is better):
+
+| | `FNX_PEER=0` (host exchange) | Peer push (the default of this build) |
+| --- | --- | --- |
+| Decode after an 8,192-token prompt, ms a round | 15.68 | 14.56 (-7.1 %) |
+| Decode after a 32,768-token prompt, ms a round | 14.52 | 13.50 (-7.0 %) |
+| Prompt with `FNX_PF_NCCL=1`, tokens a second, 8K / 32K | 3,225 / 3,266 | 3,170 / 3,201 (-1.7 / -2.0 %) |
+| Prompt with the host exchange, tokens a second, 8K / 32K | 2,679 / 2,741 | 2,398 / 2,421 (-10.5 / -11.7 %) |
+
+Every answer was the same, token for token, and decode was as much faster with the host exchange for the prompt (rounds -6.8 / -6.7 %).
+After 64K, 128K and 255K-token prompts decode rounds were 5-6 % shorter too (the same code before the build option). With peer access
+on, the host exchange reads prompts 10-12 % slower (not explained yet), so pair the push with `FNX_PF_NCCL=1`. On the stock driver the
+same build printed the line above, ran the host exchange and gave the default build's answers at its speed (within 0.7 %).
+
 ## AMD (Radeon AI PRO R9700, gfx1201)
 
 The same sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`, `tools/packaging/build_split_hip.sh`): gfx12 WMMA tiles, wave32, the HIP runtime through the tree's
@@ -112,7 +147,7 @@ if the self-test fails, the line says so and Strata starts the normal layer spli
 
 The cards exchange sums differently from NVIDIA here. By default (`FNX_PEER` unset) the engine probes every directed pair of cards at start (kernel stores into the peer, a full read-back
 compare, a flag round trip) and, if all pass, pushes the decode sums and the attention merge with kernel stores into the receiver's memory (never `hipMemcpyPeerAsync`); on any
-failure, or with `FNX_PEER=0`, it uses the host-memory exchange for the whole run and prints one plain line. Peer access is enabled in exactly one file (`engine/src/split/src/hip/peer.h`), pinned by
+failure, or with `FNX_PEER=0`, it uses the host-memory exchange for the whole run and prints one plain line. HIP peer access is enabled in exactly one file (`engine/src/split/src/hip/peer.h`), pinned by
 `terminal/tests/split/test_split_engine.py`. `FNX_PF_RCCL=1` (off by default, needs the peer push) sums the prompt chunks through RCCL, which is loaded with `dlopen` and never linked: without
 `librccl.so.1`, or if its self-test fails, the engine says so in one line and keeps the host exchange (`tools/rccl_policy_test.cpp`). The numbers and open items for this path are an internal measurement; the run logs are not published.
 

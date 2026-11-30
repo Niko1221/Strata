@@ -25,6 +25,8 @@
 #include <thread>
 #if FNX_HIP
 #include "hip/peer.h"
+#elif FNX_CUDA_PEER
+#include "hip/peer_cuda.h"   // NVIDIA, only in a build with -DSTRATA_SPLIT_CUDA_PEER=ON: the same push
 #endif
 #include "hip/rccl.h"   // RCCL on AMD, NCCL on NVIDIA (FNX_PF_NCCL): both loaded at run time
 
@@ -135,7 +137,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
-    // FNX_PEER (AMD only; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
+    // FNX_PEER (AMD, and NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
@@ -167,6 +169,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         void* p = nullptr;
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+        own_dev(p);
+        return p;
+    };
+#elif FNX_CUDA_PEER
+    // NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON: the same peer push for the decode exchange (the window sums and the attention merge), used only if every
+    // directed pair passes the probe (stores, full compares, flag round trips), so only where CUDA P2P works (NVLink, workstation cards, a P2P-enabled driver);
+    // FNX_PEER=0 forces the host exchange. The prompt path keeps its own exchange (NCCL or host memory). The default build has none of this.
+    {
+        std::vector<int> devs;
+        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), CUDA_PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+        if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+        peer_on = pd.use;
+        peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+        if (peer_on) std::fprintf(stderr, "fnx: peer push (NVIDIA): %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+    }
+    auto pxalloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) throw std::runtime_error("FNX_PEER: device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+        ck(cudaMemset(p, 0, bytes), "peer mailbox clear");
         own_dev(p);
         return p;
     };
@@ -301,7 +323,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());

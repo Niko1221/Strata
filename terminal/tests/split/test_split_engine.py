@@ -1,4 +1,4 @@
-"""strata_control/split_engine.py (when the all-cards split engine may run) and src/split (no peer access in any path)."""
+"""strata_control/split_engine.py (when the all-cards split engine may run) and src/split (no peer access unless asked for and probed)."""
 
 from __future__ import annotations
 
@@ -714,15 +714,17 @@ class HipArchSources(unittest.TestCase):
 
 
 class NoPeerAccess(unittest.TestCase):
-    """Pictures of the rule 'no peer access in any path' for the NVIDIA split: nothing under src/split may call the CUDA peer APIs, and the HIP peer APIs
-    appear in exactly one file, src/split/src/hip/peer.h (AMD only: the owner allowed peer access on the R9700 "if faster, with fallback", 2026-11-02; it runs only
-    after a start probe of every directed pair, and FNX_PEER=0 forces the host exchange). The built NVIDIA engine is also checked with nm in
-    packaging/build_split_cuda.sh."""
+    """Pictures of the rule 'no peer access unless asked for and probed': the HIP peer APIs appear in exactly one file, src/split/src/hip/peer.h (AMD: the owner
+    allowed peer access on the R9700 "if faster, with fallback", 2026-11-02; it runs only after a start probe of every directed pair, and FNX_PEER=0 forces the
+    host exchange), and the CUDA ones in exactly one file, src/split/src/hip/peer_cuda.h (NVIDIA: compiled only with -DSTRATA_SPLIT_CUDA_PEER=ON, after the same
+    probe, FNX_PEER=0 forcing the host exchange; enabling access only, never a peer copy). The built NVIDIA engine is also checked with nm in
+    packaging/build_split_cuda.sh: no peer symbol by default, the two peer-access calls only with PEER=1."""
 
     FORBIDDEN = re.compile(r"\b(cudaDeviceEnablePeerAccess|cudaDeviceDisablePeerAccess|cuCtxEnablePeerAccess|cudaMemcpyPeer(?:Async)?|"
                            r"cudaMemcpy3DPeer(?:Async)?|cuMemcpyPeer(?:Async)?|cuMemcpy3DPeer(?:Async)?)\b")
     FORBIDDEN_HIP = re.compile(r"\b(hipDeviceEnablePeerAccess|hipDeviceDisablePeerAccess|hipMemcpyPeer(?:Async)?|hipMemcpy3DPeer(?:Async)?|hipCtxEnablePeerAccess)\b")
     HIP_PEER_FILE = "src/split/src/hip/peer.h"
+    CUDA_PEER_FILE = "src/split/src/hip/peer_cuda.h"
 
     def _code_lines(self):
         for p in sorted((ROOT.parent / "engine" / "src" / "split").rglob("*")):
@@ -731,9 +733,35 @@ class NoPeerAccess(unittest.TestCase):
             for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 yield p, n, line, line.split("//", 1)[0]
 
-    def test_no_cuda_peer_call_in_the_engine_sources(self):
-        bad = [f"{p.relative_to(ROOT)}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines() if self.FORBIDDEN.search(code)]
-        self.assertEqual(bad, [], "CUDA peer access in the split engine:\n" + "\n".join(bad))
+    def test_cuda_peer_calls_only_in_the_one_probed_file(self):
+        bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
+               if self.FORBIDDEN.search(code) and p.relative_to(ROOT.parent / "engine").as_posix() != self.CUDA_PEER_FILE]
+        self.assertEqual(bad, [], "CUDA peer access outside " + self.CUDA_PEER_FILE + ":\n" + "\n".join(bad))
+
+    def test_the_cuda_peer_file_only_enables_access(self):
+        text = (ROOT.parent / "engine" / self.CUDA_PEER_FILE).read_text(encoding="utf-8")
+        code = "\n".join(l.split("//", 1)[0] for l in text.splitlines())
+        self.assertIn("cudaDeviceEnablePeerAccess", code)
+        self.assertEqual(sorted(set(self.FORBIDDEN.findall(code))), ["cudaDeviceEnablePeerAccess"])   # no disable, no peer copies, no driver API
+
+    def test_the_cuda_peer_file_is_built_only_with_its_option_and_the_default_is_pinned(self):
+        # the maintainers' shape (#7224): its own CMake option, OFF by default, so the default NVIDIA binary has no peer symbol
+        sp = ROOT.parent / "engine" / "src" / "split"
+        engine = (sp / "src" / "engine.cu").read_text(encoding="utf-8")
+        i = engine.index('#include "hip/peer_cuda.h"')
+        self.assertEqual(engine[:i].rstrip().splitlines()[-1].strip(), "#elif FNX_CUDA_PEER")
+        self.assertIn('peer_decide(std::getenv("FNX_PEER"), CUDA_PEER_DEFAULT_ON,', engine)
+        cmake = (sp / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(cmake, r'option\(STRATA_SPLIT_CUDA_PEER "[^"]*" OFF\)')
+        self.assertRegex(cmake, r"if\(STRATA_SPLIT_CUDA_PEER\)\s+target_compile_definitions\(\$\{_t\} PRIVATE FNX_CUDA_PEER=1\)\s+endif\(\)")
+        self.assertEqual(cmake.count("FNX_CUDA_PEER"), 1)   # defined there and nowhere else
+        policy = (sp / "src" / "hip" / "peer_policy.hpp").read_text(encoding="utf-8")
+        self.assertRegex(policy, r"constexpr bool CUDA_PEER_DEFAULT_ON = (false|true);")
+        build = (ROOT.parent / "tools" / "packaging" / "build_split_cuda.sh").read_text(encoding="utf-8")
+        self.assertIn('-DSTRATA_SPLIT_CUDA_PEER=$cuda_peer', build)
+        self.assertIn('peer=$(nm -D --undefined-only "$exe" | grep -i peer || true)', build)   # any peer symbol fails the default build
+        self.assertIn('[ "$PEER" != 1 ] || peer=', build)                                        # only PEER=1 lets the two calls through
+        self.assertIn("cudaDeviceCanAccessPeer|cudaDeviceEnablePeerAccess", build)
 
     def test_hip_peer_calls_only_in_the_one_probed_file(self):
         bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
