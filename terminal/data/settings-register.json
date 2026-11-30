@@ -19382,6 +19382,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_MPI_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 2764,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DGX_SPARK_LINUX.md:234",
+    "docs/DGX_SPARK_LINUX.md:248"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Use the GB10 fast CUDA profile on both ranks of the two-host Inkling expert worker.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_NO_CAND",
    "backends": [
     "cuda-hip"

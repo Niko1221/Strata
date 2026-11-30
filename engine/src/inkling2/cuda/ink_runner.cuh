@@ -22,6 +22,7 @@
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
+#include "ink_shard_directory.h"
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_kv_grow.hpp"
@@ -250,6 +251,8 @@ struct InkCudaModel {
     std::string path;
     int primary_gpu = 0;
     int peer_gpu = -1;
+    // Set only by the two-host native .strata entry point.
+    int expert_rank = -1;
     bool ep2_active = false;
     bool ep2_p2p = false;
     float ep_split = 0.5f;
@@ -343,6 +346,41 @@ struct InkCudaModel {
         return (avail > os_res) ? static_cast<size_t>(avail - os_res) : 0u;
     }
 
+    bool load_expert_shard(std::vector<InkExpertDev>& table, size_t budget, std::string& err) {
+        const auto& dir = rd.expert_directory();
+        size_t bytes = 0;
+        for (size_t i = 0; i < dir.size(); ++i) {
+            const auto& e = dir[i];
+            const size_t layer = i / kInkExperts;
+            auto& dev = table[layer * kInkExperts + e.expert_id];
+            if ((e.expert_id & 1) != expert_rank) {
+                dev.tier = 3; // Routing remains global. The local bin skips nonresident rows.
+                ++n_peer_experts;
+                continue;
+            }
+            bytes = (bytes + 255) & ~size_t(255);
+            dev.body_off = bytes;
+            bytes += e.body_bytes;
+            ++n_vram_experts;
+        }
+        if (bytes == 0 || bytes > budget) {
+            err = "insufficient device memory for the resident Inkling expert shard";
+            return false;
+        }
+        INK_CK(cudaMalloc(&d_sec4, bytes));
+        std::vector<uint8_t> body;
+        for (size_t i = 0; i < dir.size(); ++i) {
+            const auto& e = dir[i];
+            if ((e.expert_id & 1) != expert_rank) continue;
+            if (!rd.read_expert_body(i, body, err)) return false;
+            const auto& dev = table[(i / kInkExperts) * kInkExperts + e.expert_id];
+            INK_CK(cudaMemcpy(d_sec4 + dev.body_off, body.data(), body.size(), cudaMemcpyHostToDevice));
+        }
+        std::fprintf(stderr, "[inkling-mpi] rank=%d resident_experts=%zu expert_bytes=%zu\n",
+                     expert_rank, n_vram_experts, bytes);
+        return true;
+    }
+
     bool load(const std::string& strata_path, int gpu_id, bool build_screen, std::string& err,
               size_t extra_reserve_bytes = 0, double vram_experts_gb = -1.0,
               double ram_experts_gb = -1.0, bool ssd_experts = false, int cpu_threads = 0) {
@@ -360,12 +398,17 @@ struct InkCudaModel {
         const auto& hdr = rd.header();
         trunk_bytes = (size_t)hdr.sections[1].byte_length;
         sec4_bytes  = (size_t)hdr.sections[4].byte_length;
+        if (expert_rank >= 0 && (man.c.n_phys != kInkPhysLayers || man.c.n_experts != kInkExperts ||
+                !valid_shard_directory<kInkExperts>(rd.expert_directory(), kInkPhysLayers, sec4_bytes))) {
+            err = "invalid native Inkling expert shard directory";
+            return false;
+        }
 
         double t0 = now_s();
         const auto& opt5060_ld = ink_rtx5060ti_cfg(primary_gpu);
         size_t vfree_pre = 0, vtot_pre = 0;
         INK_CK(ink_cuda_mem_info(&vfree_pre, &vtot_pre));
-        bool do_compact_vram = opt5060_ld.compact_vram && !ssd_experts && vram_experts_gb <= 0.0 &&
+        bool do_compact_vram = expert_rank < 0 && opt5060_ld.compact_vram && !ssd_experts && vram_experts_gb <= 0.0 &&
                                      ram_experts_gb != 0.0 && sm_cc >= 80 &&
                                      ink_elastic_ram_cap_bytes() == 0 && vtot_pre <= ((size_t)std::max(1, sm120_cfg(primary_gpu).compact_max_vram_gib) << 30);   // the table row says how big a card "compact" is tried on
         if (do_compact_vram) {
@@ -731,7 +774,7 @@ struct InkCudaModel {
                 unembed_screen.borrowed = true;
                 unembed_screen.ready    = true;
             }
-        } else {
+        } else if (expert_rank != 1) {
             // 1. Load Section 1 (Contiguous GPU Trunk + DSpark) in one DMA transfer
             INK_CK(cudaMalloc(&d_trunk, trunk_bytes));
             {
@@ -755,7 +798,7 @@ struct InkCudaModel {
         // 1B. On Volta sm_70 (V100) & Turing sm_75 (2080 Ti), convert .attn.* BF16 weights IN-PLACE to IEEE FP16 once!
         //     Eliminates 336+ per-visit conversion launches & unlocks 125 TFLOPS direct FP16 Tensor Core GEMMs!
         trunk_attn_fp16 = (sm_cc >= 70 && sm_cc < 80);
-        if (trunk_attn_fp16) {
+        if (trunk_attn_fp16 && expert_rank != 1) {
             for (const auto& kv : man.trunk) {
                 if (kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
                     const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
@@ -776,6 +819,7 @@ struct InkCudaModel {
             moe_info[il] = {};
             for (int r = 0; r < man.c.n_experts; ++r) {
                 const auto& e = dir[(size_t)il * man.c.n_experts + r];
+                if (e.expert_id >= man.c.n_experts) { err = "invalid expert id"; return false; }
                 InkExpertDev dev{};
                 dev.body_off = e.body_offset;
                 dev.dn_off   = e.dn_offset;
@@ -831,7 +875,9 @@ struct InkCudaModel {
                 }
             }
         }
-        if (do_compact_vram && all_sf4_or_mx8 && vfree > compact_sec4_bytes + (768ull << 20)) {
+        if (expert_rank >= 0) {
+            if (!load_expert_shard(h_exp, vfree > reserve ? vfree - reserve : 0, err)) return false;
+        } else if (do_compact_vram && all_sf4_or_mx8 && vfree > compact_sec4_bytes + (768ull << 20)) {
             // 100.0% ALL-3,072-EXPERT GDDR7 RESIDENCY on 16 GB RTX 5060 Ti (0 host misses, GPU MX8->SF4 transcode < 20 ms)!
             sec4_bytes = compact_sec4_bytes;
             INK_CK(cudaMalloc(&d_sec4, sec4_bytes));
@@ -1200,6 +1246,8 @@ struct InkCudaModel {
             INK_CK(cudaMemcpy(d_experts[il], h_exp.data() + (size_t)il * man.c.n_experts,
                               (size_t)man.c.n_experts * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
         }
+
+        if (expert_rank == 1) return true;
 
         // 3. Preprocess msg_queries[6..17] and static_sconv[0..23] into exact contiguous F32 GPU arrays
         {
@@ -2466,6 +2514,9 @@ struct InkCudaModel {
 // ============================================================================
 struct InkCudaRunner {
     InkCudaModel& m;
+#ifdef STRATA_INKLING_DISTRIBUTED
+    InkRemoteExperts* remote_experts = nullptr;
+#endif
     cudaStream_t st = nullptr;
     cublasHandle_t cublas = nullptr;
 
@@ -5564,10 +5615,10 @@ struct InkCudaRunner {
         } else {
             const bool rtx_moe = rtx5090::moe_opt_on() && !m.ls_active;
             static const bool pf_atomic_env = [] { const char* e = std::getenv("STRATA_INK_5090_PF_ATOMIC"); return e && e[0] == '1'; }();   // the fast prefill sums the MoE output with float atomics (order-dependent rounding): off by default, so the same prompt gives the same tokens on every start; =1 restores the atomic path
-            const bool atomic_pf_moe = pf_atomic_env && rtx_moe && (mode == 0 && M >= 1024 && !rtx5090::exact_mode_on() && !m.moe_info[ip].has_sk && !m.moe_info[ip].has_gguf);
+            const bool atomic_pf_moe = m.expert_rank < 0 && pf_atomic_env && rtx_moe && (mode == 0 && M >= 1024 && !rtx5090::exact_mode_on() && !m.moe_info[ip].has_sk && !m.moe_info[ip].has_gguf);
             const bool fuse_pf_reduce = rtx_moe && (mode == 0 && M > 16) && !atomic_pf_moe;
             const bool fuse_moe_sconv = ((mode == 0 && M == 1) || mode == 1 || mode == 2 || (mode == 3 && d_bspec_sconv == nullptr) || fuse_pf_reduce);
-            if (m.all_sf4_vram && fp8_sm.ready && cur_stage == 0 && M <= 3) {
+            if (m.expert_rank < 0 && m.all_sf4_vram && fp8_sm.ready && cur_stage == 0 && M <= 3) {
                 launch_ink_moe_router(
                     st, cublas,
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
@@ -5599,13 +5650,21 @@ struct InkCudaRunner {
                     moe_in_ptr, d_moe_raw, M, *cur_moe_ws,
                     d_ctrl_gain, reinterpret_cast<__half2*>(d_x_bf16),
                     m.man.c.route_scale, (mode == 2), !fuse_moe_sconv && !atomic_pf_moe, atomic_pf_moe,
-                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
+                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1 && m.expert_rank < 0)
+#ifdef STRATA_INKLING_DISTRIBUTED
+                    , remote_experts, ip
+#endif
+                );
             } else {
                 launch_ink_moe(
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv);
+                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv
+#ifdef STRATA_INKLING_DISTRIBUTED
+                    , remote_experts, ip
+#endif
+                );
             }
             prof_mark_end(5); prof_mark_start();
             if (visit == dbg_tap_visit) { dbg_hash(204, cur_moe_ws->y_pair, M, kInkTopK * kInkHidden); dbg_hash(205, cur_moe_ws->topk_w, M, kInkTopK); dbg_hash(206, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK); }

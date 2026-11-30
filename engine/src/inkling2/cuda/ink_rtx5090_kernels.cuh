@@ -3800,7 +3800,14 @@ inline void launch_ink_moe_rtx5090(
     bool run_reduce8,
     bool use_atomic_out = false,
     const __half2* w_router_h2 = nullptr,
-    bool c1_slot = false) {
+    bool c1_slot = false
+#ifdef STRATA_INKLING_DISTRIBUTED
+    , InkRemoteExperts* remote = nullptr, int layer = -1, bool worker = false
+#endif
+    ) {
+#ifndef STRATA_INKLING_DISTRIBUTED
+    constexpr bool worker = false;
+#endif
     const bool dpol_fast = c1_slot && rtx5090::draftpol_on();
     static const bool m1_tc_on = [] {
         const char* e = std::getenv("STRATA_INK_SM120_M1_TC");
@@ -3837,9 +3844,13 @@ inline void launch_ink_moe_rtx5090(
             k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, InkTailArgs{});   // tail skip (opt-in, f-tailskip) is not wired into the 5090 fast router path
         }
         ink_moe_mark(0);
-    } else {
+    } else if (!worker) {
         launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec);
     }
+#ifdef STRATA_INKLING_DISTRIBUTED
+    // NCCL's broadcast buffer is writable on the receiver. Here this rank is the sender.
+    if (remote) remote->submit(layer, M, force_exact_dec, const_cast<float*>(x_f32), ws, st);
+#endif
 
     // 2a. Dedicated Zero-Bin Zero-Smem M=1 SF4/MX8 L1-Direct Kernel (or optional sm_120 NVFP4 TC via STRATA_INK_SM120_M1_TC=1!)
     if (M == 1 && !m1_tc_on && d_scratch_h2 != nullptr && !info.has_sk && !info.has_gguf && (info.has_sf4 || info.has_mx8)) {
@@ -3911,6 +3922,9 @@ inline void launch_ink_moe_rtx5090(
     }
     }
 
+#ifdef STRATA_INKLING_DISTRIBUTED
+    if (remote) remote->collect(M, ws, st);
+#endif
     if (run_reduce8) {
         dim3 rgrid((kInkHidden + 255) / 256, M);
         k_ink_moe_reduce8<<<rgrid, 256, 0, st>>>(ws.y_pair, y_out, M);

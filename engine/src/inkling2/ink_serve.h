@@ -399,9 +399,11 @@ public:
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") st->solo_stop.store(true);
+                const bool quit = line == "QUIT";
                 std::lock_guard<std::mutex> lk(st->m);
                 st->q.push_back(std::move(line));
                 st->cv.notify_one();
+                if (quit) break;
             }
             std::lock_guard<std::mutex> lk(st->m);
             st->eof = true;

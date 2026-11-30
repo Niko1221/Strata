@@ -3,6 +3,9 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "ink_backend.h"
+#ifdef STRATA_INKLING_DISTRIBUTED
+#include "ink_mpi.h"
+#endif
 #include "ink_batch.h"
 #include "ink_manifest.h"
 
@@ -305,9 +308,16 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
 
 class InkCudaBackend final : public InkBackend {
 public:
+    InkCudaBackend() = default;
+#ifdef STRATA_INKLING_DISTRIBUTED
+    explicit InkCudaBackend(strata::ink::InkRemoteExperts& remote) : remote_(&remote) {}
+#endif
     ~InkCudaBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override {
+#ifdef STRATA_INKLING_DISTRIBUTED
+        if (remote_) return "cuda-mpi-experts";
+#endif
         return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
     }
 
@@ -641,6 +651,9 @@ public:
         }
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
+#ifdef STRATA_INKLING_DISTRIBUTED
+        if (remote_) model_.expert_rank = 0;
+#endif
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         if (!model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                          min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
@@ -717,6 +730,13 @@ public:
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+#ifdef STRATA_INKLING_DISTRIBUTED
+            if (remote_) {
+                // Each visit sends a host control message to the expert worker.
+                runner_->remote_experts = remote_;
+                runner_->use_cuda_graph = false;
+            }
+#endif
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
                 runner_->use_cuda_graph = false;
@@ -2687,6 +2707,9 @@ private:
     KvDtype kv_dtype_ = KvDtype::FP16;
     std::string dev_info_;
 
+#ifdef STRATA_INKLING_DISTRIBUTED
+    strata::ink::InkRemoteExperts* remote_ = nullptr;
+#endif
     strata::ink::InkCudaModel model_;
     size_t primary_mem_bytes_ = 0;
     bool vit_planned_ = false;
@@ -2730,6 +2753,96 @@ private:
 std::unique_ptr<InkBackend> make_cuda_backend() {
     return std::make_unique<InkCudaBackend>();
 }
+
+#ifdef STRATA_INKLING_DISTRIBUTED
+int run_mpi_experts(int& argc, char**& argv, const std::string& path, const BackendOpts& opts,
+                    const std::function<int(InkModelFile&, InkBackend&)>& serve) {
+    using namespace strata::ink;
+    try {
+        // Fast attention, dense layers and drafting can run on the coordinator.
+        // Expert dispatch remains distributed even when both shards use the fast codecs.
+        const char* opt = std::getenv("STRATA_INK_MPI_FAST");
+        const bool fast = opt && std::strcmp(opt, "1") == 0;
+        setenv("STRATA_INK_SM120", fast ? "1" : "0", 1);
+        if (fast) {
+            setenv("STRATA_INK_SM120_COMPACT", "0", 1);
+            setenv("STRATA_INK_SM120_FP8_INPLACE", "0", 1);
+            setenv("STRATA_INK_SM120_PREFILL", "0", 1);
+        }
+        strata::tp::MpiRuntime mpi(argc, argv, std::chrono::minutes(10));
+        try {
+            if (mpi.size() != 2 || mpi.minimum(mpi.local_rank() == 0) != 1)
+                mpi.fail("Inkling requires two hosts with one MPI rank on each");
+            if (ink_tail_cfg().on) mpi.fail("tail skipping is unsupported by distributed experts");
+            int devices = 0;
+            INK_CK(cudaGetDeviceCount(&devices));
+            if (devices != 1) mpi.fail("expose exactly one CUDA device on each host");
+            INK_CK(cudaSetDevice(0));
+
+            InkModelFile mf;
+            std::string error;
+            if (!mf.open(path, error, false, opts.dspark_path)) mpi.fail(error);
+            if (!mf.rd.is_open()) mpi.fail("--mpi-experts needs a native .strata pack");
+            // Reserve for the largest chunk the coordinator can select after loading its experts.
+            const int slots = std::clamp(opts.parallel, 1, kMaxParallelSlots);
+            sm120_plan_slots_ref().store(slots);
+            const int chunk_bound = opts.chunk_auto
+                ? std::max(opts.chunk, strata::core::ink_chunk_cap_for_slots(slots)) : opts.chunk;
+            const int rows = std::max({64, chunk_bound, slots});
+            if (rows > 65535 / kInkTopK) mpi.fail("chunk exceeds expert slot grid capacity");
+            const char* xcode = std::getenv("STRATA_INK_SM120_MX8_TO_SF4");
+            const bool convert = fast && rtx5090::moe_opt_on() && !rtx5090::exact_mode_on() && !(xcode && xcode[0] == '0');
+            std::string identity = "inkling-mpi-experts-v6/" + std::to_string(fast) + "/" +
+                                   std::to_string(convert) + "/" + std::to_string(rows) + "/";
+            constexpr char hex[] = "0123456789abcdef";
+            for (const auto& section : mf.rd.header().sections) {
+                for (uint8_t b : section.sha256) { identity += hex[b >> 4]; identity += hex[b & 15]; }
+            }
+            mpi.agree(identity);
+            int status = 0;
+            {
+                InkRemoteExperts remote(mpi, rows);
+                if (mpi.rank() == 0) {
+                    InkCudaBackend backend(remote);
+                    if (!backend.init(mf, opts, error)) mpi.fail(error);
+                    mpi.minimum(1);
+                    status = serve(mf, backend);
+                    if (status != 0) mpi.fail("Inkling coordinator stopped with an error");
+                    remote.stop();
+                } else {
+                    strata::ink::InkCudaModel model;
+                    model.expert_rank = 1;
+                    const size_t reserve = opts.vram_reserve_mib > 0 ? size_t(opts.vram_reserve_mib) << 20 : 0;
+                    if (!model.load(path, 0, false, error, reserve)) mpi.fail(error);
+                    // Rank 0 converts its resident experts during runner initialization.
+                    // The worker has no runner, so apply the same operation explicitly.
+                    if (convert) rtx5090::transcode_mx8_to_sf4_inplace(model, nullptr);
+                    remote.serve_peer<InkMoeWorkspace>([&](cudaStream_t st, int layer, float* input, int rows,
+                                                          InkMoeWorkspace& ws, bool exact) {
+                        if (rtx5090::moe_opt_on()) {
+                            // The coordinator sends the routing result. Its unused logits buffer holds the
+                            // 128 bin counters here, and one row of h_f32 fits the single-row half2 scratch.
+                            rtx5090::launch_ink_moe_rtx5090(st, nullptr, model.d_sec4, model.d_experts[layer],
+                                model.moe_info[layer], nullptr, nullptr, input, nullptr, rows, ws,
+                                ws.r_logits, reinterpret_cast<__half2*>(ws.h_f32), 0.0f, exact, false,
+                                false, nullptr, false, nullptr, layer, true);
+                        } else {
+                            launch_ink_moe_dispatch_only(st, model.d_sec4, model.d_experts[layer],
+                                model.moe_info[layer], input, rows, ws, exact);
+                        }
+                    });
+                    model.free_all();
+                }
+            }
+            mpi.finish();
+            return status;
+        } catch (const std::exception& e) { mpi.fail(e.what()); }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Inkling distributed setup: %s\n", e.what());
+        return 1;
+    }
+}
+#endif
 
 bool ink_cuda_q8f_supported(int gpu_index) {
     int major = 0, minor = 0;
