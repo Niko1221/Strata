@@ -8,10 +8,7 @@
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/native_moe.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -249,7 +246,7 @@ double g_route_sync = 0.0;
 double g_route_backlog = 0.0;
 long g_route_syncs = 0;
 
-/// The quantiser's multi-column cap (MAX_NCOLS in native_mmvq.cu). A whole-head or whole-expert batch is
+/// The quantiser takes any column count (own::quantize_act). A whole-head or whole-expert batch is
 /// wider than that - 64 heads, 16 experts - so those calls are split into runs of this many.
 constexpr int kMaxNcols = 8;
 
@@ -313,7 +310,7 @@ __global__ __launch_bounds__(kBlock) void scatter_heads_k(const float* src_,
 
 /// Quantize all columns in one launch with the same layout as individual column calls.
 void quantize_cols(const float* x, void* out, int n_in, int n_cols, void* stream) {
-    kernels::native_quantize_q8_1_wide(x, out, n_in, n_cols, stream);
+    own::quantize_act(x, out, n_in, n_cols, stream);
 }
 
 }  // namespace
@@ -343,7 +340,7 @@ std::size_t mla_project_scratch_bytes(int n_embd, int q_lora, int kv_lora, int q
     bytes += (std::size_t) n_rot * n_tok * f;                       // k_pe
     // The Q8_1 staging for the three matvecs: one at a time, so the largest suffices.
     const int widest = n_embd > q_lora ? n_embd : q_lora;
-    bytes += kernels::native_q8_1_bytes_wide(widest, n_tok);
+    bytes += own::act_size(widest, n_tok);
     return bytes + 256;   // slack for the 16-byte alignment each slice is rounded up to
 }
 
@@ -383,11 +380,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
     mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
     // Apply weighted RMS normalization in place.
-    if (!kernels::native_rms_norm_quantize_q8_1(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora,
-                                                rms_eps, stream)) {
-        own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
-        kernels::native_quantize_q8_1_wide(out.q_resid, q8, q_lora, n_tok, stream);
-    }
+    own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
+    own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
     // Only stage the FP16 image here. The previous step already produced Q8_1.
     out.q_resid_q8 = cur_in.q8 != nullptr ? q8 : nullptr;
     const MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
@@ -448,10 +442,10 @@ void per_query_heads_product(int type, const void* w, std::size_t head_stride, c
                               std::size_t q8_col, float* out, int n_in, int n_out, int n_head,
                               int n_tok, const int32_t* head_of, void* stream) {
     const bool multi = verify_heads_multi() &&
-        kernels::native_mmvq_grouped_multi(type, w, head_stride, q8, q8_col * (std::size_t) n_tok,
+        own::mmvq_grouped_multi(type, w, head_stride, q8, q8_col * (std::size_t) n_tok,
                                            out, n_in, n_out, n_head, n_tok, stream, nullptr);
     if (!multi)
-        kernels::native_mmvq_grouped(type, w, head_stride, q8, q8_col, out, n_in, n_out,
+        own::mmvq_grouped(type, w, head_stride, q8, q8_col, out, n_in, n_out,
                                      n_head * n_tok, stream, head_of);
 }
 /// The shared body of both per-head sites: `repeated_head_ids` + a grouped product, with the matrix read
@@ -462,10 +456,10 @@ bool verify_heads_product(int type, const void* w, std::size_t head_stride, cons
     repeated_head_ids<<<(n_head*n_tok+255)/256,256,0,static_cast<cudaStream_t>(stream)>>>(
         ids, n_head*n_tok, n_tok);
     const bool multi = verify_heads_multi() &&
-        kernels::native_mmvq_grouped_multi(type, w, head_stride, q8, q8_col*(std::size_t)n_tok, out,
+        own::mmvq_grouped_multi(type, w, head_stride, q8, q8_col*(std::size_t)n_tok, out,
                                            n_in, n_out, n_head, n_tok, stream, nullptr);
     if (!multi)
-        kernels::native_mmvq_grouped_context(type, w, head_stride, q8, q8_col, out, n_in, n_out,
+        own::mmvq_grouped_context(type, w, head_stride, q8, q8_col, out, n_in, n_out,
                                              n_head*n_tok, stream, ids, n_tok);
     if (verify_heads_multi()) {
         static int said = 0;
@@ -483,7 +477,7 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head) {
     // EVERY head's nope rows gathered contiguous, plus their Q8_1 form. Per head it was 2 launches x 2304
     // heads a token; batched it is one gather and n_head * n_tok / 8 quantise calls.
     return (std::size_t) nope * n_tok * n_head * sizeof(float) +
-           (std::size_t) n_head * n_tok * kernels::native_q8_1_bytes(nope, 1) +
+           (std::size_t) n_head * n_tok * own::act_size(nope, 1) +
            // the batched per-head product's own buffers, and ZERO at or below kMoeBatchMin tokens
            grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) + (std::size_t)n_head*n_tok*4 + 64;
 }
@@ -499,7 +493,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     float* gathered = reinterpret_cast<float*>(p);
     p += ((std::size_t) nope * n_tok * n_head * sizeof(float) + 15) & ~(std::size_t) 15;
     void* q8 = static_cast<void*>(p);
-    p += ((std::size_t) n_head * n_tok * kernels::native_q8_1_bytes(nope, 1) + 15) & ~(std::size_t) 15;
+    p += ((std::size_t) n_head * n_tok * own::act_size(nope, 1) + 15) & ~(std::size_t) 15;
     void* gsc = static_cast<void*>(p);   // the batched per-head product's, sized above
 
     // Respect the query and weight strides when indexing the per-head projections.
@@ -508,13 +502,13 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
-        kernels::native_mmvq_weight_bytes(wk_b_type, nope, kv_lora);
-    const std::size_t q8_col = kernels::native_q8_1_bytes(nope, 1);
+        own::mmvq_weight_bytes(wk_b_type, nope, kv_lora);
+    const std::size_t q8_col = own::act_size(nope, 1);
     // Every (head, token) column keeps the one-token reduction. Columns of a head
     // are contiguous, so a supported multi-column product reuses that head's
     // weights while preserving the [kv_lora, n_tok, n_head] output layout.
     if (per_query != nullptr) {
-        if (per_query->head_of == nullptr || !kernels::native_mmvq_grouped_supported(wk_b_type, 1))
+        if (per_query->head_of == nullptr || !own::mmvq_grouped_supported(wk_b_type, 1))
             throw std::invalid_argument("mla_absorb: per-query mode needs head_of and a grouped wk_b type");
         per_query_heads_product(wk_b_type, wk_b, head_stride, q8, q8_col, out, nope, kv_lora,
                                  n_head, n_tok, per_query->head_of, stream);
@@ -543,15 +537,15 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
                              stream,"k_b");
     } else if (wk_b_type == 30) {
         for (int h = 0; h < n_head; ++h)
-            kernels::bf16_gemv_fp32_mmvf_cols(gathered + (std::size_t) h * nope * n_tok,
+            own::bf16_gemv_cols(gathered + (std::size_t) h * nope * n_tok,
                 reinterpret_cast<const uint16_t*>(static_cast<const char*>(wk_b) + h * head_stride),
                 out + (std::size_t) h * kv_lora * n_tok, nope, kv_lora, n_tok, stream);
-    } else if (kernels::native_mmvq_grouped_supported(wk_b_type, n_tok)) {
-        kernels::native_mmvq_grouped(wk_b_type, wk_b, head_stride, q8, n_tok * q8_col, out, nope, kv_lora,
+    } else if (own::mmvq_grouped_supported(wk_b_type, n_tok)) {
+        own::mmvq_grouped(wk_b_type, wk_b, head_stride, q8, n_tok * q8_col, out, nope, kv_lora,
                                      n_head, stream);
     } else {
         for (int h = 0; h < n_head; ++h)
-            kernels::native_mmvq(wk_b_type, static_cast<const char*>(wk_b) + (std::size_t) h * head_stride,
+            own::mmvq(wk_b_type, static_cast<const char*>(wk_b) + (std::size_t) h * head_stride,
                                  static_cast<const char*>(q8) + (std::size_t) h * n_tok * q8_col,
                                  out + (std::size_t) h * kv_lora * n_tok, nope, kv_lora, n_tok, stream);
     }
@@ -1413,7 +1407,7 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
         b += (std::size_t) n_head * n_tok * n_kv * f;    // prob
     b += (std::size_t) kv_lora * n_tok * n_head * f;     // latent
     b += (std::size_t) v_head * n_tok * n_head * f;      // every head's v_mla result, scattered in one go
-    b += (std::size_t) n_head * n_tok * kernels::native_q8_1_bytes(kv_lora, 1);   // their Q8_1 staging
+    b += (std::size_t) n_head * n_tok * own::act_size(kv_lora, 1);   // their Q8_1 staging
     // Reserve a per-query bitmask over cache slots for sparse selection.
     b += (std::size_t) n_tok * sel_mask_words(n_kv) * sizeof(uint32_t);
     // and the gathered path's slot list, one int a selected cell a query.
@@ -1436,8 +1430,8 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
 
 bool mla_per_query_supported(int kv_lora, int n_rot, int n_head, bool kv_fp16, int wk_b_type, int wv_b_type) {
     return attn_fused_on() && mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) &&
-           kernels::native_mmvq_grouped_supported(wk_b_type, 1) &&
-           kernels::native_mmvq_grouped_supported(wv_b_type, 1);
+           own::mmvq_grouped_supported(wk_b_type, 1) &&
+           own::mmvq_grouped_supported(wv_b_type, 1);
 }
 
 namespace {
@@ -1494,7 +1488,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
     // makes each of them that call's answer. Only the tensor-core kernel has the per-query form.
     if (pq != nullptr && (!mma || pq->n_kv == nullptr || pq->head_of == nullptr ||
-                          !kernels::native_mmvq_grouped_supported(wv_b_type, 1)))
+                          !own::mmvq_grouped_supported(wv_b_type, 1)))
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
@@ -1546,7 +1540,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         pmd = take((std::size_t) n_head * n_tok * n_split * 2 * f);
     }
     void* q8 = static_cast<void*>(p);
-    p += ((std::size_t) n_head * n_tok * kernels::native_q8_1_bytes(kv_lora, 1) + 15) & ~(std::size_t) 15;
+    p += ((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1) + 15) & ~(std::size_t) 15;
     void* vsc = static_cast<void*>(p);   // the batched per-head wv_b product's, sized in the bytes function
 
     if (split_path) {
@@ -1719,8 +1713,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Apply the head-specific value projection to the compressed latent.
     quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2 :
-        kernels::native_mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
-    const std::size_t q8_col = kernels::native_q8_1_bytes(kv_lora, 1);
+        own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
+    const std::size_t q8_col = own::act_size(kv_lora, 1);
     // The same batched product as mla_absorb's: 73,728 launches and 184 ms on a 256-token prompt before.
     const std::size_t vq = grouped_mmq_scratch_bytes(wv_b_type, kv_lora, n_head, n_tok);
     const bool wv_batched =
@@ -1745,15 +1739,15 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                              stream,"v_b");
     } else if (wv_b_type == 30) {
         for (int h = 0; h < n_head; ++h)
-            kernels::bf16_gemv_fp32_mmvf_cols(latent + (std::size_t) h * kv_lora * n_tok,
+            own::bf16_gemv_cols(latent + (std::size_t) h * kv_lora * n_tok,
                 reinterpret_cast<const uint16_t*>(static_cast<const char*>(wv_b) + h * head_stride),
                 head_out + (std::size_t) h * v_head * n_tok, kv_lora, v_head, n_tok, stream);
-    } else if (kernels::native_mmvq_grouped_supported(wv_b_type, n_tok)) {
-        kernels::native_mmvq_grouped(wv_b_type, wv_b, head_stride, q8, n_tok * q8_col, head_out, kv_lora,
+    } else if (own::mmvq_grouped_supported(wv_b_type, n_tok)) {
+        own::mmvq_grouped(wv_b_type, wv_b, head_stride, q8, n_tok * q8_col, head_out, kv_lora,
                                      v_head, n_head, stream);
     } else {
         for (int h = 0; h < n_head; ++h)
-            kernels::native_mmvq(wv_b_type, static_cast<const char*>(wv_b) + (std::size_t) h * head_stride,
+            own::mmvq(wv_b_type, static_cast<const char*>(wv_b) + (std::size_t) h * head_stride,
                                  static_cast<const char*>(q8) + (std::size_t) h * n_tok * q8_col,
                                  head_out + (std::size_t) h * v_head * n_tok, kv_lora, v_head, n_tok,
                                  stream);
@@ -1810,7 +1804,7 @@ std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok) {
     const std::size_t f = sizeof(float);
     std::size_t b = (std::size_t) attn_width * n_tok * f;                 // the gate
     const int widest = n_embd > attn_width ? n_embd : attn_width;
-    b += kernels::native_q8_1_bytes_wide(widest, n_tok);
+    b += own::act_size(widest, n_tok);
     return b + 128;
 }
 
@@ -1887,7 +1881,7 @@ std::size_t dense_ffn_scratch_bytes(int n_embd, int n_ff, int n_tok) {
     const std::size_t f = sizeof(float);
     std::size_t b = 2 * (std::size_t) n_ff * n_tok * f;     // gate and up
     const int widest = n_embd > n_ff ? n_embd : n_ff;
-    b += kernels::native_q8_1_bytes_wide(widest, n_tok);
+    b += own::act_size(widest, n_tok);
     return b + 128;
 }
 
@@ -1927,7 +1921,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         // GEMM has no such pair, so there it is two products over the one activation image - which costs
         // nothing extra, the weights being read once each either way.
         if (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
-            !kernels::native_mmvq_pair(w_gate_type, w_gate, w_up, xi.q8, gate, up, n_embd, n_ff, n_tok,
+            !own::mmvq_pair(w_gate_type, w_gate, w_up, xi.q8, gate, up, n_embd, n_ff, n_tok,
                                        stream)) {
             mat_apply(xi, w_gate_type, w_gate, gate, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
             mat_apply(xi, w_up_type, w_up, up, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
@@ -1938,7 +1932,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
         if (!f32_matvec_dequant(w_down, w_down_type, gate, out, n_ff, n_embd, n_tok, stream)) {
-            kernels::native_quantize_q8_1_wide(gate, q8, n_ff, n_tok, stream);
+            own::quantize_act(gate, q8, n_ff, n_tok, stream);
             mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
         }
     } else if (mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
@@ -1948,7 +1942,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         const MatIn h = mat_stage(x_in.mc, gate, q8, n_ff, n_tok, stream, kSiteFFNDown);
         mat_apply(h, w_down_type, w_down, out, n_ff, n_embd, n_tok, stream, kSiteFFNDown);
     } else {
-        kernels::native_swiglu_quantize_q8_1(gate, up, q8, n_ff, n_tok, stream);
+        own::swiglu_quantize_act(gate, up, q8, n_ff, n_tok, stream);
         mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
     }
     own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
@@ -2399,7 +2393,10 @@ bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n
     float* dw = nullptr;
     const std::size_t bytes = (std::size_t) n_in * n_out * sizeof(float);
     if (cudaMalloc(&dw, bytes) != cudaSuccess) return false;
-    kernels::dequant_f32(type, w, 0, n_out, n_in, dw, stream);
+    if (!own::dequant_f32(type, w, 0, n_out, n_in, dw, stream)) {
+        cudaFree(dw);
+        return false;
+    }
     if (cudaGetLastError() != cudaSuccess) {
         cudaFree(dw);
         return false;
@@ -2513,11 +2510,11 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += 2 * (std::size_t) expert_ff * n_tok * f;                // the shared expert's gate / up
     b += 2 * (std::size_t) expert_ff * f;                        // the traced first expert's gate / up
     const int widest = n_embd > expert_ff ? n_embd : expert_ff;
-    b += kernels::native_q8_1_bytes_wide(widest, n_tok);
-    b += kernels::native_q8_1_bytes_wide(expert_ff, n_tok);           // the shared expert's SwiGLU, its own buffer
-    b += kernels::native_q8_1_bytes(expert_dim, 1);              // the token's input, read by gate and up
-    // k columns, sized one at a time: native_q8_1_bytes validates ncols against MAX_NCOLS (8) and k is 16.
-    b += (std::size_t) k * kernels::native_q8_1_bytes(expert_ff, 1);   // all k SwiGLU outputs, read by down
+    b += own::act_size(widest, n_tok);
+    b += own::act_size(expert_ff, n_tok);           // the shared expert's SwiGLU, its own buffer
+    b += own::act_size(expert_dim, 1);              // the token's input, read by gate and up
+    // k columns, sized one at a time (the size function is linear in the column count).
+    b += (std::size_t) k * own::act_size(expert_ff, 1);   // all k SwiGLU outputs, read by down
     b += 2 * (std::size_t) k * expert_ff * f;                    // all k experts' gate / up, in one block
     // Reserve grouped prompt scratch only above the batching threshold.
     b += latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
@@ -2525,9 +2522,9 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     if (resident_stripe_groups() > 0 && n_tok > 1) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
         b += wn * (std::size_t) expert_dim * f;                            // the activation, one per entry
-        b += kernels::native_q8_1_bytes_wide(expert_dim, (int) wn);        // and its Q8_1 image
+        b += own::act_size(expert_dim, (int) wn);        // and its Q8_1 image
         b += 2 * wn * (std::size_t) expert_ff * f;                         // every entry's gate / up
-        b += kernels::native_q8_1_bytes_wide(expert_ff, (int) wn);         // every entry's SwiGLU
+        b += own::act_size(expert_ff, (int) wn);         // every entry's SwiGLU
     }
     // NO per-group expert arena any more: the matvecs read each expert where it already is, by index.
     (void) gate_type;
@@ -2536,10 +2533,10 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     // The exact window's own buffers, AFTER everything above so the default layout does not move.
     if (exact_window) {
         const std::size_t g = (std::size_t) k * n_tok;
-        b += kernels::native_q8_1_bytes_wide(expert_dim, n_tok) + 16;    // every token's input
-        b += g * kernels::native_q8_1_bytes(expert_dim, 1) + 16;        // a copy a (token, pick)
+        b += own::act_size(expert_dim, n_tok) + 16;    // every token's input
+        b += g * own::act_size(expert_dim, 1) + 16;        // a copy a (token, pick)
         b += 2 * (g * expert_ff * f + 16);                              // gate / up
-        b += g * kernels::native_q8_1_bytes(expert_ff, 1) + 16;         // the SwiGLU's Q8_1
+        b += g * own::act_size(expert_ff, 1) + 16;         // the SwiGLU's Q8_1
         b += g * expert_dim * f + 16;                                   // the parts, in sorted order
         b += 3 * (g * sizeof(int32_t) + 16);                            // the plan
     }
@@ -2609,13 +2606,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     float* sh_up = (float*) take((std::size_t) expert_ff * n_tok * f);
     float* trace_gate = (float*) take((std::size_t) expert_ff * f);
     float* trace_up = (float*) take((std::size_t) expert_ff * f);
-    void* q8 = take(kernels::native_q8_1_bytes_wide(n_embd > expert_ff ? n_embd : expert_ff, n_tok));
+    void* q8 = take(own::act_size(n_embd > expert_ff ? n_embd : expert_ff, n_tok));
     // Give the shared expert its own Q8 buffer while it runs concurrently with routed experts.
-    void* q8_sh = take(kernels::native_q8_1_bytes_wide(expert_ff, n_tok));
+    void* q8_sh = take(own::act_size(expert_ff, n_tok));
     // Keep q8_in separate from q8_ff so an expert's down projection cannot overwrite the input used by later
     // experts.
-    void* q8_in = take(kernels::native_q8_1_bytes(expert_dim, 1));
-    void* q8_ff = take((std::size_t) k * kernels::native_q8_1_bytes(expert_ff, 1));
+    void* q8_in = take(own::act_size(expert_dim, 1));
+    void* q8_ff = take((std::size_t) k * own::act_size(expert_ff, 1));
     // Route tables are indexed by physical pool slots for the resident pass, not by model expert ID.
     // The caller reserves this extent separately from the model's n_expert dimension.
     const std::size_t mmq_scratch_bytes =
@@ -2630,10 +2627,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
     if (size_resident_window) {
         w_x = (float*) take((std::size_t) w_entries * expert_dim * f);
-        w_xq = take(kernels::native_q8_1_bytes_wide(expert_dim, w_entries));
+        w_xq = take(own::act_size(expert_dim, w_entries));
         w_gate = (float*) take((std::size_t) w_entries * expert_ff * f);
         w_up = (float*) take((std::size_t) w_entries * expert_ff * f);
-        w_hq = take(kernels::native_q8_1_bytes_wide(expert_ff, w_entries));
+        w_hq = take(own::act_size(expert_ff, w_entries));
     }
     // The exact window's buffers, taken last so nothing above moves (see latent_moe_scratch_bytes).
     const bool window = w.exact_window && w.context_n_tok == 1 && resident && !asynchronous && n_tok > 1 &&
@@ -2641,28 +2638,27 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // The wide form: the same single-launch-per-stage shape as the window, but every (token, pick) group
     // keeps its own token's input and its own expert - no sorting, no sharing, the per-token kernels' grid.y
     // widened. Mutually exclusive with the window (the caller picks one).
-    const bool wide = w.exact_wide && w.context_n_tok == 1 && resident && !asynchronous && n_tok > 1 &&
-                      trace == nullptr && n_tok <= 4 && (std::size_t) k * n_tok <= 1024;
+    const bool wide = false;  // the old token-major wide pair launch is dropped (it already declined on the default build)
     void *wq8_all = nullptr, *wq8_rep = nullptr, *wq8_ff = nullptr;
     float *we_gate = nullptr, *we_up = nullptr, *wparts = nullptr;
     int32_t *w_idx = nullptr, *w_tok = nullptr, *w_inv = nullptr;
     if (window || wide) {
         const std::size_t g = (std::size_t) k * n_tok;
-        wq8_all = take(kernels::native_q8_1_bytes_wide(expert_dim, n_tok));
-        wq8_ff = take(g * kernels::native_q8_1_bytes(expert_ff, 1));
+        wq8_all = take(own::act_size(expert_dim, n_tok));
+        wq8_ff = take(g * own::act_size(expert_ff, 1));
         we_gate = (float*) take(g * expert_ff * f);
         we_up = (float*) take(g * expert_ff * f);
         wparts = (float*) take(g * expert_dim * f);
         if (window) {
-            wq8_rep = take(g * kernels::native_q8_1_bytes(expert_dim, 1));
+            wq8_rep = take(g * own::act_size(expert_dim, 1));
             w_idx = (int32_t*) take(g * sizeof(int32_t));
             w_tok = (int32_t*) take(g * sizeof(int32_t));
             w_inv = (int32_t*) take(g * sizeof(int32_t));
         }
     }
-    const std::size_t gu_b = kernels::native_mmvq_weight_bytes(w.gate_exps_type, expert_dim, expert_ff);
-    const std::size_t up_b = kernels::native_mmvq_weight_bytes(w.up_exps_type, expert_dim, expert_ff);
-    const std::size_t dn_b = kernels::native_mmvq_weight_bytes(w.down_exps_type, expert_ff, expert_dim);
+    const std::size_t gu_b = own::mmvq_weight_bytes(w.gate_exps_type, expert_dim, expert_ff);
+    const std::size_t up_b = own::mmvq_weight_bytes(w.up_exps_type, expert_dim, expert_ff);
+    const std::size_t dn_b = own::mmvq_weight_bytes(w.down_exps_type, expert_ff, expert_dim);
 
     // ---- the router scores the FULL-WIDTH cur. gate_inp is F32 here, so this is a plain GEMV, not a matvec
     // through the quantised path.
@@ -2674,7 +2670,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
         // there it is two products over one activation image.
         if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
-            !kernels::native_mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
+            !own::mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
                                        sh_up, n_embd, expert_ff, n_tok, st)) {
             mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
             mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
@@ -2686,7 +2682,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             const MatIn h = mat_stage(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn);
             mat_apply(h, w.down_shexp_type, w.down_shexp, shexp, expert_ff, n_embd, n_tok, st, kSiteShexpDn);
         } else {
-            kernels::native_swiglu_quantize_q8_1(sh_gate, sh_up, branch_q8, expert_ff, n_tok, st);
+            own::swiglu_quantize_act(sh_gate, sh_up, branch_q8, expert_ff, n_tok, st);
             mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
                       w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
         }
@@ -2789,7 +2785,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }
     if(windowed) {
         window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream);
-        kernels::native_moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
+        own::moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
         batched=true;
     }
     if (w.draft_cpu != nullptr) {
@@ -2802,7 +2798,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                                                w.draft_cpu->input, expert_dim, k);
         draft_cpu_parts_k<<<1, 256, 0, st>>>(w.draft_cpu->mailbox, w.draft_cpu->parts, parts,
                                              k * expert_dim);
-        kernels::native_moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
+        own::moe_combine_multi(parts,rw,nullptr,latent,expert_dim,k,n_tok,stream);
         batched=true;
     }
     if (resident && n_tok > 1 && w.resident_base >= 0) {
@@ -2830,20 +2826,20 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (resident && want_resident_window && k == kWindowTopK &&
         w.gate_exps_type == w.up_exps_type) {
         const auto st = static_cast<cudaStream_t>(stream);
-        const auto xb = kernels::native_q8_1_bytes(expert_dim, 1);
-        const auto hb = kernels::native_q8_1_bytes(expert_ff, 1);
+        const auto xb = own::act_size(expert_dim, 1);
+        const auto hb = own::act_size(expert_ff, 1);
         const int stripes = resident_stripe_groups();
         window_repeat_k<<<grid_for((long long) w_entries * expert_dim), kBlock, 0, st>>>(
             routed_in, w_x, expert_dim, w_entries);
-        kernels::native_quantize_q8_1_wide(w_x, w_xq, expert_dim, w_entries, stream);
-        window_striped = kernels::native_mmvq_window_striped_pair(
+        own::quantize_act(w_x, w_xq, expert_dim, w_entries, stream);
+        window_striped = own::mmvq_window_striped_pair(
             w.gate_exps_type, w.resident->gate, w.resident->gate_stride, w.resident->up,
             w.resident->up_stride, w_xq, xb, w_gate, w_up, expert_dim, expert_ff, w_entries, stream,
             slots, stripes);
         if (window_striped) {
-            kernels::native_swiglu_clamp_quantize_q8_1_masked(w_gate, w_up, w_hq, expert_ff, w_entries,
+            own::swiglu_clamp_quantize_act_masked(w_gate, w_up, w_hq, expert_ff, w_entries,
                                                               swiglu_clamp, slots, stream);
-            window_striped = kernels::native_mmvq_window_striped(
+            window_striped = own::mmvq_window_striped(
                 w.down_exps_type, w.resident->down, w.resident->down_stride, w_hq, hb, parts, expert_ff,
                 expert_dim, w_entries, stream, slots, stripes);
         }
@@ -3007,7 +3003,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             // ONE COMBINE, after every batch has scattered. This is the same call the per-token path makes,
             // so the weighted sum is the same function with the same rounding.
             if (ok)
-                kernels::native_moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
+                own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
             if (plan_on) moe_finish_batches(stream);
             if (ok && covered != distinct.size())
                 throw std::runtime_error("latent_moe: the expert batches did not cover the routed set (" +
@@ -3032,58 +3028,38 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // The stripe path has already written every entry of `parts`; it still owes the weighted sum, and it
     // owes it through the SAME call the loop below makes so the rounding is one function, not two.
     if (window_striped)
-        kernels::native_moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
+        own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
     capture_probe(stream, "the stripes decision / combine");
     if (!staged_batched && !window_striped) {
-    const std::size_t q8_col = kernels::native_q8_1_bytes(expert_ff, 1);
+    const std::size_t q8_col = own::act_size(expert_ff, 1);
     if (window) {
         // Batch all token/expert pairs for exact window verification.
         const int G = k * n_tok;
-        const std::size_t in_col = kernels::native_q8_1_bytes(expert_dim, 1);
-        kernels::native_quantize_q8_1_wide(routed_in, wq8_all, expert_dim, n_tok, stream);
+        const std::size_t in_col = own::act_size(expert_dim, 1);
+        own::quantize_act(routed_in, wq8_all, expert_dim, n_tok, stream);
         moe_window_plan_k<<<1, (G + 31) / 32 * 32, 0, static_cast<cudaStream_t>(stream)>>>(slots, G, k, w_idx,
                                                                                           w_tok, w_inv);
         kernels::gather_rows(static_cast<const uint8_t*>(wq8_all), (int64_t) in_col, w_tok, G,
                              static_cast<uint8_t*>(wq8_rep), stream);
         ExpertGroup grp = *w.resident;
         if (w.gate_exps_type != w.up_exps_type ||
-            !kernels::native_mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+            !own::mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
                                          we_gate, expert_dim, expert_ff, G, stream, w_idx,
                                          grp.up, grp.up_stride, we_up)) {
-            kernels::native_mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+            own::mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
                                                  we_gate, expert_dim, expert_ff, G, stream, w_idx, 1);
-            kernels::native_mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
+            own::mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
                                                  expert_dim, expert_ff, G, stream, w_idx, 1);
         }
-        kernels::native_swiglu_clamp_quantize_q8_1(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
-        if (!kernels::native_mmvq_window(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col, wparts,
+        own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
+        if (!own::mmvq_window(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col, wparts,
                                          expert_ff, expert_dim, G, stream, w_idx))
-            kernels::native_mmvq_grouped_context(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col,
+            own::mmvq_grouped_context(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col,
                                                  wparts, expert_ff, expert_dim, G, stream, w_idx, 1);
         kernels::gather_rows(reinterpret_cast<const uint8_t*>(wparts), (int64_t) expert_dim * (int64_t) f, w_inv,
                              G, reinterpret_cast<uint8_t*>(parts), stream);
     }
-    bool wide_ok = false;
-    if (wide) {
-        // Launch the token-major pairs together without reordering the weights.
-        const int G = k * n_tok;
-        const std::size_t in_col = kernels::native_q8_1_bytes(expert_dim, 1);
-        kernels::native_quantize_q8_1_wide(routed_in, wq8_all, expert_dim, n_tok, stream);
-        ExpertGroup grp = *w.resident;
-        grp.index = slots;
-        // The gate/up pair through the reuse kernel's token-major wide form only: the old grouped kernel
-        // reads a flat per-group stride, so a wide launch without it would feed a group its neighbour's
-        // token. A decline runs the per-token loop instead.
-        if (w.gate_exps_type == w.up_exps_type &&
-            kernels::native_mmvq_grouped_pair_wide(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
-                                                   grp.up_stride, wq8_all, in_col, we_gate, we_up,
-                                                   expert_dim, expert_ff, G, k, stream, grp.index, 1)) {
-            wide_ok = true;
-            kernels::native_swiglu_clamp_quantize_q8_1(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
-            kernels::native_mmvq_grouped_context(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col,
-                                                 parts, expert_ff, expert_dim, G, stream, grp.index, 1);
-        }
-    }
+    const bool wide_ok = false;  // the token-major wide pair form is not part of the own decode kernels
     if (window || wide_ok) {
         // STRATA_HY4_FLASH_DFLY_MOE_CHECK=1 (diagnostic; synchronises): the per-token resident calls the loop below
         // makes, on the same inputs, into the window's own buffers, and every part compared byte for byte.
@@ -3097,21 +3073,21 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             std::vector<uint32_t> got(np), ref(np);
             cudaMemcpyAsync(got.data(), parts, np * 4, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream));
             for (int t = 0; t < n_tok; ++t) {
-                kernels::native_quantize_q8_1(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1, stream);
+                own::quantize_act(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1, stream);
                 const int32_t* idx = slots + (std::size_t) t * k;
                 ExpertGroup lgrp = *w.resident;
                 lgrp.index = idx;
                 if (w.gate_exps_type != w.up_exps_type ||
-                    !kernels::native_mmvq_grouped_pair(w.gate_exps_type, lgrp.gate, lgrp.gate_stride, lgrp.up,
+                    !own::mmvq_grouped_pair(w.gate_exps_type, lgrp.gate, lgrp.gate_stride, lgrp.up,
                                                        lgrp.up_stride, q8_in, 0, e_gate, e_up, expert_dim, expert_ff,
                                                        k, stream, idx, 1)) {
-                    kernels::native_mmvq_grouped_context(w.gate_exps_type, lgrp.gate, lgrp.gate_stride, q8_in, 0,
+                    own::mmvq_grouped_context(w.gate_exps_type, lgrp.gate, lgrp.gate_stride, q8_in, 0,
                                                          e_gate, expert_dim, expert_ff, k, stream, idx, 1);
-                    kernels::native_mmvq_grouped_context(w.up_exps_type, lgrp.up, lgrp.up_stride, q8_in, 0, e_up,
+                    own::mmvq_grouped_context(w.up_exps_type, lgrp.up, lgrp.up_stride, q8_in, 0, e_up,
                                                          expert_dim, expert_ff, k, stream, idx, 1);
                 }
-                kernels::native_swiglu_clamp_quantize_q8_1(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
-                kernels::native_mmvq_grouped_context(w.down_exps_type, lgrp.down, lgrp.down_stride, q8_ff, q8_col,
+                own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
+                own::mmvq_grouped_context(w.down_exps_type, lgrp.down, lgrp.down_stride, q8_ff, q8_col,
                                                      wparts + (std::size_t) t * k * expert_dim, expert_ff, expert_dim,
                                                      k, stream, idx, 1);
             }
@@ -3135,7 +3111,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     for (int t = 0; t < ((window || wide_ok) ? 0 : n_tok); ++t) {
         // Token t's column is already contiguous in routed_in.
         (void) one_in;
-        kernels::native_quantize_q8_1(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1,
+        own::quantize_act(routed_in + (std::size_t) t * expert_dim, q8_in, expert_dim, 1,
                                       stream);
 
         // Resolve the selected experts to their resident or staged slots.
@@ -3202,7 +3178,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
             (resident_pair_gu && asynchronous && !single_phase && phase==0);
         const bool compact_paired=pair_requested && w.gate_exps_type==w.up_exps_type &&
-            kernels::native_mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
+            own::mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
                 grp.up,grp.up_stride,q8_in,0,e_gate,e_up,expert_dim,expert_ff,k,stream,grp.index,ctx_n_tok);
         // Report the first use of this path when tracing is enabled.
         if (compact_paired) {
@@ -3213,12 +3189,12 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                                           : "synchronous");
         }
         if (!compact_paired && ((compact_miss && phase == 1) || w.gate_exps_type != w.up_exps_type ||
-            !kernels::native_mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
+            !own::mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
                                                grp.up_stride, q8_in, 0, e_gate, e_up, expert_dim,
                                                expert_ff, k, stream, grp.index, ctx_n_tok))) {
-            (compact_miss && phase == 1 ? kernels::native_mmvq_grouped_compact_miss : kernels::native_mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
+            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
                                                  e_gate, expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
-            (compact_miss && phase == 1 ? kernels::native_mmvq_grouped_compact_miss : kernels::native_mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
+            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
                                                  expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
         }
         if (trace != nullptr && t == 0 && asynchronous) {
@@ -3234,11 +3210,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }
         // Fuse clamped SwiGLU and Q8_1 quantization across the selected experts.
         if (asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr))
-            kernels::native_swiglu_clamp_quantize_q8_1_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
-        else kernels::native_swiglu_clamp_quantize_q8_1(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
+            own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
+        else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         // The parts are [expert_dim, k, n_tok]: token-major with the k experts contiguous, which is both
-        // what the grouped kernel writes and what native_moe_combine_multi reads.
-        (compact_miss && phase == 1 ? kernels::native_mmvq_grouped_compact_miss : kernels::native_mmvq_grouped_context)(w.down_exps_type, grp.down, grp.down_stride, q8_ff, q8_col,
+        // what the grouped kernel writes and what own::moe_combine_multi reads.
+        (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.down_exps_type, grp.down, grp.down_stride, q8_ff, q8_col,
                                              parts + (std::size_t) t * k * expert_dim, expert_ff,
                                              expert_dim, k, stream, grp.index, w.verify_exact ? 1 : ctx_n_tok);
         if (early_shared && phase == 0) shared_expert(stream, q8_sh);
@@ -3267,7 +3243,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // The weighted sum, in the latent space. NO shared row here - the shared expert is added after
     // routed_up. The batched path has already written `latent`, in this same k order and rounding.
-    kernels::native_moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
+    own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
     }  // !staged_batched: the per-token path
     }  // !batched
 

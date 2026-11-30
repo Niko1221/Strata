@@ -2,7 +2,7 @@
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cstdint>
@@ -143,7 +143,7 @@ unsigned grid_for(long long n) {
 std::size_t hc_scratch_bytes(int hc_width, int n_tok) {
     if (hc_width <= 0 || n_tok <= 0) return 0;
     const std::size_t norm = (std::size_t) hc_width * (std::size_t) n_tok * sizeof(float);
-    return norm + kernels::native_q8_1_bytes_wide(hc_width, n_tok);
+    return norm + own::act_size(hc_width, n_tok);
 }
 
 void hc_flat_rms(const float* x, float* out, int hc_width, int n_tok, float eps, void* stream) {
@@ -202,7 +202,7 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     // The norm in F32, then the activation image from it (two launches; the fused rms + quantise of the old
     // kernels is gone with the code it was written against).
     hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
-    kernels::native_quantize_q8_1_wide(norm, q8, hc_width, n_tok, stream);
+    own::quantize_act(norm, q8, hc_width, n_tok, stream);
     float* normed = norm;
     // The shared pair, not a matvec of our own: Q4_K is type 12 in the engine's stable-id table. The Q8_1
     // came from the fused kernel above, so only the FP16 image is made here.

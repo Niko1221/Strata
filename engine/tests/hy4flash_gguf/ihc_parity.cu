@@ -1,6 +1,6 @@
 // Check hyper-connection kernels against CPU arithmetic and the unfused CUDA path.
 #include "strata/hy4flash_gguf/ihc.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -132,7 +132,7 @@ void guards() {
 }
 
 /// The reference above IS hc_pre's unfused path: with the fusion off, hc_pre leaves the same Q8_1 in its
-/// scratch (after the F32 norm) as hc_flat_rms + native_quantize_q8_1_wide. The Q4_K matrix is all zeros -
+/// scratch (after the F32 norm) as hc_flat_rms + quantize_act. The Q4_K matrix is all zeros -
 /// finite, and nothing here reads the mixes it produces.
 void hc_pre_unfused_is_the_reference(int nt) {
     constexpr int hidden = 3072, hc = 4, hc_width = hidden * hc;
@@ -140,9 +140,9 @@ void hc_pre_unfused_is_the_reference(int nt) {
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> x((size_t) hc_width * nt);
     for (float& v : x) v = nd(rng);
-    std::vector<uint8_t> fn(strata::kernels::native_mmvq_weight_bytes(12, hc_width, 2 * hc), 0);
+    std::vector<uint8_t> fn(strata::hy4_flash::own::mmvq_weight_bytes(12, hc_width, 2 * hc), 0);
     const std::vector<float> scale = {0.5f, -0.4f}, base((size_t) 2 * hc, 0.1f);
-    const size_t qb = strata::kernels::native_q8_1_bytes_wide(hc_width, nt);
+    const size_t qb = strata::hy4_flash::own::act_size(hc_width, nt);
     Buf dx = upload(x.data(), x.size() * 4), dfn = upload(fn.data(), fn.size()),
         dsc = upload(scale.data(), scale.size() * 4), dba = upload(base.data(), base.size() * 4);
     Buf scratch(strata::hy4_flash::hc_scratch_bytes(hc_width, nt)), norm((size_t) hc_width * nt * 4), ref(qb);
@@ -152,7 +152,7 @@ void hc_pre_unfused_is_the_reference(int nt) {
                             1e-5f, 1e-6f, 2.0f, scratch.p, dmix.as<float>(), dpre.as<float>(), dpost.as<float>(),
                             dred.as<float>(), g_stream);
     strata::hy4_flash::hc_flat_rms(dx.as<float>(), norm.as<float>(), hc_width, nt, 1e-5f, g_stream);
-    strata::kernels::native_quantize_q8_1_wide(norm.as<float>(), ref.p, hc_width, nt, g_stream);
+    strata::hy4_flash::own::quantize_act(norm.as<float>(), ref.p, hc_width, nt, g_stream);
     const bool ran = cudaStreamSynchronize(g_stream) == cudaSuccess;
     std::vector<uint8_t> a(qb), b(qb);
     cudaMemcpy(a.data(), static_cast<const char*>(scratch.p) + (size_t) hc_width * nt * 4, qb,

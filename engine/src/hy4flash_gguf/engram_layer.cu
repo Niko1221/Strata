@@ -4,7 +4,7 @@
 #include "strata/hy4flash_gguf/own.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cstdlib>
@@ -237,7 +237,7 @@ std::size_t engram_layer_scratch_bytes(int n_embd, int hc, int head_dim, int col
     b += (std::size_t) n_embd * hc * n_tok * f;               // the normed x
     b += (std::size_t) n_embd * hc * n_tok * f;               // the normed key
     b += (std::size_t) n_embd * n_tok * f;                    // the normed value
-    b += kernels::native_q8_1_bytes_wide(head_dim * columns, n_tok);
+    b += own::act_size(head_dim * columns, n_tok);
     return b + 256;
 }
 
@@ -261,7 +261,7 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     float* r = (float*) take((std::size_t) head_dim * columns * n_tok * f);
     float* kv = (float*) take((std::size_t) n_embd * (hc + 1) * n_tok * f);
     float* gate = (float*) take((std::size_t) hc * n_tok * f);
-    void* q8 = take(kernels::native_q8_1_bytes_wide(head_dim * columns, n_tok));
+    void* q8 = take(own::act_size(head_dim * columns, n_tok));
     float* nx = (float*) take((std::size_t) n_embd * hc * n_tok * f);
     float* nk = (float*) take((std::size_t) n_embd * hc * n_tok * f);
     float* nv = (float*) take((std::size_t) n_embd * n_tok * f);

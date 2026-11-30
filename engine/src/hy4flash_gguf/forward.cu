@@ -47,7 +47,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/model_file.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
 #include "strata/kernels/elementwise.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <algorithm>
@@ -1542,7 +1542,7 @@ struct ExpertSlices {
                     const TensorInfo* routed_gate=file.info("blk."+std::to_string(block_id)+".ffn_gate_exps.weight");
                     if(!shared_gate || shared_gate->shape.size()<2 || !routed_gate || routed_gate->shape.size()<2)return false;
                     const int width=std::max(hidden_dim,std::max((int)shared_gate->shape[1],(int)routed_gate->shape[1]));
-                    const std::size_t qbytes=kernels::native_q8_1_bytes(width,1);
+                    const std::size_t qbytes=own::act_size(width,1);
                     if(cudaMalloc(&a->group.shared_q8,qbytes)!=cudaSuccess)return false;
                     ++shared_layers;shared_bytes+=qbytes;
                 }
@@ -2703,7 +2703,7 @@ std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const G
     take(Scratch::kHcSc,hc_scratch_bytes(d*hc,nt));take(Scratch::kMixes,8ull*hc*nt);
     take(Scratch::kPre,4ull*hc*nt);take(Scratch::kPost,4ull*hc*nt);
     for(int id:{Scratch::kReduced,Scratch::kAttnOut,Scratch::kFfnOut})take(id,4ull*d*nt);
-    take(Scratch::kCurQ8,kernels::native_q8_1_bytes_wide(d,nt));
+    take(Scratch::kCurQ8,own::act_size(d,nt));
     take(Scratch::kEngramRows,4ull*g.engram_heads*g.engram_head_dim*nt);
     take(Scratch::kEngramValid,4ull*g.engram_heads*nt);
     take(Scratch::kEngramSc,engram_layer_scratch_bytes(d,hc,g.engram_head_dim,g.engram_heads,nt));
@@ -4812,13 +4812,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                reduced.as<float>(), stream, mc, hcfn.type);
         // The norm and the one Q8 of it that the whole half shares, in one launch. `reduced` stays F32:
         // mla_output and the router read it as floats.
-        S cur_q8 = sc_pool.get(Scratch::kCurQ8, kernels::native_q8_1_bytes_wide(n_embd, nt));
-        if (!kernels::native_rms_norm_quantize_q8_1(reduced.as<float>(), anorm.as<float>(),
-                                                    reduced.as<float>(), cur_q8.p, nt, n_embd, rms_eps,
-                                                    stream)) {
-            own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
-            kernels::native_quantize_q8_1_wide(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
-        }
+        S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+        own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
+        own::quantize_act(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
         // The pair this half's projections read `reduced` through: the Q8_1 above, plus the FP16 image on a
         // prompt chunk.
         const MatIn cur_in = mat_staged(mc, reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
@@ -5148,13 +5144,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(),
                post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type);
         // And the same for this half: the router and the shared expert read one normed hidden and one Q8.
-        S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, kernels::native_q8_1_bytes_wide(n_embd, nt));
-        if (!kernels::native_rms_norm_quantize_q8_1(reduced.as<float>(), fnorm.as<float>(),
-                                                    reduced.as<float>(), f_cur_q8.p, nt, n_embd, rms_eps,
-                                                    stream)) {
-            own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
-            kernels::native_quantize_q8_1_wide(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
-        }
+        S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+        own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
+        own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
         // The pair this half's projections read `reduced` through - the router, the shared expert and the
         // experts' down-projection all take it.
         const MatIn f_cur_in = mat_staged(mc, reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);

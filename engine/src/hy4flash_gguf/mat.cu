@@ -1,8 +1,7 @@
 // src/hy4flash_gguf/mat.cu - see include/strata/hy4flash_gguf/mat.hpp.
 #include "strata/hy4flash_gguf/mat.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
 
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
@@ -363,7 +362,7 @@ bool eager_f16(const MatCtx* mc) {
 }  // namespace
 
 MatIn mat_stage(MatCtx* mc, const float* x, void* q8, std::int64_t n, int T, void* stream, unsigned site) {
-    kernels::native_quantize_q8_1_wide(x, q8, (int) n, T, stream);
+    own::quantize_act(x, q8, (int) n, T, stream);
     return mat_staged(mc, x, q8, n, T, stream, site);
 }
 
@@ -471,18 +470,9 @@ static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std:
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
-        static const bool batch=[] {const char* value=std::getenv("STRATA_HY4_FLASH_VERIFY_BATCH_DENSE");return value&&std::atoi(value)!=0;}();
-        if(batch) {
-            const bool old=kernels::native_mmvq_multi_exact();
-            kernels::native_mmvq_set_multi_exact(true);
-            kernels::native_mmvq(ggml_type,w,x.q8,y,(int)n_in,(int)n_out,T,stream);
-            kernels::native_mmvq_set_multi_exact(old);
-            return;
-        }
-        const std::size_t stride=kernels::native_q8_1_bytes((int)n_in,1);
-        for(int i=0;i<T;++i)
-            kernels::native_mmvq(ggml_type,w,static_cast<const char*>(x.q8)+i*stride,
-                                y+(std::size_t)i*n_out,(int)n_in,(int)n_out,1,stream);
+        // The own matvec gives every column the bits of a single-column call (the multi-column contract), so the
+        // T columns are one launch.
+        own::mmvq(ggml_type,w,x.q8,y,(int)n_in,(int)n_out,T,stream);
         return;
     }
     if (ggml_type == 0) {
@@ -498,13 +488,13 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     }
     if (ggml_type == 30) {
         if (!x.f32) throw std::invalid_argument("BF16 projection needs its F32 activation");
-        kernels::bf16_gemv_fp32_mmvf_cols(x.f32, static_cast<const uint16_t*>(w), y, n_in, n_out, T, stream);
+        own::bf16_gemv_cols(x.f32, static_cast<const uint16_t*>(w), y, n_in, n_out, T, stream);
         return;
     }
     // Keep short decode projections on MMVQ.
     const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (!gemm_ok || (x.f16 == nullptr && x.f32 == nullptr)) {
-        kernels::native_mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
+        own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
     // ---- MMQ FIRST, when it covers this matrix: the weight stays quantised and nothing is dequantised.
@@ -514,7 +504,7 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     // The token-major FP16 rows match the GEMM input layout without a transpose.
     const std::uint16_t* f16 = x.f16 != nullptr ? x.f16 : prep(x.mc, x.f32, n_in, T, stream);
     if (f16 == nullptr) {
-        kernels::native_mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
+        own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
     x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in);

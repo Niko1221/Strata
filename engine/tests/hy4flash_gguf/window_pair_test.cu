@@ -1,4 +1,4 @@
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -10,16 +10,15 @@
 static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 struct Buffer {void* p=nullptr;explicit Buffer(size_t n){check(cudaMalloc(&p,n));}~Buffer(){cudaFree(p);}};
 int main() try {
-    using namespace strata::kernels;
+    using namespace strata::hy4_flash::own;
     cudaStream_t s;check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
-    native_mmvq_set_rows(2);
     const int ni=1536,no=1536,slots=32;
     const size_t stride=(size_t)ni*no/256*144;
     std::vector<uint8_t> weights(2*slots*stride);
     uint32_t rng=12345;for(auto& b:weights){rng=1664525*rng+1013904223;b=rng>>24;}
     for(size_t i=0;i<weights.size();i+=144){uint16_t d=0x1800,m=0x1000;std::memcpy(weights.data()+i,&d,2);std::memcpy(weights.data()+i+2,&m,2);}
     Buffer w(weights.size());check(cudaMemcpyAsync(w.p,weights.data(),weights.size(),cudaMemcpyHostToDevice,s));
-    const auto xb=native_q8_1_bytes(ni,1);
+    const auto xb=act_size(ni,1);
     for(int t:{1,2,3,4,7,8})for(int mode=0;mode<3;++mode) {
         const int n=t*16;std::vector<int32_t> ids(n);std::vector<float> x((size_t)n*ni);
         for(int i=0;i<n;++i)ids[i]=mode==0?-1:(mode==1?i%16:((i%5==0)?-1:((i%16)+(i/16)%2*16)));
@@ -27,9 +26,9 @@ int main() try {
         Buffer dx(x.size()*4),q(n*xb),di(n*4),a(n*no*4),b(n*no*4),c(n*no*4),d(n*no*4);
         check(cudaMemcpyAsync(dx.p,x.data(),x.size()*4,cudaMemcpyHostToDevice,s));check(cudaMemcpyAsync(di.p,ids.data(),n*4,cudaMemcpyHostToDevice,s));
         for(void* p:{a.p,b.p,c.p,d.p})check(cudaMemsetAsync(p,0x42,n*no*4,s));
-        native_quantize_q8_1_wide((float*)dx.p,q.p,ni,n,s);
-        if(!native_mmvq_grouped_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,q.p,xb,(float*)a.p,(float*)b.p,ni,no,n,s,(int32_t*)di.p,1))return 2;
-        if(!native_mmvq_window_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,q.p,xb,(float*)c.p,(float*)d.p,ni,no,n,(int32_t*)di.p,t,s))return 2;
+        quantize_act((float*)dx.p,q.p,ni,n,s);
+        if(!mmvq_grouped_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,q.p,xb,(float*)a.p,(float*)b.p,ni,no,n,s,(int32_t*)di.p,1))return 2;
+        if(!mmvq_window_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,q.p,xb,(float*)c.p,(float*)d.p,ni,no,n,(int32_t*)di.p,t,s))return 2;
         check(cudaStreamSynchronize(s));std::vector<float> ref(n*no),got(n*no);
         for(auto pair:{std::make_pair(a.p,c.p),std::make_pair(b.p,d.p)}) {
             check(cudaMemcpy(ref.data(),pair.first,ref.size()*4,cudaMemcpyDeviceToHost));
@@ -38,7 +37,7 @@ int main() try {
         }
         for(int stripes:{1,2,4,8,16,32}) {
             check(cudaMemsetAsync(c.p,0x42,n*no*4,s));check(cudaMemsetAsync(d.p,0x42,n*no*4,s));
-            if(!native_mmvq_window_striped_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,
+            if(!mmvq_window_striped_pair(12,w.p,stride,(char*)w.p+slots*stride,stride,
                 q.p,xb,(float*)c.p,(float*)d.p,ni,no,n,s,(int32_t*)di.p,stripes))return 2;
             check(cudaStreamSynchronize(s));
             for(auto pair:{std::make_pair(a.p,c.p),std::make_pair(b.p,d.p)}) {
@@ -57,12 +56,12 @@ int main() try {
                 if(type==12){uint16_t m=0x1000;std::memcpy(dw.data()+i+2,&m,2);}
             }
             Buffer wd(dw.size());check(cudaMemcpyAsync(wd.p,dw.data(),dw.size(),cudaMemcpyHostToDevice,s));
-            native_mmvq_set_q6_c50(true);check(cudaMemsetAsync(a.p,0x42,n*no*4,s));
-            native_mmvq_grouped_context(type,wd.p,ds,q.p,xb,(float*)a.p,ni,no,n,s,(int32_t*)di.p,1);
+            check(cudaMemsetAsync(a.p,0x42,n*no*4,s));
+            mmvq_grouped_context(type,wd.p,ds,q.p,xb,(float*)a.p,ni,no,n,s,(int32_t*)di.p,1);
             check(cudaStreamSynchronize(s));check(cudaMemcpy(ref.data(),a.p,ref.size()*4,cudaMemcpyDeviceToHost));
             for(int stripes:{1,2,4,8,16,32}) {
                 check(cudaMemsetAsync(c.p,0x42,n*no*4,s));
-                if(!native_mmvq_window_striped(type,wd.p,ds,q.p,xb,(float*)c.p,ni,no,n,s,(int32_t*)di.p,stripes))return 2;
+                if(!mmvq_window_striped(type,wd.p,ds,q.p,xb,(float*)c.p,ni,no,n,s,(int32_t*)di.p,stripes))return 2;
                 check(cudaStreamSynchronize(s));check(cudaMemcpy(got.data(),c.p,got.size()*4,cudaMemcpyDeviceToHost));
                 if(std::memcmp(ref.data(),got.data(),ref.size()*4)){std::fprintf(stderr,"stripe down mismatch type=%d T=%d mode=%d stripes=%d\n",type,t,mode,stripes);return 1;}
             }

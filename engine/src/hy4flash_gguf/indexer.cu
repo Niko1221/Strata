@@ -3,7 +3,7 @@
 
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -505,7 +505,7 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     add((std::size_t) max_pool * n_tok);                      // score
     b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
-    b += (std::size_t) kernels::native_q8_1_bytes_wide(key_dim, n_tok);
+    b += (std::size_t) own::act_size(key_dim, n_tok);
     (void) n_sel;
     return b;
 }
@@ -544,7 +544,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* wgt = (float*) take((std::size_t) heads * n_tok * sizeof(float));
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
-    void* ikq8 = take((std::size_t) kernels::native_q8_1_bytes_wide(kd, n_tok) + 2048);
+    void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
@@ -553,7 +553,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
     const bool reference = false;
     {
-        kernels::native_quantize_q8_1_wide(ik, ikq8, kd, n_tok, stream);
+        own::quantize_act(ik, ikq8, kd, n_tok, stream);
         const MatIn ik_in = mat_staged(mc, w.value_type == 30 || w.gate_type == 30 ? ik : nullptr, ikq8, kd,
                                        n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);

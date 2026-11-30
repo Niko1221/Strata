@@ -2,7 +2,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/artifact/gguf_reader.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -32,7 +32,7 @@ void equal(float a, float b) {
     ++values;
 }
 std::vector<uint8_t> weights(int type, int ni, int no, int heads, unsigned seed) {
-    std::vector<uint8_t> w(strata::kernels::native_mmvq_weight_bytes(type, ni, no) * heads);
+    std::vector<uint8_t> w(strata::hy4_flash::own::mmvq_weight_bytes(type, ni, no) * heads);
     std::mt19937 rng(seed);
     for (auto& b : w) b = uint8_t(rng());
     const int block_bytes = type == 8 ? 34 : 144;
@@ -50,10 +50,10 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
         throw std::runtime_error("unsupported test geometry");
     constexpr int stride = 4352, nsel = 64;
     const int qh = nope + rot;
-    Device dk(strata::kernels::native_mmvq_weight_bytes(kt, nope, kr) * heads);
-    Device dv(strata::kernels::native_mmvq_weight_bytes(vt, kr, vh) * heads);
-    dk.put(wk, strata::kernels::native_mmvq_weight_bytes(kt, nope, kr) * heads);
-    dv.put(wv, strata::kernels::native_mmvq_weight_bytes(vt, kr, vh) * heads);
+    Device dk(strata::hy4_flash::own::mmvq_weight_bytes(kt, nope, kr) * heads);
+    Device dv(strata::hy4_flash::own::mmvq_weight_bytes(vt, kr, vh) * heads);
+    dk.put(wk, strata::hy4_flash::own::mmvq_weight_bytes(kt, nope, kr) * heads);
+    dv.put(wv, strata::hy4_flash::own::mmvq_weight_bytes(vt, kr, vh) * heads);
     std::mt19937 rng(93021);
     std::uniform_real_distribution<float> dist(-.5f, .5f);
     std::vector<__half> keys(std::size_t(stride) * kr), pe(std::size_t(stride) * rot);
