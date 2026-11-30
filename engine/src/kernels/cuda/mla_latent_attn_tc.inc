@@ -1,0 +1,245 @@
+// mla_latent_attn_tc.inc - the tensor-core kernel of mla_latent_attn.cu (included inside its anonymous namespace; sm_80+, mma.sync m16n8k16 fp16 -> fp32).
+//
+// One block = one query token x 16 consecutive heads (the 16 rows of an mma tile), 8 warps, key tiles of 16 slots.
+//   scores   S[16 x 16 keys] = Q[16 x 576] . C^T.  Warp w: K-slice kg = w & 3 (9 k-steps of 16), key half = w >> 2 (8 keys).  The query
+//            fragments stay in registers for the whole block (hi + lo halves).  The four K-slice partial sums are added in a fixed
+//            order through shared memory.
+//   softmax  as in the fp32 kernel (online, per row).
+//   PV       O[16 x 512] += P[16 x 16 keys] . C.  Warp w owns the 64 columns [64 w, 64 w + 64).
+//
+// Precision (the "split" mode).  An fp32 operand x is written as x = hi + lo / 2048 with hi = fp16(x) and lo = fp16((x - hi) * 2048).  A
+// product is  hi_a hi_b + (hi_a lo_b + lo_a hi_b) / 2048  (the lo * lo term, about 2^-22 relative, is dropped).  The cross terms run through a
+// separate accumulator that is added with the exact factor 1/2048, so the small parts never meet the subnormal range of fp16.  The
+// error per product is then about 2^-22 relative, the same order as an fp32 FMA chain.  An fp16 cache has no lo part: its products are
+// hi_q c + lo_q c / 2048.  "Fast" mode keeps only the hi parts (every operand rounded to fp16).
+// Operand ranges: |x| must stay below 65504 (the fp16 maximum); latent rows and queries of the models this was built for are far below.
+//
+// smem: the key tile is kept in the cache's own precision (fp32, or fp16 as loaded); the hi / lo split of a B fragment happens in
+// registers right after the fragment load.  The probabilities P are stored as fp16 hi (+ lo) with the keys of a 16-key k-step permuted
+// (p_slot) so that the PV B fragments need no ldmatrix.trans: slot 2t, 2t+1, 2t+8, 2t+9 hold keys t, t+4, t+8, t+12.
+
+constexpr int kTcCS = kW + 8;  // smem row stride of the key tile (elements); 584 floats = 8 mod 32 banks, 584 halves = 4 mod 32 words
+constexpr int kPS = 24;        // P row stride (halves)
+constexpr float kInv2048 = 1.0f / 2048.0f;
+
+template <bool F16C> struct CsType { using type = float; };
+template <> struct CsType<true> { using type = __half; };
+
+constexpr size_t tc_smem_bytes(bool f16c) {
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4;
+}
+
+__device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
+
+__device__ __forceinline__ void split_h2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
+    const __half2 h = __floats2half2_rn(x0, x1);
+    const float2 hf = __half22float2(h);
+    hi = h2bits(h);
+    lo = h2bits(__floats2half2_rn((x0 - hf.x) * 2048.0f, (x1 - hf.y) * 2048.0f));
+}
+
+__device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ int p_slot(int key) { return (key & 8) + ((key & 3) << 1) + ((key >> 2) & 1); }
+
+template <int CS> __device__ __forceinline__ void tc_commit(Loader<1, CS>& l, __half* c, int tid) { l.commit_raw(c, tid); }
+template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, CS>& l, float* c, int tid) { l.commit(c, tid); }
+
+template <int CT, bool SPLIT>
+__global__ void __launch_bounds__(kThreads, 2) mla_tc_kernel(const DevArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool F16C = (CT == 1);
+    using E = typename CsType<F16C>::type;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    E* Cs = reinterpret_cast<E*>(smem_raw);                                              // [16][kTcCS]
+    float* Sp = reinterpret_cast<float*>(smem_raw + static_cast<size_t>(16) * kTcCS * sizeof(E));  // [4][16][16]
+    __half* Ph = reinterpret_cast<__half*>(Sp + 4 * 256);                                // [16][kPS]
+    __half* Pl = Ph + 16 * kPS;
+    float* Corr = reinterpret_cast<float*>(Pl + 16 * kPS);                               // [16]
+    float* Fin = Corr + 16;                                                              // [32]
+    int* Prow = reinterpret_cast<int*>(Fin + 32);                                        // [2][16]
+
+    pdl_wait();
+    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int g = lane >> 2, tq = lane & 3, kg = w & 3, kh = w >> 2;
+    const int h0 = hb * 16;
+    const int nkv = n_kv_of(a, t);
+    const int qpos = a.q_pos ? __ldg(a.q_pos + t) : 0;
+    const int end = a.sel ? min(a.n_sel, a.max_idx) : min(nkv, a.max_idx);
+    auto tile_start = [&](int tau) { return (s + (tau / (kUnit / kBN)) * a.nsplit) * kUnit + (tau % (kUnit / kBN)) * kBN; };
+    const bool nonempty = tile_start(0) < end;
+
+    float acc[8][4];
+#pragma unroll
+    for (int n = 0; n < 8; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
+    float m_run = neg_inf(), l_run = 0.0f;
+
+    uint32_t qh[9][4], ql[9][4];
+    Loader<CT, kTcCS> ld;
+    if (nonempty) {
+#pragma unroll
+        for (int ks = 0; ks < 9; ++ks) {
+            const int k0 = 16 * (9 * kg + ks);
+#pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                const int r = g + ((part & 1) ? 8 : 0), k = k0 + 2 * tq + ((part & 2) ? 8 : 0), h = h0 + r;
+                float2 v = make_float2(0.f, 0.f);
+                if (h < a.H) {
+                    const float* src = k < kR ? a.q_abs + t * a.qa_tok + static_cast<int64_t>(h) * a.qa_head + k
+                                              : a.q_rope + t * a.qr_tok + static_cast<int64_t>(h) * a.qr_head + (k - kR);
+                    v = *reinterpret_cast<const float2*>(src);
+                }
+                split_h2(v.x, v.y, qh[ks][part], ql[ks][part]);
+            }
+        }
+        if (tid < kBN) Prow[tid] = resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end);
+        __syncthreads();
+        ld.issue(a, Prow, tid);
+        tc_commit(ld, Cs, tid);
+    }
+
+    int buf = 0;
+    for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
+        const int jn = tile_start(tau + 1);
+        const bool has_next = jn < end;
+        if (tid < kBN && has_next) Prow[(buf ^ 1) * kBN + tid] = resolve_row(a, t, nkv, qpos, jn + tid, end);
+        __syncthreads();  // A
+        if (has_next) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
+
+        // ---- scores: partial sums over this warp's K-slice for 8 keys
+        {
+            float c1[4] = {0.f, 0.f, 0.f, 0.f}, cx[4] = {0.f, 0.f, 0.f, 0.f};
+            const E* brow = Cs + (8 * kh + g) * kTcCS;
+#pragma unroll
+            for (int ks = 0; ks < 9; ++ks) {
+                const int k0 = 16 * (9 * kg + ks);
+                uint32_t bh0, bh1, bl0 = 0, bl1 = 0;
+                if (F16C) {
+                    bh0 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const __half*>(brow) + k0 + 2 * tq);
+                    bh1 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const __half*>(brow) + k0 + 8 + 2 * tq);
+                } else {
+                    const float2 x0 = *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(brow) + k0 + 2 * tq);
+                    const float2 x1 = *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(brow) + k0 + 8 + 2 * tq);
+                    if (SPLIT) { split_h2(x0.x, x0.y, bh0, bl0); split_h2(x1.x, x1.y, bh1, bl1); }
+                    else { bh0 = h2bits(__floats2half2_rn(x0.x, x0.y)); bh1 = h2bits(__floats2half2_rn(x1.x, x1.y)); }
+                }
+                mma16816(c1, qh[ks], bh0, bh1);
+                if (SPLIT) {
+                    if (!F16C) mma16816(cx, qh[ks], bl0, bl1);
+                    mma16816(cx, ql[ks], bh0, bh1);
+                }
+            }
+            float* sp = Sp + kg * 256;
+            *reinterpret_cast<float2*>(sp + g * 16 + 8 * kh + 2 * tq) = make_float2(c1[0] + cx[0] * kInv2048, c1[1] + cx[1] * kInv2048);
+            *reinterpret_cast<float2*>(sp + (g + 8) * 16 + 8 * kh + 2 * tq) = make_float2(c1[2] + cx[2] * kInv2048, c1[3] + cx[3] * kInv2048);
+        }
+        __syncthreads();  // B
+
+        // ---- online softmax: thread -> (row, key)
+        {
+            const int row = tid >> 4, key = tid & 15, idx = row * 16 + key;
+            const float ssum = ((Sp[idx] + Sp[256 + idx]) + Sp[512 + idx]) + Sp[768 + idx];
+            const float sv = Prow[buf * kBN + key] >= 0 ? ssum * a.scale : neg_inf();
+            float cm = sv;
+#pragma unroll
+            for (int mk = 8; mk >= 1; mk >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, mk));
+            const float mn = fmaxf(m_run, cm);
+            float p, corr;
+            if (mn == neg_inf()) { p = 0.0f; corr = 1.0f; }
+            else {
+                p = (sv == neg_inf()) ? 0.0f : expf(sv - mn);
+                corr = (m_run == neg_inf()) ? 0.0f : expf(m_run - mn);
+            }
+            float ps = p;
+#pragma unroll
+            for (int mk = 8; mk >= 1; mk >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, mk);
+            l_run = l_run * corr + ps;
+            m_run = mn;
+            const __half ph = __float2half(p);
+            Ph[row * kPS + p_slot(key)] = ph;
+            if (SPLIT) Pl[row * kPS + p_slot(key)] = __float2half((p - __half2float(ph)) * 2048.0f);
+            if (key == 0) Corr[row] = corr;
+        }
+        __syncthreads();  // C
+
+        // ---- O += P C : warp w, columns [64 w, 64 w + 64)
+        {
+            const float c0 = Corr[g], c1v = Corr[g + 8];
+#pragma unroll
+            for (int n = 0; n < 8; ++n) { acc[n][0] *= c0; acc[n][1] *= c0; acc[n][2] *= c1v; acc[n][3] *= c1v; }
+            uint32_t ah[4], al[4];
+            ah[0] = *reinterpret_cast<const uint32_t*>(Ph + g * kPS + 2 * tq);
+            ah[1] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8) * kPS + 2 * tq);
+            ah[2] = *reinterpret_cast<const uint32_t*>(Ph + g * kPS + 2 * tq + 8);
+            ah[3] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8) * kPS + 2 * tq + 8);
+            if (SPLIT) {
+                al[0] = *reinterpret_cast<const uint32_t*>(Pl + g * kPS + 2 * tq);
+                al[1] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8) * kPS + 2 * tq);
+                al[2] = *reinterpret_cast<const uint32_t*>(Pl + g * kPS + 2 * tq + 8);
+                al[3] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8) * kPS + 2 * tq + 8);
+            }
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int col = 64 * w + 8 * n + g;
+                uint32_t bh0, bh1, bl0 = 0, bl1 = 0;
+                if (F16C) {
+                    const __half* cb = reinterpret_cast<const __half*>(Cs) + col;
+                    const unsigned short k0 = __half_as_ushort(cb[tq * kTcCS]), k1 = __half_as_ushort(cb[(tq + 4) * kTcCS]);
+                    const unsigned short k2 = __half_as_ushort(cb[(tq + 8) * kTcCS]), k3 = __half_as_ushort(cb[(tq + 12) * kTcCS]);
+                    bh0 = static_cast<uint32_t>(k0) | (static_cast<uint32_t>(k1) << 16);
+                    bh1 = static_cast<uint32_t>(k2) | (static_cast<uint32_t>(k3) << 16);
+                } else {
+                    const float* cb = reinterpret_cast<const float*>(Cs) + col;
+                    const float x0 = cb[tq * kTcCS], x1 = cb[(tq + 4) * kTcCS], x2 = cb[(tq + 8) * kTcCS], x3 = cb[(tq + 12) * kTcCS];
+                    if (SPLIT) { split_h2(x0, x1, bh0, bl0); split_h2(x2, x3, bh1, bl1); }
+                    else { bh0 = h2bits(__floats2half2_rn(x0, x1)); bh1 = h2bits(__floats2half2_rn(x2, x3)); }
+                }
+                mma16816(acc[n], ah, bh0, bh1);
+                if (SPLIT) {
+                    float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+                    if (!F16C) mma16816(tmp, ah, bl0, bl1);
+                    mma16816(tmp, al, bh0, bh1);
+                    acc[n][0] += tmp[0] * kInv2048; acc[n][1] += tmp[1] * kInv2048; acc[n][2] += tmp[2] * kInv2048; acc[n][3] += tmp[3] * kInv2048;
+                }
+            }
+        }
+        __syncthreads();  // D
+        if (has_next) tc_commit(ld, Cs, tid);
+    }
+
+    // ---- epilogue
+    __syncthreads();
+    if ((tid & 15) == 0) { Fin[tid >> 4] = l_run; Fin[16 + (tid >> 4)] = m_run; }
+    __syncthreads();
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = g + 8 * rr, h = h0 + r;
+        if (h >= a.H) continue;
+        const float l = Fin[r], m = Fin[16 + r];
+        if (a.direct) {
+            const float mult = final_mult(m, l, a.sinks, h);
+            float* o = a.out + t * a.out_tok + static_cast<int64_t>(h) * a.out_head;
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+                *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[n][2 * rr] * mult, acc[n][2 * rr + 1] * mult);
+        } else {
+            const int64_t base = (static_cast<int64_t>(h) * a.T + t) * a.nsplit + s;
+            if (nonempty || a.zero_empty) {
+                float* o = a.part + base * kR;
+#pragma unroll
+                for (int n = 0; n < 8; ++n) *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[n][2 * rr], acc[n][2 * rr + 1]);
+            }
+            if (w == 0 && tq == 0) { a.pmd[base * 2] = m; a.pmd[base * 2 + 1] = l; }
+        }
+    }
+#endif
+}
