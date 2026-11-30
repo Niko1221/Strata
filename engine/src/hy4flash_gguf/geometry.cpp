@@ -265,7 +265,7 @@ std::string describe(const Geometry& g) {
                   g.gating_func == 2 ? "sigmoid" : "softmax", (double) g.swiglu_clamp,
                   (int) g.engram_tables.size(), g.engram_heads,
                   g.engram_head_dim, g.engram_predecessors(), g.engram_total_rows,
-                  g.engram_row_bytes ? ggml_type_name(g.engram_table_type) : "type not in this shard",
+                  g.engram_row_bytes ? gguf_type_name(g.engram_table_type) : "type not in this shard",
                   g.engram_row_bytes,
                   (double) g.engram_total_rows * (double) g.engram_row_bytes / 1e9, g.max_context);
     return b;
