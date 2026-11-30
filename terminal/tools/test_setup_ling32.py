@@ -1,0 +1,192 @@
+"""inclusionAI Ling-3.2-Air in setup.py and the catalog (tools/strata_mcp.py): the family table, when it is offered, the file fetch from a configured source (and never without one),
+the engine arguments from the memory-tier plan, the model row and the install plan, the config choices read back, the setup flags.
+
+    python -m pytest tools/test_setup_ling32.py
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+import strata_mcp as M  # noqa: E402
+from strata_control import ling32_family, ling32_fit  # noqa: E402
+
+GIB = ling32_fit.GIB
+
+
+def ns(**kw) -> argparse.Namespace:
+    base = dict(tier=None, vram_budget_gib=None, ram_budget_gib=None, turbo_ssd=False, cpu_coexec=None, thinking=None, gguf_dir=None, models_dir=None, model=None, context=None, yes=True)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class Table(unittest.TestCase):
+    def test_the_family_matches_the_data(self):
+        fam = setup.LING32_FAMILIES["ling-3.2-air"]
+        self.assertEqual(list(fam["models"]), ["SQ-96"])
+        self.assertEqual((fam["arch"], fam["tag"], fam["name"]), ("ling32", "ling-3.2-air-", "ling-3.2-air"))
+        self.assertTrue(fam["ling32"])
+        self.assertIs(fam["vision"], False)
+        for name, (size, sha) in ling32_family.FILES.items():
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
+            self.assertGreater(size, 10 ** 8)
+
+    def test_it_is_not_in_the_tables_other_tests_pin(self):
+        for table in (setup.FAMILIES, setup.OWN_PATH_FAMILIES, setup.HY4_FAMILIES, setup.INKLING_FAMILIES):
+            self.assertNotIn("ling-3.2-air", table)
+
+    def test_the_cli_takes_the_family_and_the_flags(self):
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--help"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0)
+        for flag in ("ling-3.2-air", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec", "--thinking"):
+            self.assertIn(flag, r.stdout)
+        self.assertIn("faster, may change answers", " ".join(r.stdout.split()))
+        bad = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "ling-3.2-air", "--model", "SQ-64", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(bad.returncode, 0)                  # SQ-64 is a Hy4-Flash size: setup stops before any step, in plain words
+        self.assertIn("has no SQ-64 model file", bad.stdout + bad.stderr)
+
+    def test_the_model_flag_without_a_family_still_means_hy4(self):
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--model", "SQ-96", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--family hy4-flash", r.stderr)
+
+
+class Offered(unittest.TestCase):
+    def test_nothing_is_offered_without_a_source_or_a_file(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            self.assertFalse(setup.ling32_offered(ns(models_dir=d)))
+            self.assertFalse(M.Strata(HERE.parent).ling32_visible() and not os.environ.get("STRATA_LING32_SHOW"))
+
+    def test_a_source_or_a_whole_file_offers_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: "https://example.invalid/x"}):
+                self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            folder = Path(d) / "ling-3.2-air"
+            folder.mkdir()
+            f = folder / ling32_family.MODEL_FILE
+            with open(f, "wb") as fh:                      # a sparse file of the pinned size: the check is by size
+                fh.truncate(ling32_family.size_of(ling32_family.MODEL_FILE))
+            self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
+
+
+class Fetch(unittest.TestCase):
+    def tiny(self, blob: bytes):
+        return mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: (len(blob), hashlib.sha256(blob).hexdigest())})
+
+    def test_no_source_is_a_plain_failure_naming_the_variable(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), self.assertRaises(SystemExit):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                try:
+                    setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d), False)
+                finally:
+                    self.assertIn(ling32_family.SOURCE_ENV, fail.call_args[0][1])
+
+    def test_one_file_from_a_configured_source_is_downloaded_and_hash_checked(self):
+        blob = (b"ling" * 5000)[:12345]
+        with tempfile.TemporaryDirectory() as d, self.tiny(blob):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / ling32_family.MODEL_FILE).write_bytes(blob)
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    dst = setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d) / "models", False)
+                self.assertEqual(dst.read_bytes(), blob)
+                with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "download", side_effect=AssertionError("downloaded twice")):
+                    self.assertEqual(setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d) / "models", False), dst)
+            finally:
+                srv.shutdown()
+
+    def test_a_wrong_hash_is_refused(self):
+        blob = b"x" * 999
+        with tempfile.TemporaryDirectory() as d, self.tiny(blob):
+            (Path(d) / ling32_family.MODEL_FILE).write_bytes(b"y" * 999)
+            with self.assertRaises(SystemExit):
+                setup.ling32_verify(Path(d) / ling32_family.MODEL_FILE, ling32_family.MODEL_FILE, False)
+
+
+class EngineArgs(unittest.TestCase):
+    def test_the_fast_path_and_nothing_else_by_default(self):
+        args, adv = setup.ling32_engine_args(ns(), 96.0, 128.0, False, 32768)
+        self.assertEqual(adv["tier"], "A")
+        self.assertEqual(args, ["--ctx", "32768", "--chunk", "1024", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
+
+    def test_a_small_card_gets_a_small_chunk_and_the_plan_is_in_the_result(self):
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768)
+        self.assertEqual(args[args.index("--chunk") + 1], "256")
+        self.assertEqual(adv["tier"], "C")
+        self.assertNotIn("--tier", args)                         # auto: the engine plans by itself with the same rule
+
+    def test_the_persons_choices_are_flags(self):
+        args, _ = setup.ling32_engine_args(ns(tier="C", vram_budget_gib=10.0, ram_budget_gib=16.0, turbo_ssd=True, cpu_coexec=4), 24.0, 64.0, False, 32768)
+        tail = args[args.index("--tier"):]
+        self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
+
+    def test_a_unified_pool_that_holds_it_maps_the_file(self):
+        args, adv = setup.ling32_engine_args(ns(), None, 121.0, True, 32768)
+        self.assertEqual(adv["tier"], "A")
+        self.assertIn("--map-experts", args)
+        args2, adv2 = setup.ling32_engine_args(ns(), None, 64.0, True, 32768)
+        self.assertEqual(adv2["tier"], "C")
+        self.assertNotIn("--map-experts", args2)
+
+
+class ConfigAndCatalog(unittest.TestCase):
+    def test_choices_are_read_back_from_a_ling_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-ling-3.2-air-sq-96.json"
+            p.write_text(json.dumps({"exe": "component:strata-ling32", "arch": "ling32", "model_name": "ling-3.2-air-sq-96", "port": 8080, "host": "127.0.0.1",
+                                     "args": ["--model", "C:/m/Ling-3.2-Air-SQ-96.strata", "--ctx", "65536", "--chunk", "256"]}), encoding="utf-8")
+            got = setup.choices_from_config(p)
+            self.assertEqual((got["family"], got["model"], got["context"]), ("ling-3.2-air", "SQ-96", 65536))
+
+    def test_the_catalog_lists_the_family_when_shown(self):
+        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
+            s = M.Strata(HERE.parent)
+            fams = s.own_families()
+            self.assertTrue(fams["ling-3.2-air"]["ling32"])
+            self.assertIn("SQ-96", s.own_size_names())
+            size = s.own_size("ling-3.2-air", "SQ-96")
+            self.assertEqual(size["download_gb"], 86.8)
+            self.assertGreater(size["footprint_gb"], 82.0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_LING32_SHOW", None)
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
+                self.assertNotIn("ling-3.2-air", M.Strata(HERE.parent).own_families())
+
+    def test_expected_files_are_the_one_model_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), False)
+            self.assertEqual([Path(f["path"]).name for f in files], [ling32_family.MODEL_FILE])
+            self.assertEqual(files[0]["bytes"], 86_845_456_384)
+            self.assertEqual(Path(files[0]["path"]).parent, Path(d) / "ling-3.2-air")
+
+
+if __name__ == "__main__":
+    unittest.main()

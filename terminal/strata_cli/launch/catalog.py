@@ -30,7 +30,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -485,6 +485,9 @@ class Catalog:
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return list(inkling_family.CONTEXTS)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_family
+            return list(ling32_family.CONTEXTS)
         return self.contexts()
 
     def recommendation(self, hw: dict | None = None) -> dict:
@@ -586,6 +589,10 @@ class Catalog:
                         from strata_control import inkling_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in inkling_family.ALL_FILES) / 1e9
+                    elif r.family == "ling-3.2-air":
+                        from strata_control import ling32_family
+                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
+                                  if f.name in ling32_family.FILES) / 1e9
                     else:
                         got = sum(f.stat().st_size for f in folder.glob("*.gguf")
                                   if not f.name.lower().startswith("mmproj")) / 1e9
@@ -659,7 +666,7 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling"):
+        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
@@ -692,6 +699,9 @@ class Catalog:
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
             return inkling_fit.kv_cache_gb(tokens)
+        if family == "ling-3.2-air":
+            from strata_control import ling32_fit
+            return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9

@@ -63,8 +63,10 @@ def build_file(build: str = BUILD) -> str:
     return MODEL_FILE
 
 
-def files_of(vision: bool = DEFAULT_VISION) -> list[str]:
-    """The files one choice needs, in download order: the model, the Vision shard when wanted."""
+def files_of(build: str | None = None, vision: bool = DEFAULT_VISION) -> list[str]:
+    """The files one choice needs, in download order: the model, the Vision shard when wanted.  (`build` is there so the call reads like the other families' files_of(build, vision).)"""
+    if build not in (None, BUILD):
+        raise KeyError(build)
     return [MODEL_FILE] + ([VISION_FILE] if vision else [])
 
 

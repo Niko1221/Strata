@@ -265,7 +265,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini"):
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -275,7 +275,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -729,6 +729,20 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
             cfg["sampling"] = merged
 
 
+def _pairs(argv: list[str]) -> dict[str, str]:
+    """["--tier", "nvme", "--turbo-ssd"] -> {"--tier": "nvme", "--turbo-ssd": ""}: the engine flags as the Advanced table's key / value pairs."""
+    out: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        if i + 1 < len(argv) and not str(argv[i + 1]).startswith("--"):
+            out[argv[i]] = str(argv[i + 1])
+            i += 2
+        else:
+            out[argv[i]] = ""
+            i += 1
+    return out
+
+
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
                   prev: dict | None = None, defaults: dict | None = None) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
@@ -763,7 +777,9 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                   or exe_low.startswith("strata-inkling") or s.family == "inkling-2-mini")
     is_hy4 = (cfg.get("arch") == "hy4flash" or cfg.get("exe") == "component:strata-hy4"
               or exe_low.startswith("strata-hy4") or s.family == "hy4-flash")
-    is_native_strata = is_inkling or is_hy4
+    is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
+                 or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
+    is_native_strata = is_inkling or is_hy4 or is_ling32
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
@@ -791,6 +807,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     raw_args += ["--kv", eff_kv]
                 cfg["args"] = raw_args
+    elif is_ling32:
+        pass                                                 # no draft layer, no Qwen drafter: Ling-3.2-Air's speculative decoding stays off (the engine's own --spec is by hand only)
     elif s.mtp == "off" or drafting_off:                     # no draft layer for this launch (serve/server.py applies "mtp": false at every start)
         from strata_control import draft_layer              # --drafting off: the written file carries no --mtp either (it was left in before)
         cfg["mtp"] = False
@@ -808,6 +826,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
     extra = s.extra
+    if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
+        from strata_control import ling32_fit
+        if s.thinking:
+            cfg["thinking"] = s.thinking
+        mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
+        extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
+        cfg.pop("mtp", None)
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1200,7 +1225,9 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family
+        from strata_control import hy4_family, inkling_family, ling32_family
+        if getattr(self.s, "family", None) == ling32_family.FAMILY:  # inclusionAI Ling-3.2-Air: its engine is strata-ling32 (shape "ling32")
+            return ling32_family.SHAPE
         if getattr(self.s, "family", None) == hy4_family.FAMILY:     # Tencent Hy4-Flash: its engine is the component strata-hy4 (shape "hy4", strata_control/shape_engine.py)
             return hy4_family.SHAPE
         if getattr(self.s, "family", None) == inkling_family.FAMILY: # Thinking Machines Inkling-2-Mini: its engine is strata-inkling (shape "inkling2")
@@ -1222,9 +1249,14 @@ class Runner:
         from strata_control import inkling_family
         return self.s.family == inkling_family.FAMILY
 
+    def is_ling32(self) -> bool:
+        """The chosen model is inclusionAI Ling-3.2-Air: native .strata v1.1 engine (strata-ling32), one request at a time, memory tiers A / B / C, no drafter by default, no pictures yet."""
+        from strata_control import ling32_family
+        return self.s.family == ling32_family.FAMILY
+
     def is_native_strata_family(self) -> bool:
-        """A custom native .strata engine family (Hy4-Flash or Inkling-2-Mini): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling()
+        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
+        return self.is_hy4() or self.is_inkling() or self.is_ling32()
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1234,6 +1266,7 @@ class Runner:
             title = (table.get(self.s.family)
                      or (getattr(mod, "HY4_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "INKLING_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "LING32_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
@@ -1919,7 +1952,7 @@ class Runner:
         data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
         if s.model_path:
             model_dir = Path(s.model_path)
-        elif s.family in ("inkling-2-mini", "hy4-flash"):
+        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
             model_dir = data_dir / "models" / s.family
         else:
             model_dir = data_dir / "models" / (fam.get("tag", "") + s.model)
@@ -1935,14 +1968,14 @@ class Runner:
                             model_dir = prev_dir
                 except Exception:                            # noqa: BLE001
                     pass
-        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash"):
+        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
             model_dir = model_dir.parent
         try:
             backend = engine_component.detect_backend()[0]
         except Exception:                                    # noqa: BLE001
             backend = None
         pack_dir = data_dir / "packs" / tag.lower()
-        if s.family not in ("inkling-2-mini", "hy4-flash"):
+        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
             files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)   # a feed model can be one GGUF
             if backend == "sycl" and files and not (pack_dir / "experts.bin").exists() and not (
                     (pack_dir / "index.txt").exists() and (pack_dir / "tokenizer" / "vocab.json").exists()):
@@ -2356,7 +2389,7 @@ class Runner:
         from strata_control import profiles
         name = self.profile
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel())
-        if self.is_hy4():
+        if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if parallel and not self.s.parallel and self.one_request_for_dflash2(config):
             parallel = None                                  # the slots Strata fills in by itself would keep the MTP: DFlash2 answers one request at a time
@@ -3306,6 +3339,8 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
+        if self.is_ling32():
+            return "Drafting: off (speculative decoding is not used with this model)"
         if self.is_hy4():
             return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFly2 (built into the model)"
         if self.is_inkling():
