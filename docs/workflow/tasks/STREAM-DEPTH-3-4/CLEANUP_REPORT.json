@@ -30,13 +30,13 @@
     ],
     "worktrees": [
       "C:/Projects/Strata-3060Ti/engine",
-      "E:/tmp/workflow-stream-depth-docs",
       "E:/tmp/workflow-v3-render-perf"
     ]
   },
   "deletedBranches": [],
   "removedWorktrees": [
-    "E:/tmp/workflow-stream-depth"
+    "E:/tmp/workflow-stream-depth",
+    "E:/tmp/workflow-stream-depth-docs"
   ],
   "keptBranches": [
     "docs/STREAM-DEPTH-3-4-ARCHIVE",
@@ -66,6 +66,7 @@
     "implementationCommit": "8c6d52eae5f37763d27e72eaef6cd62ffa7da564",
     "eolFollowUpCommit": "e925fd087838d421a11ebc707498b8d0d5166b76",
     "docsCommit": "218697bf440ca87e5eb55fd7c9b1853c6c61bebe",
+    "cleanupCommit": "0cb7b4fe4ad270378b4d27df6d471ef047398ff2",
     "reason": "Depth 3/4 не прошли exact parity и performance gate; controlled fixed-slot probes подтвердили корректность ring adapter."
   },
   "postState": {
@@ -79,7 +80,6 @@
     ],
     "worktrees": [
       "C:/Projects/Strata-3060Ti/engine",
-      "E:/tmp/workflow-stream-depth-docs",
       "E:/tmp/workflow-v3-render-perf"
     ]
   }
