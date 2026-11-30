@@ -75,7 +75,9 @@ struct Ling32Engine::Impl {
     gpu::MoeTcWork tcw;
     std::map<long, cudaGraphExec_t> graphs;   // captured steps, key = N * 2^20 + n_logits
     std::set<long> graph_seen;                // keys that ran once eagerly (static kernel attributes are set then)
-    int* d_pos = nullptr;       // device copy of the position of the first token of the running call
+    void* mla_ws = nullptr;     // scratch of the split-K latent attention (mla_kernel > 0)
+    size_t mla_ws_bytes = 0;
+    int* d_pos = nullptr;      // device copy of the position of the first token of the running call
     int* h_pos = nullptr;       // pinned source of that copy
     void set_pos(int pos) { *h_pos = pos; cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st); }
     bool la_enabled = false;
@@ -128,6 +130,10 @@ struct Ling32Engine::Impl {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
+        if (o.mla_kernel > 0) {
+            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_kernel);
+            if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
+        }
         if (!alloc(d_pos, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
         // state
@@ -253,7 +259,11 @@ struct Ling32Engine::Impl {
         mark(L_MLA_PROJ);
         gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
-        gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
+        if (E.opt.mla_kernel > 0)
+            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, E.opt.max_ctx,
+                               E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
+        else
+            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
         mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);

@@ -117,7 +117,8 @@ struct RunOpts {
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
-    bool latent_f16 = false;            // --latent f16 (default f32)
+    int mla_kernel = 0;                 // --mla-kernel old|simt|tc|tcfast
+    bool latent_f16 = false;           // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
     std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
@@ -285,6 +286,7 @@ int cmd_run(const RunOpts& o) {
     eo.tc_moe_min_n = o.tc_moe_min_n;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
+    eo.mla_kernel = o.mla_kernel;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     size_t fr = 0, tot = 0;
@@ -513,6 +515,7 @@ int main(int argc, char** argv) {
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
+        else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(nx().c_str()));
