@@ -280,9 +280,9 @@ __device__ __forceinline__ void stc(void* c, size_t i, float v, int f32) {
 }
 
 // per token: c_lat = RMSNorm(ckv[:kv_lora]) * ln -> cache; k_pe = rope(ckv[kv_lora:]) -> cache; q's rope part rotated in place.  grid N, block 256.
-__global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, void* __restrict__ cache, int pos0, int H,
+__global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, void* __restrict__ cache, const int* __restrict__ d_pos0, int H,
                                 int nope, int rope, int kv_lora, double theta, float eps, int cache_f32, int rope_f32) {
-    const int t = blockIdx.x, pos = pos0 + t, W = kv_lora + rope;
+    const int t = blockIdx.x, pos = *d_pos0 + t, W = kv_lora + rope;
     __shared__ float sm[40];
     const float* cr = ckv + static_cast<size_t>(t) * cs;
     float ss = 0.0f;
@@ -325,9 +325,9 @@ __global__ void mla_qabs_kernel(const float* __restrict__ q, const uint16_t* __r
 
 // absorbed attention over the latent cache (online softmax, 256 keys per step).  grid (N, H), block 256; dynamic smem (kv_lora + rope + 256) floats
 constexpr int kAttBlk = 256;
-__global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __restrict__ q, const void* __restrict__ cache, int pos0, float* __restrict__ ctx, int H,
+__global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __restrict__ q, const void* __restrict__ cache, const int* __restrict__ d_pos0, float* __restrict__ ctx, int H,
                                 int nope, int rope, int kv_lora, float scale, int cache_f32) {
-    const int t = blockIdx.x, h = blockIdx.y, th = t * H + h, W = kv_lora + rope, L = pos0 + t + 1;
+    const int t = blockIdx.x, h = blockIdx.y, th = t * H + h, W = kv_lora + rope, L = *d_pos0 + t + 1;
     extern __shared__ float sh[];
     float* qa = sh;
     float* qp = sh + kv_lora;
@@ -599,17 +599,17 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
 }
 
-void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, bool cache_f32,
+void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, bool cache_f32,
               bool rope_f32, cudaStream_t s) {
-    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, cache, pos0, H, nope, rope, kv_lora, theta, eps, cache_f32 ? 1 : 0, rope_f32 ? 1 : 0);
+    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, cache, d_pos0, H, nope, rope, kv_lora, theta, eps, cache_f32 ? 1 : 0, rope_f32 ? 1 : 0);
 }
 
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s) {
     mla_qabs_kernel<<<N * H, 256, nope * sizeof(float), s>>>(q, wk_b, qabs, H, nope, rope, kv_lora);
 }
 
-void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) {
-    mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, cache, pos0, ctx, H, nope, rope, kv_lora, scale, cache_f32 ? 1 : 0);
+void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) {
+    mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, cache, d_pos0, ctx, H, nope, rope, kv_lora, scale, cache_f32 ? 1 : 0);
 }
 
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s) {

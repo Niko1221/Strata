@@ -53,10 +53,11 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 
 // ---- absorbed MLA.  cache: fp16 (or fp32 with cache_f32) [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)]; rope_f32: float32 angles like a float32 framework.
-void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,
+// d_pos0: DEVICE scalar, the position of the first token of the call (so that a captured CUDA graph can be replayed at the next position)
+void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,
               bool cache_f32, bool rope_f32, cudaStream_t s);
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s);
-void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s);
+void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.

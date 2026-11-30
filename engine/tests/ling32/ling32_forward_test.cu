@@ -50,11 +50,12 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) ids.push_back(std::atoi(t.c_str()));
     }
-    bool q8 = false, tc = false, e2e = false, trunk_only = false, lat16 = false;
+    bool q8 = false, tc = false, graph = false, e2e = false, trunk_only = false, lat16 = false;
     int n_layers_test = 0;  // --layers K: only the first K layers (with --trunk-only: the real file on a card too small for the experts)
     for (int i = 4; i < argc; ++i) {
         q8 = q8 || std::string(argv[i]) == "--q8";
         tc = tc || std::string(argv[i]) == "--tc";
+        graph = graph || std::string(argv[i]) == "--graph";
         e2e = e2e || std::string(argv[i]) == "--e2e";
         trunk_only = trunk_only || std::string(argv[i]) == "--trunk-only";
         lat16 = lat16 || std::string(argv[i]) == "--lat16";
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
     Ling32Engine E;
     EngineOptions eo;
     eo.act_q8 = q8;
+    eo.cuda_graph = graph;
     eo.tc_min_n = tc ? 16 : 0;
     eo.tc_moe_min_n = tc ? 16 : 0;   // --tc: fp16 tensor-core projections (rounding of the activations to fp16: informational like Q8 on this near-tie fixture)
     eo.head_q8 = false;

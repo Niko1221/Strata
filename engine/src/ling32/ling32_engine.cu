@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <set>
 
 namespace strata::ling32 {
 
@@ -71,6 +73,11 @@ struct Ling32Engine::Impl {
     std::vector<int*> h_ridx;
     std::vector<float*> h_rw;
     gpu::MoeTcWork tcw;
+    std::map<long, cudaGraphExec_t> graphs;   // captured steps, key = N * 2^20 + n_logits
+    std::set<long> graph_seen;                // keys that ran once eagerly (static kernel attributes are set then)
+    int* d_pos = nullptr;       // device copy of the position of the first token of the running call
+    int* h_pos = nullptr;       // pinned source of that copy
+    void set_pos(int pos) { *h_pos = pos; cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st); }
     bool la_enabled = false;
     // profiling: event marks between sections
     enum Lab { L_EMBED, L_KDA_PROJ, L_KDA_REC, L_KDA_OUT, L_MLA_PROJ, L_MLA_ATT, L_MLA_OUT, L_DENSE, L_ROUTER, L_SHARED, L_MOE_GU, L_MOE_DN, L_HEAD, L_N };
@@ -121,6 +128,7 @@ struct Ling32Engine::Impl {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
+        if (!alloc(d_pos, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
         // state
         S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
@@ -188,7 +196,11 @@ struct Ling32Engine::Impl {
         f(ridx); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
+        for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
+        graphs.clear();
         gpu::moe_tc_free(tcw);
+        f(d_pos);
+        if (h_pos) { cudaFreeHost(h_pos); h_pos = nullptr; }
         for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
         for (int ki = 0; ki < 2; ++ki) {
             for (auto*& p : d_pred[ki]) f(p);
@@ -239,9 +251,9 @@ struct Ling32Engine::Impl {
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
         mark(L_MLA_PROJ);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], pos0, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st);
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
-        gpu::mla_attn(qabs, q, cache[il], pos0, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
+        gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
         mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);
@@ -328,6 +340,26 @@ struct Ling32Engine::Impl {
         snap_used[r] = true;
     }
 
+    // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
+    void enqueue_body(int N, int n_logits, int pos0) {
+        mark(L_EMBED);
+        gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
+        mark(L_EMBED);
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (E.opt.capture) capture_in(il, N);
+            layer(il, N, pos0);
+            if (E.opt.capture) capture_out(il, N);
+        }
+        if (n_logits > 0) {
+            float* xl = x + static_cast<size_t>(N - n_logits) * c.D;
+            gpu::rmsnorm(xl, m.final_norm, c.eps, h, n_logits, c.D, st);
+            Act a;
+            if (E.opt.head_q8) { gpu::quant_q8(h, q8[0], n_logits, c.D, false, st); a = {q8[0], true}; } else a = {h, false};
+            gpu::gemv_sk(m.head.p, m.head.code, m.head.rows, m.head.cols, a.p, a.q8, n_logits, logits, c.V, false, st);
+        }
+        mark(L_HEAD);
+    }
+
     void layer(int il, int N, int pos0) {
         const Layer& L = m.layers[il];
         if (E.opt.lookahead && la_enabled) lookahead_at(il, N);
@@ -395,28 +427,36 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
     if (n_logits > N) n_logits = N;
     const auto t0 = std::chrono::steady_clock::now();
     I.la_enabled = true;
+    I.set_pos(pos_);
     cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
     I.nev = 0;
-    I.mark(Impl::L_EMBED);
-    gpu::embed_s8k(m_->embed.p, c.D, I.ids, N, I.x, I.st);
-    I.mark(Impl::L_EMBED);
-    for (int il = 0; il < c.n_layers; ++il) {
-        if (opt.capture) I.capture_in(il, N);
-        I.layer(il, N, pos_);
-        if (opt.capture) I.capture_out(il, N);
-    }
-    if (n_logits > 0) {
-        float* xl = I.x + static_cast<size_t>(N - n_logits) * c.D;
-        gpu::rmsnorm(xl, m_->final_norm, c.eps, I.h, n_logits, c.D, I.st);
-        Act a;
-        if (opt.head_q8) { gpu::quant_q8(I.h, I.q8[0], n_logits, c.D, false, I.st); a = {I.q8[0], true}; } else a = {I.h, false};
-        gpu::gemv_sk(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, a.p, a.q8, n_logits, I.logits, c.V, false, I.st);
-        if (logits) {
-            logits->resize(static_cast<size_t>(n_logits) * c.V);
-            cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
+    const bool use_graph = opt.cuda_graph && N <= opt.graph_max_n && !opt.lookahead && !opt.capture && !opt.profile && !provider_;
+    if (use_graph) {
+        const long key = static_cast<long>(N) * (1L << 20) + n_logits;
+        auto it = I.graphs.find(key);
+        if (it == I.graphs.end() && I.graph_seen.count(key)) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            if (cudaStreamBeginCapture(I.st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                I.enqueue_body(N, n_logits, pos_);
+                if (cudaStreamEndCapture(I.st, &g) == cudaSuccess && g && cudaGraphInstantiate(&ex, g, 0ULL) == cudaSuccess) it = I.graphs.emplace(key, ex).first;
+                if (g) cudaGraphDestroy(g);
+            }
+            cudaGetLastError();
         }
+        if (it != I.graphs.end()) {
+            cudaGraphLaunch(it->second, I.st);
+        } else {
+            I.graph_seen.insert(key);
+            I.enqueue_body(N, n_logits, pos_);
+        }
+    } else {
+        I.enqueue_body(N, n_logits, pos_);
     }
-    I.mark(Impl::L_HEAD);
+    if (n_logits > 0 && logits) {
+        logits->resize(static_cast<size_t>(n_logits) * c.V);
+        cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
+    }
     cudaError_t e = cudaStreamSynchronize(I.st);
     I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
@@ -432,6 +472,7 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
 bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0) {
     Impl& I = *p_;
     const Cfg& c = m_->cfg;
+    I.set_pos(pos0);
     cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
     I.layer(il, N, pos0);
     x_out.resize(static_cast<size_t>(N) * c.D);
