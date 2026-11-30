@@ -41,7 +41,7 @@ void ck(cudaError_t e, const char* what = "") {
 struct Dev {
     void* p = nullptr;
     size_t n = 0;
-    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes ? bytes : 1), "malloc"); }
+    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes ? bytes : 1), "malloc"); ck(cudaMemset(p, 0, bytes ? bytes : 1), "zero"); }   // zeroed: initcheck must only see the kernels' own reads
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     template <class T> T* as() const { return static_cast<T*>(p); }

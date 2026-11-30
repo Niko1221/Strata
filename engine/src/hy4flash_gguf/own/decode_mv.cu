@@ -1,4 +1,4 @@
-// Strata's own decode matvec family for Q4_K / Q6_K / Q8_0 weights against rule E activation images.
+// Strata's own decode matvec family for Q4_K / Q6_K / Q8_0 weights against rule E decode activation images.
 // Clean-room (FORMAT-SPEC.md, act_format.hpp and public maths only). One templated kernel serves every variant: the
 // variants differ only in how an "item" (one weight matrix applied to up to NC activation columns) is addressed.
 //
@@ -6,15 +6,16 @@
 // item: S = R (or 2R) independent "streams" of weights share each activation load.  Reduction contract (see
 // own_decode.hpp): each lane keeps one fp32 partial per (stream, column), fed in a fixed order by the lane's fixed share
 // of the row's blocks:
-//   Q8_0: warp iteration it covers blocks 8*it .. 8*it+7; lane = 4*(block % 8) + part, part = 8 of the 32 int8.
-//   Q4_K: one 256-superblock a warp iteration; lane = 8*g + m reads qs word 8g+m (g: 64-element group, m: 4 bytes) and so
-//         owns elements 4m..4m+3 of sub-blocks 2g and 2g+1; lane m == 0 also applies the minimum terms of both.
+//   Q8_0: warp iteration it covers blocks 16*it .. 16*it+15; lane = 2*(block % 16) + part, part = 16 of the 32 int8.
+//   Q4_K: warp iteration it covers superblocks 4*it .. 4*it+3; lane = 8*sbl + 4*hf + g (sbl: superblock, g: 64-element
+//         group = sub-blocks 2g, 2g+1, hf: half of the 32-byte quant slice) owns 16 elements of each of the two sub-blocks;
+//         the hf == 0 lane also applies the minimum terms.
 //   Q6_K: two superblocks a warp iteration (half-warp each); lane = 16*h + 8*n + u reads 4 consecutive quants of the
 //         four 32-runs p = 0..3 of 128-half n (16 elements), one exact int32 dot a run, scaled by its sub-block scale.
 // then the 32 partials are added by xor-butterfly 16, 8, 4, 2, 1.  R, pairing, window, grouped and multi-column
 // launches therefore give each output the same bits.
 //
-// Activation images must be 8-byte aligned (blocks are 40 bytes, so every block then is too).
+// Decode activation images (own_decode.hpp) must be 16-byte aligned.
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -87,107 +88,142 @@ struct WType<kTypeQ6_K> {
 //   q of block b: xc + 32 b;  d of block b: float at xc + K + 4 b;  s of block b: float at xc + K + dsz + 4 b.
 
 template <int NC, int S>
-__device__ __forceinline__ void row_q8_0(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int K, int nc,
-                                         int lane, float (&acc)[S][NC]) {
-    // lane = 2 * (block % 16) + part: 16 of the 32 quants of one block
-    const int part = lane & 1;
-    const int bl = lane >> 1;
-#pragma unroll 2
-    for (int b0 = 0; b0 < nb; b0 += 16) {
-        const int b = b0 + bl;
-        if (b < nb) {
-            float dw[S];
-            unsigned v[S][4];
+struct Q8Tile {   // one warp iteration's loads of one lane: S weight streams and NC activation columns
+    float dw[S];
+    unsigned v[S][4];
+    float da[NC];
+    int4 a[NC];
+};
+
+template <int NC, int S>
+__device__ __forceinline__ void q8_load(Q8Tile<NC, S>& t, const char* const (&wr)[S], const char* xb, size_t cs, int K, int nc,
+                                        int b, int part) {
 #pragma unroll
-            for (int s = 0; s < S; ++s) {
-                const char* wp = wr[s] + 34 * b;
-                dw[s] = (DEC_ABLATE == 2) ? 0.5f : h2f(ld_u16(wp));
-                // the 16 quants start at wp + 2 + 16 part, 2-byte aligned: four aligned words from the word below, the
-                // tail as a 16-bit load (never a byte past the block), and a funnel shift when the start is odd-halfword
-                const char* a = wp + 2 + 16 * part;
-                const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
-                const char* base = reinterpret_cast<const char*>(ua & ~static_cast<std::uintptr_t>(3));
-                const unsigned sh = static_cast<unsigned>(ua & 2u) * 8u;
-                const unsigned w0 = (DEC_ABLATE == 2) ? (unsigned) b : ld_u32(base), w1 = (DEC_ABLATE == 2) ? (unsigned) (b * 3) : ld_u32(base + 4), w2 = (DEC_ABLATE == 2) ? (unsigned) (b + s) : ld_u32(base + 8), w3 = (DEC_ABLATE == 2) ? (unsigned) (b ^ s) : ld_u32(base + 12);
-                const unsigned t = (DEC_ABLATE == 2) ? 7u : ld_u16(a + 14);
-                v[s][0] = __funnelshift_r(w0, w1, sh);
-                v[s][1] = __funnelshift_r(w1, w2, sh);
-                v[s][2] = __funnelshift_r(w2, w3, sh);
-                v[s][3] = __funnelshift_r(w3, t, sh);
-            }
+    for (int s = 0; s < S; ++s) {
+        const char* wp = wr[s] + 34 * b;
+        t.dw[s] = (DEC_ABLATE == 2) ? 0.5f : h2f(ld_u16(wp));
+        // the 16 quants start at wp + 2 + 16 part, 2-byte aligned: four aligned words from the word below, the tail as a
+        // 16-bit load (never a byte past the block), and a funnel shift when the start is odd-halfword
+        const char* a = wp + 2 + 16 * part;
+        const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+        const char* base = reinterpret_cast<const char*>(ua & ~static_cast<std::uintptr_t>(3));
+        const unsigned sh = static_cast<unsigned>(ua & 2u) * 8u;
+        const unsigned w0 = (DEC_ABLATE == 2) ? (unsigned) b : ld_u32(base), w1 = (DEC_ABLATE == 2) ? (unsigned) (b * 3) : ld_u32(base + 4),
+                       w2 = (DEC_ABLATE == 2) ? (unsigned) (b + s) : ld_u32(base + 8), w3 = (DEC_ABLATE == 2) ? (unsigned) (b ^ s) : ld_u32(base + 12);
+        const unsigned tl = (DEC_ABLATE == 2) ? 7u : ld_u16(a + 14);
+        t.v[s][0] = __funnelshift_r(w0, w1, sh);
+        t.v[s][1] = __funnelshift_r(w1, w2, sh);
+        t.v[s][2] = __funnelshift_r(w2, w3, sh);
+        t.v[s][3] = __funnelshift_r(w3, tl, sh);
+    }
 #pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                if (j < nc) {
-                    const char* xc = xb + j * cs;
-                    const float da = (DEC_ABLATE == 1) ? 1.0f + 0.01f * (float) (b + j) : ld_f32(xc + K + 4 * b);
-                    const int4 a = (DEC_ABLATE == 1) ? make_int4(b + j, b * j, b ^ j, b - j) : ld_i32x4(xc + 32 * (size_t) b + 16 * part);
-#pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        int sum = dp4a_s8(static_cast<int>(v[s][0]), a.x, 0);
-                        sum = dp4a_s8(static_cast<int>(v[s][1]), a.y, sum);
-                        sum = dp4a_s8(static_cast<int>(v[s][2]), a.z, sum);
-                        sum = dp4a_s8(static_cast<int>(v[s][3]), a.w, sum);
-                        acc[s][j] = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw[s], da), acc[s][j]);
-                    }
-                }
-            }
+    for (int j = 0; j < NC; ++j) {
+        if (j < nc) {
+            const char* xc = xb + j * cs;
+            t.da[j] = (DEC_ABLATE == 1) ? 1.0f + 0.01f * (float) (b + j) : ld_f32(xc + K + 4 * b);
+            t.a[j] = (DEC_ABLATE == 1) ? make_int4(b + j, b * j, b ^ j, b - j) : ld_i32x4(xc + 32 * (size_t) b + 16 * part);
         }
     }
 }
 
 template <int NC, int S>
+__device__ __forceinline__ void row_q8_0(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int K, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    // lane = 2 * (block % 16) + part: 16 of the 32 quants of one block. The loads of the next warp iteration are issued
+    // before the current one is computed (the DRAM latency, not the arithmetic, is what the loop must hide).
+    const int part = lane & 1;
+    const int bl = lane >> 1;
+    Q8Tile<NC, S> cur, nxt;
+    if (bl < nb) q8_load<NC, S>(cur, wr, xb, cs, K, nc, bl, part);
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int b = b0 + bl;
+        if (b0 + 16 + bl < nb) q8_load<NC, S>(nxt, wr, xb, cs, K, nc, b0 + 16 + bl, part);
+        if (b < nb) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int sum = dp4a_s8(static_cast<int>(cur.v[s][0]), cur.a[j].x, 0);
+                        sum = dp4a_s8(static_cast<int>(cur.v[s][1]), cur.a[j].y, sum);
+                        sum = dp4a_s8(static_cast<int>(cur.v[s][2]), cur.a[j].z, sum);
+                        sum = dp4a_s8(static_cast<int>(cur.v[s][3]), cur.a[j].w, sum);
+                        acc[s][j] = __fmaf_rn(static_cast<float>(sum), __fmul_rn(cur.dw[s], cur.da[j]), acc[s][j]);
+                    }
+                }
+            }
+        }
+        cur = nxt;
+    }
+}
+
+// Q4_K.  A warp iteration covers four superblocks; lane = 8 * sbl + 4 * hf + g: superblock sbl of the iteration, g the
+// 64-element group (sub-blocks 2g and 2g+1), hf which 16-byte half of the group's 32-byte quant slice.  A lane owns 16
+// elements of each of the two sub-blocks (four dp4a each), so the activation comes in two 16-byte loads a column and the
+// scale arithmetic is done once for 32 elements.  The minimum terms of a sub-block are applied by its hf == 0 lane.
+template <int NC, int S>
 __device__ __forceinline__ void row_q4_k(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, size_t dsz,
                                          int nc, int lane, float (&acc)[S][NC]) {
-    const int g = lane >> 3;
-    const int m = lane & 7;
+    const int sbl = lane >> 3;
+    const int hf = (lane >> 2) & 1;
+    const int g = lane & 3;
     const unsigned sh = (g & 1) * 16;
     const bool hi = g >= 2;
-#pragma unroll 2
-    for (int sb = 0; sb < nsb; ++sb) {
-        unsigned dd[S], w0[S], w1[S], w2[S], qs[S];
+#pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb < nsb) {
+            unsigned dd[S], w0[S], w1[S], w2[S], qs[S][4];
 #pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const char* p = wr[s] + 144 * sb;
-            dd[s] = ld_u32(p);
-            w0[s] = ld_u32(p + 4);
-            w1[s] = ld_u32(p + 8);
-            w2[s] = ld_u32(p + 12);
-            qs[s] = ld_u32(p + 16 + 32 * g + 4 * m);
-        }
-        float dsc0[S], dsc1[S], mm0[S], mm1[S];
-        int lo4[S], hi4[S];
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 144 * sb;
+                dd[s] = ld_u32(p);
+                w0[s] = ld_u32(p + 4);
+                w1[s] = ld_u32(p + 8);
+                w2[s] = ld_u32(p + 12);
+                const char* q = p + 16 + 32 * g + 16 * hf;
 #pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const unsigned a0 = w0[s] >> sh, a1 = w1[s] >> sh, a2 = w2[s] >> sh;
-            const float d = h2f(dd[s] & 0xffffu), dmin = h2f(dd[s] >> 16);
-            // the two 6-bit scales and minimums of sub-blocks 2g, 2g+1, one per byte (FORMAT-SPEC section 3)
-            const unsigned scp = hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
-            const unsigned mnp = hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
-            dsc0[s] = __fmul_rn(d, static_cast<float>(scp & 0xffu));
-            dsc1[s] = __fmul_rn(d, static_cast<float>((scp >> 8) & 0xffu));
-            mm0[s] = m == 0 ? __fmul_rn(dmin, static_cast<float>(mnp & 0xffu)) : 0.0f;
-            mm1[s] = m == 0 ? __fmul_rn(dmin, static_cast<float>((mnp >> 8) & 0xffu)) : 0.0f;
-            lo4[s] = static_cast<int>(qs[s] & 0x0f0f0f0fu);
-            hi4[s] = static_cast<int>((qs[s] >> 4) & 0x0f0f0f0fu);
-        }
+                for (int i = 0; i < 4; ++i) qs[s][i] = ld_u32(q + 4 * i);
+            }
+            float dsc0[S], dsc1[S], mm0[S], mm1[S];
 #pragma unroll
-        for (int j = 0; j < NC; ++j) {
-            if (j < nc) {
-                const char* xc = xb + j * cs;
-                const size_t blk = 8 * (size_t) sb + 2 * g;   // the lane's two sub-blocks are blocks blk, blk + 1
-                const float2 ds0 = ld_f32x2(xc + K + 4 * blk);
-                const float2 ss0 = ld_f32x2(xc + K + dsz + 4 * blk);
-                const int q0 = ld_i32(xc + 32 * blk + 4 * m), q1 = ld_i32(xc + 32 * blk + 32 + 4 * m);
+            for (int s = 0; s < S; ++s) {
+                const unsigned a0 = w0[s] >> sh, a1 = w1[s] >> sh, a2 = w2[s] >> sh;
+                const float d = h2f(dd[s] & 0xffffu), dmin = h2f(dd[s] >> 16);
+                // the two 6-bit scales and minimums of sub-blocks 2g, 2g+1, one per byte (FORMAT-SPEC section 3)
+                const unsigned scp = hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
+                const unsigned mnp = hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
+                dsc0[s] = __fmul_rn(d, static_cast<float>(scp & 0xffu));
+                dsc1[s] = __fmul_rn(d, static_cast<float>((scp >> 8) & 0xffu));
+                mm0[s] = hf == 0 ? __fmul_rn(dmin, static_cast<float>(mnp & 0xffu)) : 0.0f;
+                mm1[s] = hf == 0 ? __fmul_rn(dmin, static_cast<float>((mnp >> 8) & 0xffu)) : 0.0f;
+            }
 #pragma unroll
-                for (int s = 0; s < S; ++s) {
-                    const int i0 = dp4a_s8(lo4[s], q0, 0);
-                    const int i1 = dp4a_s8(hi4[s], q1, 0);
-                    float a = acc[s][j];
-                    a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0[s], ds0.x), a);
-                    a = __fmaf_rn(-mm0[s], ss0.x, a);
-                    a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1[s], ds0.y), a);
-                    a = __fmaf_rn(-mm1[s], ss0.y, a);
-                    acc[s][j] = a;
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const char* xc = xb + j * cs;
+                    const size_t blk = 8 * (size_t) sb + 2 * g;   // the lane's two sub-blocks are blocks blk, blk + 1
+                    const float2 ds = ld_f32x2(xc + K + 4 * blk);
+                    const float2 ss = ld_f32x2(xc + K + dsz + 4 * blk);
+                    const int4 qa = ld_i32x4(xc + 32 * blk + 16 * hf);
+                    const int4 qb = ld_i32x4(xc + 32 * blk + 32 + 16 * hf);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int i0 = dp4a_s8(static_cast<int>(qs[s][0] & 0x0f0f0f0fu), qa.x, 0);
+                        i0 = dp4a_s8(static_cast<int>(qs[s][1] & 0x0f0f0f0fu), qa.y, i0);
+                        i0 = dp4a_s8(static_cast<int>(qs[s][2] & 0x0f0f0f0fu), qa.z, i0);
+                        i0 = dp4a_s8(static_cast<int>(qs[s][3] & 0x0f0f0f0fu), qa.w, i0);
+                        int i1 = dp4a_s8(static_cast<int>((qs[s][0] >> 4) & 0x0f0f0f0fu), qb.x, 0);
+                        i1 = dp4a_s8(static_cast<int>((qs[s][1] >> 4) & 0x0f0f0f0fu), qb.y, i1);
+                        i1 = dp4a_s8(static_cast<int>((qs[s][2] >> 4) & 0x0f0f0f0fu), qb.z, i1);
+                        i1 = dp4a_s8(static_cast<int>((qs[s][3] >> 4) & 0x0f0f0f0fu), qb.w, i1);
+                        float a = acc[s][j];
+                        a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0[s], ds.x), a);
+                        a = __fmaf_rn(-mm0[s], ss.x, a);
+                        a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1[s], ds.y), a);
+                        a = __fmaf_rn(-mm1[s], ss.y, a);
+                        acc[s][j] = a;
+                    }
                 }
             }
         }
@@ -291,22 +327,26 @@ struct DArgs {
 /// up to NC consecutive entries with the same matrix index, which share the weight loads.
 /// R rows a warp; PAIR adds the same rows of the second matrix.
 template <int T, int NC, bool PAIR, int MODE, int R>
-__global__ void __launch_bounds__(kBlockThreads) mv_kernel(const DArgs a) {
+__global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_kernel(const DArgs a) {
     constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * R;
+    // MODE 0: the column chunks of one row block are ADJACENT blocks (the fastest grid index), so that two chunks reading the
+    // same weight rows run together and the second read is served by the L2 instead of DRAM
+    const int nchunk = (a.ncols + NC - 1) / NC;
+    const int chunk = MODE == 0 ? static_cast<int>(blockIdx.x % nchunk) : 0;
+    const int rblk = MODE == 0 ? static_cast<int>(blockIdx.x / nchunk) : static_cast<int>(blockIdx.x);
+    const int row0 = (rblk * kWarpsPerBlock + (threadIdx.x >> 5)) * R;
     if (row0 >= a.n_out) return;
     constexpr size_t kBlk = WType<T>::kBlockBytes;
     const size_t wrow_bytes = (size_t) (a.n_in / WType<T>::kBlockElems) * kBlk;
-    const int nchunk = (a.ncols + NC - 1) / NC;
     for (int item = blockIdx.y; item < a.items; item += gridDim.y) {
         int g, nc;
         const char* xb;
         size_t cs;
         size_t yoff;
         if (MODE == 0) {
-            g = item / nchunk;
-            const int c0 = (item - g * nchunk) * NC;
+            g = item;
+            const int c0 = chunk * NC;
             nc = min(NC, a.ncols - c0);
             xb = a.x + (size_t) g * a.xs + (size_t) c0 * a.rowb;
             cs = a.rowb;
@@ -366,7 +406,8 @@ template <int T, int NC, bool PAIR, int MODE, int R>
 void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
     const int cap = std::min(grid_y_cap, kMaxGridY);
     const int rows_per_block = kWarpsPerBlock * R;
-    const dim3 grid((unsigned) ((a.n_out + rows_per_block - 1) / rows_per_block), (unsigned) std::max(1, std::min(a.items, cap)), 1);
+    const int nchunk = MODE == 0 ? (a.ncols + NC - 1) / NC : 1;
+    const dim3 grid((unsigned) (((a.n_out + rows_per_block - 1) / rows_per_block) * nchunk), (unsigned) std::max(1, std::min(a.items, cap)), 1);
     mv_kernel<T, NC, PAIR, MODE, R><<<grid, kBlockThreads, 0, s>>>(a);
 }
 
@@ -378,7 +419,7 @@ void launch_r(const DArgs& a, int cap, cudaStream_t s) {
     int r = RMAX;
     const int forced = g_rows_override.load(std::memory_order_relaxed);
     if (forced > 0) r = forced < RMAX ? forced : RMAX;
-    else while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items < 6144) r >>= 1;
+    else while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items * ((a.ncols + NC - 1) / NC) < 1024) r >>= 1;
     if constexpr (RMAX >= 4) {
         if (r >= 4) return launch<T, NC, PAIR, MODE, 4>(a, cap, s);
     }
@@ -393,12 +434,10 @@ void launch_nc(int nc_max, const DArgs& a, int cap, cudaStream_t s) {
     // Q8_0 weights cost five load requests a block, so more rows a warp than 2 stops paying there; a pair carries two
     // matrices already and takes half the rows.
     constexpr int kWide = (T == kTypeQ8_0) ? 2 : 4;
-    if (MODE == 1) return launch_r<T, 4, PAIR, MODE, 2>(a, cap, s);   // runs of up to 4 entries share a weight load
     if (nc_max <= 1) launch_r<T, 1, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
     else if (nc_max <= 2) launch_r<T, 2, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
-    else if (nc_max <= 4) launch_r<T, 4, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
-    else if (nc_max <= 8) launch_r<T, 8, PAIR, MODE, PAIR ? 1 : 2>(a, cap, s);
-    else launch_r<T, 16, PAIR, MODE, 1>(a, cap, s);
+    else if (nc_max <= 4) launch_r<T, 4, PAIR, MODE, PAIR ? 1 : kWide>(a, cap, s);
+    else launch_r<T, 8, PAIR, MODE, PAIR ? 1 : 2>(a, cap, s);
 }
 
 template <bool PAIR, int MODE>
@@ -422,7 +461,7 @@ void check_shape(const char* who, int type, int n_in, int n_out, int ncols, cons
                                     std::to_string(type));
 }
 
-int nc_for(int nc_max) { return nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 ? 4 : nc_max <= 8 ? 8 : 16; }
+int nc_for(int nc_max) { return nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 ? 4 : 8; }
 
 /// One matrix per group (stride ws), `ncols` columns, optionally paired, mode 0.
 bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const void* w2, size_t ws2, const void* x,
@@ -434,9 +473,7 @@ bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const vo
     }
     check_shape(who, type, n_in, n_out, ncols, stream);
     if (n_group < 1) return true;
-    const int nc_max = std::min(ncols, 16);
-    const int nc = nc_for(nc_max);
-    const int nchunk = (ncols + nc - 1) / nc;
+    const int nc_max = std::min(ncols, 8);
     DArgs a{};
     a.w0 = static_cast<const char*>(w1);
     a.ws0 = ws1;
@@ -453,13 +490,13 @@ bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const vo
     a.n_out = n_out;
     a.ncols = ncols;
     a.n_group = n_group;
-    a.items = n_group * nchunk;
+    a.items = n_group;
     const auto s = static_cast<cudaStream_t>(stream);
     return w2 != nullptr ? launch_type<true, 0>(type, nc_max, a, grid_cap, s) : launch_type<false, 0>(type, nc_max, a, grid_cap, s);
 }
 
 bool run_window(const char* who, int type, const void* w1, size_t ws1, const void* w2, size_t ws2, const void* x,
-                size_t xs, float* y1, float* y2, int n_in, int n_out, int n_group, void* stream, const int32_t* idx) {
+                size_t xs, float* y1, float* y2, int n_in, int n_out, int n_group, void* stream, const int32_t* idx, int tokens) {
     if (!mmvq_supported(type)) return false;
     check_shape(who, type, n_in, n_out, 1, stream);
     if (idx == nullptr) throw std::invalid_argument(std::string(who) + ": the window needs its index array");
@@ -482,7 +519,9 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
     a.n_group = n_group;
     a.items = n_group;
     const auto s = static_cast<cudaStream_t>(stream);
-    return w2 != nullptr ? launch_type<true, 1>(type, 8, a, kMaxGridY, s) : launch_type<false, 1>(type, 8, a, kMaxGridY, s);
+    // the longest run of one expert is the number of tokens of the window: that many columns a leader (0: entries / 16)
+    const int nc_max = std::min(8, std::max(1, tokens > 0 ? tokens : (n_group + 15) / 16));
+    return w2 != nullptr ? launch_type<true, 1>(type, nc_max, a, kMaxGridY, s) : launch_type<false, 1>(type, nc_max, a, kMaxGridY, s);
 }
 
 }  // namespace
@@ -561,14 +600,14 @@ bool mmvq_window(int type, const void* weights, std::size_t w_stride, const void
                  std::size_t w_stride2, float* y2) {
     if ((weights2 == nullptr) != (y2 == nullptr)) return false;
     return run_window("mmvq_window", type, weights, w_stride, weights2, w_stride2, x, x_stride, y, y2, n_in, n_out,
-                      n_group, stream, sorted_ids);
+                      n_group, stream, sorted_ids, 0);
 }
 
 bool mmvq_window_pair(int type, const void* gate, std::size_t gate_stride, const void* up, std::size_t up_stride,
                       const void* x, std::size_t x_stride, float* ygate, float* yup, int ni, int no, int entries,
-                      const int32_t* indices, int, void* stream) {
+                      const int32_t* indices, int tokens, void* stream) {
     return run_window("mmvq_window_pair", type, gate, gate_stride, up, up_stride, x, x_stride, ygate, yup, ni, no,
-                      entries, stream, indices);
+                      entries, stream, indices, tokens);
 }
 
 bool mmvq_window_striped_pair(int type, const void* gate, std::size_t gs, const void* up, std::size_t us,

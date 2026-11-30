@@ -34,21 +34,27 @@ cudaStream_t S;
 int g_iters = 300;
 double g_peak = 448;
 
+/// ms per call: the median of five timed batches of g_iters calls (the box is shared, one batch is noisy by 10 %)
 double time_ms(const std::function<void(int)>& fn) {
     for (int i = 0; i < 20; ++i) fn(i);
     ck(cudaStreamSynchronize(S));
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    cudaEventRecord(a, S);
-    for (int i = 0; i < g_iters; ++i) fn(i);
-    cudaEventRecord(b, S);
-    ck(cudaEventSynchronize(b));
-    float ms = 0;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    return ms / g_iters;
+    std::vector<double> batch;
+    for (int rep = 0; rep < 5; ++rep) {
+        cudaEvent_t a, b;
+        cudaEventCreate(&a);
+        cudaEventCreate(&b);
+        cudaEventRecord(a, S);
+        for (int i = 0; i < g_iters; ++i) fn(i + rep * g_iters);
+        cudaEventRecord(b, S);
+        ck(cudaEventSynchronize(b));
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        batch.push_back(ms / g_iters);
+    }
+    std::sort(batch.begin(), batch.end());
+    return batch[2];
 }
 
 size_t rb(int type, int K) { return own::mmvq_weight_bytes(type, K, 1); }
