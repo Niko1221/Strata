@@ -41,11 +41,13 @@ add_library(ling32_core STATIC
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
   ling32_file.cpp
-  ling32_selfcheck.cpp)
+  ling32_selfcheck.cpp
+  ling32_cpu_expert.cpp)
 target_include_directories(ling32_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(ling32_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ling32_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
 endif()
 
 add_executable(strata-ling32 ling32_main.cpp)
@@ -105,6 +107,10 @@ if(LING32_CUDA)
   target_link_libraries(mla_latent_attn_bench PRIVATE ling32_gpu)
   target_include_directories(mla_latent_attn_bench PRIVATE ${engine_root}/src)
   set_target_properties(mla_latent_attn_bench PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_executable(ling32_cpu_expert_test ${_tests_dir}/ling32_cpu_expert_test.cu)
+  target_link_libraries(ling32_cpu_expert_test PRIVATE ling32_gpu)
+  set_target_properties(ling32_cpu_expert_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_test(NAME ling32_cpu_expert_test COMMAND ling32_cpu_expert_test)
   add_executable(ling32_model_test ${_tests_dir}/ling32_model_test.cu)
   target_link_libraries(ling32_model_test PRIVATE ling32_gpu)
   set_target_properties(ling32_model_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)

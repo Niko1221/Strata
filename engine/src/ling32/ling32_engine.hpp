@@ -87,10 +87,20 @@ public:
         // Multi-pass layers (L32-TIER): after prepare(), passes() >= 1 says how many times the engine runs gu / act / dn for this layer; pass j >= 1 uses next_pass(j, stream), a table
         // whose non-null entries are the experts of that pass.  A kernel skips a null entry, and the results of the other passes' pairs stay as they are.
         virtual int passes() { return 1; }
+        // called right before prepare(): the device routing weights [N * top_k] and the pair rows of ye [N * top_k, D] of this layer (--turbo-ssd renormalises the weights and clears skipped rows)
+        virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
         virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }
         // the forward() boundaries (the store counts tokens, and drops predictions of an earlier forward)
         virtual void begin_forward(int /*n_tokens*/) {}
         virtual void end_forward() {}
+        // CPU co-execution of cold misses (L32-TIER; float activations only, single-token layers).  cpu_pending() after prepare(): some pairs of this layer are computed on the CPU, whose table entry
+        // points to a stub slab (only its S_xd is real).  cpu_begin hands over the layer buffers; the CPU gu result is copied into gu before moe_act, the CPU dn runs while the GPU runs
+        // moe_dn, and its result is copied into ye before moe_combine.  The CPU arithmetic is bit-identical to the kernels (ling32_cpu_expert.hpp).
+        virtual bool cpu_pending() { return false; }
+        virtual void cpu_begin(int /*il*/, int /*n_tokens*/, const float* /*d_ah*/, float* /*d_gu*/, float* /*d_actp*/, float* /*d_ye*/, void* /*stream*/) {}
+        virtual void cpu_after_gu(void* /*stream*/) {}
+        virtual void cpu_after_act(void* /*stream*/) {}
+        virtual void cpu_before_combine(void* /*stream*/) {}
     };
     void set_expert_provider(ExpertProvider* p) { provider_ = p; }
     const LookaheadStats& lookahead_stats() const { return stats_; }

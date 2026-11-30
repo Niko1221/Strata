@@ -129,6 +129,8 @@ struct RunOpts {
     bool lock_mapped = false;           // --lock-mapped
     // memory tiers (P2): --tier auto|vram|hybrid|nvme, --vram-budget-gib, --ram-budget-gib, --turbo-ssd, --prefetch on|off, --prefetch-width, --io-qd, --miss zc|stage
     bool coverage = false;              // --coverage: tier runs measure how well BOTH lookahead predictors (k = 2, 4) cover the true top-8 (counters of the store), without prefetching from the second one
+    float turbo_threshold = 0.90f;      // --turbo-ssd-threshold
+    int cpu_coexec = 0, cpu_threads = 0;   // --cpu-coexec N: up to N cold experts per decode layer on the CPU (bit-identical arithmetic), --cpu-threads T
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
@@ -456,6 +458,12 @@ int cmd_run(const RunOpts& o) {
         so.max_tokens = o.chunk;
         so.zero_copy = !o.miss_stage;
         so.prefill_budget = o.prefill_budget;
+        so.turbo = o.turbo_ssd && plan.mode == TierMode::C;
+        so.turbo_threshold = o.turbo_threshold;
+        if (o.turbo_ssd && plan.mode != TierMode::C) std::printf("note: --turbo-ssd is ignored: this plan has no SSD tier (Mode %s)\n", plan.mode == TierMode::B ? "B" : "A");
+        so.cpu_coexec = o.cpu_coexec;
+        so.cpu_threads = o.cpu_threads;
+        if (o.cpu_coexec > 0 && (o.act_q8 || o.moe_q8)) { std::fprintf(stderr, "strata-ling32: --cpu-coexec needs float activations (no --act q8, no --moe-q8)\n"); return 2; }
         store = ExpertStore::create(f, M, plan, rt, so, err);
         if (!store) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
         g_cached0_kb = proc_kb("/proc/meminfo", "Cached");
@@ -663,6 +671,8 @@ int cmd_run(const RunOpts& o) {
                     if (store) store->set_pf_k(part[1] - '0');
                     e2.lookahead_k1 = part == "k1";
                 }
+                else if (part.size() == 2 && part[0] == 'c' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_cpu(part[1] - '0'); }   // c4: up to 4 cold experts per decode layer on the CPU (c0: off)
+                else if (part == "tb0" || part == "tb1") { if (store) store->set_turbo(part == "tb1"); }   // --turbo-ssd off / on for this config (needs the flag)
                 else if (part == "mstage" || part == "mzc") { if (store) store->set_miss_stage(part == "mstage"); }
                 else if (part == "pfnull") {   // the lookahead predictors run, nothing is prefetched: the engine's own cost of the feature
                     if (!store) { std::fprintf(stderr, "strata-ling32: config 'pfnull' needs a tiered run\n"); return 2; }
@@ -812,11 +822,14 @@ int main(int argc, char** argv) {
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--fast-jobs") o.fast_jobs = true;
+        else if (a == "--cpu-coexec") o.cpu_coexec = std::atoi(nx().c_str());
+        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--coverage") o.coverage = true;
         else if (a == "--tier") o.tier = nx();
         else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());
         else if (a == "--ram-budget-gib") o.ram_budget_gib = std::atof(nx().c_str());
         else if (a == "--turbo-ssd") o.turbo_ssd = true;
+        else if (a == "--turbo-ssd-threshold") o.turbo_threshold = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prefetch") o.prefetch = nx() != "off";
         else if (a == "--prefetch-width") o.prefetch_width = std::atoi(nx().c_str());
         else if (a == "--prefill-prefetch") o.prefill_budget = std::atoi(nx().c_str());
@@ -845,7 +858,6 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
     if (o.plan_only) return cmd_plan(o);
-    if (o.turbo_ssd) { std::fprintf(stderr, "strata-ling32: --turbo-ssd (the covered-mass renormalisation) is not implemented in this build; the exact path is the only one\n"); return 2; }
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty())) {
         std::fprintf(stderr,

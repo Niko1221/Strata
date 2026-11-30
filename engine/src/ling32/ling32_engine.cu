@@ -359,8 +359,15 @@ struct Ling32Engine::Impl {
         if (dual) cudaStreamWaitEvent(st, ev_join, 0);
         else { shared_part(); fwht_part(); }
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
+        if (E.provider_) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
+        // CPU co-execution of cold misses (tiers): float activations and the plain kernels only
+        const bool cpux = E.provider_ && E.provider_->cpu_pending();
+        if (cpux) {
+            if (ah.q8 || rq8 || grouped) { std::fprintf(stderr, "strata-ling32: CPU co-execution needs float activations and the plain MoE kernels\n"); std::abort(); }
+            E.provider_->cpu_begin(il, N, static_cast<const float*>(ah.p), gu, static_cast<float*>(actp), ye, st);
+        }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
         const int passes = E.provider_ ? E.provider_->passes() : 1;
         for (int pj = 0; pj < passes; ++pj) {
@@ -373,10 +380,13 @@ struct Ling32Engine::Impl {
                 gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
             }
             mark(L_MOE_GU);
+            if (cpux && pj == 0) E.provider_->cpu_after_gu(st);
             gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
+            if (cpux && pj == 0) E.provider_->cpu_after_act(st);
             if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
             else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
+        if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
         mark(L_MOE_DN);

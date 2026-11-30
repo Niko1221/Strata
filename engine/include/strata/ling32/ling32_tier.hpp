@@ -40,6 +40,12 @@ struct TierStats {
     double lead_ms[3] = {};         // summed time between a prediction's arrival and the routing of its layer
     uint64_t lead_n[3] = {};
     uint64_t hint_marked = 0, pf_inflight_skips = 0;
+    // CPU co-execution of cold misses (decode layers): experts computed by the CPU, and the time the compute thread waited for the CPU gu / dn / the activation read-back
+    uint64_t cpu_experts = 0, cpu_layers = 0;
+    double cpu_wait_gu_s = 0, cpu_wait_dn_s = 0, cpu_sync_s = 0;
+    // --turbo-ssd (opt-in, NOT exact): SSD-resident experts skipped because the covered routing mass was already >= the threshold; layers with a skip; the summed covered mass of those layers
+    uint64_t turbo_skipped = 0, turbo_layers = 0, turbo_decode_layers = 0;
+    double turbo_mass_sum = 0;
 };
 
 }  // namespace strata::ling32

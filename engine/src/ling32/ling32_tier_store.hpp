@@ -24,6 +24,10 @@ struct StoreOptions {
     bool zero_copy = false;        // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
     bool verify = true;            // compare a few slabs of every loaded tier with the file after the start-up fill
     int prefill_budget = 192;      // experts per layer prefetched for a batch (ranked union)
+    bool turbo = false;            // --turbo-ssd: skip SSD-resident experts of decode layers once the covered routing mass reaches turbo_threshold (renormalised weights); NOT exact
+    float turbo_threshold = 0.90f;
+    int cpu_coexec = 0;            // experts per decode layer the CPU may compute instead of staging them to the card (0: off); needs float activations
+    int cpu_threads = 0;           // worker threads for them (0: half the hardware threads)
     int prefill_min_batch = 128;   // a batch of fewer tokens is not prefetched (measured: 47-68 token prompts prefilled 27 % slower with the union prefetch, a 391-token one 6 % faster)
     bool quiet = false;
 };
@@ -38,6 +42,11 @@ public:
     const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) override;
     int passes() override;
     const uint8_t* const* next_pass(int j, void* stream) override;
+    bool cpu_pending() override;
+    void cpu_begin(int il, int n_tokens, const float* d_ah, float* d_gu, float* d_actp, float* d_ye, void* stream) override;
+    void cpu_after_gu(void* stream) override;
+    void cpu_after_act(void* stream) override;
+    void cpu_before_combine(void* stream) override;
     void begin_forward(int n_tokens) override;
     void end_forward() override;
     // DemandSink
@@ -46,6 +55,9 @@ public:
     TierStats stats() const;
     void reset_stats();
     void set_prefetch_width(int w);   // experts per layer prefetched for a decode token (a run-time knob of the measurements)
+    void set_turbo(bool on);          // run-time switch of --turbo-ssd (only if the store was created with it)
+    void set_route_buffers(float* d_rw, float* d_ye) override;
+    void set_cpu(int max_experts);    // run-time: experts per decode layer computed on the CPU (0: off)
     void set_pf_k(int k);             // the predictor that drives prefetching: 1, 2 or 4 (0: the mode own)
     void set_policy(int scan, int hint_rank, int inflight_mb, int lead = -1);   // rank cut-off of the predicted list (confidence gate), residency hints (predicted ranks that protect a resident expert), cap on unfinished prefetch MB; -1: unchanged
     void set_miss_stage(bool stage);  // false: a miss used by one token is read in place; true: always copied into a slot first

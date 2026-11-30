@@ -3,6 +3,7 @@
 
 #include "strata/core/dma_batch.hpp"
 #include "strata/platform/direct_file.hpp"
+#include "ling32_cpu_expert.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -90,6 +92,58 @@ struct ExpertStore::Impl {
         bool src_host = false;
         cudaEvent_t wait_ev = nullptr;
     };
+    // ---- CPU co-execution of cold misses (decode layers; bit-identical arithmetic, ling32_cpu_expert.hpp)
+    int cpu_max = 0, cpu_cap = 0, cpu_nthreads = 0, ncpu = 0, Dm = 0, Im = 0;
+    struct CpuItem { int item = -1, pair = 0, gi = 0; const uint8_t* src = nullptr; };
+    CpuItem cpu_it[16];
+    uint8_t* cpu_stub = nullptr;            // device: cpu_max stub slabs (the S_xd of the CPU's experts; the rest zero) the kernels read for those pairs
+    float *h_ah = nullptr, *xT_ah = nullptr, *h_gu = nullptr, *h_actp = nullptr, *xT_act = nullptr, *h_ye = nullptr;   // pinned / host buffers (cpu_max rows each)
+    cudaStream_t cpu_stream = nullptr;
+    const float* cd_ah = nullptr;
+    float *cd_gu = nullptr, *cd_actp = nullptr, *cd_ye = nullptr;
+    struct Pool {
+        std::vector<std::thread> th;
+        std::mutex m;
+        std::condition_variable cv, cvd;
+        std::deque<std::function<void()>> q;
+        int pending = 0;
+        bool stop = false;
+        void start(int n) {
+            for (int i = 0; i < n; ++i)
+                th.emplace_back([this] {
+                    for (;;) {
+                        std::function<void()> f;
+                        {
+                            std::unique_lock<std::mutex> lk(m);
+                            cv.wait(lk, [&] { return stop || !q.empty(); });
+                            if (stop && q.empty()) return;
+                            f = std::move(q.front());
+                            q.pop_front();
+                        }
+                        f();
+                        std::lock_guard<std::mutex> lk(m);
+                        if (--pending == 0) cvd.notify_all();
+                    }
+                });
+        }
+        void submit(std::function<void()> f) {
+            { std::lock_guard<std::mutex> lk(m); q.push_back(std::move(f)); ++pending; }
+            cv.notify_one();
+        }
+        void wait() { std::unique_lock<std::mutex> lk(m); cvd.wait(lk, [&] { return pending == 0; }); }
+        ~Pool() {
+            { std::lock_guard<std::mutex> lk(m); stop = true; }
+            cv.notify_all();
+            for (auto& t : th) t.join();
+        }
+    } pool;
+    // ---- --turbo-ssd (opt-in, approximate)
+    bool turbo_cap = false, turbo_on = false;
+    int Dm_all = 0;                         // hidden size (the ye row length)
+    float turbo_thr = 0.90f;
+    float* h_rwt = nullptr;                 // pinned: the layer router weights read back
+    float* d_rw_route = nullptr;            // device (engine): router weights [N * top_k], rewritten when experts are skipped
+    float* d_ye_route = nullptr;            // device (engine): ye pair rows, cleared for skipped pairs
     bool fake_floor = false;                // STRATA_L32_TIER_FAKE=1: timing floor (see prepare)
     std::vector<int> fake_eid;
     std::vector<Item> items;
@@ -151,6 +205,29 @@ struct ExpertStore::Impl {
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&d_tab), static_cast<size_t>(n_gi) * sizeof(void*)), "cudaMalloc (slab table)", err)) return false;
         cudaMemset(d_tab, 0, static_cast<size_t>(n_gi) * sizeof(void*));
         gpu_alloc += static_cast<uint64_t>(n_gi) * sizeof(void*);
+        Dm_all = c.D;
+        if (so.turbo) {   // --turbo-ssd: pinned read-back of the router weights
+            turbo_cap = turbo_on = true;
+            turbo_thr = so.turbo_threshold;
+            if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&h_rwt), static_cast<size_t>(so.max_tokens) * top_k * sizeof(float), cudaHostAllocPortable), "cudaHostAlloc (turbo)", err)) return false;
+            if (!so.quiet) std::printf("tier store: --turbo-ssd is ON: SSD-resident experts of decode layers are skipped once %.0f %% of the routing mass is covered (NOT exact)\n", 100.0 * turbo_thr);
+        }
+        if (so.cpu_coexec > 0) {   // CPU co-execution: stub slabs on the card, host buffers, the worker pool
+            cpu_max = cpu_cap = std::min(so.cpu_coexec, 16);
+            Dm = c.D;
+            Im = c.I_moe;
+            cpu_nthreads = so.cpu_threads > 0 ? so.cpu_threads : std::max(2u, std::thread::hardware_concurrency() / 2);
+            if (!cu(cudaMalloc(reinterpret_cast<void**>(&cpu_stub), static_cast<size_t>(cpu_max) * slot_bytes), "cudaMalloc (CPU stubs)", err)) return false;
+            cudaMemset(cpu_stub, 0, static_cast<size_t>(cpu_max) * slot_bytes);
+            gpu_alloc += static_cast<uint64_t>(cpu_max) * slot_bytes;
+            auto hostf = [&](float*& p, size_t n) { return cu(cudaHostAlloc(reinterpret_cast<void**>(&p), n * sizeof(float), cudaHostAllocPortable), "cudaHostAlloc (CPU buffers)", err); };
+            if (!hostf(h_ah, static_cast<size_t>(Dm)) || !hostf(xT_ah, static_cast<size_t>(Dm)) || !hostf(h_gu, static_cast<size_t>(cpu_max) * 2 * Im) || !hostf(h_actp, static_cast<size_t>(cpu_max) * Im) ||
+                !hostf(xT_act, static_cast<size_t>(cpu_max) * Im) || !hostf(h_ye, static_cast<size_t>(cpu_max) * Dm))
+                return false;
+            if (!cu(cudaStreamCreateWithFlags(&cpu_stream, cudaStreamNonBlocking), "stream", err)) return false;
+            pool.start(cpu_nthreads);
+            if (!so.quiet) std::printf("tier store: CPU co-execution of up to %d cold experts per decode layer on %d threads\n", cpu_max, cpu_nthreads);
+        }
         if (rp && !cu(cudaHostAlloc(reinterpret_cast<void**>(&host), rp, cudaHostAllocPortable), "cudaHostAlloc (warm prefix in RAM)", err)) return false;
         pinned_alloc += rp;
         if (plan.ring_slots > 0) {
@@ -296,6 +373,10 @@ struct ExpertStore::Impl {
         if (pf) cudaStreamDestroy(pf);
         for (auto& d : dyn) if (d.ev) cudaEventDestroy(d.ev);
         for (auto& r : ring) if (r.ev) cudaEventDestroy(r.ev);
+        if (h_rwt) cudaFreeHost(h_rwt);
+        if (cpu_stub) cudaFree(cpu_stub);
+        for (float* p : {h_ah, xT_ah, h_gu, h_actp, xT_act, h_ye}) if (p) cudaFreeHost(p);
+        if (cpu_stream) cudaStreamDestroy(cpu_stream);
         if (vram) cudaFree(vram);
         if (dynb) cudaFree(dynb);
         if (d_tab) cudaFree(d_tab);
@@ -388,6 +469,8 @@ struct ExpertStore::Impl {
         const int np = n_tokens * top_k_;
         const double t0 = now_s();
         cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
+        const bool turbo_here = turbo_on && n_tokens == 1 && d_rw_route && d_ye_route;
+        if (turbo_here) cudaMemcpyAsync(h_rwt, d_rw_route, static_cast<size_t>(np) * sizeof(float), cudaMemcpyDeviceToHost, st);
         if (spin_sync) {   // spin on an event instead of cudaStreamSynchronize: no thread wake-up latency per layer (40 syncs per token)
             cudaEventRecord(route_ev, st);
             while (cudaEventQuery(route_ev) == cudaErrorNotReady) { }
@@ -512,6 +595,98 @@ struct ExpertStore::Impl {
             it.kind = 4;
             stage.push_back(static_cast<int>(i));
         }
+        // --turbo-ssd (opt-in, NOT exact; decode layers only): the experts whose slab is on the SSD and not yet read are skipped once the routing mass of the others reaches the threshold; the
+        // missing ones are fetched exactly as usual, highest weight first, until it does.  The weights of the executed experts are scaled so that their sum stays the layer's total, the skipped
+        // pairs get weight 0 and a cleared ye row.
+        if (turbo_here) {
+            double tot = 0;
+            for (int p = 0; p < np; ++p) tot += h_rwt[p];
+            std::vector<int> missing;   // stage entries whose slab is not in RAM / on the card and not already read
+            double covered = 0;
+            std::vector<double> mass(items.size(), 0.0);
+            for (size_t i = 0; i < items.size(); ++i)
+                for (int p = 0; p < np; ++p) if (h_ridx[p] == items[i].eid) mass[i] += h_rwt[p];
+            for (size_t i = 0; i < items.size(); ++i) {
+                const Item& it = items[i];
+                const bool ssd_cold = (it.kind == 3 || it.kind == 4) && !it.src_host && !(it.rslot >= 0 && ring[static_cast<size_t>(it.rslot)].state == 2);
+                if (ssd_cold) missing.push_back(static_cast<int>(i)); else covered += mass[i];
+            }
+            if (!missing.empty() && tot > 0) {
+                std::sort(missing.begin(), missing.end(), [&](int a, int b) { return mass[static_cast<size_t>(a)] > mass[static_cast<size_t>(b)]; });
+                size_t keep = 0;   // fetched anyway: highest weight first until the covered mass reaches the threshold
+                while (covered < static_cast<double>(turbo_thr) * tot && keep < missing.size()) covered += mass[static_cast<size_t>(missing[keep++])];
+                if (keep < missing.size()) {
+                    std::vector<char> skip(items.size(), 0);
+                    for (size_t q = keep; q < missing.size(); ++q) skip[static_cast<size_t>(missing[q])] = 1;
+                    const double scale = covered > 0 ? tot / covered : 1.0;
+                    int nskip = 0;
+                    for (int p = 0; p < np; ++p) {
+                        int ii = -1;
+                        for (size_t i = 0; i < items.size(); ++i) if (items[i].eid == h_ridx[p]) { ii = static_cast<int>(i); break; }
+                        if (ii >= 0 && skip[static_cast<size_t>(ii)]) { h_rwt[p] = 0.0f; cudaMemsetAsync(d_ye_route + static_cast<size_t>(p) * Dm_all, 0, static_cast<size_t>(Dm_all) * sizeof(float), st); ++nskip; }
+                        else h_rwt[p] = static_cast<float>(h_rwt[p] * scale);
+                    }
+                    cudaMemcpyAsync(d_rw_route, h_rwt, static_cast<size_t>(np) * sizeof(float), cudaMemcpyHostToDevice, st);
+                    for (size_t i = 0; i < items.size(); ++i)
+                        if (skip[i]) {
+                            items[i].kind = 6;
+                            items[i].ptr = nullptr;
+                            ++S.turbo_skipped;
+                        }
+                    std::vector<int> keep_stage;
+                    for (int si : stage) if (items[static_cast<size_t>(si)].kind == 4) keep_stage.push_back(si);
+                    stage.swap(keep_stage);
+                    ++S.turbo_layers;
+                    S.turbo_mass_sum += covered / tot;
+                    (void)nskip;
+                }
+            }
+            ++S.turbo_decode_layers;
+        }
+        // CPU co-execution: of the misses of a single-token layer, up to cpu_max are computed on the CPU instead of being staged to the card (the ones in RAM first, then the SSD ones, which
+        // wait for their read into the ring as before)
+        ncpu = 0;
+        if (cpu_max > 0 && n_tokens == 1 && !stage.empty()) {
+            for (int phase = 0; phase < 2; ++phase) {
+                for (int si : stage) {
+                    Item& it = items[static_cast<size_t>(si)];
+                    if (it.kind != 4 || ncpu >= cpu_max || (phase == 0) != it.src_host) continue;
+                    const uint8_t* src = nullptr;
+                    if (it.src_host) {
+                        src = host + (it.off - vp);
+                    } else {
+                        int rs = it.rslot;
+                        if (rs < 0) {
+                            rs = alloc_ring(true, 0);
+                            if (rs < 0) continue;
+                            Ring& r = ring[static_cast<size_t>(rs)];
+                            r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = 0; r.fwd = fwd_id; r.layer = il;
+                            ring_of[static_cast<size_t>(it.gi)] = rs;
+                            it.rslot = rs;
+                            std::string e2;
+                            if (!submit_read(rs, it.gi, false, e2)) fatal(e2);
+                        } else {
+                            ring[static_cast<size_t>(rs)].tag = step;
+                            ring[static_cast<size_t>(rs)].pass_used = 0;
+                        }
+                        src = ring_ptr(rs);
+                    }
+                    int pair = 0;
+                    for (int s = 0; s < np; ++s) if (h_ridx[s] == it.eid) { pair = s; break; }
+                    it.kind = 5;
+                    it.ptr = cpu_stub + static_cast<size_t>(ncpu) * slot_bytes;
+                    cpu_it[ncpu].item = si; cpu_it[ncpu].pair = pair; cpu_it[ncpu].gi = it.gi; cpu_it[ncpu].src = src;
+                    ++ncpu;
+                    ++S.cpu_experts;
+                }
+            }
+            if (ncpu) {
+                ++S.cpu_layers;
+                std::vector<int> keep;
+                for (int si : stage) if (items[static_cast<size_t>(si)].kind == 4) keep.push_back(si);
+                stage.swap(keep);
+            }
+        }
         // stage groups: group 0 runs in pass 0 with the hits; the slots it may use are the free ones now
         groups.clear();
         int free0 = 0, ringfree0 = 0;
@@ -557,6 +732,53 @@ struct ExpertStore::Impl {
     }
 
     int passes() { return n_pass; }
+
+    // ---- CPU co-execution hooks (see Ling32Engine::ExpertProvider)
+    bool cpu_pending() { return ncpu > 0; }
+    void cpu_submit_rows(const uint8_t* W, int code, int nsb, int rows, const float* xT, float* out) {
+        for (int r0 = 0; r0 < rows; r0 += 64) {
+            const int r1 = std::min(r0 + 64, rows);
+            pool.submit([=] { sk_rows_exact(W, code, nsb, r0, r1, xT, out); });
+        }
+    }
+    void cpu_begin(const float* d_ah, float* d_gu, float* d_actp, float* d_ye) {
+        const double t0 = now_s();
+        cd_ah = d_ah; cd_gu = d_gu; cd_actp = d_actp; cd_ye = d_ye;
+        cudaMemcpyAsync(h_ah, d_ah, static_cast<size_t>(Dm) * sizeof(float), cudaMemcpyDeviceToHost, cpu_stream);
+        cudaStreamSynchronize(cpu_stream);
+        sk_transpose_x(h_ah, Dm, xT_ah);
+        S.cpu_sync_s += now_s() - t0;
+        for (int k = 0; k < ncpu; ++k) {
+            const ExpertDesc& d = ed[static_cast<size_t>(cpu_it[k].gi)];
+            cpu_submit_rows(cpu_it[k].src + static_cast<size_t>(2) * Im, d.gu_code, Dm / 256, 2 * Im, xT_ah, h_gu + static_cast<size_t>(k) * 2 * Im);
+        }
+    }
+    void cpu_after_gu(cudaStream_t st) {
+        const double t0 = now_s();
+        pool.wait();
+        S.cpu_wait_gu_s += now_s() - t0;
+        for (int k = 0; k < ncpu; ++k)
+            cudaMemcpyAsync(cd_gu + static_cast<size_t>(cpu_it[k].pair) * 2 * Im, h_gu + static_cast<size_t>(k) * 2 * Im, static_cast<size_t>(2) * Im * sizeof(float), cudaMemcpyHostToDevice, st);
+    }
+    void cpu_after_act(cudaStream_t st) {
+        const double t0 = now_s();
+        for (int k = 0; k < ncpu; ++k)
+            cudaMemcpyAsync(h_actp + static_cast<size_t>(k) * Im, cd_actp + static_cast<size_t>(cpu_it[k].pair) * Im, static_cast<size_t>(Im) * sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        S.cpu_sync_s += now_s() - t0;
+        for (int k = 0; k < ncpu; ++k) {
+            sk_transpose_x(h_actp + static_cast<size_t>(k) * Im, Im, xT_act + static_cast<size_t>(k) * Im);
+            const ExpertDesc& d = ed[static_cast<size_t>(cpu_it[k].gi)];
+            cpu_submit_rows(cpu_it[k].src + d.dn_off, d.dn_code, Im / 256, Dm, xT_act + static_cast<size_t>(k) * Im, h_ye + static_cast<size_t>(k) * Dm);
+        }
+    }
+    void cpu_before_combine(cudaStream_t st) {
+        const double t0 = now_s();
+        pool.wait();
+        S.cpu_wait_dn_s += now_s() - t0;
+        for (int k = 0; k < ncpu; ++k)
+            cudaMemcpyAsync(cd_ye + static_cast<size_t>(cpu_it[k].pair) * Dm, h_ye + static_cast<size_t>(k) * Dm, static_cast<size_t>(Dm) * sizeof(float), cudaMemcpyHostToDevice, st);
+    }
 
     const uint8_t* const* next_pass(int j, void* stream_v) { return build_pass(j, static_cast<cudaStream_t>(stream_v)); }
 
@@ -633,7 +855,7 @@ struct ExpertStore::Impl {
             }
             for (int ii : mem) {
                 Item& it = items[static_cast<size_t>(ii)];
-                if (it.kind == 3 && it.rslot >= 0) wait_rings.push_back(it.rslot);
+                if ((it.kind == 3 || (it.kind == 5 && !it.src_host)) && it.rslot >= 0) wait_rings.push_back(it.rslot);
                 if (it.kind == 1 && it.wait_ev) waits.push_back(it.wait_ev);
             }
             // wait for the reads this pass needs
@@ -644,6 +866,8 @@ struct ExpertStore::Impl {
             if (!wait_rings.empty()) S.wait_ssd_s += now_s() - w0;
         }
         const double w1 = now_s();
+        if (j == 0 && ncpu)   // the S_xd of the CPU's experts into their stub slabs (the kernels divide by it); the rest of a stub is zero
+            for (int k = 0; k < ncpu; ++k) cudaMemcpyAsync(cpu_stub + static_cast<size_t>(k) * slot_bytes, cpu_it[k].src, static_cast<size_t>(2) * Im, cudaMemcpyHostToDevice, st);
         for (cudaEvent_t ev : waits) cudaStreamWaitEvent(st, ev, 0);
         S.wait_event_s += now_s() - w1;
         if (!dsts.empty()) {
@@ -933,6 +1157,14 @@ std::unique_ptr<ExpertStore> ExpertStore::create(const Ling32File& file, const G
 ExpertStore::~ExpertStore() { delete p_; }
 const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { return p_->prepare(il, n_tokens, d_ridx, top_k, stream); }
 int ExpertStore::passes() { return p_->passes(); }
+bool ExpertStore::cpu_pending() { return p_->cpu_pending(); }
+void ExpertStore::cpu_begin(int, int, const float* d_ah, float* d_gu, float* d_actp, float* d_ye, void*) { p_->cpu_begin(d_ah, d_gu, d_actp, d_ye); }
+void ExpertStore::cpu_after_gu(void* stream) { p_->cpu_after_gu(static_cast<cudaStream_t>(stream)); }
+void ExpertStore::cpu_after_act(void* stream) { p_->cpu_after_act(static_cast<cudaStream_t>(stream)); }
+void ExpertStore::cpu_before_combine(void* stream) { p_->cpu_before_combine(static_cast<cudaStream_t>(stream)); }
+void ExpertStore::set_turbo(bool on) { std::lock_guard<std::mutex> lk(p_->mu); p_->turbo_on = on && p_->turbo_cap; }
+void ExpertStore::set_route_buffers(float* d_rw, float* d_ye) { p_->d_rw_route = d_rw; p_->d_ye_route = d_ye; }
+void ExpertStore::set_cpu(int n) { std::lock_guard<std::mutex> lk(p_->mu); p_->cpu_max = std::max(0, std::min(n, p_->cpu_cap)); }
 const uint8_t* const* ExpertStore::next_pass(int j, void* stream) { return p_->next_pass(j, stream); }
 void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
 void ExpertStore::end_forward() { p_->end_forward(); }
@@ -978,6 +1210,19 @@ std::string ExpertStore::report() const {
             for (int wi = 0; wi < 5; ++wi) len += std::snprintf(c2 + len, sizeof c2 - static_cast<size_t>(len), " %.1f%%", 100.0 * s.cov_nr_hit[ki][wi] / static_cast<double>(s.cov_nr_true[ki]));
         }
         out += c2;
+    }
+    if (s.turbo_decode_layers) {
+        char c5[300];
+        std::snprintf(c5, sizeof c5, "\n  --turbo-ssd: %llu SSD experts skipped in %llu of %llu decode layers (%.2f per token); executed routing mass in the layers with a skip: mean %.3f",
+                      static_cast<unsigned long long>(s.turbo_skipped), static_cast<unsigned long long>(s.turbo_layers), static_cast<unsigned long long>(s.turbo_decode_layers), s.turbo_skipped / tk,
+                      s.turbo_layers ? s.turbo_mass_sum / static_cast<double>(s.turbo_layers) : 0.0);
+        out += c5;
+    }
+    if (s.cpu_experts) {
+        char c4[260];
+        std::snprintf(c4, sizeof c4, "\n  CPU co-execution: %llu experts in %llu layers (%.2f per layer); compute thread waited %.2f s for the CPU gu, %.2f s for the CPU dn, %.2f s on read-backs",
+                      static_cast<unsigned long long>(s.cpu_experts), static_cast<unsigned long long>(s.cpu_layers), s.cpu_experts / std::max<double>(1.0, static_cast<double>(s.cpu_layers)), s.cpu_wait_gu_s, s.cpu_wait_dn_s, s.cpu_sync_s);
+        out += c4;
     }
     if (s.hint_marked || s.pf_inflight_skips) {
         char c3[200];
