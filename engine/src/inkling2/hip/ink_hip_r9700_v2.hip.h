@@ -7299,8 +7299,11 @@ __global__ void __launch_bounds__(32 * 4 * GQA, 2) k_r9700_flash_gqa4_prefill_fu
                 const int gd = d_blk0 + dr;
                 half_t* dst = &kv.sRelP[dr * 16 + h8 * 8];
                 if (gd < max_rel) {
+                    // 32-bit byte offset from the (uniform) table base, written with tid so no separate per-lane h8 value stays live across
+                    // the K loop: (d_blk0 + (tid >> 1)) * 32 + (tid & 1) * 16 == d_blk0 * 32 + tid * 16. The compiler then uses the
+                    // saddr form instead of hoisting a per-lane 64-bit address, which cost 2 spilled VGPRs in the QUANT_AOUT variants.
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(
-                        rel_proj_t_f16 + static_cast<size_t>(gd) * 16 + h8 * 8);
+                        reinterpret_cast<const char*>(rel_proj_t_f16) + (static_cast<uint32_t>(d_blk0) * 32u + static_cast<uint32_t>(tid) * 16u));
                 } else {
                     *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -12039,7 +12042,8 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w2_fused_128cta(
                 const uint4* wp16 = reinterpret_cast<const uint4*>(packed + static_cast<size_t>(row0) * 576u);
                 const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(scales + static_cast<size_t>(row0) * nb16);
                 float acc0 = 0.0f, acc1 = 0.0f;
-#pragma unroll
+// unroll 3 (not 9): the full unroll of both passes spilled 74-77 VGPRs at the 256 cap on gfx1201; 127 VGPRs and 0 spills now (summation order unchanged)
+#pragma unroll 3
                 for (int it = 0; it < 9; ++it) {
                     const int idx = (it << 3) | sl;
                     const bool is_r1 = (idx >= nb32);
@@ -12120,7 +12124,8 @@ __global__ void __launch_bounds__(256, 2) k_r9700_moe_direct_w2_fused_128cta(
                 const int r_off = pass * 8 + pair_loc * 2;
                 const int row0 = cta_r0 + r_off;
                 float acc0 = 0.0f, acc1 = 0.0f;
-#pragma unroll
+// unroll 3: see the SF4 path above
+#pragma unroll 3
                 for (int it = 0; it < 9; ++it) {
                     const int idx = (it << 3) | sl;
                     const bool is_r1 = (idx >= nb32);

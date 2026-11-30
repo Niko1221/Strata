@@ -1,6 +1,10 @@
 // engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp
-// Opt-in configuration & strict per-ordinal hardware gate for AMD Radeon AI PRO R9700 32GB (gfx1201).
-// ALL switches are strictly OFF by default (zero HIP calls, zero behavior change when STRATA_INK_R9700 is unset/0).
+// Configuration & strict per-ordinal hardware gate for AMD Radeon AI PRO R9700 32GB (gfx1201).
+// The master switch STRATA_INK_R9700 is ON by default (kDefaultOn = true): on a verified R9700 the FAST set below runs unless
+// STRATA_INK_R9700=0 (everything off, zero HIP calls, zero behavior change) or STRATA_INK_R9700_EXACT=1 (lossless form) is set.
+// Every other card refuses silently. Each sub-switch has its own default, written in resolve_config() (the second argument of
+// parse_env_truthy: true = on by default, false = opt-in). "FAST only" on a field below means the switch is not used in EXACT mode,
+// not that it is off by default.
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 #pragma once
 
