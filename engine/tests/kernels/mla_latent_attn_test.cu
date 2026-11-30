@@ -40,6 +40,8 @@ struct Case {
     int page_size = 0;
     int n_sel = 0;            // sparse
     bool pos_window = false;
+    bool qcap = false;        // n_kv(t) = min(n_kv(t), q_pos[t] + 1)  (needs pos_window)
+    bool mask = false;        // per-token slot bitmask
     int window = 100;
     bool nkv_dev_array = false, nkv_dev_scalar = false;
     bool sinks = false;
@@ -61,6 +63,8 @@ struct Host {
     std::vector<int8_t> q8;
     std::vector<__half> q8s;
     std::vector<int> page_table, sel, kv_pos, q_pos, nkv;
+    std::vector<uint32_t> mask;
+    int mask_words = 0;
     int64_t qa_tok, qa_head, qr_tok, qr_head, lat_stride, pe_stride, scale_stride;
     int rows = 0;  // physical rows
     int64_t qr_off = 0;
@@ -78,9 +82,11 @@ static double pe_val(const Case& c, const Host& h, int row, int i) {
 }
 
 static int nkv_of(const Case& c, const Host& h, int t) {
-    if (c.nkv_dev_array) return h.nkv[t];
-    if (c.nkv_dev_scalar) return h.nkv[0];
-    return c.L - c.T + t + 1;
+    int n = c.L - c.T + t + 1;
+    if (c.nkv_dev_array) n = h.nkv[t];
+    else if (c.nkv_dev_scalar) n = h.nkv[0];
+    if (c.qcap) n = std::min(n, h.q_pos[t] + 1);
+    return n;
 }
 
 // float64 reference of one case; returns ctx [T][H][R]; if probs != null also the weights (probe mode: the first L entries of each row)
@@ -98,6 +104,7 @@ static void reference(const Case& c, const Host& h, std::vector<double>& ctx, st
         for (int i = 0; i < cnt; ++i) {
             int slot = c.n_sel ? h.sel[(size_t)t * c.n_sel + i] : i;
             if (slot < 0 || slot >= nk) continue;
+            if (c.mask && !((h.mask[(size_t)t * h.mask_words + (slot >> 5)] >> (slot & 31)) & 1u)) continue;
             if (c.pos_window) {
                 const int p = h.kv_pos[slot], q = h.q_pos[t];
                 if (p > q || (c.window > 0 && q - p >= c.window)) continue;
@@ -213,6 +220,11 @@ static void gen(const Case& c, Host& h) {
     }
     h.qr_off = qr_off;
     // visibility inputs
+    if (c.mask) {
+        h.mask_words = (nslots + 31) / 32;
+        h.mask.resize((size_t)c.T * h.mask_words);
+        for (auto& w : h.mask) { w = 0; for (int b = 0; b < 32; ++b) if (rng() % 10 < 7) w |= (1u << b); }
+    }
     if (c.pos_window) {
         h.kv_pos.resize(nslots); h.q_pos.resize(c.T);
         int p = 0;
@@ -262,7 +274,9 @@ static Result run_case(const Case& c, Host& h, bool* graph_ok = nullptr) {
     a.kv_base = c.L - c.T;
     if (c.nkv_dev_array) { a.n_kv_dev = dnk; a.n_kv_dev_stride = 1; }
     if (c.nkv_dev_scalar) { a.n_kv_dev = dnk; a.n_kv_dev_stride = 0; }
-    a.kv_pos = dkp; a.q_pos = dqp; a.window = c.pos_window ? c.window : 0;
+    a.kv_pos = dkp; a.q_pos = dqp; a.window = c.pos_window ? c.window : 0; a.n_kv_cap_by_qpos = c.qcap;
+    uint32_t* dmask = to_dev(h.mask);
+    a.sel_mask = dmask; a.mask_words = h.mask_words;
     a.max_kv = c.L + 8;
     a.sel = dsel; a.n_sel = c.n_sel; a.sel_tok = c.n_sel;
     a.out = dout; a.out_tok = (int64_t)c.H * c.R; a.out_head = c.R;
@@ -307,7 +321,7 @@ static Result run_case(const Case& c, Host& h, bool* graph_ok = nullptr) {
                 c.probe ? (std::string("  max|p-pref| ") + std::to_string(r.pmax)).c_str() : "");
     ++g_cases;
     if (!(r.rel <= c.tol_rel * g_tol_mult) || (g_check_argmax && r.argmax_bad > 0)) { ++g_fail; std::printf("   ^^^ FAIL\n"); }
-    for (void* p : {(void*)dqa, (void*)dqr, (void*)dsink, dlat, dpe, dsc, (void*)dpt, (void*)dsel, (void*)dkp, (void*)dqp, (void*)dnk, (void*)dout, ws}) if (p) cudaFree(p);
+    for (void* p : {(void*)dqa, (void*)dqr, (void*)dsink, dlat, dpe, dsc, (void*)dpt, (void*)dsel, (void*)dkp, (void*)dqp, (void*)dnk, (void*)dout, ws, (void*)dmask}) if (p) cudaFree(p);
     return r;
 }
 
@@ -433,6 +447,9 @@ static void quick() {
     { Case c; c.name = "paged f16 ps=16 sep pe"; c.type = MlaCacheType::kF16; c.sep_pe = true; c.page_size = 16; c.L = 777; go(c); }
     { Case c; c.name = "sparse f32 n_sel=200"; c.n_sel = 200; c.L = 1500; c.T = 3; go(c); }
     { Case c; c.name = "sparse f16 paged n_sel=100"; c.type = MlaCacheType::kF16; c.n_sel = 100; c.page_size = 32; c.L = 900; go(c); }
+    { Case c; c.name = "n_kv capped by q_pos + 1 (decode-equivalent window)"; c.pos_window = true; c.qcap = true; c.window = 0; c.L = 900; c.T = 6; go(c); }
+    { Case c; c.name = "slot bitmask, dense"; c.mask = true; c.L = 1200; c.T = 3; go(c); }
+    { Case c; c.name = "slot bitmask + sparse list + window (f16)"; c.type = MlaCacheType::kF16; c.mask = true; c.n_sel = 150; c.pos_window = true; c.L = 1300; c.T = 3; go(c); }
     { Case c; c.name = "kv_pos + window=100"; c.pos_window = true; c.L = 1100; c.T = 4; go(c); }
     { Case c; c.name = "n_kv per-query device array"; c.nkv_dev_array = true; c.L = 1000; c.T = 8; go(c); }
     { Case c; c.name = "n_kv device scalar"; c.nkv_dev_scalar = true; c.L = 1000; c.T = 2; go(c); }
