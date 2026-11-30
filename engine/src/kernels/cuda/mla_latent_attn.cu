@@ -734,9 +734,9 @@ Chosen choose(const MlaLatentArgs& a) {
         if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
-        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false))) {
+        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            c.rm = 16;
+            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0) ? 32 : 16;   // 32 heads a block in the single-plane mode when the head count allows (a function of the head count only: batch-invariant)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
@@ -795,18 +795,19 @@ cudaError_t launch_fast(const DevArgs& d, MlaCacheType type, dim3 grid, cudaStre
     }
 }
 
-template <int CT, bool SPLIT>
+template <int CT, bool SPLIT, int MT>
 cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) {
-    const size_t sm = tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT));
-    set_smem(mla_tc_kernel<CT, SPLIT>, sm);
-    return launch_k(mla_tc_kernel<CT, SPLIT>, grid, dim3(kThreads), sm, st, pdl, d);
+    const size_t sm = tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT), MT, SPLIT);
+    set_smem(mla_tc_kernel<CT, SPLIT, MT>, sm);
+    return launch_k(mla_tc_kernel<CT, SPLIT, MT>, grid, dim3(kThreads), sm, st, pdl, d);
 }
 
-cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, dim3 grid, cudaStream_t st, bool pdl) {
+// mt32: 32 heads a block (single-plane mode only)
+cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, bool mt32, dim3 grid, cudaStream_t st, bool pdl) {
     switch (type) {
-        case MlaCacheType::kF32: return split ? launch_tc_t<0, true>(d, grid, st, pdl) : launch_tc_t<0, false>(d, grid, st, pdl);
-        case MlaCacheType::kF16: return split ? launch_tc_t<1, true>(d, grid, st, pdl) : launch_tc_t<1, false>(d, grid, st, pdl);
-        default: return split ? launch_tc_t<2, true>(d, grid, st, pdl) : launch_tc_t<2, false>(d, grid, st, pdl);
+        case MlaCacheType::kF32: return split ? launch_tc_t<0, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF16: return split ? launch_tc_t<1, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
+        default: return split ? launch_tc_t<2, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
     }
 }
 
@@ -837,7 +838,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
 cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_empty, float* part, float* pmd, cudaStream_t st) {
     DevArgs d;
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
-    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, dim3(ceil_div(a.n_head, 16), c.n_split, a.n_tok), st, a.use_pdl);
+    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(ceil_div(a.n_head, c.rm), c.n_split, a.n_tok), st, a.use_pdl);
     if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(ceil_div(a.n_head, 16), c.n_split, a.n_tok), st, a.use_pdl);
     if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(ceil_div(a.n_head, 8), c.n_split, a.n_tok), st, a.use_pdl);
     const dim3 grid(a.n_head, c.n_split, a.n_tok);
