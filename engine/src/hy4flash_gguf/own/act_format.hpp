@@ -2,22 +2,25 @@
 // kernels, the GPU prompt GEMM, the CPU expert rows and their tests.  Clean-room: designed for accuracy against the
 // exact float64 product, not to reproduce any other engine's bits.
 //
-// RULE D (this engine's rule).  An activation row of K floats (K a multiple of 32) is cut into K/32 blocks.  For a block:
+// RULE E (this engine's rule; it replaced a first draft, "rule D", after the measurement below).  An activation row of
+// K floats (K a multiple of 32) is cut into K/32 blocks.  For a block:
 //     amax = max_i |x_i|                                 (float32)
 //     id   = 127 / amax            (0 when amax == 0)    (float32, one correctly rounded division)
 //     q_i  = round_half_away_from_zero(x_i * id)          (int8, |q_i| <= 127)
 //     d    = amax / 127            (0 when amax == 0)    (float32, STORED AS float32)
-//     s    = sum_i x_i             of the ORIGINAL floats (float32, STORED AS float32)
+//     s    = d * (float) sum_i q_i                       (float32, STORED AS float32; the sum of the ROUNDED integers)
 // and the block is { float d; float s; int8 q[32]; } = 40 bytes.
 //
-// Why these choices (measured: see tests/hy4flash_gguf/act_rule_accuracy_test.cpp, which prints the errors against the
-// exact float64 product on real Q4_K weight blocks):
+// Why these choices (measured by the PG worker, tests/hy4flash_gguf/act_rule_accuracy_test.cpp: error |dot - exact f64| /
+// sum|w x| on real Q4_K weight blocks, K = 256 and 1536, five activation families):
 //  * d is kept in float32. A half-precision scale adds a relative 2^-11 error to every product of the block (the
 //    integers were computed with the unrounded scale), a systematic bias that float32 storage removes for 4 more bytes.
-//  * s is the sum of the ORIGINAL floats, in float32. A weight format with a minimum term (Q4_K: y = d*sc*q - dmin*m)
-//    needs sum_i a_i for the term dmin*m*sum(a). With the exact sum, the activation's rounding error only meets the
-//    d*sc*q part of the weight; with the sum of the rounded integers it also meets the (large, nearly cancelling) minimum
-//    part. A half-precision s adds a 2^-11 error to a term that nearly cancels against d*sc*sum(q*a), so it is kept float32.
+//  * s is the scale times the sum of the ROUNDED integers, in float32 (not half). A Q4_K weight is the difference of two
+//    large, nearly equal parts (d*sc*q and dmin*m); the product is accurate only when the activation's rounding error
+//    meets BOTH parts consistently, which is what s = d*sum(q) does (the error cancels). The sum of the original floats
+//    (the first draft) breaks that cancellation: it measured ~2.3x worse in rms error on every family (gaussian, K = 1536:
+//    4.87e-4 against 2.13e-4; offset N(3,1): 2.78e-4 against 1.20e-4). A half-precision s adds a 2^-11 error to a term
+//    that nearly cancels, so s is float32.
 //  * The cost is 40 bytes per 32 values instead of 36 (+11 %), and the block is 8-byte aligned.
 //
 // The product of a weight row and an activation row is then, per activation block b of 32 values:
@@ -58,21 +61,21 @@ STRATA_OWN_HD inline float round_half_away(float v) {
     return v >= 0.0f ? std::floor(v + 0.5f) : -std::floor(-v + 0.5f);
 }
 
-/// Host reference (also what the CPU rows use): quantise 32 floats by rule D. The 32 sums are added in index order.
+/// Host reference (also what the CPU rows use): quantise 32 floats by rule E. The integer sum is exact (int32), then one float multiply.
 inline void quantize_act_block(const float* x, ActBlock* out) {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(x[i]));
     const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
-    float s = 0.0f;
+    int sum_q = 0;
     for (int i = 0; i < 32; ++i) {
-        s += x[i];
         float r = round_half_away(x[i] * id);
         if (r > 127.0f) r = 127.0f;
         if (r < -127.0f) r = -127.0f;
         out->q[i] = static_cast<std::int8_t>(r);
+        sum_q += static_cast<int>(r);
     }
     out->d = amax > 0.0f ? amax / 127.0f : 0.0f;
-    out->s = s;
+    out->s = out->d * static_cast<float>(sum_q);
 }
 
 }  // namespace strata::hy4_flash::own
