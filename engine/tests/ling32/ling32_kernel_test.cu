@@ -109,7 +109,11 @@ int main(int argc, char** argv) {
             strata::quant::sk::dequant_sk_row(bin.data(), static_cast<SkCode>(code), wdeq.data(), wdeq.size());
             for (int N : {1, 3, 8, 16, 21, 70}) {
                 std::vector<float> x(size_t(N) * K);
-                for (auto& v : x) v = nd(rng);
+                float grp = 1.0f;
+                for (size_t i = 0; i < x.size(); ++i) {   // each 64-group scaled by 10^-U(0, 8): the real activations span decades
+                    if (i % 64 == 0) grp = std::pow(10.0f, -8.0f * std::uniform_real_distribution<float>(0.f, 1.f)(rng));
+                    x[i] = nd(rng) * grp;
+                }
                 float* dx = dev(x);
                 Q8Blk* dq;
                 float *dout, *dout2, *dout3;

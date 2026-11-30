@@ -110,7 +110,8 @@ public:
     double last_forward_ms = 0;
 
 private:
-    struct Impl;
+    struct StageCtx;   // everything that lives on one device for a run of layers (streams, activations, KDA state, latent caches, graphs); one stage today
+    struct Impl;       // the list of stages
     Impl* p_ = nullptr;
     GpuModel* m_ = nullptr;
     int pos_ = 0, ckpt_pos_ = 0;

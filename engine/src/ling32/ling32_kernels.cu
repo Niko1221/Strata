@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -161,6 +162,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
     __half* Xh = Ws + kTcM * kTcLd;
     __half* Xl = Xh + kTcN * kTcLd;
     __half* Xm = Xl + kTcN * kTcLd;   // third term, MODE & 1 only
+    float* Sx = reinterpret_cast<float*>(Xl + kTcN * kTcLd + ((MODE & 1) ? kTcN * kTcLd : 0));   // per token: the inverse power-of-two scale of the current group
     float* Cb = reinterpret_cast<float*>(smem);   // the staging area again, after the last group
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM, tok0 = blockIdx.y * kTcN;
@@ -212,8 +214,14 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
+                float am = fmaxf(fmaxf(fabsf(xc[i].x), fabsf(xc[i].y)), fmaxf(fabsf(xc[i].z), fabsf(xc[i].w)));
+#pragma unroll
+                for (int m = 8; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 16));
+                float sc, isc;
+                group_pow2(am, sc, isc);
+                if (xk4 == 0) Sx[xtl + 8 * i] = isc;
                 uint2 hi, mid, lo;
-                split_x4<(MODE & 1) != 0>(xc[i], hi, mid, lo);
+                split_x4<(MODE & 1) != 0>(make_float4(xc[i].x * sc, xc[i].y * sc, xc[i].z * sc, xc[i].w * sc), hi, mid, lo);
                 *reinterpret_cast<uint2*>(Xh + (xtl + 8 * i) * kTcLd + xk4 * 4) = hi;
                 *reinterpret_cast<uint2*>(Xl + (xtl + 8 * i) * kTcLd + xk4 * 4) = lo;
                 if (MODE & 1) *reinterpret_cast<uint2*>(Xm + (xtl + 8 * i) * kTcLd + xk4 * 4) = mid;
@@ -257,10 +265,11 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
             const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                tot[j][0] += effA * cg[j][0];
-                tot[j][1] += effA * cg[j][1];
-                tot[j][2] += effB * cg[j][2];
-                tot[j][3] += effB * cg[j][3];
+                const float c0 = Sx[j * 8 + 2 * tq], c1 = Sx[j * 8 + 2 * tq + 1];
+                tot[j][0] += (effA * c0) * cg[j][0];
+                tot[j][1] += (effA * c1) * cg[j][1];
+                tot[j][2] += (effB * c0) * cg[j][2];
+                tot[j][3] += (effB * c1) * cg[j][3];
             }
             __syncthreads();
 #pragma unroll
@@ -308,10 +317,12 @@ int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact f
 
 template <int CODE, int MODE>
 static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    constexpr size_t smem = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
+    constexpr size_t smem = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
     static_assert(2 * Stage<CODE>::kBytes >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area");
-    static bool attr = false;
-    if (!attr) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr = true; }
+    static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr_done.fetch_or(1u << dev); }
     gemm_sk_tc_kernel<CODE, MODE><<<dim3((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN), 128, smem, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
 }
 
