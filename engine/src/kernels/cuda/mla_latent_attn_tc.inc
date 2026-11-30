@@ -52,7 +52,7 @@ template <int CS> __device__ __forceinline__ void tc_commit(Loader<1, CS>& l, __
 template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, CS>& l, float* c, int tid) { l.commit(c, tid); }
 
 template <int CT, bool SPLIT>
-__global__ void __launch_bounds__(kThreads, 2) mla_tc_kernel(const DevArgs a) {
+__global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool F16C = (CT == 1);
     using E = typename CsType<F16C>::type;
