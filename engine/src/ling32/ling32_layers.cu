@@ -537,6 +537,34 @@ __global__ void moe_act_kernel(const uint8_t* __restrict__ sec4, const ExpertDes
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
+
+// out[t][r] = swiglu(W_gate[r] . x[t], W_up[r] . x[t]): one pass over both S8_K matrices (shared experts, dense MLP), float activations, up to 16 tokens
+template <int NT>
+__global__ void __launch_bounds__(128) gemv2_swiglu_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, int rows, int K, const float* __restrict__ act, int N, float lim, int post_silu,
+                                                           float* __restrict__ out, int out_stride) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT, nsb = K >> 8;
+    float ag[NT], au[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) ag[t] = au[t] = 0.0f;
+    row_dot<8, NT, false>(Wg + static_cast<size_t>(row) * nsb * 262, nsb, act, K, N, t0, lane, ag);
+    row_dot<8, NT, false>(Wu + static_cast<size_t>(row) * nsb * 262, nsb, act, K, N, t0, lane, au);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            ag[t] += __shfl_xor_sync(0xFFFFFFFFu, ag[t], off);
+            au[t] += __shfl_xor_sync(0xFFFFFFFFu, au[t], off);
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (t0 + t < N) out[static_cast<size_t>(t0 + t) * out_stride + row] = swiglu1(ag[t], au[t], lim, post_silu);
+    }
+}
+
 __global__ void moe_combine_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D) {
     const int t = blockIdx.x;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
@@ -623,6 +651,13 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
 
 void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post_silu, float* out, int os, int N, int I, cudaStream_t s) {
     swiglu_kernel<<<dim3((I + 255) / 256, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
+}
+
+
+void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N, float lim, bool post_silu, float* out, int out_stride, cudaStream_t s) {
+    if (N <= 1) gemv2_swiglu_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+    else if (N <= 4) gemv2_swiglu_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+    else gemv2_swiglu_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,

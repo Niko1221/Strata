@@ -261,12 +261,21 @@ struct Ling32Engine::Impl {
         mark(L_MLA_OUT);
     }
 
+    // gate / up / swiglu in one kernel when both are S8_K, the activation is float and the batch is small (decode, verify)
+    bool fused_gu(const DevMat& G, const DevMat& U, const Act& ac, int N, float lim, float* outp, int ostride) {
+        if (!E.opt.fuse_gu || ac.q8 || G.code != 8 || U.code != 8 || G.rows != U.rows || N > 16 || (E.opt.tc_min_n > 0 && N >= E.opt.tc_min_n)) return false;
+        gpu::gemv2_swiglu_s8(G.p, U.p, G.rows, G.cols, static_cast<const float*>(ac.p), N, lim, E.opt.clamp_after_silu, outp, ostride, st);
+        return true;
+    }
+
     void dense_ffn(int il, int N) {
         const DenseMlp& F = m.layers[il].dense;
         Act a = make_act(cur, N, D, false, 0);
-        gemv(F.gate, a, N, g, c.I_dense, false);
-        gemv(F.up, a, N, u, c.I_dense, false);
-        gpu::swiglu(g, c.I_dense, u, c.I_dense, 0.0f, E.opt.clamp_after_silu, this->a, c.I_dense, N, c.I_dense, st);
+        if (!fused_gu(F.gate, F.up, a, N, 0.0f, this->a, c.I_dense)) {
+            gemv(F.gate, a, N, g, c.I_dense, false);
+            gemv(F.up, a, N, u, c.I_dense, false);
+            gpu::swiglu(g, c.I_dense, u, c.I_dense, 0.0f, E.opt.clamp_after_silu, this->a, c.I_dense, N, c.I_dense, st);
+        }
         Act b = make_act(this->a, N, c.I_dense, false, 0);
         gemv(F.down, b, N, x, D, true);
         mark(L_DENSE);
@@ -284,9 +293,11 @@ struct Ling32Engine::Impl {
         mark(L_ROUTER);
         // shared expert: S8_K on the plain activation, no FWHT
         Act a = make_act(cur, N, D, false, 0);
-        gemv(M.sh_gate, a, N, g, c.I_shared, false);
-        gemv(M.sh_up, a, N, u, c.I_shared, false);
-        gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
+        if (!fused_gu(M.sh_gate, M.sh_up, a, N, c.shared_limit(il), this->a, c.I_shared)) {
+            gemv(M.sh_gate, a, N, g, c.I_shared, false);
+            gemv(M.sh_up, a, N, u, c.I_shared, false);
+            gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
+        }
         Act b = make_act(this->a, N, c.I_shared, false, 0);
         gemv(M.sh_down, b, N, x, D, true);
         mark(L_SHARED);

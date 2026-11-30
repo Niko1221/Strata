@@ -65,6 +65,8 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
                  float* out_w, int N, cudaStream_t s);
 
 // ---- SwiGLU with the per-layer clamp (lim <= 0: none)
+// out[t][r] = swiglu(gate_r . x_t, up_r . x_t) over two S8_K matrices in one pass; float activations, N <= 16 per launch group
+void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N, float lim, bool post_silu, float* out, int out_stride, cudaStream_t s);
 void swiglu(const float* g, int g_stride, const float* u, int u_stride, float lim, bool post_silu, float* out, int out_stride, int N, int I, cudaStream_t s);
 
 // ---- routed experts (pair p = token * top_k + slot).  act: Q8Blk [N][D/64] / float [N][D].
