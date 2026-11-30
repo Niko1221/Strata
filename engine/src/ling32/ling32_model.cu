@@ -328,11 +328,140 @@ struct LoaderImpl {
 #endif
     }
 
+    // Section 4 in chunks: device memory while the driver gives it (1 GiB pieces, then 256 MiB, then 64 MiB; the end of it goes back as the engine's reserve), then pinned host memory (1 GiB pieces, the last one
+    // just big enough).  Slabs are packed whole into the chunks in file order; m.slab_tab_ gets each slab's address.  `rd` reads Section 4 bytes (off, n) into a page-aligned staging buffer.
+    template <class Rd>
+    bool upload_segmented(Rd& rd, uint8_t* stage_buf, uint64_t total) {
+        constexpr size_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+        const size_t nexp = m.experts.size();
+        std::vector<uint32_t> ord(nexp);
+        for (size_t k = 0; k < nexp; ++k) ord[k] = static_cast<uint32_t>(k);
+        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return m.experts[a].off < m.experts[b].off; });
+        struct Chunk { uint8_t* dev; uint8_t* host; size_t cap; bool is_host; };
+        std::vector<Chunk> ch;
+        // 1. device chunks, as many as the driver gives
+        {
+            uint64_t got = 0;
+            uint64_t limit = total + 2 * kGiB;   // STRATA_L32_SEG_DEVMAX_MIB=N: stop at N MiB of device chunks (tests of the pinned part)
+            if (const char* dv = std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) limit = std::strtoull(dv, nullptr, 10) * kMiB;
+            for (const size_t piece : {kGiB, 256 * kMiB, 64 * kMiB, 16 * kMiB}) {
+                while (got + (limit < total + 2 * kGiB ? piece : 0) <= limit && got < limit) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, piece) != cudaSuccess) { cudaGetLastError(); break; }
+                    ch.push_back({static_cast<uint8_t*>(p), nullptr, piece, false});
+                    got += piece;
+                }
+            }
+            if (got < total && !std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) {   // the driver ran out: give back the engine's share (activations, KV, state)
+                const uint64_t give = std::max<uint64_t>(opt.reserve_bytes, 1280 * kMiB);
+                uint64_t freed = 0;
+                while (freed < give && !ch.empty()) { freed += ch.back().cap; cudaFree(ch.back().dev); ch.pop_back(); }
+            }
+            for (auto& c : ch) m.exp_chunks_.push_back({c.dev, false});
+        }
+        // 2. pack: device chunks first, then pinned host chunks allocated as needed
+        struct Dest { uint32_t chunk; uint64_t off; };
+        std::vector<Dest> dest(nexp);
+        uint64_t remaining = 0;
+        for (size_t k = 0; k < nexp; ++k) remaining += (static_cast<uint64_t>(m.experts[k].body_bytes) + 255) / 256 * 256;
+        size_t cur = 0, n_dev = ch.size();
+        uint64_t used = 0;
+        bool host_checked = false;
+        for (uint32_t k : ord) {
+            const uint64_t n = (static_cast<uint64_t>(m.experts[k].body_bytes) + 255) / 256 * 256;
+            for (;;) {
+                if (cur < ch.size() && used + n <= ch[cur].cap) break;
+                if (cur < ch.size()) { ++cur; used = 0; }
+                if (cur < ch.size()) continue;
+                // a new pinned host chunk
+                if (!host_checked) {
+                    host_checked = true;
+                    uint64_t avail = ~0ull;
+#if defined(_WIN32)
+                    MEMORYSTATUSEX ms;
+                    ms.dwLength = sizeof ms;
+                    if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
+#endif
+                    std::fprintf(stderr, "ling32: routed experts: %.2f GiB in %zu device chunks, %.2f GiB to pin in host memory (system RAM available %.1f GiB, keeping %.0f GiB free)\n",
+                                 (total - remaining) / 1073741824.0, n_dev, remaining / 1073741824.0, avail == ~0ull ? -1.0 : avail / 1073741824.0, opt.host_free_floor / 1073741824.0);
+                    if (avail != ~0ull && avail < remaining + opt.host_free_floor) {
+                        err = "not enough free system RAM for the pinned part of the routed experts";
+                        return false;
+                    }
+                }
+                size_t cap = static_cast<size_t>(std::min<uint64_t>(kGiB, (remaining + 16 * kMiB + 64 * kMiB - 1) / (64 * kMiB) * (64 * kMiB)));
+                void* h = nullptr;
+                cudaError_t e = cudaHostAlloc(&h, cap, cudaHostAllocMapped | cudaHostAllocPortable);
+                if (e != cudaSuccess) { cudaGetLastError(); err = cuda_err(e, "cudaHostAlloc (pinned chunk of the routed experts)"); return false; }
+                m.exp_chunks_.push_back({h, true});
+                void* dp = h;
+                if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess) { cudaGetLastError(); dp = h; }
+                ch.push_back({static_cast<uint8_t*>(dp), static_cast<uint8_t*>(h), cap, true});
+                used = 0;
+            }
+            dest[k] = {static_cast<uint32_t>(cur), used};
+            used += n;
+            remaining -= n;
+        }
+        // 3. upload in groups of consecutive slabs that fit the staging buffer
+        const uint64_t sbase = f.section_offset(4);
+        std::vector<const uint8_t*> tab(nexp);
+        size_t i0 = 0;
+        while (i0 < nexp) {
+            const uint64_t first = m.experts[ord[i0]].off;
+            size_t i1 = i0;
+            while (i1 < nexp && m.experts[ord[i1]].off + m.experts[ord[i1]].body_bytes - first <= kStage) ++i1;
+            if (i1 == i0) { err = "a routed-expert slab is larger than the staging buffer"; return false; }
+            const uint64_t span = m.experts[ord[i1 - 1]].off + m.experts[ord[i1 - 1]].body_bytes - first;
+            bool good = true;
+            std::string er;
+            rd(first, static_cast<size_t>(span), stage_buf, good, er);
+            if (!good) { err = er; return false; }
+            for (size_t k = i0; k < i1; ++k) {
+                const ExpertDesc& d = m.experts[ord[k]];
+                const Dest& de = dest[ord[k]];
+                const Chunk& c = ch[de.chunk];
+                if (c.is_host) {
+                    std::memcpy(c.host + de.off, stage_buf + (d.off - first), d.body_bytes);
+                } else {
+                    const cudaError_t e = cudaMemcpy(c.dev + de.off, stage_buf + (d.off - first), d.body_bytes, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
+                }
+                tab[ord[k]] = c.dev + de.off;
+            }
+            i0 = i1;
+        }
+        m.seg_tab_host_ = std::move(tab);
+        m.experts_segmented = true;
+        if (opt.verify_upload) {
+            std::vector<uint8_t> a, b;
+            for (size_t k = 0; k < nexp; k += std::max<size_t>(1, nexp / 7)) {
+                const ExpertDesc& d = m.experts[k];
+                a.resize(d.body_bytes);
+                b.resize(d.body_bytes);
+                if (!f.reader().read_at(sbase + d.off, a.data(), a.size(), err)) return false;
+                cudaMemcpy(b.data(), m.seg_tab_host_[k], b.size(), cudaMemcpyDefault);
+                if (a != b) ++verify_fail;
+            }
+        }
+        return true;
+    }
+
     bool experts() {
         if (opt.map_experts) return map_experts();
         const uint64_t total = f.section_bytes(4);
-        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc for the routed experts"); m.sec4_ = nullptr; return false; }
+        bool seg = opt.segmented_experts;
+        if (const char* sv = std::getenv("STRATA_L32_SEGMENTED"); sv && sv[0] == '1') seg = true;
+        cudaError_t e = cudaSuccess;
+        if (!seg) {
+            e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                m.sec4_ = nullptr;
+                std::fprintf(stderr, "ling32: one allocation of %.2f GiB failed (%s): routed experts go into chunks (device memory first, then pinned host memory)\n", total / 1073741824.0, cudaGetErrorString(e));
+                seg = true;
+            }
+        }
         uint8_t* pin[2] = {nullptr, nullptr};
         for (auto& p : pin)
             if ((e = cudaMallocHost(reinterpret_cast<void**>(&p), kStage)) != cudaSuccess) { err = cuda_err(e, "cudaMallocHost"); return false; }
@@ -385,6 +514,19 @@ struct LoaderImpl {
 #else
         auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) { good = f.reader().read_at(base + off, dst, n, er); };
 #endif
+        if (seg) {
+            const bool sok = upload_segmented(rd, pin[0], total);
+            for (auto& p : pin) cudaFreeHost(p);
+#if defined(__linux__)
+            if (fd >= 0) ::close(fd);
+#endif
+#if defined(_WIN32)
+            if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
+#endif
+            if (!sok) return false;
+            m.expert_bytes = total;
+            return true;
+        }
         bool good = true;
         size_t n0 = static_cast<size_t>(std::min<uint64_t>(kStage, total));
         if (n0) rd(0, n0, pin[0], good, rerr);
@@ -508,7 +650,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     d_sec4 = experts_mapped ? sec4_mapped_ : sec4_;
     if (opt.load_experts) {  // the slab table the MoE kernels read (a tiered store replaces it per layer)
         std::vector<const uint8_t*> tab(experts.size());
-        for (size_t k = 0; k < experts.size(); ++k) tab[k] = d_sec4 + experts[k].off;
+        for (size_t k = 0; k < experts.size(); ++k) tab[k] = experts_segmented ? seg_tab_host_[k] : d_sec4 + experts[k].off;
         e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), tab.size() * sizeof(const uint8_t*));
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); slab_tab_ = nullptr; return false; }
         cudaMemcpy(slab_tab_, tab.data(), tab.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
@@ -525,6 +667,10 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(slab_tab_);
+    for (auto& c : exp_chunks_) { if (c.second) cudaFreeHost(c.first); else cudaFree(c.first); }
+    exp_chunks_.clear();
+    seg_tab_host_.clear();
+    experts_segmented = false;
 #if defined(__linux__)
     if (map_base_) { ::munmap(map_base_, map_len_); }
 #endif

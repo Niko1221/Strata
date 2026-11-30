@@ -73,6 +73,8 @@ struct LoadOptions {
     bool verify_upload = true;         // compare a checksum of every uploaded tensor with the file's bytes
     int device = 0;
     uint64_t reserve_bytes = 0;        // VRAM to leave free (activations, KV, state)
+    bool segmented_experts = false;    // do not allocate Section 4 as one block: 1 GiB chunks of device memory as far as the driver gives them (a Windows iGPU stops near 62 GiB per process), the rest in pinned host memory the GPU reads at the same speed; the slab table points into the chunks.  Chosen automatically when the single allocation fails.
+    uint64_t host_free_floor = 8ull << 30;   // pinned host chunks only while this much system RAM stays free (Windows)
 };
 
 class GpuModel {
@@ -94,6 +96,8 @@ public:
     ExpertDesc* d_experts = nullptr;   // device copy
     const uint8_t* const* d_slab_ptrs = nullptr;  // device table [(il - first_k) * E + eid] -> slab address (always filled after load when the experts are loaded)
     bool experts_mapped = false;       // the slabs are the file's pages (LoadOptions::map_experts)
+    bool experts_segmented = false;    // the slabs live in chunks (device + pinned host), d_sec4 is null and only the slab table addresses them
+    std::vector<const uint8_t*> seg_tab_host_;
     std::vector<uint16_t> rank_to_eid, eid_to_rank;  // Section 2 rank map [n_moe, E]
     std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // model.dfly.* raw (LoadOptions::load_dfly)
 
@@ -110,6 +114,7 @@ private:
     const uint8_t* sec4_mapped_ = nullptr;
     size_t map_len_ = 0;
     const uint8_t** slab_tab_ = nullptr;
+    std::vector<std::pair<void*, bool>> exp_chunks_;   // segmented experts: (chunk, is pinned host memory)
     friend struct LoaderImpl;
 };
 
