@@ -19878,6 +19878,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PREFILL_REUSE_KV",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 2749,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DGX_SPARK_LINUX.md:145"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Reuse packed global K/V history tiles on long CUDA prefills when controller scratch can hold the per-query accumulators.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PROF",
    "backends": [
     "cuda-hip"
