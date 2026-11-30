@@ -456,7 +456,7 @@ class Ling32Ref:
             dump["embed"] = x.astype(np.float32)
         st = {}
         x_in_all = []
-        for il in range(self.NL):
+        for il in range(getattr(self, 'max_layers', None) or self.NL):
             x_in_all.append(x.copy())
             if dump is not None:
                 dump[f"x_in_{il}"] = x.astype(np.float32)
@@ -475,6 +475,8 @@ class Ling32Ref:
                 x = x + self._moe(il, cur, p, dump)
             if dump is not None:
                 dump[f"x_out_{il}"] = x.astype(np.float32)
+        if getattr(self, 'max_layers', None):
+            return x
         hN = rms(x, self.T("model.norm.weight"), eps)
         logits = hN @ self.T("lm_head.weight").T
         if dump is not None:
@@ -584,7 +586,7 @@ def main():
     sp = ap.add_subparsers(dest="cmd", required=True)
     a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true")
     b = sp.add_parser("ref"); b.add_argument("file"); b.add_argument("--ids", required=True); b.add_argument("--out", required=True)
-    b.add_argument("--clamp-order", default="silu_first")
+    b.add_argument("--clamp-order", default="silu_first"); b.add_argument("--max-layers", type=int, default=0)
     d = sp.add_parser("codec-vectors"); d.add_argument("out")
     i = sp.add_parser("info"); i.add_argument("file")
     args = ap.parse_args()
@@ -607,10 +609,11 @@ def main():
         ids = [int(t) for t in args.ids.split(",")]
         os.makedirs(args.out, exist_ok=True)
         m = Ling32Ref(args.file, args.clamp_order)
+        m.max_layers = args.max_layers
         dump = {}
         m.forward(ids, dump)
         c = m.c
-        for il in range(c['first_k_dense_replace'], m.NL):          # the Section 2 lookahead predictions, ranked, top 32 (engine: lookahead_rank)
+        for il in range(c['first_k_dense_replace'], 0 if args.max_layers else m.NL):          # the Section 2 lookahead predictions, ranked, top 32 (engine: lookahead_rank)
             for k in (2, 4):
                 s_ = max(0, il - k)
                 dump[f'pred_k{k}_{il}'] = np.stack([m.lookahead_rank(il, k, m.x_in_all[s_][t])[:32] for t in range(len(ids))]).astype(np.int32)

@@ -50,15 +50,22 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) ids.push_back(std::atoi(t.c_str()));
     }
-    bool q8 = false, e2e = false;
-    for (int i = 4; i < argc; ++i) { q8 = q8 || std::string(argv[i]) == "--q8"; e2e = e2e || std::string(argv[i]) == "--e2e"; }  // --e2e: long prompt, chunked, logits only
+    bool q8 = false, e2e = false, trunk_only = false;
+    int n_layers_test = 0;  // --layers K: only the first K layers (with --trunk-only: the real file on a card too small for the experts)
+    for (int i = 4; i < argc; ++i) {
+        q8 = q8 || std::string(argv[i]) == "--q8";
+        e2e = e2e || std::string(argv[i]) == "--e2e";
+        trunk_only = trunk_only || std::string(argv[i]) == "--trunk-only";
+        if (std::string(argv[i]) == "--layers" && i + 1 < argc) n_layers_test = std::atoi(argv[i + 1]);
+    }  // --e2e: long prompt, chunked, logits only
     const int T = static_cast<int>(ids.size());
     Ling32File f;
     std::string err;
     if (!f.open(argv[1], err)) { std::printf("open: %s\n", err.c_str()); return 2; }
     GpuModel m;
     LoadOptions lo;
-    lo.load_lookahead = true;
+    lo.load_lookahead = !trunk_only;
+    lo.load_experts = !trunk_only;
     lo.verify_upload = false;
     if (!m.load(f, lo, err)) { std::printf("load: %s\n", err.c_str()); return 2; }
     const Cfg& c = f.cfg();
@@ -68,7 +75,7 @@ int main(int argc, char** argv) {
     eo.head_q8 = false;
     eo.max_ctx = 1024;
     eo.max_tokens = 64;
-    eo.lookahead = true;
+    eo.lookahead = !trunk_only;
     eo.capture = true;
     if (!E.init(m, eo, err)) { std::printf("init: %s\n", err.c_str()); return 2; }
     std::printf("activations: %s\n", q8 ? "Q8_1 (native)" : "float32 (accuracy reference)");
@@ -80,7 +87,7 @@ int main(int argc, char** argv) {
 
     if (!e2e) std::printf("[each layer alone, fed the reference's own input: prefill batch, token by token (decode), batches of 3 (verify)]\n");
     double worst_layer = 0;
-    for (int il = 0; !e2e && il < c.n_layers; ++il) {
+    for (int il = 0; !e2e && il < (n_layers_test ? n_layers_test : c.n_layers); ++il) {
         const auto xin = ref("x_in_" + std::to_string(il)), xout = ref("x_out_" + std::to_string(il));
         if (xin.size() != size_t(T) * D || xout.size() != size_t(T) * D) { check(false, "reference files for layer " + std::to_string(il)); continue; }
         std::vector<float> out;
@@ -126,6 +133,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (n_layers_test) { std::printf("worst layer error %.2e\n%s (%d failed)\n", worst_layer, g_fail ? "FAIL" : "PASS", g_fail); return g_fail ? 1 : 0; }
     std::printf("[full forward: embedding .. 42 layers .. lm_head]\n");
     {
         const auto rl = ref("logits");
