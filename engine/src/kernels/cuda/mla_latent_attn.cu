@@ -91,7 +91,7 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
 
 // does any of the 64 slots of the unit starting at index u0 stay visible to the row's token?  Warp-wide: 2 slots a lane, one ballot.
 __device__ __forceinline__ bool unit_any(const DevArgs& a, int t, int nkv, int qpos, int u0, int end_idx, int lane) {
-    if (!(a.kv_pos || a.sel || a.sel_mask)) return true;   // causal-only: every slot below the end is visible
+    if (a.sel || !(a.kv_pos || a.sel_mask)) return true;   // causal-only: every slot below the end is visible; a gathered list has no order to exploit (dead entries are skipped tile by tile)
     const int p0 = resolve_row(a, t, nkv, qpos, u0 + lane, end_idx), p1 = resolve_row(a, t, nkv, qpos, u0 + 32 + lane, end_idx);
     return __ballot_sync(0xffffffffu, (p0 >= 0) | (p1 >= 0)) != 0u;
 }
