@@ -1,0 +1,418 @@
+// src/ling32/ling32_engine.cu - see ling32_engine.hpp
+#include "ling32_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+namespace strata::ling32 {
+
+namespace {
+bool cu(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string(what) + ": " + cudaGetErrorString(e);
+    return false;
+}
+struct Act {
+    const void* p = nullptr;
+    bool q8 = false;
+};
+struct CbCtx {
+    DemandSink* sink;
+    int il, k, n;
+    const int* host;
+};
+void CUDART_CB la_callback(void* u) {
+    const CbCtx* c = static_cast<const CbCtx*>(u);
+    if (c->sink) c->sink->on_prediction(c->il, c->k, c->host, c->n, kLookaheadTopN);
+}
+}  // namespace
+
+struct Ling32Engine::Impl {
+    Ling32Engine& E;
+    GpuModel& m;
+    const Cfg& c;
+    cudaStream_t st = nullptr, la = nullptr;
+    int Nmax = 0, D = 0, C = 0, Kmax = 0;
+    // activations
+    float *x = nullptr, *h = nullptr, *cur = nullptr;
+    float *proj = nullptr, *qn = nullptr, *kn = nullptr, *vc = nullptr, *ko = nullptr, *beta = nullptr;
+    float *q = nullptr, *ckv = nullptr, *qabs = nullptr, *ctx = nullptr, *av = nullptr, *gate = nullptr;
+    float *g = nullptr, *u = nullptr, *a = nullptr;
+    float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
+    int* ridx = nullptr;
+    int* ids = nullptr;
+    void* actp = nullptr;                       // routed-expert hidden: Q8Blk or float
+    gpu::Q8Blk* q8[2] = {nullptr, nullptr};     // activation slots
+    float* fa[2] = {nullptr, nullptr};          // float-activation slots (FWHT output when not Q8)
+    // state
+    std::vector<float*> S, hist;                // per layer (null for MLA layers), views into the pools
+    float *S_pool = nullptr, *hist_pool = nullptr, *S_ck = nullptr, *hist_ck = nullptr;
+    size_t S_sz = 0, hist_sz = 0;
+    int n_kda = 0;
+    std::vector<void*> cache;                   // per layer fp16 [max_ctx, 576] (null for KDA layers)
+    // lookahead
+    static constexpr int kRing = 6;
+    float* snap[kRing] = {};
+    cudaEvent_t snap_ready[kRing] = {}, snap_done[kRing] = {};
+    bool snap_used[kRing] = {};
+    int ring_next = 0;
+    float *la_u = nullptr, *la_logits = nullptr;
+    gpu::Q8Blk* la_q8 = nullptr;
+    float* la_f = nullptr;
+    std::vector<int*> d_pred[2];                // [il] -> [Nmax * kLookaheadTopN]
+    std::vector<int*> h_pred[2];
+    std::vector<char> pred_ok[2];
+    std::vector<std::vector<int>> la_targets[2];  // [ki][s] -> target layers
+    std::vector<std::unique_ptr<CbCtx>> cbs;
+    std::vector<int*> h_ridx;
+    std::vector<float*> h_rw;
+    bool la_enabled = false;
+
+    Impl(Ling32Engine& e, GpuModel& mm) : E(e), m(mm), c(mm.cfg) {}
+
+    template <class T> bool alloc(T*& p, size_t n, std::string& err) { return cu(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)), "cudaMalloc", err); }
+
+    bool init(std::string& err) {
+        const EngineOptions& o = E.opt;
+        if (!cu(cudaSetDevice(o.device), "cudaSetDevice", err)) return false;
+        cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream", err);
+        cu(cudaStreamCreateWithFlags(&la, cudaStreamNonBlocking), "stream", err);
+        Nmax = o.max_tokens;
+        D = c.D;
+        C = c.kda_channels();
+        Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
+        const size_t N = Nmax;
+        bool ok = alloc(x, N * D, err) && alloc(h, N * D, err) && alloc(cur, N * D, err) && alloc(proj, N * 5 * C, err) && alloc(qn, N * C, err) && alloc(kn, N * C, err) &&
+                  alloc(vc, N * C, err) && alloc(ko, N * C, err) && alloc(beta, N * c.H, err) && alloc(q, N * c.mla_q_dim(), err) && alloc(ckv, N * c.mla_latent_vals(), err) &&
+                  alloc(qabs, N * c.H * c.kv_lora, err) && alloc(ctx, N * c.H * c.kv_lora, err) && alloc(av, N * c.H * c.vhead, err) && alloc(gate, N * c.H, err) &&
+                  alloc(g, N * std::max(c.I_dense, c.I_shared), err) && alloc(u, N * std::max(c.I_dense, c.I_shared), err) && alloc(a, N * std::max(c.I_dense, c.I_shared), err) &&
+                  alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
+                  alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
+        if (!ok) return false;
+        ok = cu(cudaMalloc(&actp, N * c.top_k * c.I_moe * sizeof(float)), "cudaMalloc", err);
+        for (int s = 0; ok && s < 2; ++s) {
+            ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
+        }
+        if (!ok) return false;
+        // state
+        S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
+        hist_sz = static_cast<size_t>(3) * C * 3;
+        S.assign(c.n_layers, nullptr);
+        hist.assign(c.n_layers, nullptr);
+        cache.assign(c.n_layers, nullptr);
+        for (int il = 0; il < c.n_layers; ++il) n_kda += c.is_mla(il) ? 0 : 1;
+        if (!alloc(S_pool, S_sz * n_kda, err) || !alloc(hist_pool, hist_sz * n_kda, err)) return false;
+        int k = 0;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_mla(il)) {
+                if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * 2), "cudaMalloc (latent cache)", err)) return false;
+            } else {
+                S[il] = S_pool + S_sz * k;
+                hist[il] = hist_pool + hist_sz * k;
+                ++k;
+            }
+        }
+        // MoE routing capture for the lookahead statistics
+        h_ridx.assign(c.n_layers, nullptr);
+        h_rw.assign(c.n_layers, nullptr);
+        if (o.lookahead) {
+            E.stats_.init(c.n_layers);
+            for (int r = 0; r < kRing; ++r) {
+                if (!alloc(snap[r], N * D, err) || !cu(cudaEventCreateWithFlags(&snap_ready[r], cudaEventDisableTiming), "event", err) ||
+                    !cu(cudaEventCreateWithFlags(&snap_done[r], cudaEventDisableTiming), "event", err))
+                    return false;
+            }
+            if (!alloc(la_u, N * D, err) || !alloc(la_logits, N * c.n_exp, err) || !alloc(la_f, N * D, err) ||
+                !cu(cudaMalloc(reinterpret_cast<void**>(&la_q8), N * D / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err))
+                return false;
+            for (int ki = 0; ki < 2; ++ki) {
+                d_pred[ki].assign(c.n_layers, nullptr);
+                h_pred[ki].assign(c.n_layers, nullptr);
+                pred_ok[ki].assign(c.n_layers, 0);
+                la_targets[ki].assign(c.n_layers, {});
+                for (int il = c.first_k_dense; il < c.n_layers; ++il) {
+                    if (!alloc(d_pred[ki][il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred[ki][il]), N * kLookaheadTopN * sizeof(int)), "pinned", err))
+                        return false;
+                    la_targets[ki][lookahead_source_layer(il, kLookaheadKs[ki])].push_back(il);
+                    if (!m.layers[il].moe.look[ki]) { err = "lookahead is on but the model was loaded without the Section 2 routers"; return false; }
+                }
+            }
+        }
+        if (o.lookahead || o.capture)
+            for (int il = c.first_k_dense; il < c.n_layers; ++il) {
+                if (!cu(cudaMallocHost(reinterpret_cast<void**>(&h_ridx[il]), N * c.top_k * sizeof(int)), "pinned", err) ||
+                    !cu(cudaMallocHost(reinterpret_cast<void**>(&h_rw[il]), N * c.top_k * sizeof(float)), "pinned", err))
+                    return false;
+            }
+        reset();
+        return true;
+    }
+
+    void reset() {
+        if (S_pool) cudaMemset(S_pool, 0, S_sz * n_kda * sizeof(float));
+        if (hist_pool) cudaMemset(hist_pool, 0, hist_sz * n_kda * sizeof(float));
+        cudaDeviceSynchronize();
+    }
+
+    void destroy() {
+        auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
+        f(ridx); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
+        for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
+        for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
+        for (int ki = 0; ki < 2; ++ki) {
+            for (auto*& p : d_pred[ki]) f(p);
+            for (auto*& p : h_pred[ki]) if (p) { cudaFreeHost(p); p = nullptr; }
+        }
+        for (auto*& p : h_ridx) if (p) { cudaFreeHost(p); p = nullptr; }
+        for (auto*& p : h_rw) if (p) { cudaFreeHost(p); p = nullptr; }
+        if (st) cudaStreamDestroy(st);
+        if (la) cudaStreamDestroy(la);
+        st = la = nullptr;
+    }
+
+    // ---- building blocks
+    Act make_act(const float* src, int N, int K, bool fwht, int slot) {
+        if (E.opt.act_q8) {
+            gpu::quant_q8(src, q8[slot], N, K, fwht, st);
+            return {q8[slot], true};
+        }
+        if (fwht) {
+            gpu::fwht128(src, fa[slot], N, K, st);
+            return {fa[slot], false};
+        }
+        return {src, false};
+    }
+    void gemv(const DevMat& W, Act ac, int N, float* out, int out_stride, bool acc) { gpu::gemv_sk(W.p, W.code, W.rows, W.cols, ac.p, ac.q8, N, out, out_stride, acc, st); }
+
+    void kda_layer(int il, int N) {
+        const Layer& L = m.layers[il];
+        const KdaLayer& K = L.kda;
+        const int H = c.H, hd = c.hd;
+        Act a = make_act(h, N, D, false, 0);
+        gemv(K.qkvfg, a, N, proj, 5 * C, false);
+        gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
+        gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st);
+        gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st);
+        Act o = make_act(ko, N, C, false, 0);
+        gemv(K.o, o, N, x, D, true);
+    }
+
+    void mla_layer(int il, int N, int pos0) {
+        const MlaLayer& M = m.layers[il].mla;
+        const int H = c.H, W = c.mla_latent_vals();
+        Act a = make_act(h, N, D, false, 0);
+        gemv(M.q, a, N, q, c.mla_q_dim(), false);
+        gemv(M.kva, a, N, ckv, W, false);
+        gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], pos0, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, st);
+        gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
+        gpu::mla_attn(qabs, q, cache[il], pos0, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), st);
+        gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
+        Act o = make_act(av, N, H * c.vhead, false, 0);
+        gemv(M.dense, o, N, x, D, true);
+    }
+
+    void dense_ffn(int il, int N) {
+        const DenseMlp& F = m.layers[il].dense;
+        Act a = make_act(cur, N, D, false, 0);
+        gemv(F.gate, a, N, g, c.I_dense, false);
+        gemv(F.up, a, N, u, c.I_dense, false);
+        gpu::swiglu(g, c.I_dense, u, c.I_dense, 0.0f, E.opt.clamp_after_silu, this->a, c.I_dense, N, c.I_dense, st);
+        Act b = make_act(this->a, N, c.I_dense, false, 0);
+        gemv(F.down, b, N, x, D, true);
+    }
+
+    void moe_ffn(int il, int N) {
+        const MoeLayer& M = m.layers[il].moe;
+        const EngineOptions& o = E.opt;
+        gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
+        gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
+        if (h_ridx[il]) {
+            cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_rw[il], rw, static_cast<size_t>(N) * c.top_k * sizeof(float), cudaMemcpyDeviceToHost, st);
+        }
+        // shared expert: S8_K on the plain activation, no FWHT
+        Act a = make_act(cur, N, D, false, 0);
+        gemv(M.sh_gate, a, N, g, c.I_shared, false);
+        gemv(M.sh_up, a, N, u, c.I_shared, false);
+        gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
+        Act b = make_act(this->a, N, c.I_shared, false, 0);
+        gemv(M.sh_down, b, N, x, D, true);
+        // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
+        Act ah = make_act(cur, N, D, true, 1);
+        const int base = (il - c.first_k_dense) * c.n_exp;
+        gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st);
+        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st);
+        gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st);
+        gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
+    }
+
+    // Lookahead: the predictions for the layers whose source layer is `s` (the residual entering layer s is x now)
+    void lookahead_at(int s, int N) {
+        bool any = !la_targets[0][s].empty() || !la_targets[1][s].empty();
+        if (!any) return;
+        const int r = ring_next;
+        ring_next = (ring_next + 1) % kRing;
+        if (snap_used[r]) cudaEventSynchronize(snap_done[r]);
+        cudaMemcpyAsync(snap[r], x, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        cudaEventRecord(snap_ready[r], st);
+        cudaStreamWaitEvent(la, snap_ready[r], 0);
+        for (int ki = 0; ki < 2; ++ki)
+            for (int il : la_targets[ki][s]) {
+                const MoeLayer& M = m.layers[il].moe;
+                gpu::rmsnorm(snap[r], nullptr, 1e-6f, la_u, N, D, la);
+                Act ac;
+                if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, la); ac = {la_q8, true}; }
+                else ac = {la_u, false};
+                gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, la);
+                gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, c.topk_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, la);
+                cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, la);
+                pred_ok[ki][il] = 1;
+                if (E.sink_) {
+                    cbs.push_back(std::unique_ptr<CbCtx>(new CbCtx{E.sink_, il, kLookaheadKs[ki], N, h_pred[ki][il]}));
+                    cudaLaunchHostFunc(la, la_callback, cbs.back().get());
+                }
+            }
+        cudaEventRecord(snap_done[r], la);
+        snap_used[r] = true;
+    }
+
+    void layer(int il, int N, int pos0) {
+        const Layer& L = m.layers[il];
+        if (E.opt.lookahead && la_enabled) lookahead_at(il, N);
+        gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
+        if (L.is_mla) mla_layer(il, N, pos0); else kda_layer(il, N);
+        gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
+        if (L.is_moe) moe_ffn(il, N); else dense_ffn(il, N);
+    }
+
+    void capture_in(int il, int N) {
+        auto& cp = E.cap_[il];
+        cp.x_in.resize(static_cast<size_t>(N) * D);
+        cudaMemcpyAsync(cp.x_in.data(), x, cp.x_in.size() * 4, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+    }
+    void capture_out(int il, int N) {
+        auto& cp = E.cap_[il];
+        cp.x_out.resize(static_cast<size_t>(N) * D);
+        cudaMemcpyAsync(cp.x_out.data(), x, cp.x_out.size() * 4, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        if (m.layers[il].is_moe && h_ridx[il]) {
+            cp.route_idx.assign(h_ridx[il], h_ridx[il] + static_cast<size_t>(N) * c.top_k);
+            cp.route_w.assign(h_rw[il], h_rw[il] + static_cast<size_t>(N) * c.top_k);
+        }
+    }
+
+    void finish_lookahead(int N) {
+        cudaStreamSynchronize(la);
+        for (int il = c.first_k_dense; il < c.n_layers; ++il)
+            for (int ki = 0; ki < 2; ++ki) {
+                if (!pred_ok[ki][il]) continue;
+                pred_ok[ki][il] = 0;
+                E.stats_.add(il, kLookaheadKs[ki], h_ridx[il], h_rw[il], c.top_k, h_pred[ki][il], kLookaheadTopN, N, c.n_exp);
+                if (E.opt.capture) E.cap_[il].pred[ki].assign(h_pred[ki][il], h_pred[ki][il] + static_cast<size_t>(N) * kLookaheadTopN);
+            }
+    }
+};
+
+bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
+    destroy();
+    opt = o;
+    m_ = &model;
+    p_ = new Impl(*this, model);
+    if (!p_->init(err)) return false;
+    cap_.assign(model.cfg.n_layers, LayerCapture{});
+    pos_ = ckpt_pos_ = 0;
+    return true;
+}
+
+void Ling32Engine::destroy() {
+    if (p_) { p_->destroy(); delete p_; p_ = nullptr; }
+}
+
+void Ling32Engine::reset() {
+    pos_ = ckpt_pos_ = 0;
+    if (p_) p_->reset();
+}
+
+bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
+    Impl& I = *p_;
+    const Cfg& c = m_->cfg;
+    if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
+    if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
+    if (n_logits > N) n_logits = N;
+    const auto t0 = std::chrono::steady_clock::now();
+    I.la_enabled = true;
+    cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
+    gpu::embed_s8k(m_->embed.p, c.D, I.ids, N, I.x, I.st);
+    for (int il = 0; il < c.n_layers; ++il) {
+        if (opt.capture) I.capture_in(il, N);
+        I.layer(il, N, pos_);
+        if (opt.capture) I.capture_out(il, N);
+    }
+    if (n_logits > 0) {
+        float* xl = I.x + static_cast<size_t>(N - n_logits) * c.D;
+        gpu::rmsnorm(xl, m_->final_norm, c.eps, I.h, n_logits, c.D, I.st);
+        Act a;
+        if (opt.head_q8) { gpu::quant_q8(I.h, I.q8[0], n_logits, c.D, false, I.st); a = {I.q8[0], true}; } else a = {I.h, false};
+        gpu::gemv_sk(m_->head.p, m_->head.code, m_->head.rows, m_->head.cols, a.p, a.q8, n_logits, I.logits, c.V, false, I.st);
+        if (logits) {
+            logits->resize(static_cast<size_t>(n_logits) * c.V);
+            cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
+        }
+    }
+    cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
+    e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
+    I.la_enabled = false;
+    if (opt.lookahead) I.finish_lookahead(N);
+    pos_ += N;
+    last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0) {
+    Impl& I = *p_;
+    const Cfg& c = m_->cfg;
+    cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
+    I.layer(il, N, pos0);
+    x_out.resize(static_cast<size_t>(N) * c.D);
+    cudaMemcpyAsync(x_out.data(), I.x, x_out.size() * 4, cudaMemcpyDeviceToHost, I.st);
+    const cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("run_layer: ") + cudaGetErrorString(e); return false; }
+    if (m_->layers[il].is_moe && I.h_ridx[il]) {
+        auto& cp = cap_[il];
+        cp.route_idx.assign(I.h_ridx[il], I.h_ridx[il] + static_cast<size_t>(N) * c.top_k);
+        cp.route_w.assign(I.h_rw[il], I.h_rw[il] + static_cast<size_t>(N) * c.top_k);
+    }
+    return true;
+}
+
+void Ling32Engine::checkpoint() {
+    Impl& I = *p_;
+    if (!I.S_ck) {
+        cudaMalloc(reinterpret_cast<void**>(&I.S_ck), I.S_sz * I.n_kda * sizeof(float));
+        cudaMalloc(reinterpret_cast<void**>(&I.hist_ck), I.hist_sz * I.n_kda * sizeof(float));
+    }
+    cudaMemcpyAsync(I.S_ck, I.S_pool, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+    cudaMemcpyAsync(I.hist_ck, I.hist_pool, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+    cudaStreamSynchronize(I.st);
+    ckpt_pos_ = pos_;
+}
+
+void Ling32Engine::restore() {
+    Impl& I = *p_;
+    if (!I.S_ck) return;
+    cudaMemcpyAsync(I.S_pool, I.S_ck, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+    cudaMemcpyAsync(I.hist_pool, I.hist_ck, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+    cudaStreamSynchronize(I.st);
+    pos_ = ckpt_pos_;
+}
+
+}  // namespace strata::ling32

@@ -1,0 +1,74 @@
+// src/ling32/ling32_engine.hpp - the Ling-3.2-Air forward pass on the GPU (Mode A: every weight resident).
+//
+// forward() takes token ids, runs them at the next positions through the 42 layers (35 KDA + 7 absorbed MLA; 2 dense MLP + 40 MoE), and
+// returns the logits of the last n_logits tokens.  One entry point serves decode (N = 1), a drafter's verify batch (N ~ 9) and prefill
+// chunks (N up to max_tokens): the KDA state, the conv history and the MLA latent cache are the engine's, and checkpoint() / restore()
+// rewind them (a speculative verify that accepts a prefix restores and re-runs it).
+#pragma once
+
+#include "ling32_model.hpp"
+#include "strata/ling32/ling32_lookahead.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace strata::ling32 {
+
+struct EngineOptions {
+    bool act_q8 = true;            // activations of the trunk GEMVs as Q8_1 (the engine's native path); false: float activations (accuracy reference)
+    bool head_q8 = false;          // lm_head on Q8_1 activations too (default: float, the last decision stays accurate)
+    // SwiGLU clamp order, ONE switch.  Upstream (modeling_bailing_moe_v3_vl.py BailingMoeV3MLP): min(silu(g), lim) * clamp(u, -lim, lim), i.e. clamp AFTER silu.
+    // Docs 02 / 05 of the hand-off pack say clamp-then-silu; they are wrong (settled against upstream, see PLAN / P1-RESULTS).
+    bool clamp_after_silu = true;
+    int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
+    int max_tokens = 256;          // tokens per forward() call
+    bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
+    bool capture = false;          // keep every layer's input / output residual and routing on the host (tests)
+    int device = 0;
+};
+
+struct LayerCapture {
+    std::vector<float> x_in, x_out;           // [N, D]
+    std::vector<int> route_idx;               // [N, top_k]   (MoE layers)
+    std::vector<float> route_w;               // [N, top_k]
+    std::vector<int> pred[2];                 // lookahead ranked lists [N, kLookaheadTopN] for k = 2 / 4
+};
+
+class Ling32Engine {
+public:
+    Ling32Engine() = default;
+    ~Ling32Engine() { destroy(); }
+    Ling32Engine(const Ling32Engine&) = delete;
+    Ling32Engine& operator=(const Ling32Engine&) = delete;
+
+    bool init(GpuModel& model, const EngineOptions& opt, std::string& err);
+    void destroy();
+
+    void reset();                       // empty context: position 0, zero KDA state and conv history
+    int pos() const { return pos_; }
+    // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
+    // The same for a single layer fed from the host (tests): x [N, D] in, out [N, D].  Layer state advances like a real pass.
+    bool run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0 = 0);
+    void checkpoint();                  // snapshot of the KDA states, conv histories and pos
+    void restore();                     // back to the last checkpoint
+
+    void set_demand_sink(DemandSink* sink) { sink_ = sink; }
+    const LookaheadStats& lookahead_stats() const { return stats_; }
+    const std::vector<LayerCapture>& captures() const { return cap_; }
+    const GpuModel& model() const { return *m_; }
+    EngineOptions opt;
+    double last_forward_ms = 0;
+
+private:
+    struct Impl;
+    Impl* p_ = nullptr;
+    GpuModel* m_ = nullptr;
+    int pos_ = 0, ckpt_pos_ = 0;
+    DemandSink* sink_ = nullptr;
+    LookaheadStats stats_;
+    std::vector<LayerCapture> cap_;
+};
+
+}  // namespace strata::ling32

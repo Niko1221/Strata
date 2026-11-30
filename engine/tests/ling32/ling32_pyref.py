@@ -605,6 +605,11 @@ def main():
         m = Ling32Ref(args.file, args.clamp_order)
         dump = {}
         m.forward(ids, dump)
+        c = m.c
+        for il in range(c['first_k_dense_replace'], m.NL):          # the Section 2 lookahead predictions, ranked, top 32 (engine: lookahead_rank)
+            for k in (2, 4):
+                s_ = max(0, il - k)
+                dump[f'pred_k{k}_{il}'] = np.stack([m.lookahead_rank(il, k, m.x_in_all[s_][t])[:32] for t in range(len(ids))]).astype(np.int32)
         for k, v in dump.items():
             v.tofile(os.path.join(args.out, f"{k}.f32" if v.dtype == np.float32 else f"{k}.i32"))
         print("reference written:", args.out, "layers", m.NL, "tokens", len(ids))

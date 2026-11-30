@@ -6,6 +6,14 @@
 
 #include <cstdint>
 
+namespace strata::ling32 {
+// One routed-expert slab: Section 4 body at off (16 KiB aligned): fp16 S_xd[I], then W_gu [2I, D] (gu_code), at dn_off W_dn [D, I] (dn_code).
+struct ExpertDesc {
+    uint64_t off;
+    int gu_code, dn_code, dn_off, body_bytes;
+};
+}  // namespace strata::ling32
+
 namespace strata::ling32::gpu {
 
 // One 64-wide Q8_1 block: int8 q[64], d = amax / 127, s = d * sum(q).  72 B (the CPU BlockQ8_1_G64 is padded to 128 B).
@@ -32,5 +40,36 @@ void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out
 void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int D, cudaStream_t s);
 // x[t] = dequant(row ids[t]) of an S8_K [V, D] table.
 void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s);
+
+// ---- KDA (ling32_layers.cu).  proj: [N, ps] with q | k | v | f | g stacked along the features (ps = 5C); conv_hist [3][C][3] is read and updated.
+void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv, const float* vconv, float* conv_hist, float* qn, float* kn, float* vc, int N, int H, int hd,
+              cudaStream_t s);
+// S [H, hd, hd] is read and updated in place; out [N, H*hd] is the gated, normed head output (before o_proj).
+void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
+              const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s);
+
+// ---- absorbed MLA.  cache: fp16 [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)].
+void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,
+              cudaStream_t s);
+void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s);
+void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, cudaStream_t s);
+void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
+
+// ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.
+void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
+                 float* out_w, int N, cudaStream_t s);
+
+// ---- SwiGLU with the per-layer clamp (lim <= 0: none)
+void swiglu(const float* g, int g_stride, const float* u, int u_stride, float lim, bool post_silu, float* out, int out_stride, int N, int I, cudaStream_t s);
+
+// ---- routed experts (pair p = token * top_k + slot).  act: Q8Blk [N][D/64] / float [N][D].
+void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s);
+// a = swiglu(gu) / S_xd -> FWHT-128 -> Q8_1 (out Q8Blk [P][I/64]) or float [P][I]
+void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
+             cudaStream_t s);
+void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s);
+void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s);  // x[t] += sum_k w[t][k] * ye[t * top_k + k]
+
+void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
 
 }  // namespace strata::ling32::gpu
