@@ -5,6 +5,7 @@
 #include "strata/ling32/ling32_selfcheck.hpp"
 #include "strata/ling32/ling32_sk.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
         for (int blk = 0; blk < 20; ++blk)
             for (int i = 0; i < 128; ++i) {
                 double a = 0;
-                for (int j = 0; j < 128; ++j) a += ((__builtin_popcount(i & j) & 1) ? -1.0 : 1.0) * x[blk * 128 + j];
+                for (int j = 0; j < 128; ++j) a += ((std::popcount(static_cast<unsigned>(i & j)) & 1) ? -1.0 : 1.0) * x[blk * 128 + j];
                 md = std::fmax(md, std::fabs(a / std::sqrt(128.0) - y[blk * 128 + i]));
             }
         check(md < 1e-5, "FWHT-128 equals the Sylvester Hadamard matrix / sqrt(128)");
