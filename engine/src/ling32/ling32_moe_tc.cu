@@ -292,7 +292,7 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     static const bool v2 = [] { const char* e = std::getenv("STRATA_L32_WMMA1"); return !(e && e[0] == '1'); }();   // STRATA_L32_WMMA1=1: the LDS-staged version 1
     if (v2) {
         size_t dl, dm;
-        const __half* xh = w2_split_impl<MODE>(x, static_cast<size_t>(DN ? P : P / top_k), K, s, &dl, &dm);
+        const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
 #define L32_W2_LAUNCH(C) moe_w2_kernel<DN, MODE, C><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
         L32_W2_LAUNCH(4);

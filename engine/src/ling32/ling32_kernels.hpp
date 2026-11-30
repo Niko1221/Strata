@@ -101,4 +101,11 @@ void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, in
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
 
+#if defined(STRATA_USE_HIP)
+// AMD WMMA paths: the activations are split into fp16 hi / lo (/ mid) rows first (scratch per stream).  Returns the hi array; lo = hi + *dl, mid = hi + *dm (halves).
+const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm);
+// reserve the scratch of a stream now (a stream capture must not allocate)
+void w2_reserve(cudaStream_t s);
+#endif
+
 }  // namespace strata::ling32::gpu

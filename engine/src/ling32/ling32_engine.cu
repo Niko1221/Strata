@@ -459,6 +459,9 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
     m_ = &model;
     p_ = new Impl(*this, model);
     if (!p_->init(err)) return false;
+#if defined(STRATA_USE_HIP)
+    if (opt.tc_min_n > 0 || opt.tc_moe_min_n > 0) { gpu::w2_reserve(p_->st); gpu::w2_reserve(p_->st2); }   // the WMMA paths split the activations in scratch memory; a graph capture must not allocate it
+#endif
     cap_.assign(model.cfg.n_layers, LayerCapture{});
     pos_ = ckpt_pos_ = 0;
     return true;

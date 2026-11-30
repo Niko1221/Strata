@@ -359,6 +359,20 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
 
 }  // namespace
 
+#if defined(STRATA_USE_HIP)
+const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
+    return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
+}
+void w2_reserve(cudaStream_t s) {
+    std::lock_guard<std::mutex> lk(w2_mu());
+    W2Scratch& sc = w2_map()[s];
+    if (!sc.p) {
+        sc.cap = static_cast<size_t>(1024) * 8192;
+        if (cudaMalloc(reinterpret_cast<void**>(&sc.p), sc.cap * 3 * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
+    }
+}
+#endif
+
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
     const int n128 = M * (K / 128);
