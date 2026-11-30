@@ -550,13 +550,9 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
     mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
     own::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
-    const bool reference = reference_ops_path() != nullptr;
-    using MatFn = void (*)(const void*, int, const float*, float*, int, int, int, void*);
-    static auto mm = reference_ops_path() ? reference_op<MatFn>("hy4_flash_reference_mm") : nullptr;
-    if (reference && n_tok > 1) {
-        mm(w.value, w.value_type, ik, iv, kd, kd, n_tok, stream);
-        mm(w.gate, w.gate_type, ik, ig, kd, kd, n_tok, stream);
-    } else {
+    // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
+    const bool reference = false;
+    {
         kernels::native_quantize_q8_1_wide(ik, ikq8, kd, n_tok, stream);
         const MatIn ik_in = mat_staged(mc, w.value_type == 30 || w.gate_type == 30 ? ik : nullptr, ikq8, kd,
                                        n_tok, stream, kSiteQA);
@@ -601,10 +597,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // The same layout rule as the pooled key, and it has to be: the score is their dot product, so a query
     // roped into different channels from the key is a different function, not a different rounding.
     rope_norm_head_tail(iq, iqr, kd, n_rot, heads, n_tok, q_pos, freq_base, stream, image);
-    if (reference && n_tok > 1)
-        mm(w.proj, w.proj_type, cur_f16, wgt, n_embd, heads, n_tok, stream);
-    else
-        mat_apply(cur_in, w.proj_type, w.proj, wgt, n_embd, heads, n_tok, stream, kSiteQA);
+    mat_apply(cur_in, w.proj_type, w.proj, wgt, n_embd, heads, n_tok, stream, kSiteQA);
     scale_k<<<grid_for((long long) heads * n_tok), kBlock, 0, s>>>(
         wgt, 1.f / std::sqrt((float) (kd * heads)), (long long) heads * n_tok);
 
