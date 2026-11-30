@@ -71,6 +71,28 @@ struct Ling32Engine::Impl {
     std::vector<int*> h_ridx;
     std::vector<float*> h_rw;
     bool la_enabled = false;
+    // profiling: event marks between sections
+    enum Lab { L_EMBED, L_KDA_PROJ, L_KDA_REC, L_KDA_OUT, L_MLA_PROJ, L_MLA_ATT, L_MLA_OUT, L_DENSE, L_ROUTER, L_SHARED, L_MOE_GU, L_MOE_DN, L_HEAD, L_N };
+    static constexpr const char* kLabName[L_N] = {"embedding", "KDA projections", "KDA recurrence", "KDA o_proj", "MLA projections", "MLA attention", "MLA out + dense", "dense MLP",
+                                                  "router", "shared expert", "routed W_gu", "routed act + W_dn + combine", "final norm + lm_head"};
+    std::vector<cudaEvent_t> evp;
+    std::vector<int> evlab;
+    int nev = 0;
+    double acc[L_N] = {};
+    long n_fwd = 0, n_tok = 0;
+    void mark(int lab) {
+        if (!E.opt.profile) return;
+        if (nev >= static_cast<int>(evp.size())) { cudaEvent_t e; cudaEventCreate(&e); evp.push_back(e); evlab.push_back(0); }
+        cudaEventRecord(evp[nev], st);
+        evlab[nev++] = lab;
+    }
+    void prof_collect(int ntok) {
+        if (!E.opt.profile) return;
+        for (int i = 1; i < nev; ++i) { float ms = 0; cudaEventElapsedTime(&ms, evp[i - 1], evp[i]); acc[evlab[i]] += ms; }
+        nev = 0;
+        ++n_fwd;
+        n_tok += ntok;
+    }
 
     Impl(Ling32Engine& e, GpuModel& mm) : E(e), m(mm), c(mm.cfg) {}
 
@@ -163,6 +185,7 @@ struct Ling32Engine::Impl {
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
         f(ridx); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
+        for (auto e : evp) cudaEventDestroy(e);
         for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
         for (int ki = 0; ki < 2; ++ki) {
             for (auto*& p : d_pred[ki]) f(p);
@@ -196,10 +219,13 @@ struct Ling32Engine::Impl {
         Act a = make_act(h, N, D, false, 0);
         gemv(K.qkvfg, a, N, proj, 5 * C, false);
         gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
+        mark(L_KDA_PROJ);
         gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st);
         gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked, st);
+        mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);
         gemv(K.o, o, N, x, D, true);
+        mark(L_KDA_OUT);
     }
 
     void mla_layer(int il, int N, int pos0) {
@@ -209,12 +235,15 @@ struct Ling32Engine::Impl {
         gemv(M.q, a, N, q, c.mla_q_dim(), false);
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
+        mark(L_MLA_PROJ);
         gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], pos0, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         gpu::mla_attn(qabs, q, cache[il], pos0, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
+        mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);
         gemv(M.dense, o, N, x, D, true);
+        mark(L_MLA_OUT);
     }
 
     void dense_ffn(int il, int N) {
@@ -225,6 +254,7 @@ struct Ling32Engine::Impl {
         gpu::swiglu(g, c.I_dense, u, c.I_dense, 0.0f, E.opt.clamp_after_silu, this->a, c.I_dense, N, c.I_dense, st);
         Act b = make_act(this->a, N, c.I_dense, false, 0);
         gemv(F.down, b, N, x, D, true);
+        mark(L_DENSE);
     }
 
     void moe_ffn(int il, int N) {
@@ -236,6 +266,7 @@ struct Ling32Engine::Impl {
             cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_rw[il], rw, static_cast<size_t>(N) * c.top_k * sizeof(float), cudaMemcpyDeviceToHost, st);
         }
+        mark(L_ROUTER);
         // shared expert: S8_K on the plain activation, no FWHT
         Act a = make_act(cur, N, D, false, 0);
         gemv(M.sh_gate, a, N, g, c.I_shared, false);
@@ -243,13 +274,16 @@ struct Ling32Engine::Impl {
         gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
         Act b = make_act(this->a, N, c.I_shared, false, 0);
         gemv(M.sh_down, b, N, x, D, true);
+        mark(L_SHARED);
         // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         Act ah = make_act(cur, N, D, true, 1);
         const int base = (il - c.first_k_dense) * c.n_exp;
         gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st);
+        mark(L_MOE_GU);
         gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st);
         gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
+        mark(L_MOE_DN);
     }
 
     // Lookahead: the predictions for the layers whose source layer is `s` (the residual entering layer s is x now)
@@ -349,7 +383,10 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
     const auto t0 = std::chrono::steady_clock::now();
     I.la_enabled = true;
     cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
+    I.nev = 0;
+    I.mark(Impl::L_EMBED);
     gpu::embed_s8k(m_->embed.p, c.D, I.ids, N, I.x, I.st);
+    I.mark(Impl::L_EMBED);
     for (int il = 0; il < c.n_layers; ++il) {
         if (opt.capture) I.capture_in(il, N);
         I.layer(il, N, pos_);
@@ -366,7 +403,9 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
             cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
         }
     }
+    I.mark(Impl::L_HEAD);
     cudaError_t e = cudaStreamSynchronize(I.st);
+    I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
     e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
@@ -392,6 +431,23 @@ bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float
         cp.route_w.assign(I.h_rw[il], I.h_rw[il] + static_cast<size_t>(N) * c.top_k);
     }
     return true;
+}
+
+std::string Ling32Engine::profile_report(bool reset) {
+    Impl& I = *p_;
+    if (!opt.profile || I.n_fwd == 0) return "profiling is off or no forward ran\n";
+    double tot = 0;
+    for (int i = 0; i < Impl::L_N; ++i) tot += I.acc[i];
+    std::string out;
+    char b[200];
+    std::snprintf(b, sizeof b, "profile: %ld forward calls, %ld tokens, %.1f ms GPU in sections (%.2f ms / call, %.3f ms / token)\n", I.n_fwd, I.n_tok, tot, tot / I.n_fwd, tot / std::max<long>(1, I.n_tok));
+    out += b;
+    for (int i = 0; i < Impl::L_N; ++i) {
+        std::snprintf(b, sizeof b, "  %-28s %9.1f ms  %5.1f %%  %8.3f ms / token\n", Impl::kLabName[i], I.acc[i], tot > 0 ? 100.0 * I.acc[i] / tot : 0.0, I.acc[i] / std::max<long>(1, I.n_tok));
+        out += b;
+    }
+    if (reset) { for (double& a : I.acc) a = 0; I.n_fwd = 0; I.n_tok = 0; }
+    return out;
 }
 
 void Ling32Engine::checkpoint() {

@@ -109,6 +109,7 @@ struct RunOpts {
     std::vector<int> stop = {156895, 156892};
     std::string lookahead_json;
     bool kda_seq = false;               // --kda seq: the sequential recurrence for prompts too
+    bool profile = false;               // --profile: GPU time per section
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     bool latent_f16 = false;            // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -269,6 +270,7 @@ int cmd_run(const RunOpts& o) {
     eo.lookahead = o.lookahead;
     eo.lookahead_group_mask = !o.la_nomask;
     eo.kda_chunked = !o.kda_seq;
+    eo.profile = o.profile;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.device = o.device;
@@ -318,6 +320,7 @@ int cmd_run(const RunOpts& o) {
             E.opt.capture = want_layers;
             if (!prefill_rows(E, o, prompt, sink, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
             const double t_pre = now_s() - ta;
+            if (o.profile) std::printf("[%s: prefill of %zu tokens]\n%s", id.c_str(), prompt.size(), E.profile_report().c_str());
             if (want_layers) {
                 std::ofstream lf(std::filesystem::path(outdir) / (id + ".layers.f32"), std::ios::binary);
                 const int D = f.cfg().D;
@@ -338,6 +341,7 @@ int cmd_run(const RunOpts& o) {
                 t_dec += now_s() - tb;
                 sink(lg.data(), 1);
             }
+            if (o.profile && nfed > 0) std::printf("[%s: %d teacher-forced decode steps]\n%s", id.c_str(), nfed, E.profile_report().c_str());
             const int P = static_cast<int>(lse.size());
             {
                 std::ofstream b(std::filesystem::path(outdir) / (id + ".tf.bin"), std::ios::binary);
@@ -374,6 +378,7 @@ int cmd_run(const RunOpts& o) {
             write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
             std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.0f tok/s), %d fed back %.1f tok/s, generated %zu tokens at %.1f tok/s%s\n", id.c_str(), prompt.size(), t_pre,
                         prompt.size() / std::max(1e-9, t_pre), nfed, nfed / std::max(1e-9, t_dec), gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen), nan ? "  NaN/Inf IN LOGITS" : "");
+            if (o.profile) std::printf("[%s: greedy decode of %zu tokens]\n%s", id.c_str(), gen_ids.size(), E.profile_report().c_str());
             ++n_jobs;
         }
         std::printf("%d jobs done\n", n_jobs);
@@ -444,6 +449,7 @@ int cmd_run(const RunOpts& o) {
         if (!E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     }
     const double t_gen = now_s() - td;
+    if (o.profile) std::printf("%s", E.profile_report().c_str());
     std::printf("generated %zu tokens in %.2f s (%.1f tok/s)\nGEN:", out.size(), t_gen, out.size() / std::max(1e-9, t_gen));
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
@@ -483,6 +489,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") o.lookahead = true;
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
+        else if (a == "--profile") o.profile = true;
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
         else if (a == "--layer-out") o.layer_out = nx();

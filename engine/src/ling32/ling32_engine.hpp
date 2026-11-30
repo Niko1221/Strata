@@ -28,6 +28,7 @@ struct EngineOptions {
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call
+    bool profile = false;          // GPU time per section (events between sections: adds a few % and no sync); profile_report()
     bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
@@ -58,6 +59,7 @@ public:
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
     // The same for a single layer fed from the host (tests): x [N, D] in, out [N, D].  Layer state advances like a real pass.
     bool run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0 = 0);
+    std::string profile_report(bool reset = true);   // ms per section since the last report, per forward() call and per token
     void checkpoint();                  // snapshot of the KDA states, conv histories and pos
     void restore();                     // back to the last checkpoint
 
