@@ -12,13 +12,14 @@ an unreadable RAM figure and every explicit setting of the person behave as befo
 
   budget = min( 40 % of (free RAM now - the model's size - slack - the RAM floor),  25 % of the RAM of the PC,  128 GiB )
 
-The free RAM is read before the model is loaded, so the model's file size (the most it can take) is taken off it; the engine's own gate
-(`--conversation-cache-min-free-mib`, 2560 MiB) still refuses a park that would leave less than the floor free, whatever the budget.  Inside a
+The free RAM is read before the model is loaded, so the model's file size (the most it can take; every part of a split GGUF) is taken off
+it; the engine's own gate (`--conversation-cache-min-free-mib`, 2560 MiB) still refuses a park that would leave less than the floor free, whatever the budget.  Inside a
 container the limit of its memory counts as the RAM (strata_control/cgroup_memory.py).
 """
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 ENGINE_AUTO_CAP_MIB = 8192        # the engine's own cap: nothing at or below it is worth a flag
@@ -49,15 +50,27 @@ def _value(args: list, name: str) -> str | None:
     return None
 
 
+_SPLIT_GGUF = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+
+
 def model_mib(args: list) -> float:
-    """The size of the model file named by `--native`, in MiB (the most RAM the model can take); 0 when it cannot be read."""
+    """The size of the model named by `--native`, in MiB (the most RAM the model can take); 0 when it cannot be read.
+
+    A split GGUF is named by its first part (`...-00001-of-00006.gguf`, often a few MB of metadata) and the engine reads every part, so
+    the parts beside it are counted too; a part that is not there counts as nothing."""
     path = _value(list(args), "--native")
     if not path:
         return 0.0
-    try:
-        return Path(path).stat().st_size / (1 << 20)
-    except OSError:
-        return 0.0
+    p = Path(path)
+    m = _SPLIT_GGUF.match(p.name)
+    parts = [p.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)] if m else [p]
+    total = 0
+    for part in parts:
+        try:
+            total += part.stat().st_size
+        except OSError:
+            continue
+    return total / (1 << 20)
 
 
 def wanted(args: list) -> bool:
