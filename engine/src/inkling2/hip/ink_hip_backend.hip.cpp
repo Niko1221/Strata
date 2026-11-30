@@ -8406,8 +8406,12 @@ private:
                  ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
                  r9700_->d_r_clip_f16.dev_ptr != nullptr &&
                  (B > 256 || r9700_->d_gqa_part.dev_ptr != nullptr));
+            // The multi-slot WMMA kernel (several slots' prompt rows in one step, 64 <= B) writes the float attention output only: the Q8 quantized copy that the fused
+            // QUANT_AOUT variants make for the O-projection does not exist after it, so the projection would read the previous layer's stale quantized rows (garbage
+            // answers at B 64..256 with two or more prompts in a step, e.g. --parallel 2 with two ~100-token prompts, and the first steps of a --parallel 64 burst).
+            const bool r9700_ms_attn_now = (use_r9700_ms_wmma && (!is_swa || r9700_ms_swa_safe));
             const bool r9700_quant_aout =
-                (use_r9700_gqa4_dec && B <= 256 && r9700_->q8_trunk_ready &&
+                (use_r9700_gqa4_dec && B <= 256 && !r9700_ms_attn_now && r9700_->q8_trunk_ready &&
                  ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
             bool r9700_pf_quant_aout = false;
             const bool fuse_r9700_kv_sconv = (use_r9700_gqa4_dec && all_distinct_slots && rec_slot < 0);
