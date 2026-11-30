@@ -100,6 +100,13 @@ bool run_case(bool fused) {
 
 int main() {
 #ifdef _WIN32
+    _putenv_s("STRATA_INK_COLD_16K", "0");
+    _putenv_s("STRATA_INK_ELASTIC_1M", "0");
+#else
+    unsetenv("STRATA_INK_COLD_16K");
+    unsetenv("STRATA_INK_ELASTIC_1M");
+#endif
+#ifdef _WIN32
     _putenv_s("STRATA_INK_KEEP_MAPPED_PAGES", "1");
 #else
     setenv("STRATA_INK_KEEP_MAPPED_PAGES", "1", 1);
