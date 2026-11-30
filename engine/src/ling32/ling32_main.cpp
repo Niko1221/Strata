@@ -127,6 +127,7 @@ struct RunOpts {
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
     // memory tiers (P2): --tier auto|vram|hybrid|nvme, --vram-budget-gib, --ram-budget-gib, --turbo-ssd, --prefetch on|off, --prefetch-width, --io-qd, --miss zc|stage
+    bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
     bool turbo_ssd = false, prefetch = true, miss_stage = false, plan_table = false, plan_only = false;
@@ -476,6 +477,43 @@ int cmd_run(const RunOpts& o) {
             if (const json::JVal* c = j.get("cont_ids")) for (const auto& v : c->a) cont.push_back(static_cast<int>(v.i()));
             const int gen = j.get("gen") ? static_cast<int>(j.at("gen").i()) : 128;
             const int tf = j.get("tf") ? static_cast<int>(j.at("tf").i()) : 64;
+            if (o.fast_jobs) {   // speed / identity runs: only the last prompt position's logits, then the greedy continuation (no per-position top-K)
+                E.reset();
+                if (store) store->reset_stats();
+                std::vector<float> last;
+                const double tp = now_s();
+                if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                const double t_pre = now_s() - tp;
+                std::vector<int> gen_ids;
+                std::vector<double> step_ms;
+                bool nan = false;
+                const double td = now_s();
+                for (int i = 0; i < gen; ++i) {
+                    int next = 0;
+                    float bv = last[0];
+                    for (int v = 0; v < V; ++v) { nan = nan || !std::isfinite(last[v]); if (last[v] > bv) { bv = last[v]; next = v; } }
+                    gen_ids.push_back(next);
+                    if (is_stop(o, next)) break;
+                    const double tb = now_s();
+                    if (!E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                    step_ms.push_back((now_s() - tb) * 1000.0);
+                }
+                const double t_gen = now_s() - td;
+                std::vector<double> sm = step_ms;
+                std::sort(sm.begin(), sm.end());
+                const double med = sm.empty() ? 0.0 : sm[sm.size() / 2];
+                std::ostringstream js;
+                js << "{\"id\":\"" << id << "\",\"prompt_len\":" << prompt.size() << ",\"nan\":" << (nan ? "true" : "false") << ",\"prefill_s\":" << t_pre << ",\"decode_tok_s\":" << (gen_ids.size() > 1 ? gen_ids.size() / std::max(1e-9, t_gen) : 0.0)
+                   << ",\"median_step_ms\":" << med << ",\"gen_ids\":[";
+                for (size_t i = 0; i < gen_ids.size(); ++i) js << (i ? "," : "") << gen_ids[i];
+                js << "]}\n";
+                write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
+                std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.1f tok/s), generated %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms = %.2f tok/s)%s\n", id.c_str(), prompt.size(), t_pre,
+                            prompt.size() / std::max(1e-9, t_pre), gen_ids.size(), t_gen, gen_ids.size() / std::max(1e-9, t_gen), med, med > 0 ? 1000.0 / med : 0.0, nan ? "  NaN/Inf IN LOGITS" : "");
+                if (store) std::printf("%s\n", store->report().c_str());
+                ++n_jobs;
+                continue;
+            }
             // teacher-forced: the prompt (all positions), then the first `tf` continuation tokens one decode step at a time
             E.reset();
             if (store) store->reset_stats();
@@ -727,6 +765,7 @@ int main(int argc, char** argv) {
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
+        else if (a == "--fast-jobs") o.fast_jobs = true;
         else if (a == "--tier") o.tier = nx();
         else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());
         else if (a == "--ram-budget-gib") o.ram_budget_gib = std::atof(nx().c_str());
