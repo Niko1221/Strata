@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "pgemm/prompt_gemm.hpp"
@@ -642,6 +644,64 @@ static float time_ms(int reps, F&& fn) {
     return ms / reps;
 }
 
+// ---- the dequantise + cuBLAS (fp16 tensor cores, fp32 accumulate) baseline of the bench: weights are dequantised to
+// fp16 on every call (as a per-chunk fallback must), the activation rows are converted to fp16, then one GEMM per matrix.
+// The dequantiser is element-wise and written from FORMAT-SPEC.md; it is not tuned.
+__global__ void dq_half_k(const uint8_t* w, int type, long rows, long K, __half* out) {
+    const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * K) return;
+    const long row = i / K, k = i % K;
+    float v;
+    auto h2f = [](const uint8_t* p) { return __half2float(__ushort_as_half(static_cast<unsigned short>(p[0] | (p[1] << 8)))); };
+    if (type == 8) {
+        const uint8_t* b = w + (row * (K / 32) + k / 32) * 34;
+        v = h2f(b) * static_cast<float>(static_cast<int8_t>(b[2 + k % 32]));
+    } else if (type == 12) {
+        const uint8_t* b = w + (row * (K / 256) + k / 256) * 144;
+        const int e = static_cast<int>(k % 256), j = e / 32, g = j / 2, h = j & 1, l = e % 32;
+        const int q = h == 0 ? (b[16 + 32 * g + l] & 15) : (b[16 + 32 * g + l] >> 4);
+        const uint8_t* sc = b + 4;
+        int s, m;
+        if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+        else { s = (sc[j + 4] & 15) + 16 * (sc[j - 4] >> 6); m = (sc[j + 4] >> 4) + 16 * (sc[j] >> 6); }
+        v = h2f(b) * static_cast<float>(s) * static_cast<float>(q) - h2f(b + 2) * static_cast<float>(m);
+    } else {
+        const uint8_t* b = w + (row * (K / 256) + k / 256) * 210;
+        const int e = static_cast<int>(k % 256), n = e / 128, r = e % 128, p = r / 32, l = r % 32;
+        const int lo = p < 2 ? (b[64 * n + 32 * (p & 1) + l] & 15) : (b[64 * n + 32 * (p & 1) + l] >> 4);
+        const int hi = (b[128 + 32 * n + l] >> (2 * p)) & 3;
+        const int sc = static_cast<int8_t>(b[192 + 8 * n + 2 * p + l / 16]);
+        v = h2f(b + 208) * static_cast<float>(sc) * static_cast<float>(lo + 16 * hi - 32);
+    }
+    out[i] = __float2half(v);
+}
+__global__ void f2h_k(const float* x, __half* y, long n) {
+    const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
+
+template <class D>
+static float cublas_baseline_ms(const D& d, cublasHandle_t h, __half* wh, __half* xh, int reps) {
+    const Case& c = d.c;
+    const float one = 1.f, zero = 0.f;
+    auto once = [&] {
+        for (int z = 0; z < c.n; ++z) {
+            const long rows_z = d.bounds[z + 1] - d.bounds[z];
+            if (rows_z == 0) continue;
+            const long tot = static_cast<long>(c.w_rows) * c.K;
+            dq_half_k<<<static_cast<unsigned>((tot + 255) / 256), 256>>>(d.dw + static_cast<size_t>(z) * d.stride, c.type, c.w_rows, c.K, wh);
+            f2h_k<<<static_cast<unsigned>((rows_z * c.K + 255) / 256), 256>>>(d.dx, xh, rows_z * c.K);
+            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(c.w_rows), static_cast<int>(rows_z), static_cast<int>(c.K), &one, wh,
+                         CUDA_R_16F, static_cast<int>(c.K), xh, CUDA_R_16F, static_cast<int>(c.K), &zero,
+                         d.ddst + static_cast<long>(d.bounds[z]) * d.ld, CUDA_R_32F, static_cast<int>(d.ld), CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+    };
+    return time_ms(reps, once);
+}
+
+static const char* g_only = nullptr;
+static int g_cfg_only = -2, g_reps = 10;
 static void bench() {
     std::printf("[bench] prefill chunk of 1024 tokens, one launch per product (GEMM only; quantise shown separately)\n");
     struct B { const char* name; int type; int n; int64_t rows, K; int per; };
@@ -658,6 +718,7 @@ static void bench() {
         {"grouped Q8_0 attn_v_b 64 heads K512 rows256 T1024", 8, 64, 256, 512, 1024},
     };
     for (const B& b : bs) {
+        if (g_only && !std::strstr(b.name, g_only)) continue;
         Case c;
         c.name = b.name;
         c.type = b.type;
@@ -699,17 +760,31 @@ static void bench() {
         P::Product p = product_of(d, d.dw);
         const double flops = 2.0 * d.R * c.w_rows * c.K;
         for (int cfg : {-1, 0, 1, 2}) {
+            if (g_cfg_only != -2 && cfg != g_cfg_only) continue;
             P::test_force(0, cfg);
-            const float ms = time_ms(10, [&] { ctx.run(p, nullptr); });
+            const float ms = time_ms(g_reps, [&] { ctx.run(p, nullptr); });
             std::printf("  %-52s cfg %2d  %8.3f ms  %7.1f Gop/s  (quantise %.3f ms, %lld rows)\n", b.name, cfg, ms, flops / ms / 1e6, tq,
                         static_cast<long long>(d.R));
         }
         P::test_force(1, -1);
+        if (g_cfg_only == -2)
         {
             const float ms = time_ms(5, [&] { ctx.run(p, nullptr); });
             std::printf("  %-52s dp4a    %8.3f ms  %7.1f Gop/s\n", b.name, ms, flops / ms / 1e6);
         }
         P::test_force(0, -1);
+        if (g_cfg_only == -2) {
+            cublasHandle_t h;
+            cublasCreate(&h);
+            __half *wh = nullptr, *xh = nullptr;
+            CK(cudaMalloc(reinterpret_cast<void**>(&wh), static_cast<size_t>(c.w_rows) * c.K * 2));
+            CK(cudaMalloc(reinterpret_cast<void**>(&xh), static_cast<size_t>(b.per) * c.K * 2));
+            const float ms = cublas_baseline_ms(d, h, wh, xh, 3);
+            std::printf("  %-52s dequantise + cuBLAS fp16 %8.3f ms  %7.1f Gop/s\n", b.name, ms, flops / ms / 1e6);
+            cudaFree(wh);
+            cudaFree(xh);
+            cublasDestroy(h);
+        }
         cudaFree(dg);
         free_data(d);
     }
@@ -731,6 +806,9 @@ int main(int argc, char** argv) {
     bool bench_mode = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--bench") bench_mode = true;
+        else if (std::string(argv[i]) == "--only" && i + 1 < argc) g_only = argv[++i];
+        else if (std::string(argv[i]) == "--cfg" && i + 1 < argc) g_cfg_only = std::atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--reps" && i + 1 < argc) g_reps = std::atoi(argv[++i]);
     if (bench_mode) {
         bench();
         return 0;

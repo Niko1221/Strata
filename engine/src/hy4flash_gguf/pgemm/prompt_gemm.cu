@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cstdint>
 #include <cstdio>
 
@@ -36,7 +37,7 @@ using own::ActBlock;
 
 constexpr int kStageBlocks = 8;   // activation blocks (32 values) per stage
 constexpr int kActWords = 10;     // words per activation block: d, s, 8 quant words
-constexpr int kAsw = 68;          // activation row stride in shared words (8 blocks x 8 + 4: conflict-free fragments)
+constexpr int kAsw = 84;          // activation row stride in shared words (8 blocks x 10 + 4: conflict-free fragments)
 
 constexpr __host__ __device__ int kBlockBytes(int type) { return type == kTypeQ8_0 ? 34 : (type == kTypeQ4_K ? 144 : 210); }
 constexpr __host__ __device__ int kBlockElems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
@@ -76,7 +77,8 @@ __device__ __forceinline__ int dp4a_(std::uint32_t a, std::uint32_t b, int c) {
 template <int TYPE>
 __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx) {
     if constexpr (TYPE == kTypeQ8_0) {
-        return wr[kb * 8 + widx];
+        const int off = kb * 34 + 2 + 4 * widx;   // byte offset in the raw row-stage; even blocks start 2 bytes into a word
+        return __funnelshift_r(wr[off >> 2], wr[(off >> 2) + 1], (off & 2) << 3);
     } else if constexpr (TYPE == kTypeQ4_K) {
         const std::uint32_t raw = wr[4 + 8 * (kb >> 1) + widx];
         return (raw >> (4 * (kb & 1))) & 0x0f0f0f0fu;
@@ -118,11 +120,9 @@ __device__ __forceinline__ void mma_k16(int (&c)[4], std::uint32_t a0, std::uint
 
 template <int TYPE, int BM, int BN>
 struct Smem {
-    static constexpr int kWsw_ = kWsw(TYPE);
-    static constexpr int words_w = BM * kWsw_;
+    static constexpr int words_w = BM * kWsw(TYPE);
     static constexpr int words_a = BN * kAsw;
-    static constexpr std::size_t bytes =
-        4u * (words_w + words_a) + 8u * kStageBlocks * (BM + BN);
+    static constexpr std::size_t bytes = 4u * (words_w + words_a) + 8u * kStageBlocks * BM;
 };
 
 template <int TYPE, int BM, int BN, int WM, int WN, bool MMA>
@@ -132,10 +132,9 @@ pg_kernel(const Params p) {
     constexpr int WSW = kWsw(TYPE);
     constexpr int SB = kStageBytes(TYPE);
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    std::uint32_t* sW = reinterpret_cast<std::uint32_t*>(smem_raw);
-    std::uint32_t* sA = sW + BM * WSW;
-    float2* sWf = reinterpret_cast<float2*>(sA + BN * kAsw);   // [kb][BM]
-    float2* sAf = sWf + kStageBlocks * BM;                      // [kb][BN]
+    std::uint32_t* sW = reinterpret_cast<std::uint32_t*>(smem_raw);   // raw GGUF words of BM row-stages
+    std::uint32_t* sA = sW + BM * WSW;                                 // raw activation words of BN row-stages (kActWords per block)
+    float2* sWf = reinterpret_cast<float2*>(sA + BN * kAsw);           // [kb][BM] weight factors
 
     const int z = blockIdx.z;
     const int row0 = p.bounds[z];
@@ -156,89 +155,122 @@ pg_kernel(const Params p) {
     for (int i = 0; i < NACC; ++i) F[i] = 0.f;
 
     const int nstage = (p.kb_total + kStageBlocks - 1) / kStageBlocks;
-    for (int kt = 0; kt < nstage; ++kt) {
-        const int nb = min(kStageBlocks, p.kb_total - kt * kStageBlocks);
-        __syncthreads();
-        // ---- stage the weight rows' raw halfword pairs
-        {
-            int rb;
-            if constexpr (TYPE == kTypeQ8_0) rb = nb * 34; else rb = SB;
-            const int nh = rb >> 1;
-            const int nu = (nh + 1) >> 1;
-            for (int u = tid; u < BM * nu; u += NT) {
+
+    // The global -> shared staging runs one stage ahead: `fetch(kt)` loads the stage's raw words into registers (issued
+    // before the integer products of the previous stage, so their latency hides behind them), `commit(kt)` stores them
+    // unchanged. Full stages (8 blocks, every stage but the last of a Q8_0 row whose K is not a multiple of 256) use
+    // compile-time row lengths.
+    constexpr int NUW = TYPE == kTypeQ8_0 ? 68 : (TYPE == kTypeQ4_K ? 36 : 53);   // words of a full row-stage (Q6_K: 52.5)
+    constexpr int ITW = (BM * NUW + NT - 1) / NT;
+    constexpr int ITA = (BN * kStageBlocks * kActWords + NT - 1) / NT;
+    std::uint32_t pw[ITW], pa[ITA];
+    const auto fetch = [&](auto full, int kt_, int nb_) {
+        constexpr bool FULL = decltype(full)::value;
+        const int nu = FULL ? NUW : (nb_ * 17 + 1) >> 1;     // only Q8_0 has a short stage
+        const int nh = FULL ? 2 * NUW : nb_ * 17;
+        const int nhr = TYPE == kTypeQ6_K ? 105 : (TYPE == kTypeQ4_K ? 72 : nh);   // halfwords in a row-stage
+#pragma unroll
+        for (int i = 0; i < ITW; ++i) {
+            const int u = tid + i * NT;
+            std::uint32_t v = 0;
+            if (u < BM * nu) {
                 const int row = u / nu, w = u - row * nu;
                 const std::int64_t jr = j0 + row;
-                std::uint32_t v = 0;
                 if (jr < p.w_rows) {
-                    const std::uint8_t* ptr = wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt) * SB + 4 * w;
-                    if (2 * w + 1 < nh) {
+                    const std::uint8_t* ptr = wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 4 * w;
+                    if (2 * w + 1 < nhr) {
                         if (reinterpret_cast<std::uintptr_t>(ptr) & 3) v = ld16(ptr) | (ld16(ptr + 2) << 16);
                         else v = *reinterpret_cast<const std::uint32_t*>(ptr);
                     } else {
                         v = ld16(ptr);
                     }
                 }
-                if constexpr (TYPE == kTypeQ8_0) {
-                    std::uint16_t* q16 = reinterpret_cast<std::uint16_t*>(sW + row * WSW);
-#pragma unroll
-                    for (int hh = 0; hh < 2; ++hh) {
-                        const int h = 2 * w + hh;
-                        if (h >= nh) break;
-                        const std::uint32_t hv = (v >> (16 * hh)) & 0xffffu;
-                        const int b = h / 17, i = h - b * 17;
-                        if (i == 0) sWf[b * BM + row] = make_float2(__half2float(__ushort_as_half(static_cast<unsigned short>(hv))), 0.f);
-                        else q16[b * 16 + i - 1] = static_cast<std::uint16_t>(hv);
-                    }
-                } else {
-                    sW[row * WSW + w] = v;
-                }
             }
+            pw[i] = v;
         }
-        // ---- stage the activation blocks
-        {
-            const int nw = nb * kActWords;
-            for (int u = tid; u < BN * nw; u += NT) {
+        const int nw = FULL ? kStageBlocks * kActWords : nb_ * kActWords;
+#pragma unroll
+        for (int i = 0; i < ITA; ++i) {
+            const int u = tid + i * NT;
+            std::uint32_t v = 0;
+            if (u < BN * nw) {
                 const int tk = u / nw, wi = u - tk * nw;
-                std::uint32_t v = 0;
                 if (tok0 + tk < rows)
                     v = *reinterpret_cast<const std::uint32_t*>(xbase + static_cast<std::int64_t>(tk) * p.act_row_bytes +
-                                                                 static_cast<std::int64_t>(kt) * (kStageBlocks * 40) + 4 * wi);
-                const int b = wi / kActWords, c = wi - b * kActWords;
-                if (c == 0) sAf[b * BN + tk].x = __uint_as_float(v);
-                else if (c == 1) sAf[b * BN + tk].y = __uint_as_float(v);
-                else sA[tk * kAsw + b * 8 + c - 2] = v;
+                                                                 static_cast<std::int64_t>(kt_) * (kStageBlocks * 40) + 4 * wi);
+            }
+            pa[i] = v;
+        }
+    };
+    const auto commit = [&](auto full, int nb_) {
+        constexpr bool FULL = decltype(full)::value;
+        const int nu = FULL ? NUW : (nb_ * 17 + 1) >> 1;
+#pragma unroll
+        for (int i = 0; i < ITW; ++i) {
+            const int u = tid + i * NT;
+            if (u < BM * nu) {
+                const int row = u / nu, w = u - row * nu;
+                sW[row * WSW + w] = pw[i];
             }
         }
-        __syncthreads();
-        // ---- the per-(row, block) factors of the K-quants, from the raw headers
-        if constexpr (TYPE != kTypeQ8_0) {
-            for (int u = tid; u < BM * kStageBlocks; u += NT) {
-                const int kb = u / BM, row = u - kb * BM;
-                const std::uint32_t* wr = sW + row * WSW;
-                float2 f;
-                if constexpr (TYPE == kTypeQ4_K) {
-                    const std::uint32_t w0 = wr[0];
-                    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(w0 & 0xffffu)));
-                    const float dmin = __half2float(__ushort_as_half(static_cast<unsigned short>(w0 >> 16)));
-                    auto sb = [&](int i) { return (wr[1 + (i >> 2)] >> (8 * (i & 3))) & 0xffu; };
-                    int sc, m;
-                    if (kb < 4) {
-                        sc = static_cast<int>(sb(kb) & 63u);
-                        m = static_cast<int>(sb(kb + 4) & 63u);
-                    } else {
-                        sc = static_cast<int>((sb(kb + 4) & 0x0fu) | ((sb(kb - 4) >> 6) << 4));
-                        m = static_cast<int>((sb(kb + 4) >> 4) | ((sb(kb) >> 6) << 4));
-                    }
-                    f = make_float2(d * static_cast<float>(sc), dmin * static_cast<float>(m));
-                } else {
-                    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(wr[52] & 0xffffu)));
-                    const int s0 = static_cast<std::int8_t>((wr[48 + ((2 * kb) >> 2)] >> (8 * ((2 * kb) & 3))) & 0xffu);
-                    const int s1 = static_cast<std::int8_t>((wr[48 + ((2 * kb + 1) >> 2)] >> (8 * ((2 * kb + 1) & 3))) & 0xffu);
-                    f = make_float2(d * static_cast<float>(s0), d * static_cast<float>(s1));
-                }
-                sWf[kb * BM + row] = f;
+        const int nw = FULL ? kStageBlocks * kActWords : nb_ * kActWords;
+#pragma unroll
+        for (int i = 0; i < ITA; ++i) {
+            const int u = tid + i * NT;
+            if (u < BN * nw) {
+                const int tk = u / nw, wi = u - tk * nw;
+                sA[tk * kAsw + wi] = pa[i];
             }
-            __syncthreads();
+        }
+    };
+
+    {
+        const int nb0 = min(kStageBlocks, p.kb_total);
+        if (nb0 == kStageBlocks) fetch(std::true_type{}, 0, nb0);
+        else fetch(std::false_type{}, 0, nb0);
+    }
+    for (int kt = 0; kt < nstage; ++kt) {
+        const int nb = min(kStageBlocks, p.kb_total - kt * kStageBlocks);
+        __syncthreads();
+        if (nb == kStageBlocks) commit(std::true_type{}, nb);
+        else commit(std::false_type{}, nb);
+        __syncthreads();
+        // ---- the per-(row, block) factors, from the raw headers
+        for (int u = tid; u < BM * nb; u += NT) {
+            const int kb = u / BM, row = u - kb * BM;
+            const std::uint32_t* wr = sW + row * WSW;
+            float2 f;
+            if constexpr (TYPE == kTypeQ8_0) {
+                const int hw = 17 * kb;
+                f = make_float2(__half2float(__ushort_as_half(static_cast<unsigned short>((wr[hw >> 1] >> ((hw & 1) * 16)) & 0xffffu))), 0.f);
+            } else if constexpr (TYPE == kTypeQ4_K) {
+                const std::uint32_t w0 = wr[0];
+                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(w0 & 0xffffu)));
+                const float dmin = __half2float(__ushort_as_half(static_cast<unsigned short>(w0 >> 16)));
+                auto sb = [&](int i) { return (wr[1 + (i >> 2)] >> (8 * (i & 3))) & 0xffu; };
+                int sc, m;
+                if (kb < 4) {
+                    sc = static_cast<int>(sb(kb) & 63u);
+                    m = static_cast<int>(sb(kb + 4) & 63u);
+                } else {
+                    sc = static_cast<int>((sb(kb + 4) & 0x0fu) | ((sb(kb - 4) >> 6) << 4));
+                    m = static_cast<int>((sb(kb + 4) >> 4) | ((sb(kb) >> 6) << 4));
+                }
+                f = make_float2(d * static_cast<float>(sc), dmin * static_cast<float>(m));
+            } else {
+                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(wr[52] & 0xffffu)));
+                const int s0 = static_cast<std::int8_t>((wr[48 + ((2 * kb) >> 2)] >> (8 * ((2 * kb) & 3))) & 0xffu);
+                const int s1 = static_cast<std::int8_t>((wr[48 + ((2 * kb + 1) >> 2)] >> (8 * ((2 * kb + 1) & 3))) & 0xffu);
+                f = make_float2(d * static_cast<float>(s0), d * static_cast<float>(s1));
+            }
+            sWf[kb * BM + row] = f;
+        }
+        __syncthreads();
+
+        if (kt + 1 < nstage) {
+            const int nbn = min(kStageBlocks, p.kb_total - (kt + 1) * kStageBlocks);
+            if (nbn == kStageBlocks) fetch(std::true_type{}, kt + 1, nbn);
+            else fetch(std::false_type{}, kt + 1, nbn);
         }
 
         // ---- the integer products and the float scales
@@ -264,10 +296,12 @@ pg_kernel(const Params p) {
 #pragma unroll
                 for (int in = 0; in < NI; ++in) {
                     const int tk = wn * WN + in * 8 + g;
-                    const std::uint32_t b0 = sA[tk * kAsw + kb * 8 + t];
-                    const std::uint32_t b1 = sA[tk * kAsw + kb * 8 + 4 + t];
+                    const std::uint32_t b0 = sA[tk * kAsw + kb * kActWords + 2 + t];
+                    const std::uint32_t b1 = sA[tk * kAsw + kb * kActWords + 6 + t];
                     const int tc = wn * WN + in * 8 + 2 * t;
-                    const float4 af = *reinterpret_cast<const float4*>(&sAf[kb * BN + tc]);  // d0 s0 d1 s1
+                    const float2 da0 = *reinterpret_cast<const float2*>(&sA[tc * kAsw + kb * kActWords]);
+                    const float2 da1 = *reinterpret_cast<const float2*>(&sA[(tc + 1) * kAsw + kb * kActWords]);
+                    const float4 af = make_float4(da0.x, da0.y, da1.x, da1.y);  // d0 s0 d1 s1
 #pragma unroll
                     for (int im = 0; im < MI; ++im) {
                         float* f = &F[(im * NI + in) * 4];
@@ -306,8 +340,8 @@ pg_kernel(const Params p) {
                 for (int jj = 0; jj < TJ; ++jj) {
                     const int tk = wn * WN + tg + 8 * jj;
 #pragma unroll
-                    for (int w8 = 0; w8 < 8; ++w8) ta[jj][w8] = sA[tk * kAsw + kb * 8 + w8];
-                    af[jj] = sAf[kb * BN + tk];
+                    for (int w8 = 0; w8 < 8; ++w8) ta[jj][w8] = sA[tk * kAsw + kb * kActWords + 2 + w8];
+                    af[jj] = *reinterpret_cast<const float2*>(&sA[tk * kAsw + kb * kActWords]);
                 }
 #pragma unroll
                 for (int i = 0; i < RI; ++i) {
