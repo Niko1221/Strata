@@ -722,18 +722,18 @@ bool mma_allowed(const MlaLatentArgs& a) {
 // caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
-// Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does 1/n of the keys, so
-// the time of a call goes with waves(n) / n, waves = ceil(tiles * n / resident); a larger count must win by 3 % to pay for its extra merge traffic.
-int pick_splits_tc(long tiles, long resident, int units) {
+// Single-plane tensor-core kernel: the target is two waves at one block per SM (2 x SMs blocks); the chunk count is the floor or the ceiling of target / tiles, whichever has
+// the smaller waves / chunks for the blocks that really fit (`resident`: 2 per SM for the 16-head tile, 1 for the 32-head tile).  Wave arithmetic alone over-splits (it ignores the
+// fixed per-block cost of loading the queries and the merge traffic), so no wider search.
+int pick_splits_tc(long tiles, long target, long resident, int units) {
     const int hi = units < kMaxSplit ? units : kMaxSplit;
-    int best = 1;
-    double best_cost = 1e30;
-    for (int n = 1; n <= hi; ++n) {
-        const long waves = (tiles * n + resident - 1) / resident;
-        const double cost = static_cast<double>(waves) / static_cast<double>(n);
-        if (cost < best_cost * 0.97) { best_cost = cost; best = n; }
-    }
-    return best;
+    long lo_n = target / tiles, hi_n = (target + tiles - 1) / tiles;
+    if (lo_n < 1) lo_n = 1;
+    if (lo_n > hi) lo_n = hi;
+    if (hi_n > hi) hi_n = hi;
+    if (hi_n < lo_n) hi_n = lo_n;
+    auto cost = [&](long n) { return static_cast<double>((tiles * n + resident - 1) / resident) / static_cast<double>(n); };
+    return static_cast<int>(cost(hi_n) < cost(lo_n) ? hi_n : lo_n);
 }
 
 Chosen choose(const MlaLatentArgs& a) {
@@ -762,7 +762,7 @@ Chosen choose(const MlaLatentArgs& a) {
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else if (c.variant == kVarTcFast) {
-        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+        ns = pick_splits_tc(tiles, 2L * d.sm, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
     } else {
         const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
         ns = static_cast<int>((target + tiles - 1) / tiles);
