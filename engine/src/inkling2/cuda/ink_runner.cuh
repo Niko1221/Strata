@@ -1630,7 +1630,8 @@ struct InkCudaModel {
         if (can_adapter_cold) {
             gguf_stream_descs.resize(static_cast<size_t>(n_total));
             for (int di = 0; di < n_total; ++di) {
-                if (need_sf4_repack[di]) continue;
+                if (need_sf4_repack[di] ||
+                    dir[di].gu_code_id != FMT_GGUF_RAW || dir[di].dn_code_id != FMT_GGUF_RAW) continue;
                 std::string stream_err;
                 if (mf.gguf_cold_expert_stream_desc(static_cast<size_t>(di), gguf_stream_descs[di], stream_err))
                     gguf_cold_eligible[di] = 1;
