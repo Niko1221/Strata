@@ -37,9 +37,11 @@ static __global__ void k_host_round(float *x, int rows, int cols, int card, bool
     const size_t n = (size_t) rows * cols;
     for (size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
         const float v = x[e];
-        if (!(fabsf(v) <= 65504.f)) atomicOr(bad, 2u);
         const int first = e / cols < (size_t) (rows / 2) ? 0 : 1;
-        if (finish || first == card) x[e] = __half2float(__float2half_rn(v));
+        if (finish || first == card) {
+            if (!(fabsf(v) <= 65504.f)) atomicOr(bad, 2u);
+            x[e] = __half2float(__float2half_rn(v));
+        }
     }
 }
 } // namespace rccl_detail

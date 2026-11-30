@@ -167,14 +167,24 @@ void nccl_prompt_rounding(const std::shared_ptr<fnx::RcclState> &state) {
     for (int rows : {1, 3, 16}) {
         const size_t n = (size_t) rows * fnx::N;
         std::array<std::vector<float>, 2> input{std::vector<float>(n), std::vector<float>(n)};
-        for (int replay = 0; replay < 3; ++replay) {
+        for (int replay = 0; replay < 5; ++replay) {
             {
                 fnx::NcclGroup group(*state);
                 for (auto &c : cards) {
                     check(cudaSetDevice(c.dev));
-                    for (size_t i = 0; i < n; ++i)
+                    check(cudaMemsetAsync(c.ring.err, 0, 4, c.stream));
+                    for (size_t i = 0; i < n; ++i) {
                         input[c.dev][i] = ((int) ((i + replay * 11) % 127) - 63) * (c.dev ? .03125f : -.0625f)
                             + (c.dev ? .00061f : .00037f);
+                        if (replay >= 2 && i % 127 == 0) {
+                            const int first = i / fnx::N < (size_t) (rows / 2) ? 0 : 1;
+                            // Only the first sender and final sum are packed.
+                            // The unrounded second addend may exceed FP16.
+                            input[c.dev][i] = replay == 2 ? (c.dev == first ? -32752.f : 65520.f)
+                                : replay == 3 ? (c.dev == first ? 65520.f : -32752.f)
+                                : (c.dev == first ? 32752.f : 40000.f);
+                        }
+                    }
                     check(cudaMemcpyAsync(c.values, input[c.dev].data(), n * 4, cudaMemcpyHostToDevice, c.stream));
                     fnx::cuda_nccl_host_round(c.values, rows, fnx::N, c.dev, false, c.ring.err, c.stream);
                     const int r = state->api.AllReduce(c.values, c.values, n, fnx::RCCL_FLOAT32, fnx::RCCL_SUM,
@@ -195,7 +205,8 @@ void nccl_prompt_rounding(const std::shared_ptr<fnx::RcclState> &state) {
                 check(cudaMemcpy(&error, c.ring.err, 4, cudaMemcpyDeviceToHost));
                 std::vector<float> output(n);
                 check(cudaMemcpy(output.data(), c.values, n * 4, cudaMemcpyDeviceToHost));
-                if (error) throw std::runtime_error("NCCL prompt raised an error flag");
+                const unsigned expected_error = replay >= 3 ? 2u : 0u;
+                if (error != expected_error) throw std::runtime_error("NCCL prompt raised an unexpected error flag");
                 for (size_t i = 0; i < n; ++i) {
                     auto half = [](float x) { return __half2float(__float2half_rn(x)); };
                     const int first = i / fnx::N < (size_t) (rows / 2) ? 0 : 1;
@@ -205,7 +216,7 @@ void nccl_prompt_rounding(const std::shared_ptr<fnx::RcclState> &state) {
             }
         }
     }
-    std::puts("PASS NCCL prompt host rounding, 1/3/16 rows, three fractional-input replays");
+    std::puts("PASS NCCL prompt host rounding, 1/3/16 rows, fractional inputs, cancellation and range errors");
 }
 
 // The same tag can occur again after Engine::clear_rings. Leave the second
@@ -495,8 +506,13 @@ void prompts(int mode, bool direct, int rows, bool capture, bool small = false) 
                 check(cudaStreamEndCapture(c.stream, &c.graph));
                 check(cudaGraphInstantiate(&c.exec, c.graph, 0));
             }
-            for (size_t i = 0; i < count; ++i)
+            for (size_t i = 0; i < count; ++i) {
                 input[c.dev][i] = ((int)((i + c.dev * 11 + seq * 7) % 128) - 64) / 16.f + .0003f;
+                if (seq == 3 && i % 127 == 0) {
+                    const int first = i / fnx::N < (size_t) (rows / 2) ? 0 : 1;
+                    input[c.dev][i] = c.dev == first ? -32752.f : 65520.f;
+                }
+            }
             check(cudaMemcpyAsync(c.values, input[c.dev].data(), count * 4, cudaMemcpyHostToDevice, c.stream));
         }
         for (auto &c : cards) {
