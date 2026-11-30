@@ -70,6 +70,7 @@ export const CUSTOM_TOOLS_SCRIPT = fileURLToPath(new URL('./custom-tools-mcp.mjs
 /** Run as administrator (#5968): the app's one-tool server that asks Windows for the rights, one command at a time. */
 export const ADMIN_TOOL_SCRIPT = fileURLToPath(new URL('./admin-tool-mcp.mjs', import.meta.url));
 export const VISUAL_BROWSER_SCRIPT = fileURLToPath(new URL('./visual-browser-mcp.mjs', import.meta.url));
+export const MEMORY_MCP_SCRIPT = fileURLToPath(new URL('./strata-memory-mcp.mjs', import.meta.url));
 
 /** The search service as the person knows it, for the question that comes before the first web search in a chat. */
 const SEARCH_NAMES = Object.freeze({ builtin: 'DuckDuckGo, or Bing when DuckDuckGo is busy', exa: 'Exa', perplexity: 'Perplexity', deepseek: 'DeepSeek' });
@@ -329,7 +330,7 @@ function hasEnabledSkills(skillsDir) {
   }
 }
 
-export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null }) {
+export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null }) {
   const providers = {};
   const env = {};
   const routes = [];
@@ -473,7 +474,25 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       },
     }];
   })() : [];
-  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...visualBrowserRows, ...adminRows];
+  const memoryRows = cognitiveMemory?.api && cognitiveMemory?.token ? (() => {
+    env.STRATA_MEMORY_API = String(cognitiveMemory.api);
+    env.STRATA_MEMORY_TOKEN = String(cognitiveMemory.token);
+    return [{
+      id: 'mcp-strata-memory',
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: {
+        serverName: 'strata-memory',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [MEMORY_MCP_SCRIPT],
+        env: {
+          STRATA_MEMORY_API: '@@JS:process.env.STRATA_MEMORY_API@@',
+          STRATA_MEMORY_TOKEN: '@@JS:process.env.STRATA_MEMORY_TOKEN@@',
+        },
+      },
+    }];
+  })() : [];
+  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...visualBrowserRows, ...memoryRows, ...adminRows];
   // Web search: DuckDuckGo with no key unless the person chose a keyed service AND saved its key (then that one; never a half-set-up one).
   const searchOn = !tools.off.has('search');
   const keyed = ['exa', 'perplexity', 'deepseek'].includes(tools.search.provider) && tools.search.key ? tools.search.provider : null;

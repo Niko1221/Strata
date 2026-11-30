@@ -27,6 +27,8 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
+import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
@@ -229,6 +231,61 @@ const visualBrowser = createVisualBrowserManager({
 });
 const activeVisualTurns = new Map();
 let latestVisualChatId = null;
+const cognitiveMemoryToken = randomBytes(32).toString('hex');
+const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
+
+function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
+  const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
+  if (name === 'memory_remember') {
+    const out = cognitiveMemoryStore.remember({
+      title: args.title,
+      content: args.content,
+      kind: args.kind ?? 'convention',
+      scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
+      workspacePath: wsPath,
+      citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
+      source: 'tool',
+    });
+    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+  }
+  if (name === 'memory_recall') {
+    const hits = cognitiveMemoryStore.recall({
+      query: args.query ?? '',
+      kind: args.kind ?? null,
+      workspacePath: wsPath,
+      limit: args.limit ?? 6,
+    });
+    if (!hits.length) return { text: 'No matching saved memories found.' };
+    const lines = hits.map(m => `[${m.id}] (${m.kind}, ${m.scope}${m.stale ? `, verify: ${m.staleFiles.join(', ')}` : ''}) ${m.title}\n  ${m.content}`);
+    return { text: lines.join('\n\n') };
+  }
+  if (name === 'memory_list') {
+    const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
+    if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
+    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
+  }
+  if (name === 'memory_forget') {
+    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+    return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
+  }
+  if (name === 'workspace_search') {
+    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
+    const { stats, results } = workspaceIndexManager.searchWorkspace({
+      workspacePath: wsPath,
+      query: args.query,
+      pathFilter: args.path_filter ?? null,
+      limit: args.limit ?? 6,
+      blockedFolders,
+    });
+    if (!results.length) {
+      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.` };
+    }
+    const formatted = results.map((r, idx) => `[#${idx + 1}] ${r.header} (score ${r.score})\n${r.snippet}`).join('\n\n---\n\n');
+    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files:\n\n${formatted}` };
+  }
+  throw new Error(`Unknown Strata memory tool: ${name}`);
+}
 
 const agent = createAgentBridge({
   contextOptimizer: optimizerSettings,
@@ -237,6 +294,9 @@ const agent = createAgentBridge({
   visualBrowser: () => (visualBrowser.available().found
     ? { api: `http://127.0.0.1:${PORT}/api/visual-browser`, token: visualBrowserToken }
     : null),
+  cognitiveMemory: () => (process.env.STRATA_AGENT_MEMORY === '0'
+    ? null
+    : { api: `http://127.0.0.1:${PORT}/api/internal/memory`, token: cognitiveMemoryToken }),
   onGoal: (chatId, goal) => hub.send('goal', { chatId, goal }),
   // The person's Response settings (thinking budget, Expert sampling) reach the agent's model through this host's own forwarding endpoint.
   proxyBase: `http://127.0.0.1:${PORT}/api/internal/agent-llm`,
@@ -476,11 +536,17 @@ let skillState = skills().map((s) => ({
 }));
 
 /**
- * Write the skills the agent may use into its folder. A skill narrowed to one workspace is left out (the agent has no such scope), a skill
- * switched off is written as hidden. Called after every change to the list.
+ * Write the skills the agent may use into its folder. Global skills and skills scoped to `activeAgentWorkspaceId`
+ * stay enabled; skills scoped to a different workspace are written as hidden (`disable-model-invocation: true`) so
+ * workspace-scoped skills work in Agent mode without leaking across projects.
  */
-function syncAgentSkills() {
-  try { materializeSkills(AGENT_SKILLS, skillState.filter(s => !s.onlyIn), skillFolders); } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
+let activeAgentWorkspaceId = 'root';
+function syncAgentSkills(workspaceId = activeAgentWorkspaceId) {
+  if (workspaceId) activeAgentWorkspaceId = workspaceId;
+  try {
+    const scoped = skillState.map(s => (s.onlyIn && s.onlyIn !== activeAgentWorkspaceId ? { ...s, enabled: false } : s));
+    materializeSkills(AGENT_SKILLS, scoped, skillFolders);
+  } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
 }
 syncAgentSkills();
 
@@ -663,8 +729,21 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
 
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
 async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
-  const write = frame => { if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`); };
+  const seenTools = [];
+  let assistantText = '';
+  const write = frame => {
+    if (frame?.type === 'agent-tool' && frame.tool) {
+      const idx = seenTools.findIndex(t => t.id === frame.tool.id);
+      if (idx >= 0) seenTools[idx] = frame.tool;
+      else seenTools.push(frame.tool);
+    } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
+      assistantText += frame.text;
+    }
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
+  };
   const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
+  syncAgentSkills(workspaceId || 'root');
+  const rawUserMessage = message;
   let choice, instance = null;
   if (body.remoteModel) {
     choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
@@ -681,11 +760,30 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
   const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void agent.stop(chatId); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
-  const settle = (tokensOut, error) => { if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) }); };
+  const settle = (tokensOut, error) => {
+    if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
+    if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
+      setImmediate(() => {
+        try {
+          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
+        } catch { /* consolidation is best-effort */ }
+      });
+    }
+  };
   try {
     // "/goal ..." is the Harness's goal command (set, show, pause, resume, clear); everything else is a message.
     const attached = chatAttachments.take(chatId);
     if (attached.length && !/^\//.test(message.trim())) message = withAttachments(message, attached);
+    // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
+    if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
+      try {
+        const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
+        if (recalled.block) {
+          message = `${message}\n\n${recalled.block}`;
+          write({ type: 'memories-used', memories: recalled.memories });
+        }
+      } catch { /* recall never blocks a turn */ }
+    }
     const goalLine = /^\/goal(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const planLine = /^\/plan(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const researchLine = /^\/research(?:\s+([\s\S]*))?$/i.exec(message.trim());
@@ -1191,6 +1289,81 @@ async function api(req, res, path, method, url) {
       } catch (e) {
         return error(res, 400, e.message ?? 'Visual browser tool failed.');
       }
+    }
+  }
+  if (path === '/api/internal/memory/call' && method === 'POST') {
+    const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+    if (!sameSecret(supplied, cognitiveMemoryToken)) return error(res, 401, 'Unauthorized memory call.');
+    const body = await readBody(req);
+    const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+      ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+      ?? { workspacePath: WORKSPACE };
+    try {
+      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Memory tool failed.');
+    }
+  }
+  const resolveKnownWorkspace = (wsId, wsPath) => {
+    if (wsId) return workspaces.find(w => w.id === wsId)?.path ?? WORKSPACE;
+    if (typeof wsPath === 'string' && wsPath.trim()) {
+      const target = resolve(wsPath.trim());
+      const allowed = [resolve(WORKSPACE), ...workspaces.map(w => resolve(w.path))];
+      if (allowed.some(base => target === base || target.startsWith(base + sep))) return target;
+      return null;
+    }
+    return WORKSPACE;
+  };
+  if (path === '/api/memory' && method === 'GET') {
+    const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    const query = url.searchParams.get('query') ?? '';
+    const items = query.trim()
+      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
+      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+    return json(res, 200, { memories: items });
+  }
+  if (path === '/api/memory' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = cognitiveMemoryStore.remember({
+        title: body.title,
+        content: body.content,
+        kind: body.kind ?? 'convention',
+        scope: body.scope ?? 'workspace',
+        workspacePath: wsPath,
+        tags: body.tags ?? [],
+        citedFiles: body.citedFiles ?? [],
+        source: 'user',
+      });
+      return json(res, 201, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Could not save memory.');
+    }
+  }
+  if (path.startsWith('/api/memory/') && method === 'DELETE') {
+    const memId = decodeURIComponent(path.slice('/api/memory/'.length));
+    const out = cognitiveMemoryStore.forget({ id: memId });
+    return json(res, 200, out);
+  }
+  if (path === '/api/workspace-search' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = workspaceIndexManager.searchWorkspace({
+        workspacePath: wsPath,
+        query: body.query,
+        pathFilter: body.pathFilter ?? null,
+        limit: body.limit ?? 8,
+        blockedFolders: agentTools.profileView().blockedFolders ?? [],
+      });
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Workspace search failed.');
     }
   }
   if(path.startsWith('/api/native')){try{
@@ -2880,6 +3053,8 @@ const shutdown = async () => {
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  cognitiveMemoryStore.close();
+  workspaceIndexManager.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };

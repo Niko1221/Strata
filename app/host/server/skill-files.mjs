@@ -120,7 +120,11 @@ export function materializeSkills(root, skills, folders = {}) {
     keep.add(unique);
     const dir = join(root, unique);
     mkdirSync(dir, { recursive: true });
-    const text = skillFileText({ name: unique, description: `${s.name}. ${s.description ?? ''}`.trim(), body: s.body, hidden: s.enabled === false });
+    const triggerList = Array.isArray(s.triggers) ? s.triggers.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6) : [];
+    const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
+    const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
+    const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
+    const text = skillFileText({ name: unique, description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }

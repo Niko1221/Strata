@@ -60,6 +60,19 @@ export function clampHy4Effort(value) {
   return mapped ?? 'high';
 }
 
+function hasImagePart(messages) {
+  return messages.some(m => Array.isArray(m?.content) && m.content.some(p => p && typeof p === 'object' && /image/i.test(String(p.type ?? ''))));
+}
+
+function leadingInstructionCount(messages) {
+  let count = 0;
+  for (const m of messages) {
+    if (m?.role === 'system' || m?.role === 'developer') count++;
+    else break;
+  }
+  return count;
+}
+
 /**
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
@@ -68,6 +81,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
   const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
+  const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
   if (isHy4) {
     if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
@@ -101,6 +115,16 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
       out[field] = Math.max(out[field], NATIVE_AGENT_COMPLETION_FLOOR);
       out.strata_min_completion_tokens = NATIVE_AGENT_COMPLETION_FLOOR;
     }
+  }
+  // Pin the shared system + tool-schema prefix on Turn 1 of an agent session so every new chat and subagent reuses the ~10.8K root checkpoint.
+  // Inkling-2 handles its own chunk-aligned prefix pinning inside serve/server.py via STRATA_INKLING_SHARED_PREFIX=1.
+  if (nativeAgent && !isHy4 && !isInkling && out.strata_prefix === undefined
+      && Array.isArray(out.tools) && out.tools.length > 0
+      && Array.isArray(out.messages) && out.messages.length >= 2
+      && !out.messages.some(m => m?.role === 'assistant' || m?.role === 'tool')
+      && !hasImagePart(out.messages)) {
+    const lead = leadingInstructionCount(out.messages);
+    if (lead > 0 && lead < out.messages.length) out.strata_prefix = { messages: lead };
   }
   return out;
 }

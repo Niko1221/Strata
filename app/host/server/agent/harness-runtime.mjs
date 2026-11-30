@@ -41,8 +41,16 @@ export function agentEnvironment(base = process.env, extra = {}) {
  * is user-readable because it becomes the capability state shown in the app.
  */
 export function resolveHarness({ env = process.env, componentsDir = null, bundledDir = null } = {}) {
-  // Order: an explicit folder, the folder the installer ships next to the host, then the user's component folder.
-  const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null].filter(Boolean);
+  // Order: an explicit folder, the folder the installer ships next to the host, the user's component folder,
+  // and (in a source/dev run with no explicit component/harness override) a per-user installed Strata copy.
+  const installedDir = componentsDir && !env.STRATA_HARNESS_DIR && !env.STRATA_COMPONENTS_DIR
+    ? (process.platform === 'win32' && env.LOCALAPPDATA
+      ? join(env.LOCALAPPDATA, 'Programs', 'Strata', 'harness')
+      : process.platform === 'darwin'
+        ? '/Applications/Strata.app/Contents/Resources/harness'
+        : null)
+    : null;
+  const candidates = [env.STRATA_HARNESS_DIR, bundledDir, componentsDir ? join(componentsDir, 'harness') : null, installedDir].filter(Boolean);
   if (!candidates.length) return { ok: false, reason: 'The agent component (DeepSeek Harness) is not installed.' };
   for (const dir of candidates.map(c => resolve(c))) {
     // A source checkout keeps the CLI in apps/cli; the installer's pruned production copy IS the CLI package.

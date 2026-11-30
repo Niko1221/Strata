@@ -91,7 +91,7 @@ describe('KV prefix stability & Chat-only fast path (Step 5)', () => {
           { role: 'user', content: [{ type: 'text', text: 'summarise' }] },
         ],
       })) { /* drain */ }
-      assert.equal(calls.at(-1)?.reasoningEffort, 'none');
+      assert.equal(calls.at(-1)?.reasoningEffort, 'off');
 
       process.env.STRATA_COMPACTION_REASONING = 'on';
       for await (const _ of fakeLlm.stream({
