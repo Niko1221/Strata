@@ -1,16 +1,33 @@
-// src/ling32/ling32_main.cpp - strata-ling32: the Ling-3.2-Air (.strata v1.1) runner.
+// src/ling32/ling32_main.cpp - strata-ling32: the Ling-3.2-Air (.strata v1.1) runner (CUDA, Mode A: everything resident).
 //
 //   strata-ling32 --info FILE.strata                     config, layer kinds, sections, tensor counts
 //   strata-ling32 --selfcheck FILE.strata                Section 5 golden vectors (codecs + FWHT-128), the start-up check
 //   strata-ling32 --export-tokenizer FILE.strata DIR     DIR/tokenizer.hf.json, DIR/chat_template.jinja, DIR/ling32_tokens.json
 //                                                        (text <-> ids is the Python side's job, as for Hy4: terminal/tools/ling32_tokenizer.py)
+//   strata-ling32 --model FILE.strata (--ids 1,2,3 | --tokens ids.txt) [--gen N] [options]       prefill + generate, token ids in / out
+//   strata-ling32 --model FILE.strata --jobs jobs.jsonl --out DIR [options]                          the golden-set run (one model load, many prompts)
+//
+// options: --act f32|q8 (default f32)  --clamp after|before (default after silu, as upstream)  --ctx N  --chunk N  --device N  --lookahead
+//          --temp T --top-p P --top-k K --seed S (default greedy)  --stop ID (repeatable; default 156895 156892)  --no-selfcheck
+// jobs: one JSON object per line {"id": "p01", "prompt_ids": [..], "cont_ids": [..], "gen": 128, "tf": 64}: teacher-forced top-K per position for
+//       prompt + the first `tf` of cont_ids (decode steps one token at a time) and the greedy continuation, written to DIR/<id>.tf.bin / <id>.gen.json.
 #include "strata/ling32/ling32_file.hpp"
 #include "strata/ling32/ling32_selfcheck.hpp"
+#ifdef LING32_HAVE_CUDA
+#include "ling32_engine.hpp"
+#endif
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
+#include <random>
+#include <sstream>
 #include <string>
 
 using namespace strata::ling32;
@@ -22,6 +39,7 @@ bool write_text(const std::filesystem::path& p, const std::string& s) {
     f.write(s.data(), static_cast<std::streamsize>(s.size()));
     return static_cast<bool>(f);
 }
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int cmd_info(const std::string& file) {
     Ling32File f;
@@ -77,12 +95,325 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
     return 0;
 }
 
+// ------------------------------------------------------------------------------------------------ the run
+struct RunOpts {
+    std::string model, ids_csv, tokens_file, jobs, out;
+    int gen = 0, ctx = 8192, chunk = 256, device = 0, topk = 64;
+    bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
+    float temp = 0, top_p = 1.0f;
+    int top_k = 0;
+    uint64_t seed = 1;
+    std::vector<int> stop = {156895, 156892};
+    std::string lookahead_json;
+};
+
+std::vector<int> parse_ids(const std::string& s) {
+    std::vector<int> v;
+    std::string t;
+    for (char ch : s + ",") {
+        if ((ch >= '0' && ch <= '9') || ch == '-') t += ch;
+        else if (!t.empty()) { v.push_back(std::atoi(t.c_str())); t.clear(); }
+    }
+    return v;
+}
+
+struct Sampler {
+    const RunOpts& o;
+    std::mt19937_64 rng;
+    explicit Sampler(const RunOpts& op) : o(op), rng(op.seed) {}
+    int pick(const float* lg, int V) {
+        if (o.temp <= 0) return static_cast<int>(std::max_element(lg, lg + V) - lg);
+        std::vector<int> idx(V);
+        std::iota(idx.begin(), idx.end(), 0);
+        const int k = o.top_k > 0 ? std::min(o.top_k, V) : V;
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+        std::vector<double> p(k);
+        const double mx = lg[idx[0]];
+        double z = 0;
+        for (int i = 0; i < k; ++i) { p[i] = std::exp((lg[idx[i]] - mx) / o.temp); z += p[i]; }
+        double acc = 0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) { acc += p[i] / z; if (acc >= o.top_p) { cut = i + 1; break; } }
+        double zc = 0;
+        for (int i = 0; i < cut; ++i) zc += p[i];
+        double r = std::uniform_real_distribution<double>(0, zc)(rng);
+        for (int i = 0; i < cut; ++i) { r -= p[i]; if (r <= 0) return idx[i]; }
+        return idx[cut - 1];
+    }
+};
+
+bool is_stop(const RunOpts& o, int t) { return std::find(o.stop.begin(), o.stop.end(), t) != o.stop.end(); }
+
+#ifdef LING32_HAVE_CUDA
+// prefill `ids` in chunks; the logits of the last token (and all of them when `all` is given)
+bool prefill(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, std::vector<float>* all, std::vector<float>* last, std::string& err) {
+    const int V = E.model().cfg.V;
+    for (size_t t0 = 0; t0 < ids.size(); t0 += o.chunk) {
+        const int n = static_cast<int>(std::min<size_t>(o.chunk, ids.size() - t0));
+        std::vector<float> lg;
+        const bool is_last = t0 + n >= ids.size();
+        if (!E.forward(ids.data() + t0, n, all ? n : (is_last ? 1 : 0), (all || is_last) ? &lg : nullptr, err)) return false;
+        if (all) all->insert(all->end(), lg.begin(), lg.end());
+        else if (is_last && last) last->assign(lg.end() - V, lg.end());
+    }
+    if (all && last && !all->empty()) last->assign(all->end() - V, all->end());
+    return true;
+}
+
+void top_k_row(const float* lg, int V, int K, int* ids, float* vals, float* lse) {
+    std::vector<int> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+    double mx = lg[idx[0]], z = 0;
+    for (int v = 0; v < V; ++v) z += std::exp(static_cast<double>(lg[v]) - mx);
+    *lse = static_cast<float>(mx + std::log(z));
+    for (int i = 0; i < K; ++i) { ids[i] = idx[i]; vals[i] = lg[idx[i]]; }
+}
+
+void print_lookahead(const Ling32Engine& E, const Cfg& c, const std::string& json_path) {
+    const LookaheadStats& s = E.lookahead_stats();
+    std::ostringstream js;
+    js << "{\"top_k\":[8,10,16,24],\"budgets\":[16,24,32,48,64],\"layers\":[";
+    double tot_hit[2][4] = {}, tot_mass[2][4] = {}, tot_u[2][5] = {};
+    int64_t tot_tok[2] = {}, tot_b[2] = {};
+    bool first = true;
+    std::printf("lookahead coverage (Mode A: predicted vs the true top-%d of the layer; per token, mean over the run)\n", c.top_k);
+    std::printf("  layer |  k=2 hit@8 @10 @16 @24 | mass@8 @10 @16 @24 |  k=4 hit@8 @10 @16 @24 | mass@8 @10 @16 @24\n");
+    for (int il = c.first_k_dense; il < c.n_layers; ++il) {
+        std::printf("  %5d |", il);
+        for (int ki = 0; ki < 2; ++ki) {
+            const auto& cell = s.cell[static_cast<size_t>(il) * 2 + ki];
+            if (!cell.tokens) { std::printf("  (none)                  |                     |"); continue; }
+            for (int q = 0; q < 4; ++q) std::printf(" %.2f", cell.hit[q] / cell.tokens);
+            std::printf(" |");
+            for (int q = 0; q < 4; ++q) std::printf(" %.2f", cell.mass[q] / cell.tokens);
+            std::printf(" |");
+            for (int q = 0; q < 4; ++q) { tot_hit[ki][q] += cell.hit[q]; tot_mass[ki][q] += cell.mass[q]; }
+            for (int q = 0; q < 5; ++q) tot_u[ki][q] += cell.union_recall[q];
+            tot_tok[ki] += cell.tokens;
+            tot_b[ki] += cell.batches;
+            js << (first ? "" : ",") << "{\"layer\":" << il << ",\"k\":" << (ki ? 4 : 2) << ",\"tokens\":" << cell.tokens << ",\"hit\":[";
+            first = false;
+            for (int q = 0; q < 4; ++q) js << (q ? "," : "") << cell.hit[q] / cell.tokens;
+            js << "],\"mass\":[";
+            for (int q = 0; q < 4; ++q) js << (q ? "," : "") << cell.mass[q] / cell.tokens;
+            js << "],\"union_recall\":[";
+            for (int q = 0; q < 5; ++q) js << (q ? "," : "") << cell.union_recall[q] / std::max<int64_t>(1, cell.batches);
+            js << "]}";
+        }
+        std::printf("\n");
+    }
+    js << "],\"mean\":{";
+    for (int ki = 0; ki < 2; ++ki) {
+        if (!tot_tok[ki]) continue;
+        std::printf("  mean k=%d: hit@8/10/16/24 =", ki ? 4 : 2);
+        js << (ki ? ",\"k4\":{" : "\"k2\":{") << "\"hit\":[";
+        for (int q = 0; q < 4; ++q) { std::printf(" %.3f", tot_hit[ki][q] / tot_tok[ki]); js << (q ? "," : "") << tot_hit[ki][q] / tot_tok[ki]; }
+        std::printf("  mass =");
+        js << "],\"mass\":[";
+        for (int q = 0; q < 4; ++q) { std::printf(" %.3f", tot_mass[ki][q] / tot_tok[ki]); js << (q ? "," : "") << tot_mass[ki][q] / tot_tok[ki]; }
+        std::printf("  union recall@16/24/32/48/64 =");
+        js << "],\"union_recall\":[";
+        for (int q = 0; q < 5; ++q) { std::printf(" %.3f", tot_u[ki][q] / std::max<int64_t>(1, tot_b[ki])); js << (q ? "," : "") << tot_u[ki][q] / std::max<int64_t>(1, tot_b[ki]); }
+        std::printf("\n");
+        js << "]}";
+    }
+    js << "}}\n";
+    if (!json_path.empty()) write_text(json_path, js.str());
+}
+
+int cmd_run(const RunOpts& o) {
+    std::string err;
+    Ling32File f;
+    if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (o.selfcheck) {
+        const SelfcheckResult r = verify_section5_selfcheck(f);
+        std::printf("Section 5 self-check: %s (max relative error %.2e)\n", r.ok ? "PASS" : "FAIL", r.max_rel_err);
+        if (!r.ok) { std::fprintf(stderr, "strata-ling32: %s\n", r.error.c_str()); return 1; }
+    }
+    GpuModel M;
+    LoadOptions lo;
+    lo.load_lookahead = o.lookahead;
+    lo.verify_upload = false;
+    lo.device = o.device;
+    lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
+    const double t0 = now_s();
+    if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("%s\n", M.report().c_str());
+    Ling32Engine E;
+    EngineOptions eo;
+    eo.act_q8 = o.act_q8;
+    eo.clamp_after_silu = o.clamp_after;
+    eo.max_ctx = o.ctx;
+    eo.max_tokens = o.chunk;
+    eo.lookahead = o.lookahead;
+    eo.device = o.device;
+    if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    std::printf("ready in %.1f s; GPU memory %.2f / %.2f GiB used; activations %s, SwiGLU clamp %s silu\n", now_s() - t0, (tot - fr) / 1073741824.0, tot / 1073741824.0, o.act_q8 ? "Q8_1" : "float32",
+                o.clamp_after ? "after" : "before");
+    const int V = f.cfg().V;
+    Sampler S(o);
+
+    if (!o.jobs.empty()) {
+        std::filesystem::create_directories(o.out);
+        std::ifstream jf(o.jobs);
+        std::string line;
+        int n_jobs = 0;
+        while (std::getline(jf, line)) {
+            if (line.find('{') == std::string::npos) continue;
+            const json::JVal j = json::json_parse(line);
+            const std::string id = j.at("id").str();
+            std::vector<int> prompt, cont;
+            for (const auto& v : j.at("prompt_ids").a) prompt.push_back(static_cast<int>(v.i()));
+            if (const json::JVal* c = j.get("cont_ids")) for (const auto& v : c->a) cont.push_back(static_cast<int>(v.i()));
+            const int gen = j.get("gen") ? static_cast<int>(j.at("gen").i()) : 128;
+            const int tf = j.get("tf") ? static_cast<int>(j.at("tf").i()) : 64;
+            const int K = o.topk;
+            // teacher-forced: the prompt (all positions), then the first `tf` continuation tokens one decode step at a time
+            E.reset();
+            const double ta = now_s();
+            std::vector<float> all;
+            if (!prefill(E, o, prompt, &all, nullptr, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const double t_pre = now_s() - ta;
+            const int nfed = std::min<int>(tf, static_cast<int>(cont.size()));
+            double t_dec = 0;
+            for (int i = 0; i < nfed; ++i) {
+                std::vector<float> lg;
+                const double tb = now_s();
+                if (!E.forward(&cont[i], 1, 1, &lg, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                t_dec += now_s() - tb;
+                all.insert(all.end(), lg.begin(), lg.end());
+            }
+            const int P = static_cast<int>(all.size() / V);
+            std::vector<int32_t> tid(static_cast<size_t>(P) * K);
+            std::vector<float> tv(static_cast<size_t>(P) * K), lse(P);
+            bool nan = false;
+            for (int p = 0; p < P; ++p) {
+                for (int v = 0; v < V; ++v) nan = nan || !std::isfinite(all[static_cast<size_t>(p) * V + v]);
+                top_k_row(all.data() + static_cast<size_t>(p) * V, V, K, tid.data() + static_cast<size_t>(p) * K, tv.data() + static_cast<size_t>(p) * K, lse.data() + p);
+            }
+            {
+                std::ofstream b(std::filesystem::path(o.out) / (id + ".tf.bin"), std::ios::binary);
+                const int32_t hdr[2] = {P, K};
+                b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+                b.write(reinterpret_cast<const char*>(tid.data()), static_cast<std::streamsize>(tid.size() * 4));
+                b.write(reinterpret_cast<const char*>(tv.data()), static_cast<std::streamsize>(tv.size() * 4));
+                b.write(reinterpret_cast<const char*>(lse.data()), static_cast<std::streamsize>(lse.size() * 4));
+            }
+            // greedy continuation from the prompt
+            std::vector<int> gen_ids;
+            double t_gen = 0, t_pre2 = 0;
+            if (gen > 0) {
+                E.reset();
+                const double tc = now_s();
+                std::vector<float> last;
+                if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                t_pre2 = now_s() - tc;
+                RunOpts g = o;
+                g.temp = 0;
+                Sampler gs(g);
+                const double td = now_s();
+                for (int i = 0; i < gen; ++i) {
+                    const int next = gs.pick(last.data(), V);
+                    gen_ids.push_back(next);
+                    if (is_stop(o, next)) break;
+                    if (!E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                }
+                t_gen = now_s() - td;
+            }
+            std::ostringstream js;
+            js << "{\"id\":\"" << id << "\",\"prompt_len\":" << prompt.size() << ",\"positions\":" << P << ",\"nan\":" << (nan ? "true" : "false") << ",\"prefill_s\":" << t_pre2
+               << ",\"decode_tok_s\":" << (gen_ids.size() > 1 ? gen_ids.size() / std::max(1e-9, t_gen) : 0.0) << ",\"gen_ids\":[";
+            for (size_t i = 0; i < gen_ids.size(); ++i) js << (i ? "," : "") << gen_ids[i];
+            js << "]}\n";
+            write_text(std::filesystem::path(o.out) / (id + ".gen.json"), js.str());
+            std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.0f tok/s), %d fed back %.1f tok/s, generated %zu tokens at %.1f tok/s%s\n", id.c_str(), prompt.size(), t_pre,
+                        prompt.size() / std::max(1e-9, t_pre), nfed, nfed / std::max(1e-9, t_dec), gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen), nan ? "  NaN/Inf IN LOGITS" : "");
+            ++n_jobs;
+        }
+        std::printf("%d jobs done\n", n_jobs);
+        if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+        return 0;
+    }
+
+    std::vector<int> ids = parse_ids(o.ids_csv);
+    if (!o.tokens_file.empty()) {
+        std::ifstream tf(o.tokens_file);
+        std::stringstream ss;
+        ss << tf.rdbuf();
+        ids = parse_ids(ss.str());
+    }
+    if (ids.empty()) { std::fprintf(stderr, "strata-ling32: no token ids (--ids or --tokens)\n"); return 2; }
+    E.reset();
+    std::vector<float> last;
+    const double tp = now_s();
+    if (!prefill(E, o, ids, nullptr, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    const double t_pre = now_s() - tp;
+    std::printf("prefill: %zu tokens in %.2f s (%.0f tok/s)\n", ids.size(), t_pre, ids.size() / std::max(1e-9, t_pre));
+    std::vector<int> out;
+    const double td = now_s();
+    for (int i = 0; i < o.gen; ++i) {
+        const int next = S.pick(last.data(), V);
+        out.push_back(next);
+        if (is_stop(o, next)) break;
+        if (!E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    }
+    const double t_gen = now_s() - td;
+    std::printf("generated %zu tokens in %.2f s (%.1f tok/s)\nGEN:", out.size(), t_gen, out.size() / std::max(1e-9, t_gen));
+    for (int t : out) std::printf(" %d", t);
+    std::printf("\n");
+    if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+    return 0;
+}
+
+#else
+int cmd_run(const RunOpts&) {
+    std::fprintf(stderr, "strata-ling32: this build has no CUDA (configure with -DLING32_CUDA=ON)\n");
+    return 1;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
-    std::fprintf(stderr, "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n");
-    return 2;
+    RunOpts o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--model") o.model = nx();
+        else if (a == "--ids") o.ids_csv = nx();
+        else if (a == "--tokens") o.tokens_file = nx();
+        else if (a == "--jobs") o.jobs = nx();
+        else if (a == "--out") o.out = nx();
+        else if (a == "--gen") o.gen = std::atoi(nx().c_str());
+        else if (a == "--ctx") o.ctx = std::atoi(nx().c_str());
+        else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--device") o.device = std::atoi(nx().c_str());
+        else if (a == "--topk") o.topk = std::atoi(nx().c_str());
+        else if (a == "--act") o.act_q8 = nx() == "q8";
+        else if (a == "--clamp") o.clamp_after = nx() != "before";
+        else if (a == "--lookahead") o.lookahead = true;
+        else if (a == "--lookahead-json") o.lookahead_json = nx();
+        else if (a == "--no-selfcheck") o.selfcheck = false;
+        else if (a == "--temp") o.temp = static_cast<float>(std::atof(nx().c_str()));
+        else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(nx().c_str()));
+        else if (a == "--top-k") o.top_k = std::atoi(nx().c_str());
+        else if (a == "--seed") o.seed = std::strtoull(nx().c_str(), nullptr, 10);
+        else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
+        else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
+    }
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty())) {
+        std::fprintf(stderr,
+                     "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
+                     "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"
+                     "       strata-ling32 --model FILE --jobs jobs.jsonl --out DIR [--topk 64] [--lookahead --lookahead-json F]\n");
+        return 2;
+    }
+    if (o.chunk < 1 || o.chunk > 1024) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..1024\n"); return 2; }
+    return cmd_run(o);
 }
