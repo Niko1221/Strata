@@ -134,6 +134,7 @@ const ELEVATION_ALLOWED = new Set([
   '.vb-cursor__tag', // floating virtual cursor label pill over live browser frame
   '.vb-vp-btn[data-active=\'true\']', // selected viewport preset pill
   '.nav-update-btn', // elevated neutral Liquid Glass update pill in sidebar footer
+  '.artifact-card', // compact deliverable card in chat
 ]);
 
 /**

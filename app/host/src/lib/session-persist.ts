@@ -151,7 +151,7 @@ export interface SaveResult {
 export function failureReason(error: unknown): FailureReason {
   const e = error as Partial<TransportError> | null;
   if (e && e.name === 'TransportError') {
-    if (e.network) return 'offline';
+    if (e.network || e.status === 0 || e.status === 502 || e.status === 503 || e.status === 504) return 'offline';
     if (e.code === 'disk-full' || e.status === 507) return 'disk-full';
     if (e.code === 'permission' || e.status === 403) return 'permission';
   }

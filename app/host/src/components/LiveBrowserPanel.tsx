@@ -76,6 +76,87 @@ export function LiveBrowserPanel({
   const flipTagLeft = cursorX > geometry.rw * 0.62;
   const flipTagUp = cursorY > geometry.rh * 0.76;
 
+  const cursorElRef = useRef<HTMLDivElement>(null);
+  const motionRef = useRef({
+    rx: 48,
+    ry: 36,
+    ready: false,
+    fromX: 48,
+    fromY: 36,
+    ctrlX: 48,
+    ctrlY: 36,
+    toX: 48,
+    toY: 36,
+    startAt: 0,
+    duration: 520,
+    arcSign: 1,
+  });
+
+  useEffect(() => {
+    motionRef.current.ready = false;
+  }, [view.sessionId]);
+
+  useEffect(() => {
+    const el = cursorElRef.current;
+    if (!el || !view.cursor.visible) return;
+    const reduced =
+      (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) ||
+      document.documentElement.dataset.motion === 'reduced';
+    const m = motionRef.current;
+    if (!m.ready) {
+      m.rx = Math.max(16, Math.round(geometry.rw * 0.16));
+      m.ry = Math.max(16, Math.round(geometry.rh * 0.14));
+      m.ready = true;
+    }
+    if (reduced) {
+      m.rx = cursorX;
+      m.ry = cursorY;
+      m.toX = cursorX;
+      m.toY = cursorY;
+      el.style.transform = `translate3d(${cursorX}px, ${cursorY}px, 0)`;
+      return;
+    }
+    const dx = cursorX - m.rx;
+    const dy = cursorY - m.ry;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1.5) {
+      m.rx = cursorX;
+      m.ry = cursorY;
+      el.style.transform = `translate3d(${cursorX}px, ${cursorY}px, 0)`;
+      return;
+    }
+    m.arcSign *= -1;
+    const perp = Math.min(34, dist * 0.18) * m.arcSign;
+    m.fromX = m.rx;
+    m.fromY = m.ry;
+    m.ctrlX = (m.rx + cursorX) * 0.5 + (-dy / dist) * perp;
+    m.ctrlY = (m.ry + cursorY) * 0.5 + (dx / dist) * perp;
+    m.toX = cursorX;
+    m.toY = cursorY;
+    m.duration = Math.max(360, Math.min(680, Math.round(310 + dist * 0.95)));
+    m.startAt = performance.now();
+
+    let raf = 0;
+    const step = (now: number) => {
+      const rawT = Math.min(1, Math.max(0, (now - m.startAt) / m.duration));
+      const t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+      const inv = 1 - t;
+      const nx = inv * inv * m.fromX + 2 * inv * t * m.ctrlX + t * t * m.toX;
+      const ny = inv * inv * m.fromY + 2 * inv * t * m.ctrlY + t * t * m.toY;
+      m.rx = nx;
+      m.ry = ny;
+      if (cursorElRef.current) {
+        cursorElRef.current.style.transform = `translate3d(${nx.toFixed(1)}px, ${ny.toFixed(1)}px, 0)`;
+      }
+      if (rawT < 1) {
+        raf = requestAnimationFrame(step);
+      }
+    };
+    el.style.transform = `translate3d(${m.rx.toFixed(1)}px, ${m.ry.toFixed(1)}px, 0)`;
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [cursorX, cursorY, view.cursor.visible, geometry.rw, geometry.rh]);
+
   const latestStep = view.steps.at(-1) ?? null;
 
   const switchPreset = async (preset: 'desktop' | 'mobile') => {
@@ -171,10 +252,12 @@ export function LiveBrowserPanel({
 
           {view.cursor.visible ? (
             <div
+              ref={cursorElRef}
               className="vb-cursor"
-              style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
+              data-clicking={view.cursor.clicking || undefined}
               aria-hidden="true"
             >
+              <span className="vb-cursor__halo"/>
               {view.cursor.clickSeq > 0 ? (
                 <span key={view.cursor.clickSeq} className="vb-cursor__ripple"/>
               ) : null}

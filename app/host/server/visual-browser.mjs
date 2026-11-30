@@ -300,7 +300,7 @@ export function createVisualBrowserManager({
   publish = () => {},
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
-  animationDelayMs = 420,
+  animationDelayMs = 560,
 } = {}) {
   /** @type {Map<string, any>} */
   const sessions = new Map();
@@ -576,6 +576,14 @@ export function createVisualBrowserManager({
   async function glideCursor(sess, target, actionLabel, tone = 'inspect') {
     const cx = Math.max(4, Math.min(sess.viewport.width - 4, target.center.x));
     const cy = Math.max(4, Math.min(sess.viewport.height - 4, target.center.y));
+    const dist = sess.cursor.visible ? Math.hypot(cx - sess.cursor.x, cy - sess.cursor.y) : 0;
+    if (!sess.cursor.visible || dist < 56) {
+      const startX = Math.max(24, Math.min(sess.viewport.width - 24, cx > sess.viewport.width * 0.5 ? cx - 140 : cx + 140));
+      const startY = Math.max(24, Math.min(sess.viewport.height - 24, cy > sess.viewport.height * 0.35 ? cy - 95 : cy + 95));
+      sess.cursor = { ...sess.cursor, x: startX, y: startY, visible: true, label: null, clicking: false };
+      emit(sess, false);
+      if (animationDelayMs > 0) await sleep(Math.min(animationDelayMs, 130));
+    }
     sess.cursor = {
       ...sess.cursor,
       x: cx,
@@ -596,18 +604,46 @@ export function createVisualBrowserManager({
     return `http://127.0.0.1:${port}/api/visual-browser/stage/${sess.stageToken}?t=${Date.now()}#${encodeURIComponent(title)}`;
   }
 
-  function placeEntryCursor(sess, snap, label = 'Reading page') {
-    const first = Array.isArray(snap?.elements) ? snap.elements.find(e => e.inViewport && e.rect?.width > 8) : null;
-    const x = first ? Math.round(first.rect.x + Math.min(first.rect.width, 180) / 2) : Math.round(sess.viewport.width * 0.34);
-    const y = first ? Math.round(first.rect.y + Math.min(first.rect.height, 48) / 2) : Math.round(sess.viewport.height * 0.28);
+  async function scanLoadedPage(sess, snap, label = 'Reading page') {
+    const vw = sess.viewport.width || 1280;
+    const vh = sess.viewport.height || 800;
+    await captureFrame(sess);
     sess.cursor = {
       ...sess.cursor,
-      x: Math.max(16, Math.min(sess.viewport.width - 16, x)),
-      y: Math.max(16, Math.min(sess.viewport.height - 16, y)),
+      x: Math.round(vw * 0.16),
+      y: Math.round(vh * 0.14),
       visible: true,
       label,
       clicking: false,
     };
+    emit(sess, true);
+    if (animationDelayMs > 0) await sleep(Math.min(animationDelayMs, 140));
+
+    const visibleEls = Array.isArray(snap?.elements)
+      ? snap.elements.filter(e => e.inViewport && e.rect?.width > 8 && e.rect?.height > 8)
+      : [];
+    const waypoints = [];
+    waypoints.push({ x: Math.round(vw * 0.42), y: Math.round(vh * 0.25), label });
+    const secondary = visibleEls.length >= 2 ? visibleEls[1] : null;
+    if (secondary?.rect) {
+      waypoints.push({
+        x: Math.round(secondary.rect.x + Math.min(secondary.rect.width, 160) / 2),
+        y: Math.round(secondary.rect.y + Math.min(secondary.rect.height, 44) / 2),
+        label,
+      });
+    }
+    for (const wp of waypoints) {
+      sess.cursor = {
+        ...sess.cursor,
+        x: Math.max(16, Math.min(vw - 16, wp.x)),
+        y: Math.max(16, Math.min(vh - 16, wp.y)),
+        visible: true,
+        label: wp.label,
+        clicking: false,
+      };
+      emit(sess, false);
+      if (animationDelayMs > 0) await sleep(Math.min(animationDelayMs, 340));
+    }
   }
 
   async function openStageHtml(sess, { html, title = 'HTML Preview', filePath = null, stepLabel = 'Loaded HTML preview' }) {
@@ -626,9 +662,7 @@ export function createVisualBrowserManager({
     await sess.cdp.send('Page.navigate', { url });
     await waitForLoad(sess, 6000);
     const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
-    placeEntryCursor(sess, snap, `Viewing ${title}`);
-    await captureFrame(sess);
-    emit(sess, true);
+    await scanLoadedPage(sess, snap, `Viewing ${title}`);
     return snap;
   }
 
@@ -690,9 +724,7 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Page.navigate', { url: stageUrlFor(sess, q) });
       await waitForLoad(sess, 4000);
       const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
-      placeEntryCursor(sess, snap, `Results for "${q.slice(0, 28)}"`);
-      await captureFrame(sess);
-      emit(sess, true);
+      await scanLoadedPage(sess, snap, `Results for "${q.slice(0, 28)}"`);
       return {
         query: q,
         sources,
@@ -742,9 +774,7 @@ export function createVisualBrowserManager({
         sess.url = snap.url || sess.url;
         sess.displayUrl = snap.url || sess.displayUrl;
       }
-      placeEntryCursor(sess, snap, 'Reading page');
-      await captureFrame(sess);
-      emit(sess, true);
+      await scanLoadedPage(sess, snap, 'Reading page');
       return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
     },
 
@@ -781,14 +811,13 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 });
       await sleep(90);
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 });
-      if (animationDelayMs > 50) await sleep(160);
+      if (animationDelayMs > 50) await sleep(Math.min(animationDelayMs, 260));
       sess.cursor = { ...sess.cursor, clicking: false };
       await waitForLoad(sess, 4500);
       const snap = await takeSnapshot(sess);
       if (snap?.url && snap.url !== prevUrl && !sess.isLocalStage) {
         sess.highlight = null;
-        placeEntryCursor(sess, snap, null);
-        emit(sess, false);
+        await scanLoadedPage(sess, snap, null);
       }
       return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
     },
