@@ -106,7 +106,8 @@ public:
                 (d.n_spans != 0 && d.n_spans != 3) ||
                 d.prefix_bytes > d.prefix.size() ||
                 d.prefix_bytes > d.body_bytes ||
-                (d.n_spans == 3 && !source_read_fn_)) {
+                (source_read_fn_ && d.body_bytes > 0 && d.n_spans != 3) ||
+                (!source_read_fn_ && d.n_spans != 0)) {
                 close();
                 err = "InkColdStore: invalid expert descriptor or missing adapter source reader";
                 return false;
@@ -364,6 +365,7 @@ public:
             return nullptr;
         }
         const auto& d = descs_[static_cast<size_t>(key)];
+        if (d.body_bytes == 0) { out_slot = -1; return nullptr; }
         const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
         const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
@@ -471,6 +473,7 @@ public:
             if (where_.find(key) != where_.end()) return;
         }
         const auto& d = descs_[static_cast<size_t>(key)];
+        if (d.body_bytes == 0) return;
         const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
         const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
@@ -578,6 +581,7 @@ private:
         const int key = static_cast<int>(key64);
         if (key < 0 || static_cast<size_t>(key) >= descs_.size()) return false;
         const auto& d = descs_[static_cast<size_t>(key)];
+        if (d.body_bytes == 0) return false;
         const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
         const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
