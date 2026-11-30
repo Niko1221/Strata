@@ -17,11 +17,11 @@ It is not an upstream commit, so the runner found no commit and marked the run *
 
 ## Configuration
 
-`config.json` is the production configuration as run (64 environment switches, several of which exist only in the patch stack), with vision off, one slot and `--batch-mtp` removed so it matches the main runs. Engine flags otherwise as in the main runs.
+`engine-config.json` is the production configuration as run (the `serve/server.py` config, home folder replaced with `<user>`; the runner's own `config.json` only records what the server exposes) (64 environment switches, several of which exist only in the patch stack), with vision off, one slot and `--batch-mtp` removed so it matches the main runs. Engine flags otherwise as in the main runs.
 
 ## How this run was made
 
-The engine was started cold by `serve/server.py --engine strata --config config.json` (the tree's own server), and `strata bench run --url http://127.0.0.1:8089 --track custom --optional-concurrency` ran as the first client right after it reported ready. The full command and track notes are in `results.json`. The generated `README.md`, `results.json`, `outputs.jsonl`, `config.json` and `provenance/` are unedited; in `engine.log` the home folder is replaced with `<user>`. One run per configuration, in the order M2o, M2i, M1o, M1i, P2, P1 within about 50 minutes (M2o repeated at the end, see below).
+The engine was started cold by `serve/server.py --engine strata --config config.json` (the tree's own server), and `strata bench run --url http://127.0.0.1:8089 --track custom --optional-concurrency` ran as the first client right after it reported ready. The full command and track notes are in `results.json`. The generated `README.md`, `results.json`, `outputs.jsonl`, `config.json` and `provenance/` are unedited; in `engine.log` and `engine-config.json` the home folder is replaced with `<user>`. One run per configuration, in the order M2o, M2i, M1o, M1i, P2, P1 within about 50 minutes (M2o repeated at the end, see below).
 
 ## All runs in this set
 
@@ -30,6 +30,7 @@ The engine was started cold by `serve/server.py --engine strata --config config.
 | [`67a300a9`](../2026-11-30-standard-2x-rx-6900-xt-67a300a9/) | two cards, main (#7519 switches off) | complete | 1,161 / 1,703 | 91.8 / 80.2 / 76.0 |
 | [`e7792053`](../2026-11-30-standard-2x-rx-6900-xt-e7792053/) | two cards, main + #7519 on | complete | 1,318 / 1,896 | 87.7 / 85.3 / 85.3 |
 | [`1b5e5a37`](../2026-11-30-standard-2x-rx-6900-xt-1b5e5a37/) | two cards, local patch stack (v0.2.17) | nonconforming | 1,388 / 2,403 | 88.2 / 86.6 / 94.4 |
+| [`cbaab89f`](../2026-11-30-standard-2x-rx-6900-xt-cbaab89f/) | two cards, local patch stack + DP RoPE-table sharing (17:38Z, later the same day) | nonconforming | 1,395 / 2,623 | 92.7 / 83.1 / 85.4 |
 | [`a51931cf`](../2026-11-30-standard-rx-6900-xt-a51931cf/) | one card, main (#7519 switches off) | complete | 1,043 / 1,344 | 51.5 / 47.4 / 48.1 |
 | [`a283558b`](../2026-11-30-standard-rx-6900-xt-a283558b/) | one card, main + #7519 on | complete | 1,055 / 1,636 | 51.5 / 48.8 / 49.9 |
 | [`cc92b433`](../2026-11-30-standard-rx-6900-xt-cc92b433/) | one card, local patch stack (v0.2.17) | nonconforming | 1,079 / 1,726 | 55.5 / 51.1 / 55.4 |

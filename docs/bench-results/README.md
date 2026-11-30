@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 158 folders and 3 loose files, 2322 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 159 folders and 3 loose files, 2338 files in all.
 
 
 ## 2026-09
@@ -173,12 +173,13 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
-| [2026-11-30-standard-2x-rx-6900-xt-1b5e5a37](2026-11-30-standard-2x-rx-6900-xt-1b5e5a37/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
-| [2026-11-30-standard-2x-rx-6900-xt-67a300a9](2026-11-30-standard-2x-rx-6900-xt-67a300a9/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
-| [2026-11-30-standard-2x-rx-6900-xt-e7792053](2026-11-30-standard-2x-rx-6900-xt-e7792053/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
-| [2026-11-30-standard-rx-6900-xt-a283558b](2026-11-30-standard-rx-6900-xt-a283558b/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
-| [2026-11-30-standard-rx-6900-xt-a51931cf](2026-11-30-standard-rx-6900-xt-a51931cf/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
-| [2026-11-30-standard-rx-6900-xt-cc92b433](2026-11-30-standard-rx-6900-xt-cc92b433/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
+| [2026-11-30-standard-2x-rx-6900-xt-1b5e5a37](2026-11-30-standard-2x-rx-6900-xt-1b5e5a37/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-2x-rx-6900-xt-67a300a9](2026-11-30-standard-2x-rx-6900-xt-67a300a9/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-2x-rx-6900-xt-cbaab89f](2026-11-30-standard-2x-rx-6900-xt-cbaab89f/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-2x-rx-6900-xt-e7792053](2026-11-30-standard-2x-rx-6900-xt-e7792053/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-rx-6900-xt-a283558b](2026-11-30-standard-rx-6900-xt-a283558b/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-rx-6900-xt-a51931cf](2026-11-30-standard-rx-6900-xt-a51931cf/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
+| [2026-11-30-standard-rx-6900-xt-cc92b433](2026-11-30-standard-rx-6900-xt-cc92b433/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 10 |
 
 ## Loose files
 
