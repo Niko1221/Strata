@@ -43,7 +43,7 @@ struct DevArgs {
     int64_t lat_stride, scale_stride, pe_stride;
     const int* page_table; int page_size; int64_t pt_tok;
     int kv_base, n_kv; const int* kv_base_dev; const int* n_kv_dev; int n_kv_dev_stride;
-    const int* kv_pos; const int* q_pos; int window;
+    const int* kv_pos; const int* q_pos; int window; int nkv_cap; const uint32_t* sel_mask; int mask_words;
     const int* sel; int n_sel; int64_t sel_tok;
     float* out; int64_t out_tok, out_head; const float* sinks;
     float* part; float* pmd;
@@ -59,9 +59,12 @@ __device__ __forceinline__ void pdl_wait() {
 }
 
 __device__ __forceinline__ int n_kv_of(const DevArgs& a, int t) {
-    if (a.n_kv_dev) return __ldg(a.n_kv_dev + static_cast<int64_t>(t) * a.n_kv_dev_stride);
-    if (a.n_kv > 0) return a.n_kv;
-    return (a.kv_base_dev ? __ldg(a.kv_base_dev) : a.kv_base) + t + 1;
+    int n;
+    if (a.n_kv_dev) n = __ldg(a.n_kv_dev + static_cast<int64_t>(t) * a.n_kv_dev_stride);
+    else if (a.n_kv > 0) n = a.n_kv;
+    else n = (a.kv_base_dev ? __ldg(a.kv_base_dev) : a.kv_base) + t + 1;
+    if (a.nkv_cap) n = min(n, __ldg(a.q_pos + t) + 1);
+    return n;
 }
 
 // physical cache row of dense slot / list entry `idx` for token t, or -1 when it is not visible
@@ -73,6 +76,7 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
         if (slot < 0) return -1;
     }
     if (slot >= nkv) return -1;
+    if (a.sel_mask && !((__ldg(a.sel_mask + static_cast<int64_t>(t) * a.mask_words + (slot >> 5)) >> (slot & 31)) & 1u)) return -1;
     if (a.kv_pos) {
         const int p = __ldg(a.kv_pos + slot);
         if (p > qpos) return -1;
@@ -638,7 +642,8 @@ cudaError_t validate(const MlaLatentArgs& a) {
     if (!a.q_abs || !a.q_rope || !a.lat) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
     if (a.page_table && a.page_size <= 0) return cudaErrorInvalidValue;
-    if (a.kv_pos && !a.q_pos) return cudaErrorInvalidValue;
+    if ((a.kv_pos || a.n_kv_cap_by_qpos) && !a.q_pos) return cudaErrorInvalidValue;
+    if (a.sel_mask && a.mask_words <= 0) return cudaErrorInvalidValue;
     if (a.sel ? a.n_sel <= 0 : a.max_kv <= 0) return cudaErrorInvalidValue;
     if (a.n_tok > 65535) return cudaErrorInvalidValue;
     return cudaSuccess;
@@ -682,14 +687,13 @@ Chosen choose(const MlaLatentArgs& a) {
     // (graph replay) and the number of row tiles (bit_exact_per_query: as for one token), aiming at two waves of blocks.
     const int units = ceil_div(max_idx, kUnit);
     int ns;
-    if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;
+    if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else {
         const long target = 2L * d.sm;
         ns = static_cast<int>((target + tiles - 1) / tiles);
-        if (ns < 1) ns = 1;
         if (ns > kMaxSplit) ns = kMaxSplit;
+        if (ns > units) ns = units;
     }
-    if (ns > units) ns = units;
     if (ns < 1) ns = 1;
     c.n_split = ns;
     c.split_len = kUnit;
@@ -762,7 +766,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     d->lat_stride = rs.lat_stride; d->scale_stride = rs.scale_stride; d->pe_stride = rs.pe_stride;
     d->page_table = a.page_table; d->page_size = a.page_size; d->pt_tok = a.pt_tok;
     d->kv_base = a.kv_base; d->kv_base_dev = a.kv_base_dev; d->n_kv = a.n_kv; d->n_kv_dev = a.n_kv_dev; d->n_kv_dev_stride = a.n_kv_dev_stride;
-    d->kv_pos = a.kv_pos; d->q_pos = a.q_pos; d->window = a.window;
+    d->kv_pos = a.kv_pos; d->q_pos = a.q_pos; d->window = a.window; d->nkv_cap = a.n_kv_cap_by_qpos ? 1 : 0; d->sel_mask = a.sel_mask; d->mask_words = a.mask_words;
     d->sel = a.sel; d->n_sel = a.n_sel; d->sel_tok = a.sel_tok;
     d->out = a.out; d->out_tok = a.out_tok; d->out_head = a.out_head; d->sinks = a.sinks;
     d->part = part; d->pmd = pmd;
