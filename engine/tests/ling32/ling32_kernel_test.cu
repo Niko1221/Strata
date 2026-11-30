@@ -121,6 +121,22 @@ int main(int argc, char** argv) {
                 gemv_sk(dW, code, rows, K, dq, true, N, dout, rows, false, 0);
                 gemv_sk(dW, code, rows, K, dx, false, N, dout2, rows, false, 0);
                 gemv_sk(dW, code, rows, K, dx, false, N, dout2, rows, true, 0);  // accumulate: out2 = 2 * float result
+                double e_modes[4] = {0, 0, 0, 0};
+                for (int md = 3; md >= 0; --md) {
+                    g_tc_mode = md;
+                    gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, false, 0);
+                    gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, true, 0);
+                    CK(cudaDeviceSynchronize());
+                    auto om = host(dout3, size_t(N) * rows);
+                    for (int t = 0; t < N; ++t)
+                        for (int r = 0; r < rows; ++r) {
+                            double ref = 0, mag = 0;
+                            for (int i = 0; i < K; ++i) { const double p = double(wdeq[size_t(r) * K + i]) * x[size_t(t) * K + i]; ref += p; mag += std::fabs(p); }
+                            e_modes[md] = std::fmax(e_modes[md], std::fabs(om[size_t(t) * rows + r] / 2 - ref) / (mag + 1e-9));
+                        }
+                }
+                if (N == 70 && K == 1536) std::printf("    S%d_K tensor-core error vs double (of sum|w x|), mode 0..3: %.2e %.2e %.2e %.2e\n", code, e_modes[0], e_modes[1], e_modes[2], e_modes[3]);
+                g_tc_mode = 0;
                 gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, false, 0);
                 gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, true, 0);
                 CK(cudaDeviceSynchronize());

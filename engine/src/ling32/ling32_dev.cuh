@@ -221,6 +221,29 @@ __device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g
     return Dh * (static_cast<float>(blk[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f);
 }
 
+// 4 floats -> hi, mid, lo fp16 (mid only when THREE: 33 bits, the float exactly) as 4 halves each
+template <bool THREE>
+__device__ __forceinline__ void split_x4(const float4& a, uint2& hi, uint2& mid, uint2& lo) {
+    const float v[4] = {a.x, a.y, a.z, a.w};
+    __half h[4], m[4], l[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        h[j] = __float2half_rn(v[j]);
+        const float r1 = v[j] - __half2float(h[j]);
+        if (THREE) {
+            m[j] = __float2half_rn(r1);
+            l[j] = __float2half_rn(r1 - __half2float(m[j]));
+        } else {
+            m[j] = __float2half_rn(0.0f);
+            l[j] = __float2half_rn(r1);
+        }
+    }
+    auto pk = [](__half x, __half y) { const __half2 p = __halves2half2(x, y); return *reinterpret_cast<const uint32_t*>(&p); };
+    hi = make_uint2(pk(h[0], h[1]), pk(h[2], h[3]));
+    mid = make_uint2(pk(m[0], m[1]), pk(m[2], m[3]));
+    lo = make_uint2(pk(l[0], l[1]), pk(l[2], l[3]));
+}
+
 // 8 floats -> hi and lo halves (8 fp16 each)
 __device__ __forceinline__ void split_x8(const float4& a, const float4& b, uint4& hi, uint4& lo) {
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};

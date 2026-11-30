@@ -112,6 +112,8 @@ struct RunOpts {
     bool profile = false;               // --profile: GPU time per section
     int tc_min_n = 0;                   // --tc N (0 = off)
     bool graph = false;                 // --graph
+    int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
+    int tc_mode = 0;                    // --tc-mode N
     bool moe_q8 = false;                // --moe-q8
     int tc_moe_min_n = 0;               // --tc-moe N (0 = off)
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
@@ -282,6 +284,7 @@ int cmd_run(const RunOpts& o) {
     eo.profile = o.profile;
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
+    eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
     eo.capture = !o.layer_out.empty();
@@ -439,6 +442,35 @@ int cmd_run(const RunOpts& o) {
         ids = parse_ids(ss.str());
     }
     if (ids.empty()) { std::fprintf(stderr, "strata-ling32: no token ids (--ids or --tokens)\n"); return 2; }
+    if (o.invariance > 0) {
+        const int K = o.invariance, T = static_cast<int>(ids.size());
+        if (T <= K) { std::fprintf(stderr, "strata-ling32: --invariance K needs more than K ids\n"); return 2; }
+        E.reset();
+        std::vector<int> head(ids.begin(), ids.end() - K);
+        std::vector<float> l0;
+        if (!prefill(E, o, head, nullptr, &l0, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        E.checkpoint();
+        std::vector<std::vector<float>> la(K);
+        for (int i = 0; i < K; ++i)
+            if (!E.forward(&ids[T - K + i], 1, 1, &la[i], err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        E.restore();
+        std::vector<float> lb;
+        if (!E.forward(&ids[T - K], K, K, &lb, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        int same = 0;
+        double worst = 0;
+        for (int i = 0; i < K; ++i) {
+            const float* a = la[i].data();
+            const float* b = lb.data() + static_cast<size_t>(i) * V;
+            const bool bit = std::memcmp(a, b, static_cast<size_t>(V) * 4) == 0;
+            double d = 0;
+            for (int v = 0; v < V; ++v) d = std::max(d, static_cast<double>(std::fabs(a[v] - b[v])));
+            same += bit ? 1 : 0;
+            worst = std::max(worst, d);
+            std::printf("  row %2d: %s, max |dlogit| %.3e, argmax %d vs %d\n", i, bit ? "bit-identical" : "differs", d, static_cast<int>(std::max_element(a, a + V) - a), static_cast<int>(std::max_element(b, b + V) - b));
+        }
+        std::printf("invariance: %d of %d rows bit-identical (N=1 steps vs one N=%d batch), worst |dlogit| %.3e\n", same, K, K, worst);
+        return 0;
+    }
     E.reset();
     std::vector<float> last;
     const double tp = now_s();
@@ -505,6 +537,8 @@ int main(int argc, char** argv) {
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
+        else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
+        else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
         else if (a == "--moe-q8") o.moe_q8 = true;
         else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
