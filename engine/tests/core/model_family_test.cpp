@@ -192,6 +192,25 @@ int main(int argc, char** argv) {
     std::printf("model_family_test\n");
     TempDir d;
     {
+        // the .strata families by architecture string (a .strata file names its family in the manifest, not in GGUF metadata)
+        using strata::ModelFamily;
+        check(strata::model_family_from_arch("bailing_moe_v3_vl") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("bailing_moe_v3") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("bailing_moe_v3_vision") == ModelFamily::Ling32Air &&
+                  strata::model_family_from_arch("ling_3_2_air") == ModelFamily::Ling32Air,
+              "Ling-3.2-Air's architecture names map to Ling32Air");
+        check(std::string(strata::model_family_title(ModelFamily::Ling32Air)) == "Ling-3.2-Air" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::Ling32Air)) == ModelFamily::Ling32Air &&
+                  !strata::model_family_runs(ModelFamily::Ling32Air),
+              "Ling32Air: title, arch round trip, not a family of Flash-Next's engine path (it has its own runner, strata-ling32)");
+        check(strata::model_family_from_arch("hy_v4_flash") == ModelFamily::Hy4Flash &&
+                  strata::model_family_from_arch("inkling2") == ModelFamily::Inkling2Loop &&
+                  strata::model_family_from_arch("qwen4exp") == ModelFamily::Qwen4Exp &&
+                  strata::model_family_from_arch("qwen35moe") == ModelFamily::Qwen35Moe &&
+                  strata::model_family_from_arch("llama") == ModelFamily::Unknown,
+              "the existing families map as before");
+    }
+    {
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
