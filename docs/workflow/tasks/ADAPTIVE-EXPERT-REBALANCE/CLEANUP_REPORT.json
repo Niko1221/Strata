@@ -1,30 +1,93 @@
 {
   "taskId": "ADAPTIVE-EXPERT-REBALANCE",
-  "status": "PENDING",
+  "status": "PASS",
+  "decision": "ARCHIVED/no_change/regress",
+  "productionMerged": false,
   "before": {
-    "branches": [],
-    "worktrees": []
+    "branches": [
+      "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+      "docs/STREAM-DEPTH-3-4-ARCHIVE",
+      "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/ADAPTIVE-EXPERT-REBALANCE",
+      "task/DIVERGENCE-TRACE",
+      "task/STREAM-DEPTH-3-4",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-adaptive-rebalance",
+      "E:/tmp/workflow-adaptive-rebalance-docs"
+    ]
   },
   "after": {
-    "branches": [],
-    "worktrees": []
+    "branches": [
+      "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+      "docs/STREAM-DEPTH-3-4-ARCHIVE",
+      "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/ADAPTIVE-EXPERT-REBALANCE",
+      "task/DIVERGENCE-TRACE",
+      "task/STREAM-DEPTH-3-4",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine"
+    ]
   },
   "deletedBranches": [],
-  "removedWorktrees": [],
-  "keptBranches": [
-    "main",
-    "task/ADAPTIVE-EXPERT-REBALANCE"
+  "removedWorktrees": [
+    "E:/tmp/workflow-adaptive-rebalance",
+    "E:/tmp/workflow-adaptive-rebalance-docs"
   ],
-  "toolsDocsOnly": [],
-  "bundleVerify": "PENDING",
-  "zipCrc": "PENDING",
+  "keptBranches": [
+    "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+    "docs/STREAM-DEPTH-3-4-ARCHIVE",
+    "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+    "main",
+    "task/ADAPTER-ROUTE",
+    "task/ADAPTIVE-EXPERT-REBALANCE",
+    "task/DIVERGENCE-TRACE",
+    "task/STREAM-DEPTH-3-4",
+    "task/WORKFLOW-V3-RENDER-PERF"
+  ],
+  "toolsDocsOnly": [
+    "docs/workflow/state.json",
+    "docs/workflow/events.jsonl",
+    "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/CLEANUP_REPORT.json"
+  ],
   "dirtyWorktrees": [],
+  "bundleVerify": "PASS",
+  "zipCrc": "NOT_APPLICABLE",
+  "zipCrcReason": "Cleanup использует git bundle; ZIP не создавался, dirtyWorktrees пуст.",
   "remoteMutated": false,
+  "bundle": {
+    "path": "glm/2026-11-30_session/adaptive-rebalance/task-adaptive-expert-rebalance-2026-11-30.bundle",
+    "sha256": "1a65f4a3bca3256de9e51ec28bbc52c7ac7dcd3629051b2920ff9287b38abad0",
+    "base": "4be1261acaf7dae1734c4c90f0036f04db7d01ab",
+    "head": "e8bcb47148f8ab8758bc0f054d6629fec4002ab8"
+  },
+  "archive": {
+    "candidateCommit": "e8bcb47148f8ab8758bc0f054d6629fec4002ab8",
+    "docsCommit": "ed864653a8a95ad233b761bdd97199321c8a7d0e",
+    "reason": "Adaptive apply не прошёл exact parity на 160k; fixed-slots control подтвердил влияние placement на численный результат."
+  },
   "postState": {
     "branches": [
+      "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+      "docs/STREAM-DEPTH-3-4-ARCHIVE",
+      "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
       "main",
-      "task/ADAPTIVE-EXPERT-REBALANCE"
+      "task/ADAPTER-ROUTE",
+      "task/ADAPTIVE-EXPERT-REBALANCE",
+      "task/DIVERGENCE-TRACE",
+      "task/STREAM-DEPTH-3-4",
+      "task/WORKFLOW-V3-RENDER-PERF"
     ],
-    "worktrees": []
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine"
+    ]
   }
 }

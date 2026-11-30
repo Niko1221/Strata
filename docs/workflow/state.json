@@ -1707,7 +1707,7 @@
     },
     "ADAPTIVE-EXPERT-REBALANCE": {
       "taskId": "ADAPTIVE-EXPERT-REBALANCE",
-      "gate": "ARCHIVED",
+      "gate": "CLEANUP",
       "baseSha": "4be1261acaf7dae1734c4c90f0036f04db7d01ab",
       "branch": "task/ADAPTIVE-EXPERT-REBALANCE",
       "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
@@ -1809,6 +1809,13 @@
           "sha256": "e3e73ce9393f0900aeef25d2bc020917fa31ee15a453f6ac1ada8019aa965f97",
           "status": "not-run",
           "recordedAt": "2026-11-30T12:04:21+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "3a748eb83b145554554a6349e5a691047920aea5afc4bbd415f9c5810078a390",
+          "status": "PASS",
+          "recordedAt": "2026-11-30T12:09:43+00:00"
         }
       },
       "metrics": {
@@ -2281,7 +2288,7 @@
         "status": "not-run"
       },
       "createdAt": "2026-11-30T06:56:15+00:00",
-      "updatedAt": "2026-11-30T12:05:49+00:00"
+      "updatedAt": "2026-11-30T12:09:43+00:00"
     }
   }
 }
