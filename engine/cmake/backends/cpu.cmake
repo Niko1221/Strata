@@ -191,7 +191,7 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   # GGUF fused/separate gate-up adapter spans must reproduce the existing expert body byte-for-byte.
   add_executable(ink_gguf_cold_stream_parity_test tests/core/ink_gguf_cold_stream_parity_test.cpp)
   target_include_directories(ink_gguf_cold_stream_parity_test PRIVATE include src/inkling2)
-  target_link_libraries(ink_gguf_cold_stream_parity_test PRIVATE Threads::Threads)
+  target_link_libraries(ink_gguf_cold_stream_parity_test PRIVATE Threads::Threads strata_quant)
   target_compile_features(ink_gguf_cold_stream_parity_test PRIVATE cxx_std_20)
   add_test(NAME ink_gguf_cold_stream_parity_test COMMAND ink_gguf_cold_stream_parity_test)
   # the first-request VRAM note: said only when the free memory fell since the start-up line or is under 512 MiB (item 17, 0.1.63; header-only, CPU)
