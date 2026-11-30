@@ -1,12 +1,6 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
 
-#ifdef STRATA_Q81_ALIGNED
-#include "cpu/q81_aligned.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include <cstdlib>
-#endif
-
 #include <array>
 #include <cmath>
 #include <mutex>
@@ -38,62 +32,31 @@ CpuExperts::CpuExperts(int workers) {
 CpuExperts::~CpuExperts() = default;
 
 static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
-                             cpu::NativeFmt& out, std::string& err, bool gpu_compatible) {
-    // Native Q4_K/Q6_K trunk rows, plus the Q8_0 rows the MTP draft block is stored in. Do not
-    // silently select a different weight format. Q8_0 has no Q8_1-activation CPU dot (native_q81.cpp
-    // takes Q4_K/Q6_K), so it is the native-activation path only and says so rather than falling back.
-    const auto supported = [](int t) { return t == 12 || t == 14 || t == 8; };
-    if (!supported(gu_type) || !supported(down_type)) {
-        err = "hy4-flash CPU experts support Q4_K/Q6_K/Q8_0 planes only"; return false;
-    }
-    if (gpu_compatible && (gu_type == 8 || down_type == 8)) {
-        err = "hy4-flash CPU experts: Q8_0 planes have no Q8_1-compatible dot product"; return false;
-    }
-    if (dim <= 0 || ff <= 0 || ff > cpu::kNativeFfMax ||
-        !std::isfinite(clamp) || clamp < 0.f) {
-        err = "hy4-flash CPU experts: invalid geometry or clamp"; return false;
+                             cpu::NativeFmt& out, std::string& err) {
+    // Native Q4_K/Q6_K trunk rows, plus the Q8_0 rows the MTP draft block is stored in. Every plane type, width and
+    // buffer limit is checked by native_fmt, with a message; nothing is silently switched to another format.
+    if (!std::isfinite(clamp) || clamp < 0.f) {
+        err = "hy4-flash CPU experts: invalid SwiGLU clamp"; return false;
     }
     cpu::NativeFmt f{};
-    if (!cpu::native_fmt(gu_type, down_type, dim, ff, f, err)) return false;
+    if (!cpu::native_fmt(gu_type, down_type, dim, ff, f, err)) { err = "hy4-flash CPU experts: " + err; return false; }
     f.swiglu_clamp = clamp;
-    if (gpu_compatible) {
-        f.gpu_q8_1 = true;
-        f.gu_act = f.d_act = 9; // GGML_TYPE_Q8_1, handled by the explicit CPU compatible branch.
-        f.act_bytes = (size_t) dim / 32 * 36;
-        f.h_bytes = (size_t) ff / 32 * 36;
-    }
     out = f;
     return true;
 }
 
+// `gpu_compatible` is kept for the callers: every CPU expert row quantises its activations by rule E (the GPU's own
+// activation block), so there is no second mode any more.
 bool CpuExperts::make_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
-                             cpu::NativeFmt& out, std::string& err, bool gpu_compatible) {
-    if (!make_base_format(gu_type, down_type, dim, ff, clamp, out, err, gpu_compatible)) return false;
-#ifdef STRATA_Q81_ALIGNED
-    const char* option = std::getenv("STRATA_HY4_FLASH_CPU_Q81_ALIGNED");
-    const char* reference = std::getenv("STRATA_HY4_FLASH_REFERENCE_OPS_LIBRARY");
-    const bool requested = option ? std::atoi(option) != 0 : reference && *reference;
-    if (requested && gpu_compatible && dim == 1536 && ff == 1536 && gu_type == 12 &&
-        (down_type == 12 || down_type == 14) && clamp == 10.f &&
-        strata::kernels::cpu::cpu_avx512_ok() && strata::kernels::cpu::cpu_avx2_ok() &&
-        __builtin_cpu_supports("avx512dq")) {
-        try {
-            out.q81_aligned_table = cpu::q81_aligned::device_tables();
-        } catch (const std::exception& ex) {
-            err = ex.what();
-            return false;
-        }
-    }
-#endif
-    return true;
+                             cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
+    return make_base_format(gu_type, down_type, dim, ff, clamp, out, err);
 }
 
 static bool validate_layer(const cpu::NativeFmt& layer, cpu::NativeFmt& f, std::string& err) {
     if (!make_base_format(layer.gu_type, layer.d_type, layer.n_embd, layer.n_ff,
-                     layer.swiglu_clamp, f, err, layer.gpu_q8_1)) return false;
-    f.q81_aligned_table = layer.q81_aligned_table;
+                     layer.swiglu_clamp, f, err)) return false;
     // The adapter accepts the unrotated native hy4-flash layout, not a hidden Hadamard/scaled variant.
-    if (layer.had_gu || layer.had_d || layer.tail_off != 0) {
+    if (layer.had_gu || layer.had_d) {
         err = "hy4-flash CPU experts: rotated/scaled layouts are unsupported"; return false;
     }
     return true;
