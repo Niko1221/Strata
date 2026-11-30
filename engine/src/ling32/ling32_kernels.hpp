@@ -16,6 +16,20 @@ struct ExpertDesc {
 
 namespace strata::ling32::gpu {
 
+// Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
+struct DeviceGuard {
+    int prev = -1;
+    explicit DeviceGuard(int d) {
+        cudaGetDevice(&prev);
+        if (prev != d) cudaSetDevice(d); else prev = -1;
+    }
+    ~DeviceGuard() {
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
 // One 64-wide Q8_1 block: int8 q[64], d = amax / 127, s = d * sum(q).  72 B (the CPU BlockQ8_1_G64 is padded to 128 B).
 struct Q8Blk {
     int8_t qs[64];
