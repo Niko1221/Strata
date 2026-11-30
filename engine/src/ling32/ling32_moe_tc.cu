@@ -20,7 +20,7 @@ constexpr int kTn = 16;      // tokens per tile (one wmma n-fragment)
 constexpr int kTm = 64;      // weight rows per block (4 warps x 16)
 constexpr int kLd = 72;
 constexpr int kCl = kTm + 4;
-constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + kTn) * kLd * 2;   // two S8_K stages (the largest) + the fp16 weight and activation tiles
+constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 2 * kTn) * kLd * 2;   // two S8_K stages (the largest) + the fp16 weight and activation tiles
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
 
 // grouping of the P = tokens * top_k pairs by expert; tiles of up to kTn pairs of one expert
@@ -60,13 +60,13 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
 
 template <int CODE, bool DN>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
-    namespace wm = nvcuda::wmma;
     constexpr int SB = Stage<CODE>::kBytes;
     uint8_t* stg[2] = {smem, smem + SB};
     __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
-    __half* Xs = Ws + kTm * kLd;
+    __half* Xh = Ws + kTm * kLd;
+    __half* Xl = Xh + kTn * kLd;
     float* Cb = reinterpret_cast<float*>(smem);
-    const int tid = threadIdx.x, warp = tid >> 5;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wr = tid >> 1, half_ = (tid & 1) * 32;
     const bool row_ok = row0 + wr < rows;
     const int grow = row_ok ? row0 + wr : row0;
@@ -74,8 +74,12 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     const int tk = tid >> 3, kk = (tid & 7) * 8;
     const bool t_ok = tk < nt;
     const int xrow = t_ok ? (DN ? pairs[tk] : pairs[tk] / top_k) : 0;
-    wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
-    wm::fill_fragment(acc, 0.0f);
+    const int gq = lane >> 2, tq = lane & 3;
+    const int rA = warp * 16 + gq, rB = rA + 8;
+    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
+    float tot[2][4];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) tot[j][0] = tot[j][1] = tot[j][2] = tot[j][3] = 0.0f;
     float4 xc[2], xn[2];
     auto fetch_x = [&](int gi, float4 (&xv)[2]) {
         if (t_ok) {
@@ -99,34 +103,62 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
         }
         __syncthreads();
         const uint8_t* blk = stage_row<CODE>(stg[sb & 1], wbase, grow, wr, nsb, sb);
-        const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+        const uint8_t* blkA = stage_row<CODE>(stg[sb & 1], wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
+        const uint8_t* blkB = stage_row<CODE>(stg[sb & 1], wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
+        const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(blkA[0] | (blkA[1] << 8))));
+        const float DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(blkB[0] | (blkB[1] << 8))));
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             if (gi + 1 < nsb * 4) fetch_x(gi + 1, xn);
-            const float eff = row_ok ? Dh * (static_cast<float>(blk[2 + g]) / 255.0f) : 0.0f;
             uint4* wd = reinterpret_cast<uint4*>(Ws + wr * kLd + half_);
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 uint32_t w[2];
                 load_w8<CODE>(blk + 6, g * 64 + half_ + c * 8, w);
-                wd[c] = decode8_h<CODE>(w, eff);
+                wd[c] = decode8_int<CODE>(w);
             }
-            *reinterpret_cast<uint4*>(Xs + tk * kLd + kk) = pack_x8(xc[0], xc[1]);
+            {
+                uint4 hi, lo;
+                split_x8(xc[0], xc[1], hi, lo);
+                *reinterpret_cast<uint4*>(Xh + tk * kLd + kk) = hi;
+                *reinterpret_cast<uint4*>(Xl + tk * kLd + kk) = lo;
+            }
             __syncthreads();
+            float cg[2][4];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
 #pragma unroll
             for (int k16 = 0; k16 < 4; ++k16) {
-                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
-                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                wm::load_matrix_sync(a, Ws + warp * 16 * kLd + k16 * 16, kLd);
-                wm::load_matrix_sync(b, Xs + k16 * 16, kLd);
-                wm::mma_sync(acc, a, b, acc);
+                uint32_t a[4], bh[4], bl[4];
+                ldsm_x4(a, Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kLd + k16 * 16 + (lane >> 4) * 8);
+                const int off = (((lane >> 4) & 1) * 8 + (lane & 7)) * kLd + k16 * 16 + ((lane >> 3) & 1) * 8;
+                ldsm_x4(bh, Xh + off);
+                ldsm_x4(bl, Xl + off);
+                mma16816(cg[0], a, bh[0], bh[1]);
+                mma16816(cg[1], a, bh[2], bh[3]);
+                mma16816(cg[0], a, bl[0], bl[1]);
+                mma16816(cg[1], a, bl[2], bl[3]);
+            }
+            const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                tot[j][0] += effA * cg[j][0];
+                tot[j][1] += effA * cg[j][1];
+                tot[j][2] += effB * cg[j][2];
+                tot[j][3] += effB * cg[j][3];
             }
             __syncthreads();
             xc[0] = xn[0];
             xc[1] = xn[1];
         }
     }
-    wm::store_matrix_sync(Cb + warp * 16, acc, kCl, wm::mem_col_major);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        Cb[(j * 8 + 2 * tq) * kCl + rA] = tot[j][0];
+        Cb[(j * 8 + 2 * tq + 1) * kCl + rA] = tot[j][1];
+        Cb[(j * 8 + 2 * tq) * kCl + rB] = tot[j][2];
+        Cb[(j * 8 + 2 * tq + 1) * kCl + rB] = tot[j][3];
+    }
     __syncthreads();
     for (int i = tid; i < kTn * kTm; i += 128) {
         const int c = i / kTm, r = i % kTm;

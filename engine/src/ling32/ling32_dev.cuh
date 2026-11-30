@@ -189,5 +189,52 @@ __device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const 
     const uint64_t ua = reinterpret_cast<uint64_t>(wbase + static_cast<size_t>(row) * nsb * Stage<CODE>::kB + static_cast<size_t>(sb) * Stage<CODE>::kB);
     return stage + r * Stage<CODE>::kNw * 4 + (ua & 3);
 }
+
+// ------------------------------------------------------------------------------------------------ exact-weight tensor-core helpers
+// The weights go to the tensor cores as small INTEGERS (exact in fp16): S8_K q, S4/5/6_K 2q - 2*half; the group scale (D * u / 255, times 1/2 for the odd-integer codes) is applied
+// to the fp32 group sums.  The float activations are split in two fp16 numbers (hi + lo, 22 bits), so a product costs two MMAs and has fp32-like accuracy.
+__device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+
+// 8 weights (two words of 4 bytes, see load_w8) -> 8 exact integers as fp16
+template <int CODE>
+__device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
+    float q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+        q[j] = (CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : 2.0f * static_cast<float>(byte) - (CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f);
+    }
+    return make_uint4(pack_h2(q[0], q[1]), pack_h2(q[2], q[3]), pack_h2(q[4], q[5]), pack_h2(q[6], q[7]));
+}
+
+template <int CODE>
+__device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g) {
+    return Dh * (static_cast<float>(blk[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f);
+}
+
+// 8 floats -> hi and lo halves (8 fp16 each)
+__device__ __forceinline__ void split_x8(const float4& a, const float4& b, uint4& hi, uint4& lo) {
+    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    uint32_t h[4], l[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half h0 = __float2half_rn(v[2 * j]), h1 = __float2half_rn(v[2 * j + 1]);
+        const __half2 hh = __halves2half2(h0, h1);
+        const __half2 ll = __floats2half2_rn(v[2 * j] - __half2float(h0), v[2 * j + 1] - __half2float(h1));
+        h[j] = *reinterpret_cast<const uint32_t*>(&hh);
+        l[j] = *reinterpret_cast<const uint32_t*>(&ll);
+    }
+    hi = make_uint4(h[0], h[1], h[2], h[3]);
+    lo = make_uint4(l[0], l[1], l[2], l[3]);
+}
 }  // namespace dev
 }  // namespace strata::ling32::gpu

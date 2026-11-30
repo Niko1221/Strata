@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
                 return e / std::sqrt(r / n + 1e-30);
             };
             const double e_gu = rel(gu1, gu2, size_t(P) * 2 * I), e_dn = rel(ye1, ye2, size_t(P) * Dm);
-            check(e_gu < 5e-3 && e_dn < 5e-3, "grouped tensor-core experts vs per-pair kernels: gate/up max error " + std::to_string(e_gu) + ", down " + std::to_string(e_dn) + " (of the rms)");
+            check(e_gu < 5e-5 && e_dn < 5e-5, "grouped tensor-core experts vs per-pair kernels: gate/up max error " + std::to_string(e_gu) + ", down " + std::to_string(e_dn) + " (of the rms)");
             gpu::moe_tc_free(w);
             cudaFree(dx); cudaFree(dact); cudaFree(didx); cudaFree(gu1); cudaFree(gu2); cudaFree(ye1); cudaFree(ye2);
         }

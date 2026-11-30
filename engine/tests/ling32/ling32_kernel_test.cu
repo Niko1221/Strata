@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
                 }
                 check(e_q8 < 2e-5 && e_f < 2e-5,
                       "S" + std::to_string(code) + "_K [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + ": Q8 path vs dot_sk_q8_1_row " + std::to_string(e_q8) + ", float path vs double " + std::to_string(e_f));
-                check(e_tc < 3e-3, "S" + std::to_string(code) + "_K [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + ": tensor-core GEMM (fp16 tiles) vs double, relative to sum|w*x|: " + std::to_string(e_tc));
+                check(e_tc < 3e-5, "S" + std::to_string(code) + "_K [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + ": tensor-core GEMM (exact integer weights, hi+lo activations) vs double, relative to sum|w*x|: " + std::to_string(e_tc));
                 cudaFree(dx); cudaFree(dq); cudaFree(dout); cudaFree(dout2); cudaFree(dout3);
             }
         }
