@@ -114,6 +114,80 @@ def export_dir(manifest: dict, out_dir) -> None:
                                                         "sampling": SAMPLING_DEFAULTS}, indent=1), encoding="utf-8")
 
 
+# ---- the directory serve reads (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja): the form tools/hy4_tokenizer.py writes for Hy4 ----
+
+PRE = "ling32"              # tools/strata_tokenizer.py pre_tokenizer_kind(): the file's single Split (qwen2-like, possessive quantifiers) after the byte mapping
+NORMALIZER = "nfc"          # the file's text normalizer (Unicode NFC), applied by strata_tokenizer.Tokenizer(normalizer="nfc") to the text between special tokens
+
+
+class NotLing32Tokenizer(ValueError):
+    """The file's tokenizer is not the byte-level BPE with the one Split and the NFC normalizer this module knows."""
+
+
+def _check_pre(tok: dict) -> None:
+    from strata_tokenizer import LING32_PATTERN
+    pre = tok.get("pre_tokenizer") or {}
+    parts = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
+    if not parts or len(parts) != 2:
+        raise NotLing32Tokenizer("the pre-tokenizer is not one split and the byte mapping")
+    split = parts[0]
+    if split.get("type") != "Split" or (split.get("pattern") or {}).get("Regex") != LING32_PATTERN or split.get("behavior") != "Isolated" or split.get("invert"):
+        raise NotLing32Tokenizer("the split of the pre-tokenizer is not the rule this Strata knows")
+    if parts[1].get("type") != "ByteLevel" or parts[1].get("add_prefix_space") or parts[1].get("use_regex"):
+        raise NotLing32Tokenizer("the byte mapping is not the plain GPT-2 one")
+    model = tok.get("model") or {}
+    if model.get("type") != "BPE" or model.get("byte_fallback") or model.get("ignore_merges"):
+        raise NotLing32Tokenizer("the model is not plain byte-level BPE")
+    norm = tok.get("normalizer") or {}
+    if norm.get("type") != "NFC":
+        raise NotLing32Tokenizer("the text normalizer is not NFC")
+
+
+def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = None, eos: int | None = None, pad: int | None = None) -> dict:
+    """Write the tokenizer directory from the Hugging Face tokenizer JSON (text or dict) and the chat template; returns the tokenizer.json config written.
+    Token types follow the GGUF convention strata_tokenizer reads: 3 (CONTROL) for the added tokens the file marks special (`<|role_end|>`, `<|endoftext|>`, `<role>`),
+    4 (USER_DEFINED) for the added tokens it does not (`<think>`, `<tool_call>`, `<arg_key>`, ...: matched in text always), 1 for the rest."""
+    tok = json.loads(tokenizer_json) if isinstance(tokenizer_json, (str, bytes)) else tokenizer_json
+    _check_pre(tok)
+    base = tok["model"]["vocab"]
+    added = tok.get("added_tokens") or []
+    size = max(max(base.values()) if base else -1, max((a["id"] for a in added), default=-1)) + 1
+    tokens = [None] * size
+    types = [1] * size
+    for t, i in base.items():
+        tokens[i] = t
+    for a in added:
+        if tokens[a["id"]] is not None and tokens[a["id"]] != a["content"]:
+            raise NotLing32Tokenizer(f"token id {a['id']} is both {tokens[a['id']]!r} and the added {a['content']!r}")
+        tokens[a["id"]] = a["content"]
+        types[a["id"]] = 3 if a.get("special") else 4
+    if any(t is None for t in tokens):
+        raise NotLing32Tokenizer("the vocabulary has holes")
+    merges = [m if isinstance(m, str) else " ".join(m) for m in tok["model"]["merges"]]
+    special = {k: int(v) for k, v in (("bos", bos), ("eos", eos), ("pad", pad)) if v is not None}
+    cfg = {"model": "gpt2", "pre": PRE, "normalizer": NORMALIZER, "vocab_size": size, "n_merges": len(merges), "special_ids": special, "add_bos_token": False,
+           "source": "Ling-3.2-Air .strata Section 0 (tokenizer_json, chat_template)"}
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
+    (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
+    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / "chat_template.jinja").write_text(chat_template, encoding="utf-8", newline="\n")
+    return cfg
+
+
+def convert_manifest(manifest: dict, out_dir) -> dict:
+    tc = (manifest.get("config") or {}).get("text_config") or {}
+    return convert(manifest["tokenizer_json"], manifest["chat_template"], out_dir, bos=tc.get("bos_token_id"), eos=tc.get("eos_token_id", EOS_IDS[0]),
+                   pad=tc.get("pad_token_id", PAD_ID))
+
+
+def convert_files(hf_json_path, template_path, out_dir, *, bos: int | None = None, eos: int = EOS_IDS[0], pad: int = PAD_ID) -> dict:
+    """The engine's export (tokenizer.hf.json, chat_template.jinja) -> the directory.  The ids default to the config's (eos 156895 <|role_end|>, pad 156892 <|endoftext|>)."""
+    return convert(Path(hf_json_path).read_text(encoding="utf-8"), Path(template_path).read_text(encoding="utf-8"), out_dir, bos=bos, eos=eos, pad=pad)
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
