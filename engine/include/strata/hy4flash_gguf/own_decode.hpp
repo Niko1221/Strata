@@ -1,5 +1,5 @@
 // Strata's own decode-side kernels for the Hy4-Flash GGUF engine: quantised matrix-vector products over Q4_K, Q6_K and
-// Q8_0 weights, the activation quantisers (RULE D, see src/hy4flash_gguf/own/act_format.hpp), the clamped SwiGLU
+// Q8_0 weights, the activation quantisers (RULE E, see src/hy4flash_gguf/own/act_format.hpp), the clamped SwiGLU
 // quantisers, the weighted expert combine, the weight dequantiser and the BF16 matvec. Clean-room: written from
 // FORMAT-SPEC.md and the model's maths, not from llama.cpp / ggml code. Namespace strata::hy4_flash::own.
 //
@@ -37,7 +37,7 @@ constexpr int kTypeBF16 = 30;
 /// Bytes of `ncols` activation columns of `n_in` values (n_in a multiple of 32).
 constexpr std::size_t act_size(int n_in, int ncols = 1) { return act_bytes(ncols, n_in); }
 
-/// Quantise `ncols` rows of `n_in` floats (contiguous) into rule-D images.
+/// Quantise `ncols` rows of `n_in` floats (contiguous) into rule E images.
 void quantize_act(const float* x, void* out, int n_in, int ncols, void* stream);
 
 /// h = silu(gate) * up per element, then quantised (ncols rows of n_in).

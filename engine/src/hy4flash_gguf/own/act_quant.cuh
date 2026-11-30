@@ -1,4 +1,4 @@
-// Device activation quantiser for RULE D (see act_format.hpp): one thread quantises one 32-value block.
+// Device activation quantiser for RULE E (see act_format.hpp): one thread quantises one 32-value block.
 // Clean-room: written from the rule, not from any other engine's kernels. Every float operation that the rule
 // defines is spelled with an explicit round-to-nearest intrinsic, so the compiler can neither fuse a multiply into
 // the following add (x * id + 0.5) nor change the order of the 32 additions of `s`: the result is bit-identical to the
@@ -20,19 +20,18 @@ __device__ __forceinline__ float round_half_away_dev(float v) {
     return v >= 0.0f ? floorf(__fadd_rn(v, 0.5f)) : -floorf(__fadd_rn(-v, 0.5f));
 }
 
-/// THE ONE PLACE the stored `s` field of a block is formed (rule D: the float32 sum of the ORIGINAL values, added in
-/// index order). v: the 32 values, q: their 32 quants, d: the stored scale. A change of the rule (a sum made from the
-/// integers, say) is a change of this function and of act_format.hpp's quantize_act_block, nowhere else.
+/// THE ONE PLACE the stored `s` field of a block is formed (rule E: the stored scale times the exact integer sum of the
+/// rounded quants, one float32 multiply). v: the 32 values, q: their 32 quants, d: the stored scale. A change of the
+/// rule is a change of this function and of act_format.hpp's quantize_act_block, nowhere else.
 __device__ __forceinline__ float act_sum_field(const float (&v)[32], const int (&q)[32], float d) {
-    (void) q;
-    (void) d;
-    float s = 0.0f;
+    (void) v;
+    int sum_q = 0;
 #pragma unroll
-    for (int i = 0; i < 32; ++i) s = __fadd_rn(s, v[i]);
-    return s;
+    for (int i = 0; i < 32; ++i) sum_q += q[i];
+    return __fmul_rn(d, static_cast<float>(sum_q));
 }
 
-/// Quantise the 32 values v[0..31] into *out (rule D). `v` must be a fully unrolled register array.
+/// Quantise the 32 values v[0..31] into *out (rule E). `v` must be a fully unrolled register array.
 __device__ __forceinline__ void quantize_block_regs(const float (&v)[32], ActBlock* out) {
     float amax = 0.0f;
 #pragma unroll

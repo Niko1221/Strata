@@ -44,7 +44,7 @@ int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     cudaStream_t s;
-    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    ck(cudaStreamCreate(&s));
     int cases = 0;
     for (int cols : {32, 33, 64, 100, 127, 192, 255, 256, 257, 512, 1000, 1536, 2048, 2049, 3072, 4097, 8192, 12288, 16384})
         for (int rows : {1, 5, 9}) {

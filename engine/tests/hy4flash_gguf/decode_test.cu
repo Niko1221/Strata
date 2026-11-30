@@ -1,4 +1,4 @@
-// Tests of the own decode kernels (own_decode.hpp): the float64 oracle of FORMAT-SPEC.md plus rule D, golden vectors,
+// Tests of the own decode kernels (own_decode.hpp): the float64 oracle of FORMAT-SPEC.md plus rule E, golden vectors,
 // synthetic edge blocks, every variant of the matvec family against its single-column / grouped reference bit for bit,
 // the SwiGLU quantisers, the combine, the dequantiser, the BF16 matvec and a graph-capture check.
 // usage: decode_test [format_vectors_dir]      (exit 77: no GPU)
@@ -123,7 +123,7 @@ void parts_ref(int type, const uint8_t* row, int K, std::vector<double>& wq, std
 }
 
 struct Dot { double v, mag; };
-/// Rule-D product of one weight row and one host-quantised activation row, in float64.
+/// rule E product of one weight row and one host-quantised activation row, in float64.
 Dot dot_ref(int type, const uint8_t* row, const own::ActBlock* a, int K) {
     std::vector<double> wq, mn;
     parts_ref(type, row, K, wq, mn);
@@ -232,7 +232,7 @@ void test_quantiser() {
     // block 1 (a tie everywhere): q = +-127 exactly, d = 0.5/127, s = 0
     CHECK(ref[1].q[0] == 127 && ref[1].q[1] == -127 && ref[1].s == 0.0f, "tie block");
     CHECK(ref[0].d == 0.0f && ref[0].s == 0.0f, "zero block");
-    std::printf("PASS quantiser bit-identical to rule D host reference (%zu blocks)\n", ref.size());
+    std::printf("PASS quantiser bit-identical to rule E host reference (%zu blocks)\n", ref.size());
 }
 
 std::vector<double> read_expected(const std::string& path) {
@@ -352,6 +352,18 @@ void test_mmvq_case(int type, int K, int n_out, int ncols, uint32_t seed) {
     Dev dw(w.size()), img(own::act_size(K, ncols)), dy((size_t) n_out * ncols * 4), ds((size_t) n_out * ncols * 4);
     dw.put(w);
     quant_dev(x, K, ncols, img);
+    {
+        const auto gi = img.get<own::ActBlock>(ah.size());
+        size_t first = ah.size(), nbad = 0;
+        for (size_t b = 0; b < ah.size(); ++b) if (std::memcmp(&gi[b], &ah[b], sizeof(own::ActBlock))) { if (first == ah.size()) first = b; ++nbad; }
+        CHECK(nbad == 0, "%s K%d ncols%d: device image differs from the host quantiser in %zu of %zu blocks, first %zu", type_name(type), K, ncols, nbad, ah.size(), first);
+        if (nbad != 0 && g_fail < 30) {
+            const auto& d = gi[first];
+            const auto& h = ah[first];
+            std::fprintf(stderr, "  block %zu device d %g s %g q0..3 %d %d %d %d | host d %g s %g q0..3 %d %d %d %d | x0 %g %g\n", first, d.d, d.s, d.q[0], d.q[1], d.q[2], d.q[3], h.d, h.s,
+                         h.q[0], h.q[1], h.q[2], h.q[3], x[first * 32], x[first * 32 + 1]);
+        }
+    }
     own::mmvq(type, dw.p, img.p, dy.as<float>(), K, n_out, ncols, g_stream);
     for (int c = 0; c < ncols; ++c)
         own::mmvq(type, dw.p, img.as<char>() + (size_t) c * own::act_size(K, 1), ds.as<float>() + (size_t) c * n_out, K, n_out, 1, g_stream);
@@ -374,6 +386,7 @@ void test_mmvq_case(int type, int K, int n_out, int ncols, uint32_t seed) {
 }
 
 void test_mmvq_all() {
+    const int f0 = g_fail;
     int cases = 0;
     for (int type : {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0}) {
         std::vector<int> ks = type == own::kTypeQ8_0 ? std::vector<int>{32, 192, 512, 1536, 3072, 8192, 13824, 16384}
@@ -392,11 +405,12 @@ void test_mmvq_all() {
             cases += 2;
         }
     }
-    std::printf("PASS mmvq vs float64 oracle (1e-5 of the term magnitude) and T-column == T single-column: %d cases\n", cases);
+    std::printf("%s mmvq vs float64 oracle (1e-5 of the term magnitude) and T-column == T single-column: %d cases\n", g_fail == f0 ? "PASS" : "FAILED", cases);
 }
 
 /// Grouped family on a stack of `slots` matrices.
 void test_grouped(int type) {
+    const int f0 = g_fail;
     const int K = 1536, n_out = 48, slots = 24, n_group_max = 64;
     const size_t wstride = row_bytes(type, K) * n_out, xrow = own::act_size(K, 1);
     const auto w = make_weights(type, K, n_out * slots, 777 + type);
@@ -549,16 +563,20 @@ void test_grouped(int type) {
         CHECK(std::memcmp(y1.get<float>(n_out * ncols).data(), r1.get<float>(n_out * ncols).data(), n_out * ncols * 4) == 0 &&
               std::memcmp(y2.get<float>(n_out * ncols).data(), r2.get<float>(n_out * ncols).data(), n_out * ncols * 4) == 0, "%s pair ncols %d differs", type_name(type), ncols);
     }
-    std::printf("PASS %s grouped / pair / window / striped / compact / multi: bit-identical to the single-matrix call, skipped groups untouched\n", type_name(type));
+    std::printf("%s %s grouped / pair / window / striped / compact / multi: bit-identical to the single-matrix call, skipped groups untouched\n", g_fail == f0 ? "PASS" : "FAILED", type_name(type));
 }
 
 // --------------------------------------------------------------------------- SwiGLU quantisers
 
 /// THE ONE PLACE the test states what the stored `s` of a block must be, given the exact float64 values h[0..31]
-/// (sum = their sum, mag = the sum of their magnitudes). Rule D: the sum of the original values.
+/// (sum = their sum, mag = the sum of their magnitudes). Rule E: s = d * (float)(sum of the block's own quants), one
+/// float32 multiply; and it must sit within the rounding error of the exact sum (|s - sum| <= d/2 * 32 + float slack).
 bool s_field_ok(const own::ActBlock& A, const double (&h)[32], double sum, double mag) {
     (void) h;
-    return std::fabs(A.s - sum) <= 1e-5 * mag + 1e-30;
+    int sq = 0;
+    for (int i = 0; i < 32; ++i) sq += A.q[i];
+    const float expect = A.d * static_cast<float>(sq);
+    return std::memcmp(&expect, &A.s, 4) == 0 && std::fabs(A.s - sum) <= 16.0 * A.d + 1e-5 * mag + 1e-30;
 }
 
 void test_swiglu() {
@@ -610,7 +628,7 @@ void test_swiglu() {
         CHECK(untouched == 0, "swiglu masked: skipped columns written (%d bytes)", untouched);
     }
     std::printf("PASS swiglu quantisers vs the float64 formula (gate bounded above, up at both ends, clamp 10, masked columns untouched)\n");
-    // the quantisation of the SwiGLU output is the same as rule D applied to the F32 SwiGLU values the kernel formed
+    // the quantisation of the SwiGLU output is the same as rule E applied to the F32 SwiGLU values the kernel formed
     (void) img2;
 }
 
@@ -778,7 +796,7 @@ void test_graph() {
 int main(int argc, char** argv) {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
-    ck(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+    ck(cudaStreamCreate(&g_stream));  // a blocking stream: the synchronous cudaMemcpy uploads are ordered before its kernels
     const std::string vec = argc > 1 ? argv[1] : "format_vectors";
     test_quantiser();
     test_golden(vec);

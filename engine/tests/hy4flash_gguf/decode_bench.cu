@@ -78,7 +78,7 @@ void report(const char* name, double ms_new, double ms_old, double bytes, double
 
 int main(int argc, char** argv) {
     if (argc > 1) g_iters = std::atoi(argv[1]);
-    ck(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
+    ck(cudaStreamCreate(&S));
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     const double peak = 2.0 * prop.memoryClockRate * 1e3 * (prop.memoryBusWidth / 8) / 1e9;   // GB/s

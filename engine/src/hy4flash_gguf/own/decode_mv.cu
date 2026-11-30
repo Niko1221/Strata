@@ -1,4 +1,4 @@
-// Strata's own decode matvec family for Q4_K / Q6_K / Q8_0 weights against rule-D activation images.
+// Strata's own decode matvec family for Q4_K / Q6_K / Q8_0 weights against rule E activation images.
 // Clean-room (FORMAT-SPEC.md, act_format.hpp and public maths only). One templated kernel serves every variant: the
 // variants differ only in how an "item" (one weight matrix applied to up to NC activation columns) is addressed.
 //

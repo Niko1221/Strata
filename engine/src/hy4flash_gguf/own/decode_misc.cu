@@ -1,4 +1,4 @@
-// Strata's own small decode-side kernels for the Hy4-Flash GGUF engine: the rule-D activation quantisers (plain and
+// Strata's own small decode-side kernels for the Hy4-Flash GGUF engine: the rule E activation quantisers (plain and
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
