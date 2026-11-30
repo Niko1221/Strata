@@ -237,9 +237,9 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
         mc->gemm_deferred = true;
         mc->ok = true;
         std::fprintf(stderr,
-                     "hy4_flash: the prompt's projections on int8 MMQ above %d columns (%.0f MiB of "
+                     "hy4_flash: the prompt's projections on the int8 prompt GEMM above %d columns (%.0f MiB of "
                      "quantised images; the FP16 arena and the dequantisation scratch are not allocated "
-                     "unless a matrix declines MMQ)\n",
+                     "unless a matrix declines it)\n",
                      gemm_t(), (double) mc->q8_cap / (1024.0 * 1024.0));
         return mc;
     }
@@ -313,13 +313,13 @@ const std::uint16_t* prep(MatCtx* mc, const float* x, std::int64_t n, int T, voi
         if (!build_gemm(mc, stream, gerr)) {
             if (!mc->overflow_said) {
                 mc->overflow_said = true;
-                std::fprintf(stderr, "hy4_flash: a matrix declined MMQ and the dequantise + cuBLAS "
+                std::fprintf(stderr, "hy4_flash: a matrix declined the int8 GEMM and the dequantise + cuBLAS "
                                      "fallback could not be built (%s); it takes the matvec, which "
                                      "refuses more than 8 columns\n", gerr.c_str());
             }
             return nullptr;
         }
-        std::fprintf(stderr, "hy4_flash: a matrix declined MMQ, so the FP16 arena (%.0f MiB) and the "
+        std::fprintf(stderr, "hy4_flash: a matrix declined the int8 GEMM, so the FP16 arena (%.0f MiB) and the "
                              "dequantisation scratch (%.0f MiB) were allocated after all\n",
                      (double) (mc->f16_elems * 2) / (1024.0 * 1024.0),
                      (double) ((std::size_t) mc->wscratch_elems * 2) / (1024.0 * 1024.0));

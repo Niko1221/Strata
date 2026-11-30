@@ -215,8 +215,8 @@ bool enabled() {
     return on;
 }
 
-/// Said once: `mmq::supported` is false for the K-quants without STRATA_MMQ_KQ=1 and the DSO beside the
-/// executable, and a silent fall back to the per-token loop is an 8x slowdown with no visible cause.
+/// Said once: `pgemm::supported` is false for a weight type the prompt GEMM has no kernel for (or a card below sm_61),
+/// and a silent fall back to the per-token loop is an 8x slowdown with no visible cause.
 void say_once(const char* why) {
     static bool said = false;
     if (said) return;
@@ -259,15 +259,14 @@ bool moe_mmq_usable(int gate_type, int up_type, int down_type, int expert_dim, i
     // small chunk the batched path reads the same weights the same number of times and pays the sort and
     // the staging on top.
     if (n_tok <= kMoeBatchMin) return false;
-    if (!MMQ::built()) { say_once("this build has no MMQ kernels"); return false; }
+    if (!MMQ::built()) { say_once("this build has no prompt GEMM kernels"); return false; }
     if (!MMQ::supported(gate_type) || !MMQ::supported(up_type) || !MMQ::supported(down_type)) {
-        say_once("MMQ does not cover these expert types here (K-quants need STRATA_MMQ_KQ=1 and "
-                 "libstrata_kq.so beside the executable)");
+        say_once("the prompt GEMM does not cover these expert types here");
         return false;
     }
     if (!MMQ::fits(gate_type, expert_ff) || !MMQ::fits(up_type, expert_ff) ||
         !MMQ::fits(down_type, expert_dim)) {
-        say_once("no MMQ tile for these shapes fits this card's shared memory");
+        say_once("no prompt-GEMM tile for these shapes fits this card's shared memory");
         return false;
     }
     return true;
@@ -656,18 +655,18 @@ bool grouped_enabled() {
 
 bool grouped_mmq_usable(int ggml_type, int n_out, int n_tok) {
     if (!grouped_enabled() || n_tok <= kMoeBatchMin) return false;
-    if (!MMQ::built()) { say_once("the per-head products: this build has no MMQ"); return false; }
+    if (!MMQ::built()) { say_once("the per-head products: this build has no prompt GEMM"); return false; }
     if (!MMQ::supported(ggml_type)) {
         static int said = 0;
         if (said++ == 0)
-            std::fprintf(stderr, "hy4_flash: the per-head products stay on the matvecs - MMQ does not cover "
+            std::fprintf(stderr, "hy4_flash: the per-head products stay on the matvecs - the prompt GEMM does not cover "
                                  "ggml type %d here\n", ggml_type);
         return false;
     }
     if (!MMQ::fits(ggml_type, n_out)) {
         static int said2 = 0;
         if (said2++ == 0)
-            std::fprintf(stderr, "hy4_flash: the per-head products stay on the matvecs - no MMQ tile for "
+            std::fprintf(stderr, "hy4_flash: the per-head products stay on the matvecs - no prompt-GEMM tile for "
                                  "type %d x %d rows fits this card\n", ggml_type, n_out);
         return false;
     }
@@ -684,8 +683,8 @@ std::size_t grouped_mmq_scratch_bytes(int ggml_type, int n_in, int n_group, int 
         // Report an unsupported projection when routing diagnostics are enabled.
         static int said = 0;
         if (said++ == 0)
-            std::fprintf(stderr, "hy4_flash: a per-head product stays on the matvecs - MMQ has no instance "
-                                 "for ggml type %d in this build (Q5_0 needs STRATA_ORCA_Q4KS_MMQ=ON)\n",
+            std::fprintf(stderr, "hy4_flash: a per-head product stays on the matvecs - the prompt GEMM has no kernel "
+                                 "for ggml type %d in this build (only Q4_K, Q6_K and Q8_0 have prompt kernels)\n",
                          ggml_type);
         return 0;
     }
