@@ -1329,7 +1329,8 @@ bool mla_mma_usable(int kv_lora, int n_rot, int n_head, bool kv_fp16) {
 }
 
 /// Size splits for the number of heads processed per tensor-core block.
-int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
+/// sel_cap > 0: a gathered selection of up to that many slots (the chunk count follows the selection, not the reserved cache).
+int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved, int sel_cap = 0) {
     if (mat_decode_equivalent() && n_tok <= 8) n_tok = 1;
     static const int override_to = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_SPLIT");
@@ -1338,7 +1339,7 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
     if (override_to >= 1) return override_to < kMaxSplit ? override_to : kMaxSplit;
     // The planner of Strata's kernel (wave-aware, sized from the reserved length).  One assumption for sizing and for launching, whatever the cache format and plane
     // count of the call: the split count only has to be the same in mla_attention_scratch_bytes and in the launch (it is passed to the kernel explicitly).
-    return std::max(1, strata::kernels::mla_latent_suggest_splits(n_head, n_tok, n_kv_reserved, strata::kernels::MlaCacheType::kF16,
+    return std::max(1, strata::kernels::mla_latent_suggest_splits(n_head, n_tok, sel_cap > 0 ? sel_cap : n_kv_reserved, strata::kernels::MlaCacheType::kF16,
                                                                   strata::kernels::MlaPrecision::kTcFast, false));
 }
 
@@ -1453,7 +1454,7 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     // for each of its n_tok queries - more than an n_tok call would.
     const int sp_tok = per_query ? 1 : n_tok;
     const int sp = std::max(mla_splits(n_head, sp_tok, n_kv, mla_head_group(n_head)),
-                            mma_maybe ? mla_mma_splits(n_head, sp_tok, n_kv) : 0);
+                            mma_maybe ? std::max(mla_mma_splits(n_head, sp_tok, n_kv), max_sel > 0 ? mla_mma_splits(n_head, sp_tok, n_kv, max_sel) : 0) : 0);
     if (sp > 1 || mma_maybe) {
         b += (std::size_t) n_head * n_tok * sp * kv_lora * f;
         b += (std::size_t) n_head * n_tok * sp * 2 * f;
@@ -1527,7 +1528,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
-    const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride)
+    const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, sel != nullptr && n_sel > 0 ? std::max(max_sel, n_sel) : 0)
                             : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1);
     const int32_t* d_n_kv_q = pq != nullptr ? pq->n_kv : nullptr;
     // Log the selected attention implementation once.
