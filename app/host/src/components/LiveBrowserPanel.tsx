@@ -74,6 +74,7 @@ export function LiveBrowserPanel({
   const cursorX = Math.round(view.cursor.x * geometry.scale);
   const cursorY = Math.round(view.cursor.y * geometry.scale);
   const flipTagLeft = cursorX > geometry.rw * 0.62;
+  const flipTagUp = cursorY > geometry.rh * 0.76;
 
   const latestStep = view.steps.at(-1) ?? null;
 
@@ -187,7 +188,7 @@ export function LiveBrowserPanel({
                 />
               </svg>
               {view.cursor.label ? (
-                <span className="vb-cursor__tag" data-flip={flipTagLeft || undefined}>
+                <span className="vb-cursor__tag" data-flip={flipTagLeft || undefined} data-flip-y={flipTagUp || undefined}>
                   {view.cursor.label}
                 </span>
               ) : null}

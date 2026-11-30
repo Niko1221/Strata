@@ -4937,23 +4937,24 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   border-radius: 2px;
 }
 
-/* Minimal One-Click Update Button in Sidebar Footer (.nav-update-btn) */
+/* Minimal One-Click Neutral Liquid Glass Update Pill (.nav-update-btn) */
 .nav-update-btn {
   position: relative;
   overflow: hidden;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   width: 100%;
-  margin-bottom: 4px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--st-accent) 26%, var(--st-glass-rim));
-  background: color-mix(in srgb, var(--st-accent) 9%, var(--st-surface));
+  min-height: 36px;
+  margin-bottom: 6px;
+  padding: 5px 12px 5px 6px;
+  border-radius: var(--st-r-pill);
+  border: 1px solid var(--st-glass-rim);
+  background: color-mix(in srgb, var(--st-surface) 92%, var(--st-surface-2));
   color: var(--st-ink);
   font-size: var(--st-fs-sm);
-  font-weight: 560;
-  box-shadow: inset 0 1px 0 var(--st-specular-soft);
+  font-weight: 550;
+  box-shadow: var(--st-sh-card);
   transition: background var(--st-t-control) var(--st-ease), border-color var(--st-t-control) var(--st-ease), opacity var(--st-t-control) var(--st-ease);
 }
 .nav-update-btn::before {
@@ -4962,24 +4963,25 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   inset: 0;
   transform-origin: left center;
   transform: scaleX(var(--update-scale, 0));
-  background: color-mix(in srgb, var(--st-accent) 18%, transparent);
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
   pointer-events: none;
   transition: transform var(--st-t-local) var(--st-ease);
 }
 [data-theme='dark'] .nav-update-btn {
-  background: color-mix(in srgb, var(--st-accent) 12%, var(--st-surface-2));
-  border-color: color-mix(in srgb, var(--st-accent) 30%, var(--st-glass-rim));
+  background: color-mix(in srgb, var(--st-ink) 6%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-ink) 12%, var(--st-glass-rim));
 }
 .nav-update-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--st-accent) 15%, var(--st-surface));
-  border-color: color-mix(in srgb, var(--st-accent) 40%, var(--st-glass-rim));
+  background: var(--st-surface);
+  border-color: var(--st-hairline-strong);
 }
 [data-theme='dark'] .nav-update-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--st-accent) 18%, var(--st-surface-2));
+  background: color-mix(in srgb, var(--st-ink) 10%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-ink) 18%, var(--st-glass-rim));
 }
 .nav-update-btn[data-loading='true'] {
   cursor: progress;
-  opacity: 0.94;
+  opacity: 0.92;
 }
 .nav-update-btn__icon {
   position: relative;
@@ -4988,7 +4990,14 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   align-items: center;
   justify-content: center;
   flex: none;
-  color: var(--st-accent-text);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--st-ink) 7%, transparent);
+  color: var(--st-ink);
+}
+[data-theme='dark'] .nav-update-btn__icon {
+  background: color-mix(in srgb, var(--st-ink) 11%, transparent);
 }
 .nav-update-btn__spin {
   animation: st-spin 1s linear infinite;
@@ -4996,15 +5005,27 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .nav-update-btn__label {
   position: relative;
   z-index: 1;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
+}
+.nav-update-btn__pct {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  font-size: var(--st-fs-xs);
+  color: var(--st-ink-muted);
   font-variant-numeric: tabular-nums;
 }
 .nav-update-btn--rail {
   justify-content: center;
-  padding: 8px;
+  padding: 6px;
+}
+.nav-update-btn--rail .nav-update-btn__icon {
+  background: transparent;
 }
 
 /* Live Sidebar Visual Browser Stage (.vb-*) */
@@ -5042,12 +5063,12 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: var(--st-r-pill);
-  background: color-mix(in srgb, var(--st-accent) 12%, transparent);
-  color: var(--st-accent-text);
+  background: color-mix(in srgb, var(--st-ink) 7%, transparent);
+  color: var(--st-ink);
   font-size: var(--st-fs-xs);
-  font-weight: 600;
+  font-weight: 560;
   flex: none;
 }
 .vb-status[data-tone='inspecting'] {
@@ -5058,7 +5079,7 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: currentColor;
+  background: var(--st-info);
   animation: st-pulse 1.6s ease-in-out infinite;
 }
 .vb-address {
@@ -5191,7 +5212,7 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   z-index: 4;
   pointer-events: none;
   will-change: transform;
-  transition: transform var(--st-t-local) var(--st-ease);
+  transition: transform var(--st-t-choreo) var(--st-ease);
 }
 .vb-cursor__arrow {
   position: relative;
@@ -5203,12 +5224,12 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   position: absolute;
   top: 0;
   left: 0;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
-  border: 2px solid var(--st-accent);
-  background: color-mix(in srgb, var(--st-accent) 22%, transparent);
-  animation: vbClickRipple 420ms var(--st-ease) forwards;
+  border: 2px solid var(--st-info);
+  background: color-mix(in srgb, var(--st-info) 24%, transparent);
+  animation: vbClickRipple 560ms var(--st-ease) forwards;
 }
 .vb-cursor__tag {
   position: absolute;
@@ -5232,6 +5253,10 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .vb-cursor__tag[data-flip='true'] {
   left: auto;
   right: 8px;
+}
+.vb-cursor__tag[data-flip-y='true'] {
+  top: auto;
+  bottom: 24px;
 }
 .vb-footer {
   border-top: 1px solid var(--st-glass-rim);

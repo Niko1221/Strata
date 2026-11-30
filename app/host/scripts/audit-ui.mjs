@@ -133,6 +133,7 @@ const ELEVATION_ALLOWED = new Set([
   '.vb-viewport', // framed live browser viewport stage
   '.vb-cursor__tag', // floating virtual cursor label pill over live browser frame
   '.vb-vp-btn[data-active=\'true\']', // selected viewport preset pill
+  '.nav-update-btn', // elevated neutral Liquid Glass update pill in sidebar footer
 ]);
 
 /**

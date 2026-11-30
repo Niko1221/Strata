@@ -108,6 +108,8 @@ test('ui-resume snapshots active route, chat, previewOpen, and unsent drafts acr
 
 test('SidebarUpdateCard is a minimal single-button control that triggers seamless update-strata', () => {
   const card = src('../src/components/SidebarUpdateCard.tsx');
+  const sidebar = src('../src/app/Sidebar.tsx');
+  const css = src('../src/styles/liquid.css');
   const native = src('../server/native-control.mjs');
   const tauriUpdater = src('../../desktop/src-tauri/src/updater.rs');
 
@@ -115,6 +117,14 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
   assert.match(card, /nativeAction<NativeJob>\('operations', \{ kind: 'update-strata', args: \{ seamless: true \} \}\)/);
   assert.doesNotMatch(card, /Get update/, 'no secondary subtitle clutter');
   assert.doesNotMatch(card, /Pause for update/, 'automatic pause replaces manual button');
+
+  const btnCss = css.slice(css.indexOf('.nav-update-btn {'), css.indexOf('/* Live Sidebar Visual Browser Stage'));
+  assert.doesNotMatch(btnCss, /--st-accent/, 'update button uses neutral Liquid Glass styling without green accent');
+
+  const footBlock = sidebar.slice(sidebar.indexOf('<div className="nav__foot">'), sidebar.indexOf('</aside>'));
+  assert.doesNotMatch(footBlock, /route="skills"/, 'Skills moved into More dropdown');
+  assert.doesNotMatch(footBlock, /route="serving"/, 'Serving moved into More dropdown');
+  assert.match(sidebar, /\? \(\[\{ route: 'skills', label: 'Skills', icon: 'skills' \}, \{ route: 'serving', label: 'Serving', icon: 'link' \}\] as const\)/);
 
   assert.match(native, /update-resume\.json/);
   assert.match(native, /maybeResumeAfterUpdate/);

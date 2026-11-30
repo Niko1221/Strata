@@ -95,9 +95,9 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
 
   const isResumeOnly = paused && !busy && !updateWaiting;
   const label = busy
-    ? (applying ? tr('Applying update…') : pct !== null ? `${tr('Downloading…')} ${pct}%` : tr('Downloading…'))
+    ? (applying ? tr('Applying update…') : tr('Downloading…'))
     : tr(isResumeOnly ? 'Resume agents' : 'Update available');
-  const title = isResumeOnly ? tr('Let the paused agents work again') : label;
+  const title = isResumeOnly ? tr('Let the paused agents work again') : (busy && pct !== null ? `${label} ${pct}%` : label);
   const progressStyle = busy && pct !== null ? ({ '--update-scale': (pct / 100).toFixed(3) } as CSSProperties) : undefined;
 
   return (
@@ -110,13 +110,14 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
       disabled={busy || pausing}
       aria-busy={busy || pausing || undefined}
       title={title}
-      aria-label={collapsed ? label : undefined}
+      aria-label={collapsed ? title : undefined}
       onClick={isResumeOnly ? () => void handleResume() : () => void startUpdate()}
     >
       <span className="nav-update-btn__icon" aria-hidden="true">
-        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 18 : 16} className={busy ? 'nav-update-btn__spin' : undefined}/>
+        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : undefined}/>
       </span>
       {collapsed ? null : <span className="nav-update-btn__label">{label}</span>}
+      {!collapsed && busy && pct !== null && !applying ? <span className="nav-update-btn__pct">{pct}%</span> : null}
     </button>
   );
 }

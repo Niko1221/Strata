@@ -300,7 +300,7 @@ export function createVisualBrowserManager({
   publish = () => {},
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
-  animationDelayMs = 240,
+  animationDelayMs = 420,
 } = {}) {
   /** @type {Map<string, any>} */
   const sessions = new Map();
@@ -596,6 +596,20 @@ export function createVisualBrowserManager({
     return `http://127.0.0.1:${port}/api/visual-browser/stage/${sess.stageToken}?t=${Date.now()}#${encodeURIComponent(title)}`;
   }
 
+  function placeEntryCursor(sess, snap, label = 'Reading page') {
+    const first = Array.isArray(snap?.elements) ? snap.elements.find(e => e.inViewport && e.rect?.width > 8) : null;
+    const x = first ? Math.round(first.rect.x + Math.min(first.rect.width, 180) / 2) : Math.round(sess.viewport.width * 0.34);
+    const y = first ? Math.round(first.rect.y + Math.min(first.rect.height, 48) / 2) : Math.round(sess.viewport.height * 0.28);
+    sess.cursor = {
+      ...sess.cursor,
+      x: Math.max(16, Math.min(sess.viewport.width - 16, x)),
+      y: Math.max(16, Math.min(sess.viewport.height - 16, y)),
+      visible: true,
+      label,
+      clicking: false,
+    };
+  }
+
   async function openStageHtml(sess, { html, title = 'HTML Preview', filePath = null, stepLabel = 'Loaded HTML preview' }) {
     stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html: String(html), title });
     sess.isLocalStage = true;
@@ -611,7 +625,11 @@ export function createVisualBrowserManager({
     emit(sess, false);
     await sess.cdp.send('Page.navigate', { url });
     await waitForLoad(sess, 6000);
-    return takeSnapshot(sess);
+    const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
+    placeEntryCursor(sess, snap, `Viewing ${title}`);
+    await captureFrame(sess);
+    emit(sess, true);
+    return snap;
   }
 
   async function closeSession(sessionId) {
@@ -671,7 +689,10 @@ export function createVisualBrowserManager({
       sess.consoleErrors = [];
       await sess.cdp.send('Page.navigate', { url: stageUrlFor(sess, q) });
       await waitForLoad(sess, 4000);
-      const snap = await takeSnapshot(sess);
+      const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
+      placeEntryCursor(sess, snap, `Results for "${q.slice(0, 28)}"`);
+      await captureFrame(sess);
+      emit(sess, true);
       return {
         query: q,
         sources,
@@ -715,7 +736,15 @@ export function createVisualBrowserManager({
       emit(sess, false);
       await sess.cdp.send('Page.navigate', { url: checked.url });
       await waitForLoad(sess, 9000);
-      const snap = await takeSnapshot(sess);
+      const snap = await evaluate(sess, SNAPSHOT_EXPRESSION);
+      if (snap) {
+        sess.title = snap.title || sess.title;
+        sess.url = snap.url || sess.url;
+        sess.displayUrl = snap.url || sess.displayUrl;
+      }
+      placeEntryCursor(sess, snap, 'Reading page');
+      await captureFrame(sess);
+      emit(sess, true);
       return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
     },
 
@@ -743,17 +772,24 @@ export function createVisualBrowserManager({
       if (mode === 'plan' && (target.tag === 'button' || target.type === 'submit') && !sess.isLocalStage) {
         throw new Error('Plan (read-only) mode blocks submitting external buttons or forms.');
       }
+      const prevUrl = sess.url;
       const desc = target.label ? `"${target.label.slice(0, 32)}"` : `@${target.ref}`;
       addStep(sess, 'click', `Clicking ${desc}`);
       const { cx, cy } = await glideCursor(sess, target, `Clicking ${desc}${target.ref ? ` · @${target.ref}` : ''}`, 'inspect');
       sess.cursor = { ...sess.cursor, clicking: true, clickSeq: (sess.cursor.clickSeq ?? 0) + 1 };
       emit(sess, false);
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 });
-      await sleep(70);
+      await sleep(90);
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 });
+      if (animationDelayMs > 50) await sleep(160);
       sess.cursor = { ...sess.cursor, clicking: false };
       await waitForLoad(sess, 4500);
       const snap = await takeSnapshot(sess);
+      if (snap?.url && snap.url !== prevUrl && !sess.isLocalStage) {
+        sess.highlight = null;
+        placeEntryCursor(sess, snap, null);
+        emit(sess, false);
+      }
       return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
     },
 
