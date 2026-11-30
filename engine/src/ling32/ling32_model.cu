@@ -364,8 +364,30 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     arena_size_ = L.cursor;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+#if defined(__linux__)
+    {   // unified memory (GB10, Strix Halo): the GPU shares the host RAM and cudaMemGetInfo counts only MemFree, not the page cache the kernel gives back on demand
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, opt.device) == cudaSuccess && prop.integrated) {
+            if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                unsigned long long kb = 0;
+                while (std::fgets(line, sizeof line, mi))
+                    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+                std::fclose(mi);
+                if (kb * 1024ull > free_b) free_b = static_cast<size_t>(kb * 1024ull);
+            }
+        }
+    }
+#endif
     const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
-    if (free_b < need) {
+    bool integrated = false;
+    {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, opt.device) == cudaSuccess) integrated = prop.integrated != 0;
+    }
+    // On a unified-memory machine neither number is exact: memory the driver holds from an earlier process shows as "used" yet is handed to the next
+    // cudaMalloc (measured on the GB10: 80 GiB allocate and memset with only 59 GiB "available").  There the allocation itself decides.
+    if (free_b < need && !integrated) {
         char buf[320];
         std::snprintf(buf, sizeof buf, "Mode A needs %.2f GiB of GPU memory (trunk %.2f + routed experts %.2f + %.2f reserved) and %.2f GiB are free; the tiered modes (B, C) are not built yet",
                       need / 1073741824.0, arena_size_ / 1073741824.0, f.section_bytes(4) / 1073741824.0, opt.reserve_bytes / 1073741824.0, free_b / 1073741824.0);

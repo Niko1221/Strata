@@ -51,7 +51,7 @@ def make_jobs(gdir: Path, out: Path, gen: int, tf: int):
     g = load_golden(gdir)
     with open(out, "w") as f:
         for pid, z in g.items():
-            f.write(json.dumps({"id": pid, "prompt_ids": z["prompt_ids"].tolist(), "cont_ids": z["cont_ids"].tolist(), "gen": gen, "tf": tf}) + "\n")
+            f.write(json.dumps({"id": pid, "prompt_ids": z["prompt_ids"].tolist(), "cont_ids": z["cont_ids"].tolist(), "gen": (gen if gen > 0 else len(z["cont_ids"])), "tf": tf}) + "\n")
     print(f"{len(g)} jobs -> {out}")
 
 
@@ -116,7 +116,7 @@ def compare(gdir: Path, edir: Path, js: Path | None):
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
-    a = sp.add_parser("make-jobs"); a.add_argument("golden"); a.add_argument("out"); a.add_argument("--gen", type=int, default=128); a.add_argument("--tf", type=int, default=64)
+    a = sp.add_parser("make-jobs"); a.add_argument("golden"); a.add_argument("out"); a.add_argument("--gen", type=int, default=0, help="greedy tokens per prompt; 0 = as many as the golden continuation"); a.add_argument("--tf", type=int, default=64)
     b = sp.add_parser("compare"); b.add_argument("golden"); b.add_argument("engine_out"); b.add_argument("--json")
     args = ap.parse_args()
     if args.cmd == "make-jobs":
