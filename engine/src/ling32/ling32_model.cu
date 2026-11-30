@@ -10,6 +10,11 @@
 #include <cstring>
 #include <thread>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace strata::ling32 {
 
 namespace {
@@ -271,7 +276,24 @@ struct LoaderImpl {
         size_t n_prev = 0;
         uint64_t off_prev = 0;
         int cur = 0;
+#if defined(__linux__)
+        // read with pread and drop each chunk from the page cache right after: 77 GiB of slabs must not sit in the cache next to the copy in GPU memory
+        // (on a unified-memory machine they are the same RAM)
+        const int fd = ::open(f.path().c_str(), O_RDONLY);
+        auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) {
+            good = true;
+            if (fd < 0) { good = f.reader().read_at(base + off, dst, n, er); return; }
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = ::pread(fd, dst + got, n - got, static_cast<off_t>(base + off + got));
+                if (r <= 0) { good = false; er = "pread failed or short at Section 4 offset " + std::to_string(off + got); return; }
+                got += static_cast<size_t>(r);
+            }
+            posix_fadvise(fd, static_cast<off_t>(base + off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+        };
+#else
         auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) { good = f.reader().read_at(base + off, dst, n, er); };
+#endif
         bool good = true;
         size_t n0 = static_cast<size_t>(std::min<uint64_t>(kStage, total));
         if (n0) rd(0, n0, pin[0], good, rerr);
@@ -294,6 +316,9 @@ struct LoaderImpl {
             cur ^= 1;
         }
         for (auto& p : pin) cudaFreeHost(p);
+#if defined(__linux__)
+        if (fd >= 0) ::close(fd);
+#endif
         if (!ok) return false;
         m.expert_bytes = total;
         if (opt.verify_upload) {  // a few slabs back from the device against the file

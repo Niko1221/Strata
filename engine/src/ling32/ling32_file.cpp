@@ -29,6 +29,7 @@ float f16_to_f32(uint16_t h) {
 bool Ling32File::open(const std::string& path, std::string& err, bool keep_text) {
     close();
     if (!rd_.open(path, err)) return false;
+    path_ = path;
     if (rd_.header().layout != artifact::StrataLayout::Page16K) {
         err = "not a .strata v1.1 file (the 16 KiB layout, section table at 0x20): " + path;
         rd_.close();

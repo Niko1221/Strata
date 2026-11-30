@@ -30,7 +30,8 @@ class Ling32File {
 public:
     // Opens and validates: a 16 KiB-layout file whose manifest is a Ling-3.2-Air one.  `err` says what is wrong otherwise.
     bool open(const std::string& path, std::string& err, bool keep_text = true);
-    void close() { rd_.close(); man_ = Manifest{}; }
+    void close() { rd_.close(); man_ = Manifest{}; path_.clear(); }
+    const std::string& path() const noexcept { return path_; }
 
     const Manifest& man() const noexcept { return man_; }
     const Cfg& cfg() const noexcept { return man_.cfg; }
@@ -58,6 +59,7 @@ public:
 private:
     artifact::StrataFileReader rd_;
     Manifest man_;
+    std::string path_;
 };
 
 }  // namespace strata::ling32
