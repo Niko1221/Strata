@@ -1130,6 +1130,11 @@ struct GgufAdapter {
         const size_t il = dir_index / n_experts;
         const size_t e = dir_index % n_experts;
         const auto& lm = layers[il];
+        const auto& entry = expert_dir[dir_index];
+        if (lm.body_bytes != entry.body_bytes || lm.dn_offset != entry.dn_offset) {
+            err = "GGUF cold source: adapter metadata disagrees with the expert directory";
+            return false;
+        }
         if (lm.is_nvfp4_to_sf4) {
             err = "GGUF cold source: NVFP4-to-SF4 experts require the existing repack path";
             return false;
