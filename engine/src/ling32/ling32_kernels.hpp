@@ -48,11 +48,11 @@ void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv,
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
               const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s);
 
-// ---- absorbed MLA.  cache: fp16 [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)].
+// ---- absorbed MLA.  cache: fp16 (or fp32 with cache_f32) [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)]; rope_f32: float32 angles like a float32 framework.
 void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,
-              cudaStream_t s);
+              bool cache_f32, bool rope_f32, cudaStream_t s);
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s);
-void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, cudaStream_t s);
+void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.

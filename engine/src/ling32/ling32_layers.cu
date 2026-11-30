@@ -146,15 +146,27 @@ __global__ void __launch_bounds__(HD) kda_step_kernel(float* __restrict__ S, con
 }
 
 // ============================================================================================ MLA
-__device__ __forceinline__ void rope_pair(double theta, int j, int rope, double pos, float& c, float& s) {
+// angle of rotary pair j at `pos`: double precision by default (the angle reduced to [0, 2 pi) before the float sin / cos); rope_f32 = what a float32 framework
+// does (inv_freq and pos * inv_freq in float32), to compare with a float32 reference
+__device__ __forceinline__ void rope_pair(double theta, int j, int rope, double pos, float& c, float& s, int rope_f32 = 0) {
+    if (rope_f32) {
+        const float inv = 1.0f / powf(static_cast<float>(theta), static_cast<float>(2 * j) / static_cast<float>(rope));
+        sincosf(static_cast<float>(pos) * inv, &s, &c);
+        return;
+    }
     const double inv = pow(theta, -2.0 * j / static_cast<double>(rope));
     double a = fmod(pos * inv, 6.283185307179586);
     sincosf(static_cast<float>(a), &s, &c);
 }
+// latent cache element access: fp16 (default) or fp32
+__device__ __forceinline__ float ldc(const void* c, size_t i, int f32) { return f32 ? static_cast<const float*>(c)[i] : __half2float(static_cast<const __half*>(c)[i]); }
+__device__ __forceinline__ void stc(void* c, size_t i, float v, int f32) {
+    if (f32) static_cast<float*>(c)[i] = v; else static_cast<__half*>(c)[i] = __float2half(v);
+}
 
 // per token: c_lat = RMSNorm(ckv[:kv_lora]) * ln -> cache; k_pe = rope(ckv[kv_lora:]) -> cache; q's rope part rotated in place.  grid N, block 256.
-__global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, __half* __restrict__ cache, int pos0, int H,
-                                int nope, int rope, int kv_lora, double theta, float eps) {
+__global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, void* __restrict__ cache, int pos0, int H,
+                                int nope, int rope, int kv_lora, double theta, float eps, int cache_f32, int rope_f32) {
     const int t = blockIdx.x, pos = pos0 + t, W = kv_lora + rope;
     __shared__ float sm[40];
     const float* cr = ckv + static_cast<size_t>(t) * cs;
@@ -162,20 +174,20 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) ss += cr[i] * cr[i];
     ss = block_sum(ss, sm);
     const float r = 1.0f / sqrtf(ss / static_cast<float>(kv_lora) + eps);
-    __half* cl = cache + static_cast<size_t>(pos) * W;
-    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) cl[i] = __float2half(cr[i] * r * ln[i]);
+    const size_t cl = static_cast<size_t>(pos) * W;
+    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) stc(cache, cl + i, cr[i] * r * ln[i], cache_f32);
     for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
         float c, s;
-        rope_pair(theta, j, rope, pos, c, s);
+        rope_pair(theta, j, rope, pos, c, s, rope_f32);
         const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
-        cl[kv_lora + 2 * j] = __float2half(xe * c - xo * s);
-        cl[kv_lora + 2 * j + 1] = __float2half(xo * c + xe * s);
+        stc(cache, cl + kv_lora + 2 * j, xe * c - xo * s, cache_f32);
+        stc(cache, cl + kv_lora + 2 * j + 1, xo * c + xe * s, cache_f32);
     }
     float* qr = q + static_cast<size_t>(t) * H * (nope + rope);
     for (int idx = threadIdx.x; idx < H * (rope / 2); idx += blockDim.x) {
         const int h = idx / (rope / 2), j = idx % (rope / 2);
         float c, s;
-        rope_pair(theta, j, rope, pos, c, s);
+        rope_pair(theta, j, rope, pos, c, s, rope_f32);
         float* p = qr + h * (nope + rope) + nope + 2 * j;
         const float xe = p[0], xo = p[1];
         p[0] = xe * c - xo * s;
@@ -198,8 +210,8 @@ __global__ void mla_qabs_kernel(const float* __restrict__ q, const uint16_t* __r
 
 // absorbed attention over the latent cache (online softmax, 256 keys per step).  grid (N, H), block 256; dynamic smem (kv_lora + rope + 256) floats
 constexpr int kAttBlk = 256;
-__global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __restrict__ q, const __half* __restrict__ cache, int pos0, float* __restrict__ ctx, int H,
-                                int nope, int rope, int kv_lora, float scale) {
+__global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __restrict__ q, const void* __restrict__ cache, int pos0, float* __restrict__ ctx, int H,
+                                int nope, int rope, int kv_lora, float scale, int cache_f32) {
     const int t = blockIdx.x, h = blockIdx.y, th = t * H + h, W = kv_lora + rope, L = pos0 + t + 1;
     extern __shared__ float sh[];
     float* qa = sh;
@@ -216,10 +228,10 @@ __global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __r
         const int n = min(kAttBlk, L - j0);
         float sc = -FLT_MAX;
         if (threadIdx.x < n) {
-            const __half* row = cache + static_cast<size_t>(j0 + threadIdx.x) * W;
+            const size_t row = static_cast<size_t>(j0 + threadIdx.x) * W;
             float a = 0.0f;
-            for (int k = 0; k < kv_lora; ++k) a += qa[k] * __half2float(row[k]);
-            for (int i = 0; i < rope; ++i) a += qp[i] * __half2float(row[kv_lora + i]);
+            for (int k = 0; k < kv_lora; ++k) a += qa[k] * ldc(cache, row + k, cache_f32);
+            for (int i = 0; i < rope; ++i) a += qp[i] * ldc(cache, row + kv_lora + i, cache_f32);
             sc = a * scale;
         }
         const float cm = block_max(sc, sm);
@@ -237,7 +249,7 @@ __global__ void mla_attn_kernel(const float* __restrict__ qabs, const float* __r
             const int k = threadIdx.x + r * kAttBlk;
             if (k < kv_lora) {
                 float a = 0.0f;
-                for (int i = 0; i < n; ++i) a += pr[i] * __half2float(cache[static_cast<size_t>(j0 + i) * W + k]);
+                for (int i = 0; i < n; ++i) a += pr[i] * ldc(cache, static_cast<size_t>(j0 + i) * W + k, cache_f32);
                 acc[r] += a;
             }
         }
@@ -459,16 +471,17 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
 }
 
-void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, cudaStream_t s) {
-    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, static_cast<__half*>(cache), pos0, H, nope, rope, kv_lora, theta, eps);
+void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, bool cache_f32,
+              bool rope_f32, cudaStream_t s) {
+    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, cache, pos0, H, nope, rope, kv_lora, theta, eps, cache_f32 ? 1 : 0, rope_f32 ? 1 : 0);
 }
 
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s) {
     mla_qabs_kernel<<<N * H, 256, nope * sizeof(float), s>>>(q, wk_b, qabs, H, nope, rope, kv_lora);
 }
 
-void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, cudaStream_t s) {
-    mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, static_cast<const __half*>(cache), pos0, ctx, H, nope, rope, kv_lora, scale);
+void mla_attn(const float* qabs, const float* q, const void* cache, int pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) {
+    mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, cache, pos0, ctx, H, nope, rope, kv_lora, scale, cache_f32 ? 1 : 0);
 }
 
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s) {

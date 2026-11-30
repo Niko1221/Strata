@@ -549,18 +549,22 @@ class Ling32Ref:
         wg, eb = self.T(f"{p}.mlp.gate.weight"), self.T(f"{p}.mlp.gate.expert_bias")
         rlim, slim = c["expert_swiglu_limit_list"][il], c["share_expert_swiglu_limit_list"][il]
         y = np.zeros((T, D))
-        ridx = np.zeros((T, c["num_experts_per_tok"]), np.int32)
-        rw = np.zeros((T, c["num_experts_per_tok"]), np.float32)
+        K = c["num_experts_per_tok"]
+        ridx = np.zeros((T, K), np.int32)
+        rw = np.zeros((T, K), np.float32)
+        rw64 = np.zeros((T, K))
         for t in range(T):
-            idx, w, _ = alf_lb_route(wg @ cur[t], eb, c["n_group"], c["topk_group"], c["num_experts_per_tok"], c["routed_scaling_factor"])
-            ridx[t], rw[t] = idx, w
-            xh = fwht128(cur[t])
-            for e, we in zip(idx, w):
-                sxd, wgu, wdn, _, _ = self.st.expert(il - c["first_k_dense_replace"], int(e))
-                gu = wgu.astype(np.float64) @ xh
-                a = swiglu(gu[:I], gu[I:], rlim, self.clamp_order)
-                hin = fwht128(a / sxd.astype(np.float64))
-                y[t] += we * (wdn.astype(np.float64) @ hin)
+            idx, w, _ = alf_lb_route(wg @ cur[t], eb, c["n_group"], c["topk_group"], K, c["routed_scaling_factor"])
+            ridx[t], rw[t], rw64[t] = idx, w, w
+        xh_all = fwht128(cur)                                   # [T, D]
+        for e in np.unique(ridx):                               # one decode per expert, its tokens batched
+            toks, slots = np.where(ridx == e)
+            sxd, wgu, wdn, _, _ = self.st.expert(il - c["first_k_dense_replace"], int(e))
+            gu = xh_all[toks] @ wgu.astype(np.float64).T        # [m, 2I]
+            a = swiglu(gu[:, :I], gu[:, I:], rlim, self.clamp_order)
+            hin = fwht128(a / sxd.astype(np.float64))
+            ye = hin @ wdn.astype(np.float64).T
+            np.add.at(y, toks, rw64[toks, slots][:, None] * ye)
         sg = self.T(f"{p}.mlp.shared_experts.gate_proj.weight"); su = self.T(f"{p}.mlp.shared_experts.up_proj.weight")
         sd = self.T(f"{p}.mlp.shared_experts.down_proj.weight")
         y += swiglu(cur @ sg.T, cur @ su.T, slim, self.clamp_order) @ sd.T

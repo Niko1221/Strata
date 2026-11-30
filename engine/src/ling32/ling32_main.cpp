@@ -108,6 +108,10 @@ struct RunOpts {
     uint64_t seed = 1;
     std::vector<int> stop = {156895, 156892};
     std::string lookahead_json;
+    bool latent_f16 = false;            // --latent f16 (default f32)
+    std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
+    std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
+    std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -261,6 +265,8 @@ int cmd_run(const RunOpts& o) {
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
     eo.lookahead = o.lookahead;
+    eo.capture = !o.layer_out.empty();
+    eo.latent_fp32 = !o.latent_f16;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     size_t fr = 0, tot = 0;
@@ -270,8 +276,8 @@ int cmd_run(const RunOpts& o) {
     const int V = f.cfg().V;
     Sampler S(o);
 
-    if (!o.jobs.empty()) {
-        std::filesystem::create_directories(o.out);
+    auto run_jobs = [&](Ling32Engine& E, const RunOpts& o, const std::string& outdir) -> int {
+        std::filesystem::create_directories(outdir);
         std::ifstream jf(o.jobs);
         std::string line;
         int n_jobs = 0;
@@ -304,8 +310,19 @@ int cmd_run(const RunOpts& o) {
                     top_k_row(row, V, K, tid.data() + at * K, tv.data() + at * K, lse.data() + at);
                 }
             };
+            const bool want_layers = !o.layers_for.empty() && ("," + o.layers_for + ",").find("," + id + ",") != std::string::npos;
+            E.opt.capture = want_layers;
             if (!prefill_rows(E, o, prompt, sink, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
             const double t_pre = now_s() - ta;
+            if (want_layers) {
+                std::ofstream lf(std::filesystem::path(outdir) / (id + ".layers.f32"), std::ios::binary);
+                const int D = f.cfg().D;
+                for (int il = 0; il < f.cfg().n_layers; ++il) {
+                    const auto& xo = E.captures()[il].x_out;
+                    lf.write(reinterpret_cast<const char*>(xo.data() + xo.size() - D), static_cast<std::streamsize>(D * 4));
+                }
+                E.opt.capture = false;
+            }
             const std::vector<float> after_prompt = last_prompt_row;   // the distribution that starts the greedy continuation
             E.checkpoint();                                            // state after the prompt: the teacher-forced pass below moves on, the greedy pass restarts here
             const int nfed = std::min<int>(tf, static_cast<int>(cont.size()));
@@ -319,7 +336,7 @@ int cmd_run(const RunOpts& o) {
             }
             const int P = static_cast<int>(lse.size());
             {
-                std::ofstream b(std::filesystem::path(o.out) / (id + ".tf.bin"), std::ios::binary);
+                std::ofstream b(std::filesystem::path(outdir) / (id + ".tf.bin"), std::ios::binary);
                 const int32_t hdr[2] = {P, K};
                 b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
                 b.write(reinterpret_cast<const char*>(tid.data()), static_cast<std::streamsize>(tid.size() * 4));
@@ -350,13 +367,42 @@ int cmd_run(const RunOpts& o) {
                << ",\"decode_tok_s\":" << (gen_ids.size() > 1 ? gen_ids.size() / std::max(1e-9, t_gen) : 0.0) << ",\"gen_ids\":[";
             for (size_t i = 0; i < gen_ids.size(); ++i) js << (i ? "," : "") << gen_ids[i];
             js << "]}\n";
-            write_text(std::filesystem::path(o.out) / (id + ".gen.json"), js.str());
+            write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
             std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.0f tok/s), %d fed back %.1f tok/s, generated %zu tokens at %.1f tok/s%s\n", id.c_str(), prompt.size(), t_pre,
                         prompt.size() / std::max(1e-9, t_pre), nfed, nfed / std::max(1e-9, t_dec), gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen), nan ? "  NaN/Inf IN LOGITS" : "");
             ++n_jobs;
         }
         std::printf("%d jobs done\n", n_jobs);
-        if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+        if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json.empty() ? std::string() : outdir + "/lookahead.json");
+        return 0;
+    };
+    if (!o.jobs.empty()) {
+        E.destroy();
+        std::vector<std::string> cfgs;
+        { std::stringstream cs(o.configs); std::string t; while (std::getline(cs, t, ',')) if (!t.empty()) cfgs.push_back(t); }
+        for (const std::string& cn : cfgs) {
+            EngineOptions e2 = eo;
+            RunOpts o2 = o;
+            std::stringstream ps(cn);
+            std::string part;
+            while (std::getline(ps, part, '+')) {
+                if (part == "lat32") e2.latent_fp32 = true;
+                else if (part == "lat16") e2.latent_fp32 = false;
+                else if (part == "rope32") e2.rope_fp32 = true;
+                else if (part == "before") e2.clamp_after_silu = false;
+                else if (part == "q8") e2.act_q8 = true;
+                else if (part.rfind("chunk", 0) == 0) { o2.chunk = std::max(1, std::atoi(part.c_str() + 5)); e2.max_tokens = o2.chunk; }
+                else if (part != "base") { std::fprintf(stderr, "strata-ling32: unknown config part '%s'\n", part.c_str()); return 2; }
+            }
+            e2.capture = !o.layers_for.empty();
+            Ling32Engine Ek;
+            if (!Ek.init(M, e2, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            Ek.opt.capture = false;
+            std::printf("=== config %s\n", cn.c_str());
+            const std::string outdir = (cfgs.size() == 1 && cn == "base") ? o.out : o.out + "/" + cn;
+            const int rc = run_jobs(Ek, o2, outdir);
+            if (rc) return rc;
+        }
         return 0;
     }
 
@@ -374,6 +420,15 @@ int cmd_run(const RunOpts& o) {
     if (!prefill(E, o, ids, nullptr, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const double t_pre = now_s() - tp;
     std::printf("prefill: %zu tokens in %.2f s (%.0f tok/s)\n", ids.size(), t_pre, ids.size() / std::max(1e-9, t_pre));
+    if (!o.layer_out.empty()) {   // the residual after each layer at the last prompt position (the last chunk's captures)
+        const int D = f.cfg().D;
+        std::ofstream lo_f(o.layer_out, std::ios::binary);
+        for (int il = 0; il < f.cfg().n_layers; ++il) {
+            const auto& xo = E.captures()[il].x_out;
+            lo_f.write(reinterpret_cast<const char*>(xo.data() + xo.size() - D), static_cast<std::streamsize>(D * 4));
+        }
+        std::printf("layer outputs at the last prompt position -> %s\n", o.layer_out.c_str());
+    }
     std::vector<int> out;
     const double td = now_s();
     for (int i = 0; i < o.gen; ++i) {
@@ -422,6 +477,10 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") o.lookahead = true;
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--no-selfcheck") o.selfcheck = false;
+        else if (a == "--layer-out") o.layer_out = nx();
+        else if (a == "--configs") o.configs = nx();
+        else if (a == "--latent") o.latent_f16 = nx() == "f16";
+        else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--top-k") o.top_k = std::atoi(nx().c_str());

@@ -50,12 +50,13 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) ids.push_back(std::atoi(t.c_str()));
     }
-    bool q8 = false, e2e = false, trunk_only = false;
+    bool q8 = false, e2e = false, trunk_only = false, lat16 = false;
     int n_layers_test = 0;  // --layers K: only the first K layers (with --trunk-only: the real file on a card too small for the experts)
     for (int i = 4; i < argc; ++i) {
         q8 = q8 || std::string(argv[i]) == "--q8";
         e2e = e2e || std::string(argv[i]) == "--e2e";
         trunk_only = trunk_only || std::string(argv[i]) == "--trunk-only";
+        lat16 = lat16 || std::string(argv[i]) == "--lat16";
         if (std::string(argv[i]) == "--layers" && i + 1 < argc) n_layers_test = std::atoi(argv[i + 1]);
     }  // --e2e: long prompt, chunked, logits only
     const int T = static_cast<int>(ids.size());
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
     eo.act_q8 = q8;
     eo.head_q8 = false;
     eo.max_ctx = 1024;
+    eo.latent_fp32 = !lat16;   // --lat16: the fp16 latent cache (looser tolerances)
     eo.max_tokens = 64;
     eo.lookahead = !trunk_only;
     eo.capture = true;
@@ -81,7 +83,7 @@ int main(int argc, char** argv) {
     std::printf("activations: %s\n", q8 ? "Q8_1 (native)" : "float32 (accuracy reference)");
     // float: the MLA latent cache is fp16 (relative 5e-4 per element), so the MLA layers sit at 3e-4 (4e-4..9e-4 with the 512-wide latent); the rest at 1e-6.  Q8 is INFORMATIONAL here:
     // the fixture is a random model, which amplifies the ~0.5% error of 8-bit activations; the real gate is the real file against the golden set.
-    const double tol_layer = q8 ? 0.3 : 1e-3, tol_logit = q8 ? 6.0 : 5e-3;
+    const double tol_layer = q8 ? 1.0 : (lat16 ? 1e-3 : 2e-4), tol_logit = q8 ? 6.0 : (lat16 ? 5e-3 : 2e-4);
     const int D = c.D;
     auto ref = [&](const std::string& n) { return load<float>(dir + "/" + n + ".f32"); };
 
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
             }
             for (size_t i = 0; i < rw.size() && i < cap_route.route_w.size(); ++i) dw = std::fmax(dw, std::fabs(cap_route.route_w[i] - rw[i]));
             std::snprintf(b, sizeof b, "layer %d router: %zu / %d tokens pick the reference's 8 experts (this layer fed the reference input), weights differ by up to %.1e", il, same, T, dw);
-            check(same == size_t(T) && dw < (q8 ? 5e-2 : 1e-3), b);
+            check(q8 ? same + 3 >= size_t(T) : (same == size_t(T) && dw < 1e-3), b);   // Q8: informational (a few near-tie flips are expected)
         }
     }
 

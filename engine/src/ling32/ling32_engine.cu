@@ -109,7 +109,7 @@ struct Ling32Engine::Impl {
         int k = 0;
         for (int il = 0; il < c.n_layers; ++il) {
             if (c.is_mla(il)) {
-                if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * 2), "cudaMalloc (latent cache)", err)) return false;
+                if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (latent cache)", err)) return false;
             } else {
                 S[il] = S_pool + S_sz * k;
                 hist[il] = hist_pool + hist_sz * k;
@@ -209,9 +209,9 @@ struct Ling32Engine::Impl {
         gemv(M.q, a, N, q, c.mla_q_dim(), false);
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], pos0, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, st);
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], pos0, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
-        gpu::mla_attn(qabs, q, cache[il], pos0, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), st);
+        gpu::mla_attn(qabs, q, cache[il], pos0, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);
         gemv(M.dense, o, N, x, D, true);

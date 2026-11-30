@@ -21,6 +21,11 @@ struct EngineOptions {
     // SwiGLU clamp order, ONE switch.  Upstream (modeling_bailing_moe_v3_vl.py BailingMoeV3MLP): min(silu(g), lim) * clamp(u, -lim, lim), i.e. clamp AFTER silu.
     // Docs 02 / 05 of the hand-off pack say clamp-then-silu; they are wrong (settled against upstream, see PLAN / P1-RESULTS).
     bool clamp_after_silu = true;
+    // The MLA latent cache: float32 by default.  fp16 (a 2x smaller cache, the pack's plan) is NOT accurate enough on the real model: measured on the real file against the
+    // golden set it costs top-1 and KL from the very first prompts (json_3 96.9 % -> 100 %, KL 2.7e-3 -> 1.7e-8 with float32); the q.k scores of the MLA layers are large, so a
+    // 5e-4 relative rounding of the latent moves the softmax.  fp16 stays available as a speed option (--latent f16).
+    bool latent_fp32 = true;
+    bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
