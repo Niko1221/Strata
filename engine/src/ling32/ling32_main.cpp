@@ -656,8 +656,8 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
-                else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
-                    if (store) store->set_policy(part[0] == 's' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'h' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'i' ? std::atoi(part.c_str() + 1) : -1);
+                else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i' || part[0] == 'l') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
+                    if (store) store->set_policy(part[0] == 's' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'h' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'i' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'l' ? std::atoi(part.c_str() + 1) : -1);
                 }
                 else if (part == "k1" || part == "k2" || part == "k4" || part == "k0") {   // which predictor drives the prefetch (k1: the layer own router on the entering residual); k0: the mode own
                     if (store) store->set_pf_k(part[1] - '0');

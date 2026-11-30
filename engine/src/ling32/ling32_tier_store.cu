@@ -100,6 +100,9 @@ struct ExpertStore::Impl {
 
     // prefetch
     struct Req { int fwd, il, k, n; std::vector<int> ranked; };
+    bool spin_sync = false;                          // STRATA_L32_TIER_SPIN=1: the per-layer wait spins
+    cudaEvent_t route_ev = nullptr;
+    int pf_lead = 0;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
     int pf_k = 0;                                   // which predictor drives prefetching and hints (0: the mode own: B k = 2, C k = 4); 1 / 2 / 4 for the measurements
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
@@ -167,6 +170,8 @@ struct ExpertStore::Impl {
         if (rp && !fill_host(err)) return false;
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
+        if (const char* sp = std::getenv("STRATA_L32_TIER_SPIN")) if (sp[0] == '1') spin_sync = true;
+        cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
         if (const char* fk = std::getenv("STRATA_L32_TIER_FAKE")) if (fk[0] == '1' && vp > 0) {
             fake_floor = true;
@@ -383,7 +388,12 @@ struct ExpertStore::Impl {
         const int np = n_tokens * top_k_;
         const double t0 = now_s();
         cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
+        if (spin_sync) {   // spin on an event instead of cudaStreamSynchronize: no thread wake-up latency per layer (40 syncs per token)
+            cudaEventRecord(route_ev, st);
+            while (cudaEventQuery(route_ev) == cudaErrorNotReady) { }
+        } else {
+            cudaStreamSynchronize(st);
+        }
         const double t1 = now_s();
         S.sync_s += t1 - t0;
         std::unique_lock<std::mutex> lk(mu);
@@ -757,20 +767,30 @@ struct ExpertStore::Impl {
                 had = true;
             }
             Req r;
-            bool have = false;
+            bool have = false, waiting = false;
+            int cl = 0, fw = 0, lead = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cl = cur_layer; fw = fwd_id; lead = pf_lead;
+            }
             {
                 std::lock_guard<std::mutex> ql(qmu);
                 if (!queue.empty()) {
-                    // nearest layer of the newest forward first
-                    size_t bi = 0;
-                    for (size_t q = 1; q < queue.size(); ++q)
-                        if (queue[q].fwd > queue[bi].fwd || (queue[q].fwd == queue[bi].fwd && queue[q].il < queue[bi].il)) bi = q;
-                    r = std::move(queue[bi]);
-                    queue.erase(queue.begin() + static_cast<long>(bi));
-                    have = true;
+                    // nearest layer of the newest forward first; with a lead, only requests whose layer is at most `lead` layers ahead of the compute (the others wait)
+                    int bi = -1;
+                    for (size_t q = 0; q < queue.size(); ++q) {
+                        if (lead > 0 && queue[q].fwd == fw && queue[q].il - cl > lead) { waiting = true; continue; }
+                        if (bi < 0 || queue[q].fwd > queue[static_cast<size_t>(bi)].fwd || (queue[q].fwd == queue[static_cast<size_t>(bi)].fwd && queue[q].il < queue[static_cast<size_t>(bi)].il)) bi = static_cast<int>(q);
+                    }
+                    if (bi >= 0) {
+                        r = std::move(queue[static_cast<size_t>(bi)]);
+                        queue.erase(queue.begin() + bi);
+                        have = true;
+                    }
                 }
             }
             if (have) { handle(r); had = true; }
+            if (!had && waiting) { std::this_thread::sleep_for(std::chrono::microseconds(40)); continue; }
             if (!had) {
                 const int n2 = df.wait(cs, 16, 20);
                 for (int i = 0; i < n2; ++i) {
@@ -921,7 +941,7 @@ TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
 void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(0, w); }
 void ExpertStore::set_pf_k(int k) { std::lock_guard<std::mutex> lk(p_->mu); p_->pf_k = k; }
-void ExpertStore::set_policy(int scan, int hint_rank, int inflight_mb) { std::lock_guard<std::mutex> lk(p_->mu); if (scan >= 0) p_->pf_scan = std::max(1, std::min(scan, 32)); if (hint_rank >= 0) p_->hint_rank = std::min(hint_rank, 32); if (inflight_mb >= 0) p_->inflight_cap = static_cast<uint64_t>(inflight_mb) << 20; }
+void ExpertStore::set_policy(int scan, int hint_rank, int inflight_mb, int lead) { std::lock_guard<std::mutex> lk(p_->mu); if (scan >= 0) p_->pf_scan = std::max(1, std::min(scan, 32)); if (hint_rank >= 0) p_->hint_rank = std::min(hint_rank, 32); if (inflight_mb >= 0) p_->inflight_cap = static_cast<uint64_t>(inflight_mb) << 20; if (lead >= 0) p_->pf_lead = std::min(lead, 41); }
 void ExpertStore::set_miss_stage(bool stage) { std::lock_guard<std::mutex> lk(p_->mu); p_->so.zero_copy = !stage; }
 uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }
 uint64_t ExpertStore::pinned_bytes() const { return p_->pinned_alloc; }
