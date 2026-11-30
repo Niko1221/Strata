@@ -24,7 +24,7 @@ KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ctx": 1, "--max-context":
          "--map-experts": 0, "--spec": 1, "--threads": 1, "--io-qd": 1, "--stop": 1, "--script": 1, "--record": 1, "--delay": 1, "--resident-experts": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe", "thinking"}
-END_IDS = (156895, 156892)
+END_IDS = tuple(int(x) for x in (os.environ.get("LING32_MOCK_END_IDS") or "156895,156892").split(","))     # the real ids; a test with a small vocabulary names its own
 TIERS = {"auto": "A", "vram": "A", "hybrid": "B", "nvme": "C", "a": "A", "b": "B", "c": "C"}
 
 
