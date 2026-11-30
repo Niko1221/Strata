@@ -112,6 +112,7 @@ struct RunOpts {
     bool profile = false;               // --profile: GPU time per section
     int tc_min_n = 0;                   // --tc N (0 = off)
     bool graph = false;                 // --graph
+    bool no_dual = false;               // --no-dual
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 0;                    // --tc-mode N
     bool moe_q8 = false;                // --moe-q8
@@ -284,6 +285,7 @@ int cmd_run(const RunOpts& o) {
     eo.profile = o.profile;
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
+    eo.dual_stream = !o.no_dual;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
@@ -537,6 +539,7 @@ int main(int argc, char** argv) {
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
+        else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
         else if (a == "--moe-q8") o.moe_q8 = true;

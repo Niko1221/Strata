@@ -37,7 +37,9 @@ struct Ling32Engine::Impl {
     Ling32Engine& E;
     GpuModel& m;
     const Cfg& c;
-    cudaStream_t st = nullptr, la = nullptr;
+    cudaStream_t st = nullptr, la = nullptr, st2 = nullptr;
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+    float* ysh = nullptr;   // shared expert output when it runs on st2
     int Nmax = 0, D = 0, C = 0, Kmax = 0;
     // activations
     float *x = nullptr, *h = nullptr, *cur = nullptr;
@@ -113,6 +115,9 @@ struct Ling32Engine::Impl {
         if (!cu(cudaSetDevice(o.device), "cudaSetDevice", err)) return false;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream", err);
         cu(cudaStreamCreateWithFlags(&la, cudaStreamNonBlocking), "stream", err);
+        cu(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking), "stream", err);
+        cu(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "event", err);
+        cu(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming), "event", err);
         Nmax = o.max_tokens;
         D = c.D;
         C = c.kda_channels();
@@ -134,7 +139,7 @@ struct Ling32Engine::Impl {
             mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_kernel);
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
-        if (!alloc(d_pos, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
+        if (!alloc(ysh, N * D, err) || !alloc(d_pos, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
         // state
         S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
@@ -206,6 +211,11 @@ struct Ling32Engine::Impl {
         graphs.clear();
         gpu::moe_tc_free(tcw);
         f(d_pos);
+        f(ysh);
+        if (st2) cudaStreamDestroy(st2);
+        if (ev_fork) cudaEventDestroy(ev_fork);
+        if (ev_join) cudaEventDestroy(ev_join);
+        st2 = nullptr; ev_fork = ev_join = nullptr;
         if (h_pos) { cudaFreeHost(h_pos); h_pos = nullptr; }
         for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
         for (int ki = 0; ki < 2; ++ki) {
@@ -294,6 +304,27 @@ struct Ling32Engine::Impl {
     void moe_ffn(int il, int N) {
         const MoeLayer& M = m.layers[il].moe;
         const EngineOptions& o = E.opt;
+        const bool dual = o.dual_stream && !o.profile;
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
+        const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
+        Act ah{};
+        if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
+        const cudaStream_t main_st = st;
+        // branch A (st2 when dual): shared expert (S8_K on the plain activation, no FWHT) and the FWHT-128 of the routed experts' input
+        auto branch_a = [&]() {
+            Act a = make_act(cur, N, D, false, 0);
+            if (!fused_gu(M.sh_gate, M.sh_up, a, N, c.shared_limit(il), this->a, c.I_shared)) {
+                gemv(M.sh_gate, a, N, g, c.I_shared, false);
+                gemv(M.sh_up, a, N, u, c.I_shared, false);
+                gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
+            }
+            Act b = make_act(this->a, N, c.I_shared, false, 0);
+            gemv(M.sh_down, b, N, dual ? ysh : x, D, !dual);
+            mark(L_SHARED);
+            ah = make_act(cur, N, D, true, 1, rq8 ? 1 : 0);
+        };
+        if (dual) { st = st2; branch_a(); st = main_st; cudaEventRecord(ev_join, st2); }
+        // branch B (st): router
         gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
         gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
         if (h_ridx[il]) {
@@ -301,20 +332,9 @@ struct Ling32Engine::Impl {
             cudaMemcpyAsync(h_rw[il], rw, static_cast<size_t>(N) * c.top_k * sizeof(float), cudaMemcpyDeviceToHost, st);
         }
         mark(L_ROUTER);
-        // shared expert: S8_K on the plain activation, no FWHT
-        Act a = make_act(cur, N, D, false, 0);
-        if (!fused_gu(M.sh_gate, M.sh_up, a, N, c.shared_limit(il), this->a, c.I_shared)) {
-            gemv(M.sh_gate, a, N, g, c.I_shared, false);
-            gemv(M.sh_up, a, N, u, c.I_shared, false);
-            gpu::swiglu(g, c.I_shared, u, c.I_shared, c.shared_limit(il), o.clamp_after_silu, this->a, c.I_shared, N, c.I_shared, st);
-        }
-        Act b = make_act(this->a, N, c.I_shared, false, 0);
-        gemv(M.sh_down, b, N, x, D, true);
-        mark(L_SHARED);
-        // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
-        const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
-        Act ah = make_act(cur, N, D, true, 1, rq8 ? 1 : 0);
+        if (dual) cudaStreamWaitEvent(st, ev_join, 0);
+        else branch_a();
+        // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
         if (grouped) {
@@ -328,7 +348,7 @@ struct Ling32Engine::Impl {
         gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
         if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
         else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
-        gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
+        gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
         mark(L_MOE_DN);
     }
 

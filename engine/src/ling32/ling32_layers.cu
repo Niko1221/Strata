@@ -566,12 +566,13 @@ __global__ void __launch_bounds__(128) gemv2_swiglu_kernel(const uint8_t* __rest
     }
 }
 
-__global__ void moe_combine_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D) {
+__global__ void moe_combine_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D, const float* __restrict__ ysh) {
     const int t = blockIdx.x;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float s = 0.0f;
         for (int k = 0; k < top_k; ++k) s += w[t * top_k + k] * ye[(static_cast<size_t>(t) * top_k + k) * D + d];
-        x[static_cast<size_t>(t) * D + d] += s;
+        const size_t at = static_cast<size_t>(t) * D + d;
+        x[at] = (ysh ? x[at] + ysh[at] : x[at]) + s;   // (x + shared) + routed, the order of the two accumulating GEMVs
     }
 }
 
@@ -715,7 +716,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     else moe_gemv_kernel<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
 }
 
-void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s) { moe_combine_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D); }
+void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh) { moe_combine_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D, ysh); }
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s) { argmax_kernel<<<N, 256, 0, s>>>(logits, V, out); }
 
