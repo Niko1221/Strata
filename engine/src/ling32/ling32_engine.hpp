@@ -68,6 +68,17 @@ public:
     int pos() const { return pos_; }
     // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
+    // Pictures: the tokens of this call whose is_embed[t] != 0 take the host row embeds[t * D .. +D) instead of the embedding of their id (the placeholder), and, when mpos is given, their MLA
+    // layers rotate with the (T, H, W) positions mpos[t * 3 .. +3) instead of the cache row (the cache row and the causal order stay the token order).  Eager path (no CUDA graph).
+    struct MmChunk {
+        const float* embeds = nullptr;
+        const uint8_t* is_embed = nullptr;
+        const int* mpos = nullptr;
+    };
+    bool forward_mm(const int* ids, int N, int n_logits, std::vector<float>* logits, const MmChunk& mm, std::string& err);
+    // Text tokens after a prompt that carried pictures sit at angle position (cache row + delta); delta = max T position + 1 - prompt length (vision_mrope_positions().delta).  reset() clears it.
+    void set_rope_delta(int delta);
+    int rope_delta() const { return rope_delta_; }
     // The same for a single layer fed from the host (tests): x [N, D] in, out [N, D].  Layer state advances like a real pass.
     bool run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0 = 0);
     std::string profile_report(bool reset = true);   // ms per section since the last report, per forward() call and per token
@@ -94,7 +105,7 @@ private:
     struct Impl;       // the list of stages
     Impl* p_ = nullptr;
     GpuModel* m_ = nullptr;
-    int pos_ = 0, ckpt_pos_ = 0;
+    int pos_ = 0, ckpt_pos_ = 0, rope_delta_ = 0;
     DemandSink* sink_ = nullptr;
     ExpertProvider* provider_ = nullptr;
     LookaheadStats stats_;

@@ -349,8 +349,11 @@ __device__ __forceinline__ void stc(void* c, size_t i, float v, int f32) {
 
 // per token: c_lat = RMSNorm(ckv[:kv_lora]) * ln -> cache; k_pe = rope(ckv[kv_lora:]) -> cache; q's rope part rotated in place.  grid N, block 256.
 __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, void* __restrict__ cache, const int* __restrict__ d_pos0, int H,
-                                int nope, int rope, int kv_lora, double theta, float eps, int cache_f32, int rope_f32) {
+                                int nope, int rope, int kv_lora, double theta, float eps, int cache_f32, int rope_f32, const int* __restrict__ d_mpos, const int* __restrict__ d_rdelta) {
     const int t = blockIdx.x, pos = *d_pos0 + t, W = kv_lora + rope;
+    // rotary angle position of pair j: the cache row (text), shifted by rdelta after a prompt with pictures, or the picture's own (T, H, W) triple (M-RoPE)
+    const int rtext = pos + (d_rdelta ? *d_rdelta : 0);
+    auto rpos = [&](int j) { return d_mpos ? d_mpos[t * 3 + (j < 24 ? (j % 2 == 0 ? 1 : 2) : 0)] : rtext; };
     __shared__ float sm[40];
     const float* cr = ckv + static_cast<size_t>(t) * cs;
     float ss = 0.0f;
@@ -361,7 +364,7 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) stc(cache, cl + i, cr[i] * r * ln[i], cache_f32);
     for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
         float c, s;
-        rope_pair(theta, j, rope, pos, c, s, rope_f32);
+        rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
         const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
         stc(cache, cl + kv_lora + 2 * j, xe * c - xo * s, cache_f32);
         stc(cache, cl + kv_lora + 2 * j + 1, xo * c + xe * s, cache_f32);
@@ -370,7 +373,7 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
     for (int idx = threadIdx.x; idx < H * (rope / 2); idx += blockDim.x) {
         const int h = idx / (rope / 2), j = idx % (rope / 2);
         float c, s;
-        rope_pair(theta, j, rope, pos, c, s, rope_f32);
+        rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
         float* p = qr + h * (nope + rope) + nope + 2 * j;
         const float xe = p[0], xo = p[1];
         p[0] = xe * c - xo * s;
@@ -705,9 +708,16 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
 }
 
 void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, bool cache_f32,
-              bool rope_f32, cudaStream_t s) {
-    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, cache, d_pos0, H, nope, rope, kv_lora, theta, eps, cache_f32 ? 1 : 0, rope_f32 ? 1 : 0);
+              bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) {
+    mla_prep_kernel<<<N, 256, 0, s>>>(q, ckv, cs, ln, cache, d_pos0, H, nope, rope, kv_lora, theta, eps, cache_f32 ? 1 : 0, rope_f32 ? 1 : 0, d_mpos, d_rdelta);
 }
+
+__global__ void embed_override_kernel(float* __restrict__ x, const float* __restrict__ emb, const uint8_t* __restrict__ flag, int D) {
+    const int t = blockIdx.x;
+    if (!flag[t]) return;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) x[static_cast<size_t>(t) * D + i] = emb[static_cast<size_t>(t) * D + i];
+}
+void embed_override(float* x, const float* emb, const uint8_t* flag, int N, int D, cudaStream_t s) { embed_override_kernel<<<N, 256, 0, s>>>(x, emb, flag, D); }
 
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s) {
     mla_qabs_kernel<<<N * H, 256, nope * sizeof(float), s>>>(q, wk_b, qabs, H, nope, rope, kv_lora);
