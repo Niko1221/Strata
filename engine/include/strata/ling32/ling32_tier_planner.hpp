@@ -185,9 +185,9 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     }
 
     // ---- B or C: the card holds a dynamic pool and the hot prefix
-    uint64_t dyn_target = std::min<uint64_t>(1536 * MiB, p.vram_budget / 8);
+    uint64_t dyn_target = std::min<uint64_t>(4096 * MiB, p.vram_budget / 8);   // a bigger LRU pool beat a bigger static prefix on a 5090 (decode +5..20 %, prefill with prefetch +7 %)
     int slots = static_cast<int>(dyn_target / std::max<uint64_t>(1, rt.max_slab));
-    slots = std::max(24, std::min(slots, 400));
+    slots = std::max(24, std::min(slots, 800));
     p.dyn_slots = slots;
     p.dyn_bytes = static_cast<uint64_t>(slots) * rt.max_slab;
     const uint64_t prefix_budget = vram_free_for_experts > p.dyn_bytes ? vram_free_for_experts - p.dyn_bytes : 0;
@@ -204,8 +204,8 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     }
     if (rq.tier != TierRequest::Nvme && b_fits) {
         p.mode = TierMode::B;
-        p.lookahead_k = 2;
-        if (rq.prefetch_width < 0) p.prefetch_width = 0;   // decode: the PCIe link is the limit, extra bytes cost more than they hide; prefill unions are still prefetched
+        p.lookahead_k = 4;   // measured on a 5090: the k = 4 predictor (more lead time, 1.8 ms) beats k = 2 (1.0 ms) by 8 points of decode speed in a gated prefetch
+        if (rq.prefetch_width < 0) p.prefetch_width = 4;   // decode: gated (rank cut-off 8, 8 MB in flight): +4..5 % measured on a 5090; ungated width 4 or more is slower (see P2-RESULTS)
         p.ram_ranks = rt.n_exp - p.vram_ranks;
         p.ram_prefix_bytes = rest;
         p.ssd_bytes = 0;

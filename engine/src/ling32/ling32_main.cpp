@@ -247,9 +247,9 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.ram_prefix_bytes = rt.bytes_of_ranks(vr + rr) - plan.vram_prefix_bytes;
         plan.ssd_bytes = rt.total - plan.vram_prefix_bytes - plan.ram_prefix_bytes;
         plan.mode = vr >= rt.n_exp ? TierMode::A : plan.ssd_bytes == 0 ? TierMode::B : TierMode::C;
-        plan.lookahead_k = plan.mode == TierMode::A ? 0 : plan.mode == TierMode::B ? 2 : 4;
+        plan.lookahead_k = plan.mode == TierMode::A ? 0 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
-        if (o.prefetch_width < 0) plan.prefetch_width = plan.mode == TierMode::C ? 4 : 0;
+        if (o.prefetch_width < 0) plan.prefetch_width = 4;
         if (o.force_dyn >= 0) plan.dyn_slots = o.force_dyn;
         else if (plan.dyn_slots < 24) plan.dyn_slots = 24;
         plan.slot_bytes = rt.max_slab;
@@ -658,6 +658,10 @@ int cmd_run(const RunOpts& o) {
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
                 else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
                     if (store) store->set_policy(part[0] == 's' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'h' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'i' ? std::atoi(part.c_str() + 1) : -1);
+                }
+                else if (part == "k1" || part == "k2" || part == "k4" || part == "k0") {   // which predictor drives the prefetch (k1: the layer own router on the entering residual); k0: the mode own
+                    if (store) store->set_pf_k(part[1] - '0');
+                    e2.lookahead_k1 = part == "k1";
                 }
                 else if (part == "mstage" || part == "mzc") { if (store) store->set_miss_stage(part == "mstage"); }
                 else if (part == "pfnull") {   // the lookahead predictors run, nothing is prefetched: the engine's own cost of the feature

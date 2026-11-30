@@ -24,6 +24,7 @@ struct StoreOptions {
     bool zero_copy = false;        // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
     bool verify = true;            // compare a few slabs of every loaded tier with the file after the start-up fill
     int prefill_budget = 192;      // experts per layer prefetched for a batch (ranked union)
+    int prefill_min_batch = 32;    // a batch of fewer tokens is not prefetched (measured: a 47-token prompt prefilled 30 % slower with union prefetch)
     bool quiet = false;
 };
 
@@ -45,6 +46,7 @@ public:
     TierStats stats() const;
     void reset_stats();
     void set_prefetch_width(int w);   // experts per layer prefetched for a decode token (a run-time knob of the measurements)
+    void set_pf_k(int k);             // the predictor that drives prefetching: 1, 2 or 4 (0: the mode own)
     void set_policy(int scan, int hint_rank, int inflight_mb);   // rank cut-off of the predicted list (confidence gate), residency hints (predicted ranks that protect a resident expert), cap on unfinished prefetch MB; -1: unchanged
     void set_miss_stage(bool stage);  // false: a miss used by one token is read in place; true: always copied into a slot first
     std::string report() const;

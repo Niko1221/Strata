@@ -100,8 +100,9 @@ struct ExpertStore::Impl {
 
     // prefetch
     struct Req { int fwd, il, k, n; std::vector<int> ranked; };
-    int n_moe = 0, pf_scan = 32, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
-    uint64_t inflight_cap = 0;                     // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
+    int pf_k = 0;                                   // which predictor drives prefetching and hints (0: the mode own: B k = 2, C k = 4); 1 / 2 / 4 for the measurements
+    int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
+    uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
     std::vector<int> pred_buf, pred_fwd;           // the last decode prediction per (predictor, layer): ranked ids, forward id
     std::vector<double> pred_t;
     std::mutex qmu;
@@ -709,7 +710,7 @@ struct ExpertStore::Impl {
                 pred_fwd[pi] = fwd_id;
                 pred_t[pi] = now_s();
             }
-            if (k != plan.lookahead_k && k != 1) return;     // the other predictor is only measured
+            if (k != (pf_k ? pf_k : plan.lookahead_k)) return;     // the other predictors are only measured
             if (n == 1 && hint_rank > 0) {   // residency-only lookahead: the predicted experts that are in a slot are kept there until their layer has run
                 const int base = (il - first_k) * E;
                 for (int q = 0; q < std::min(hint_rank, top_n); ++q) {
@@ -719,7 +720,8 @@ struct ExpertStore::Impl {
                     if (ds >= 0) { dyn[static_cast<size_t>(ds)].hint_fwd = fwd_id; dyn[static_cast<size_t>(ds)].hint_layer = il; ++S.hint_marked; }
                 }
             }
-            if (n == 1 && plan.prefetch_width <= 0) return;   // decode prefetch off (the Mode B default)
+            if (n == 1 && plan.prefetch_width <= 0) return;   // decode prefetch off
+            if (n > 1 && n < so.prefill_min_batch) return;     // too small a batch for a union prefetch to pay
         }
         r.il = il;
         r.k = k;
@@ -913,6 +915,7 @@ void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top
 TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
 void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(0, w); }
+void ExpertStore::set_pf_k(int k) { std::lock_guard<std::mutex> lk(p_->mu); p_->pf_k = k; }
 void ExpertStore::set_policy(int scan, int hint_rank, int inflight_mb) { std::lock_guard<std::mutex> lk(p_->mu); if (scan >= 0) p_->pf_scan = std::max(1, std::min(scan, 32)); if (hint_rank >= 0) p_->hint_rank = std::min(hint_rank, 32); if (inflight_mb >= 0) p_->inflight_cap = static_cast<uint64_t>(inflight_mb) << 20; }
 void ExpertStore::set_miss_stage(bool stage) { std::lock_guard<std::mutex> lk(p_->mu); p_->so.zero_copy = !stage; }
 uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }

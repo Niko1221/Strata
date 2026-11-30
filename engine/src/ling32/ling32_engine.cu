@@ -68,6 +68,7 @@ struct Ling32Engine::Impl {
     gpu::Q8Blk* la_q8 = nullptr;
     float* la_f = nullptr;
     std::vector<int*> d_pred[2];                // [il] -> [Nmax * kLookaheadTopN]
+    std::vector<int*> d_pred1, h_pred1;         // the k = 1 predictor (EngineOptions::lookahead_k1): the layer own router on the residual that enters the layer
     std::vector<int*> h_pred[2];
     std::vector<char> pred_ok[2];
     std::vector<std::vector<int>> la_targets[2];  // [ki][s] -> target layers
@@ -173,6 +174,12 @@ struct Ling32Engine::Impl {
             if (!alloc(la_u, N * D, err) || !alloc(la_logits, N * c.n_exp, err) || !alloc(la_f, N * D, err) ||
                 !cu(cudaMalloc(reinterpret_cast<void**>(&la_q8), N * D / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err))
                 return false;
+            if (o.lookahead_k1) {
+                d_pred1.assign(c.n_layers, nullptr);
+                h_pred1.assign(c.n_layers, nullptr);
+                for (int il = c.first_k_dense; il < c.n_layers; ++il)
+                    if (!alloc(d_pred1[il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred1[il]), N * kLookaheadTopN * sizeof(int)), "pinned", err)) return false;
+            }
             for (int ki = 0; ki < 2; ++ki) {
                 d_pred[ki].assign(c.n_layers, nullptr);
                 h_pred[ki].assign(c.n_layers, nullptr);
@@ -226,6 +233,8 @@ struct Ling32Engine::Impl {
             for (auto*& p : d_pred[ki]) f(p);
             for (auto*& p : h_pred[ki]) if (p) { cudaFreeHost(p); p = nullptr; }
         }
+        for (auto*& p : d_pred1) f(p);
+        for (auto*& p : h_pred1) if (p) { cudaFreeHost(p); p = nullptr; }
         for (auto*& p : h_ridx) if (p) { cudaFreeHost(p); p = nullptr; }
         for (auto*& p : h_rw) if (p) { cudaFreeHost(p); p = nullptr; }
         if (st) cudaStreamDestroy(st);
@@ -423,9 +432,32 @@ struct Ling32Engine::Impl {
         mark(L_HEAD);
     }
 
+    // k = 1 (L32-TIER): predict this layer's experts from the residual that ENTERS the layer, with the layer's own router (post-attention norm weights): one attention / KDA block of lead.
+    // Section 2 has no k = 1 predictor, so this ignores the attention output of the layer: an approximation whose coverage is measured, not assumed.
+    void k1_at(int il, int N) {
+        if (d_pred1.empty() || !d_pred1[il] || !E.sink_) return;
+        const Layer& L = m.layers[il];
+        const MoeLayer& M = L.moe;
+        const int r = ring_next;
+        ring_next = (ring_next + 1) % kRing;
+        if (snap_used[r]) cudaEventSynchronize(snap_done[r]);
+        cudaMemcpyAsync(snap[r], x, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        cudaEventRecord(snap_ready[r], st);
+        cudaStreamWaitEvent(la, snap_ready[r], 0);
+        gpu::rmsnorm(snap[r], L.post_ln, c.eps, la_u, N, D, la);
+        gpu::gemv_f32(M.gate_w, c.n_exp, D, la_u, N, la_logits, la);
+        gpu::alflb_route(la_logits, nullptr, M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred1[il], nullptr, N, la);
+        cudaMemcpyAsync(h_pred1[il], d_pred1[il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, la);
+        cbs.push_back(std::unique_ptr<CbCtx>(new CbCtx{E.sink_, il, 1, N, h_pred1[il]}));
+        cudaLaunchHostFunc(la, la_callback, cbs.back().get());
+        cudaEventRecord(snap_done[r], la);
+        snap_used[r] = true;
+    }
+
     void layer(int il, int N, int pos0) {
         const Layer& L = m.layers[il];
         if (E.opt.lookahead && la_enabled) lookahead_at(il, N);
+        if (E.opt.lookahead_k1 && la_enabled && L.is_moe) k1_at(il, N);
         gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
         if (L.is_mla) mla_layer(il, N, pos0); else kda_layer(il, N);
         gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);

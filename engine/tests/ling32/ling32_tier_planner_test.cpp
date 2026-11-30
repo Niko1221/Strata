@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
         hw.vram_bytes = 24 * GiB; hw.ram_bytes = 128 * GiB;
         p = plan_tier(hw, rq, rt, sz);
         std::printf("%s\n", p.describe().c_str());
-        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 2 && p.vram_ranks > 0 && p.vram_ranks < n_exp);
+        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 4 && p.vram_ranks > 0 && p.vram_ranks < n_exp);
         CHECK(p.vram_prefix_bytes + p.ram_prefix_bytes == rt.total && p.ssd_bytes == 0 && p.ring_slots == 0);
         CHECK(p.vram_total_planned <= p.vram_budget);
         // 8 GiB card + 16 GiB RAM budget: Mode C, ring, SSD share
