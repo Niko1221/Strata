@@ -359,7 +359,10 @@ def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
         return "SQ-15"
     if "sq-10" in low or "sq_10" in low:
         return "SQ-10"
-    from strata_control import inkling_fit
+    from strata_control import inkling_family, inkling_fit
+    unbound = inkling_family.unbound_build_for_file(name)
+    if unbound:
+        return unbound
     for b in inkling_fit.GGUF_ORDER:                    # every GGUF build the engine reads: the offered ones and the quants that are no longer offered
         if b.lower() in low:
             return b

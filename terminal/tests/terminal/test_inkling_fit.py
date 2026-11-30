@@ -175,14 +175,15 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
             self.assertEqual(p_dual["ssd_gb"], 0.0)
 
     def test_all_gguf_and_strata_builds_across_all_vram_and_uma_tiers(self):
-        # 0.2.23: GGUF_ORDER is every GGUF build the engine reads (the offered GSQ-RCO IQ3_S and UD-Q4_K_XL first, then the nine Unsloth quants that are no longer offered
-        # but keep working where installed); ORDER is only what is offered
+        # GGUF_ORDER is every GGUF build the engine reads (the offered GSQ-RCO IQ3_S, the four Abiray Unbound v3.1 hybrids and UD-Q4_K_XL first,
+        # then the nine Unsloth quants that are no longer offered but keep working where installed); ORDER is only what is offered
         unsloth_quants = (
             "UD-Q8_K_XL", "UD-Q4_K_XL", "UD-Q4_K_M", "UD-IQ4_XS", "UD-Q3_K_XL",
             "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-IQ2_XXS", "UD-IQ1_M", "UD-IQ1_S",
         )
-        self.assertEqual(set(inkling_fit.GGUF_ORDER), {"GSQ-RCO-IQ3_S", *unsloth_quants})
-        self.assertEqual(tuple(inkling_fit.GGUF_ORDER[:2]), ("GSQ-RCO-IQ3_S", "UD-Q4_K_XL"))
+        unbound_quants = ("Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S")
+        self.assertEqual(set(inkling_fit.GGUF_ORDER), {"GSQ-RCO-IQ3_S", *unbound_quants, *unsloth_quants})
+        self.assertEqual(tuple(inkling_fit.GGUF_ORDER[:6]), ("GSQ-RCO-IQ3_S", *unbound_quants, "UD-Q4_K_XL"))
         all_builds = (*inkling_fit.STRATA_ORDER, *inkling_fit.GGUF_ORDER)
 
         # Discrete tiers: 4, 6, 8, 10, 12, 16, 24, 32 GiB

@@ -13,9 +13,52 @@ from strata_cli.launch.settings import DEFAULT_PORT
 from strata_control.inkling_pq2 import inspect_model
 
 
+def _gpu_config(gpu: str | None, roles: str | None) -> dict:
+    """Pin the server's native child to the chosen physical cards, even if CUDA enumerates them differently."""
+    if gpu is None and roles is None:
+        return {}
+    if gpu is not None and roles is not None:
+        raise ValueError("Choose either --gpu or --gpu-roles.")
+    from strata_control import doctor, gpu_roles
+
+    indices = doctor.selected_gpu_indices(gpu)
+    cards, problem = doctor.nvidia_cards()
+    if not cards:
+        if indices and len(indices) == 1:
+            return {}  # Legacy native ordinal, including on machines without nvidia-smi.
+        raise ValueError(f"Cannot identify the NVIDIA cards for this native launch: {problem}")
+    by_index = {card["index"]: card["uuid"] for card in cards}
+    if roles is not None:
+        rows = [{**card, "vram_gb": (card["memory_mib"] or 0) / 1024} for card in cards]
+        named = gpu_roles.roles_from_text(roles, rows)
+        cfg = gpu_roles.mirror(named, rows)
+        indices = gpu_roles.order(named, rows)
+    else:
+        cfg = {"gpu": indices[0] if len(indices) == 1 else indices, "gpu_order": "as_given"}
+    if not 1 <= len(indices) <= 4 or not set(indices) <= by_index.keys():
+        raise ValueError("Select one to four distinct NVIDIA cards present on this computer.")
+
+    # The enclosing job may already reserve a card for a game. Never widen that mask.
+    inherited = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if inherited is not None:
+        visible = gpu_roles.env_visible(list(by_index), "nvidia")
+        if visible is None:
+            visible = []
+            for token in inherited.split(","):
+                token = token.strip()
+                matches = [i for i, uuid in by_index.items() if token.startswith("GPU-") and uuid.startswith(token)]
+                if len(matches) != 1:
+                    break  # CUDA ignores ordinals after an invalid token, too
+                visible.extend(matches)
+        if not set(indices) <= set(visible):
+            raise ValueError("The chosen physical cards are outside or cannot be resolved within CUDA_VISIBLE_DEVICES.")
+    cfg["env"] = {"CUDA_VISIBLE_DEVICES": ",".join(by_index[i] for i in indices), "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    return cfg
+
+
 def launch(a) -> int:
     supported = {"command", "raw_argv", "inkling_engine", "family", "model_path", "context", "port", "kv", "vision",
-                 "data_dir", "parallel", "api_key", "api_key_env", "no_api_key", "access", "gpu", "plan", "output",
+                 "data_dir", "parallel", "api_key", "api_key_env", "no_api_key", "access", "gpu", "gpu_roles", "plan", "output",
                  "yes", "drafting"}
     unsupported = sorted(k for k, value in vars(a).items() if k not in supported and value)
     if unsupported:
@@ -55,10 +98,9 @@ def launch(a) -> int:
         raise ValueError("Available Inkling KV formats are k8v4, k8v8, fp8 and fp16.")
     args = ["--native", str(model), "--max-context", str(context), "--parallel", str(slots),
             "--kv", kv, "--draft", "off"]
-    if a.gpu is not None:
-        if not a.gpu.isdecimal():
-            raise ValueError("Select a single GPU with --gpu NUMBER for this local profile.")
-        args += ["--gpu", a.gpu]
+    placement = _gpu_config(a.gpu, getattr(a, "gpu_roles", None))
+    if a.gpu is not None and not placement:
+        args += ["--gpu", str(a.gpu).strip()]
     if a.vision and a.vision != "off":
         from strata_control.inkling_family import VISION_FILE
         vision = model.parent / VISION_FILE
@@ -76,11 +118,14 @@ def launch(a) -> int:
     effective_key = key or child_env.get("STRATA_API_KEY")
     port = a.port or DEFAULT_PORT
     url = f"http://127.0.0.1:{port}/v1"
-    plan = dict(schema_version=1, ok=True, backend="strata-inkling", mode="foreground", url=url,
-                model=model.stem, context_per_slot=context, slots=slots,
-                authenticated=bool(effective_key and not explicit_no_key(effective_key)),
-                native_command=[str(engine), "--serve", *args])
     if a.plan:
+        from serve import inkling_kind
+        card_args = inkling_kind.engine_args({"args": [], "drafting": "off", **placement}, announce=False)
+        plan = dict(schema_version=1, ok=True, backend="strata-inkling", mode="foreground", url=url,
+                    model=model.stem, context_per_slot=context, slots=slots,
+                    authenticated=bool(effective_key and not explicit_no_key(effective_key)),
+                    cuda_visible_devices=placement.get("env", {}).get("CUDA_VISIBLE_DEVICES", child_env.get("CUDA_VISIBLE_DEVICES")),
+                    native_command=[str(engine), "--serve", *args, *card_args])
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
     if a.output == "json":
@@ -103,7 +148,7 @@ def launch(a) -> int:
             extract(model, folder)
         cfg = dict(exe=str(engine), args=args, cwd=str(engine.parent), tokenizer=str(tokenizer_dir),
                    model_name=model.stem, arch="inkling2_loop", backend="nvidia", log=str(folder / "engine.log"),
-                   lib_dirs=[str(engine.parent)], port=port, parallel=slots, drafting="off", api_key=key or "none")
+                   lib_dirs=[str(engine.parent)], port=port, parallel=slots, drafting="off", api_key=key or "none", **placement)
         from strata_cli.launch.runner import write_private
         configuration = folder / "run.json"
         write_private(configuration, cfg)

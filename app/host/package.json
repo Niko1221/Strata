@@ -1,7 +1,7 @@
 {
   "name": "strata",
   "private": true,
-  "version": "0.8.13",
+  "version": "0.8.14",
   "type": "module",
   "description": "Strata — local AI, tuned to one model. Web shell + engine host.",
   "scripts": {

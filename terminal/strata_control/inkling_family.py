@@ -84,9 +84,34 @@ GSQ_IQ3S_PIN = (11_425_259_648, "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f
 #: The card's vision projector (llama.cpp's clip file). Strata's engine does not read it (pictures use the Vision shard); the pin is here so a copy that is already on disk is recognised.
 GSQ_MMPROJ_FILE = "mmproj-Inkling-2-Mini-BF16.gguf"
 GSQ_MMPROJ_PIN = (641_806_176, "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba")
+#: Abiray's Unbound v3.1 hybrids: ISTA-DASLab GSQ-RCO experts (bit-exact) + nokeepai's Unbound Q8_0 attention, Apache-2.0.
+#: Every download is pinned to the repository commit of 2026-11-30 (07:53 UTC, "v3.1 unbound GSQ-RCO upload"). Sizes and SHA-256
+#: come from the Hugging Face LFS OIDs at that commit; the GGUF headers were read back over HTTP ranges (704 tensors, inkling2_loop).
+UNBOUND_REPO = "Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF"
+UNBOUND_COMMIT = "ec6c4d96f7c95951520558c7589ddf89df061d1f"
+UNBOUND_FILES = {
+    "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf": (11_635_624_096, "777066c24b4a97701d3db1fd06e1555613c7ff59a7948023bfea157de04ca8f1"),
+    "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_XXS.gguf": (10_871_212_192, "d925488bb726bb51b9c4c927e2a4842609184361e2dc8baca3d78f701677e1bd"),
+    "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-Q2_K_XL.gguf": (10_074_949_792, "f168002f20763785fe0b2f4d1b864b674204d2528acaaa7335c75f41d48cde60"),
+    "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf": (9_275_328_160, "553cc90328e38cfa87d902d8b4a7473025b120726f91d9a23a101a71a5cf0a6e"),
+}
+#: The repo's BF16 projector has the same bytes as the ISTA one (GSQ_MMPROJ_PIN), so that pin recognises it already.
+#: Its DSpark drafter is a different build from Strata's legacy one; Strata does not fetch DSpark (DFlash 2 is the only drafter),
+#: but a copy already on disk is recognised through this pin.
+UNBOUND_DSPARK_PIN = (404_128_576, "7cca0010feae71c25c8530b202e05fd9d1eae09f635ae4f5f31b9f20470e8c48")
+UNBOUND_BUILD_FILES = {name.lower(): build for name, build in (
+    ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf", "Unbound-v3.1-IQ3_S"),
+    ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_XXS.gguf", "Unbound-v3.1-IQ3_XXS"),
+    ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-Q2_K_XL.gguf", "Unbound-v3.1-Q2_K_XL"),
+    ("Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf", "Unbound-v3.1-IQ2_S"),
+)}
 #: What the screens show next to a build's line (Apache-2.0 repositories; the licence text is the repository's own).
 BUILD_CREDIT = {
     "GSQ-RCO-IQ3_S": "GSQ + RCO by IST Austria DASLab, Apache-2.0",
+    "Unbound-v3.1-IQ3_S": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
+    "Unbound-v3.1-IQ3_XXS": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
+    "Unbound-v3.1-Q2_K_XL": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
+    "Unbound-v3.1-IQ2_S": "Unbound by nokeepai + GSQ/RCO by IST Austria DASLab, Apache-2.0",
     "UD-Q4_K_XL": "Unsloth Dynamic quantization, Apache-2.0",
 }
 
@@ -115,6 +140,7 @@ FILES = {
     "Inkling-2-Mini-SQ-10.strata": (10_471_526_400, "ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934"),
     VISION_FILE: (636_551_168, "34a176505276729b58744fc9ee40a5005bbff9a590d8e1f7dbe82baf33ef07d5"),
     GSQ_IQ3S_FILE: GSQ_IQ3S_PIN,
+    **UNBOUND_FILES,
     UNSLOTH_OFFERED_FILE: UNSLOTH_OFFERED_PIN,
 }
 #: Files that are no longer downloaded but are still recognised (an install that has them keeps working): the 0.2.22 SQ-20 and Vision, every other Unsloth quant,
@@ -185,6 +211,10 @@ BUILD_ABOUT = {
     "SQ-15": "flagship quality (beats UD-Q4_K_XL): 100% GPU on 20+ GiB cards / 24 GiB Macs, or fast 3x loop-pinned hybrid on 12–16 GiB cards; DFlash 2 drafter",
     "SQ-10": "compact high-speed build: 100% GPU on 12 GiB cards, 16 GiB Macs, 4–8 GiB hybrid cards, and Radeon 780M / Strix Point 890M iGPUs; DFlash 2 drafter",
     "GSQ-RCO-IQ3_S": "3.5-bit GGUF (11.4 GB), keeps 99.2% of the base model's task average (model card): for 12–16 GiB GPUs or hybrid RAM; DFlash 2 drafter",
+    "Unbound-v3.1-IQ3_S": "Unbound v3.1 hybrid GGUF (11.64 GB): ISTA experts with Unbound Q8_0 attention and fewer thinking loops; DFlash 2 drafter",
+    "Unbound-v3.1-IQ3_XXS": "Unbound v3.1 hybrid GGUF (10.87 GB): 3-bit under 10 GiB VRAM; DFlash 2 drafter",
+    "Unbound-v3.1-Q2_K_XL": "Unbound v3.1 hybrid GGUF (10.07 GB): 12 GiB GPU sweet spot; DFlash 2 drafter",
+    "Unbound-v3.1-IQ2_S": "Unbound v3.1 hybrid GGUF (9.28 GB): smallest build for a 12 GiB GPU with long context; DFlash 2 drafter",
     "UD-Q4_K_XL": "Unsloth Dynamic ~4.5-bit GGUF: high-quality GGUF for 16–24 GiB GPUs or hybrid RAM (basic support); DFlash 2 drafter",
 }
 #: The quants Strata 0.2.22 offered that 0.2.23 does not. They are never listed for download; an install that already has one keeps running it and the lists show it
@@ -261,6 +291,8 @@ def pins_for(name: str) -> list[tuple[int, str | None]]:
             out.append(got)
     if name == DFLASH2_FILE and DFLASH2_Q_PIN not in out:
         out.append(DFLASH2_Q_PIN)
+    if name == DSPARK_GGUF_FILE and UNBOUND_DSPARK_PIN not in out:
+        out.append(UNBOUND_DSPARK_PIN)                 # a drafter copy from the Abiray repo is recognised, never fetched
     return out
 
 
@@ -328,6 +360,7 @@ SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "inkling-sources.j
 SOURCE_ENV = "STRATA_INKLING_SOURCE"
 GGUF_SOURCE_ENV = "STRATA_INKLING_GGUF_SOURCE"
 GSQ_SOURCE_ENV = "STRATA_INKLING_GSQ_SOURCE"
+UNBOUND_SOURCE_ENV = "STRATA_INKLING_UNBOUND_SOURCE"
 
 
 def _is_commit(text: str) -> bool:
@@ -396,6 +429,23 @@ def gsq_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path 
     return out + _shipped("gsq_sources", {"kind": "http", "base": hf_base(GSQ_REPO, GSQ_COMMIT)}, shipped)
 
 
+def unbound_sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """Download sources for the Abiray Unbound v3.1 GGUFs: config `inkling_unbound_source`, env STRATA_INKLING_UNBOUND_SOURCE,
+    STRATA_INKLING_SOURCE (a local mirror of everything), then the pinned Abiray commit (UNBOUND_COMMIT)."""
+    env = os.environ if env is None else env
+    out = _normalise((cfg or {}).get("inkling_unbound_source"))
+    if env.get(UNBOUND_SOURCE_ENV):
+        out += _normalise(env[UNBOUND_SOURCE_ENV])
+    if env.get(SOURCE_ENV):
+        out += _normalise(env[SOURCE_ENV])
+    return out + _shipped("unbound_sources", {"kind": "http", "base": hf_base(UNBOUND_REPO, UNBOUND_COMMIT)}, shipped)
+
+
+def unbound_build_for_file(name: str | os.PathLike | None) -> str | None:
+    """The catalog build of a published Abiray v3.1 file, or None. Local files are still accepted as custom Inkling GGUFs."""
+    return UNBOUND_BUILD_FILES.get(Path(str(name or "")).name.lower())
+
+
 DRAFTER_SOURCE_ENV = "STRATA_INKLING_DRAFTER_SOURCE"
 
 
@@ -421,6 +471,8 @@ def sources_for(name: str, env: dict | None = None, cfg: dict | None = None, shi
         return drafter_sources(env=env, cfg=cfg)
     if name in (GSQ_IQ3S_FILE, GSQ_MMPROJ_FILE):
         return gsq_sources(env=env, cfg=cfg, shipped=shipped)
+    if name in UNBOUND_FILES:
+        return unbound_sources(env=env, cfg=cfg, shipped=shipped)
     if name in UNSLOTH_GGUF_FILES and name != UNSLOTH_OFFERED_FILE:      # a quant that is no longer offered: its 0.2.22 commit (a file that is already there is checked against it)
         return [s if s.get("base") != hf_base(UNSLOTH_REPO, UNSLOTH_COMMIT) else {**s, "base": hf_base(UNSLOTH_REPO, UNSLOTH_OLD_COMMIT)}
                 for s in gguf_sources(env=env, cfg=cfg, shipped=shipped)]

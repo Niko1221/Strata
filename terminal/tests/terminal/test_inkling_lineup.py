@@ -25,7 +25,8 @@ from strata_control import inkling_fit as T  # noqa: E402
 
 import setup  # noqa: E402
 
-OFFERED = ("SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "UD-Q4_K_XL")
+UNBOUND = ("Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S")
+OFFERED = ("SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", *UNBOUND, "UD-Q4_K_XL")
 LEGACY = ("UD-Q8_K_XL", "UD-Q4_K_M", "UD-IQ4_XS", "UD-Q3_K_XL", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-IQ2_XXS", "UD-IQ1_M", "UD-IQ1_S")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
@@ -66,6 +67,33 @@ class Pins(unittest.TestCase):
         self.assertTrue(HEX40.match(F.GSQ_COMMIT))
         self.assertTrue(F.GSQ_COMMIT.startswith("357051619a88"))
 
+    def test_the_unbound_v31_hybrid_ggufs(self):
+        self.assertEqual(F.UNBOUND_REPO, "Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF")
+        self.assertTrue(HEX40.match(F.UNBOUND_COMMIT))
+        self.assertEqual(len(F.UNBOUND_FILES), 4)
+        for build, file in zip(UNBOUND, F.UNBOUND_FILES):
+            self.assertEqual(T.BUILDS[build]["file"], file)
+            self.assertEqual(F.FILES[file], F.UNBOUND_FILES[file])
+            self.assertEqual(round(F.UNBOUND_FILES[file][0] / 1e9, 2), T.BUILDS[build]["file_gb"], build)
+            self.assertEqual(round(T.disk_gb(build, True), 2), round(T.BUILDS[build]["file_gb"] + T.VISION_GB + T.DFLASH2_GB, 2), build)
+            src = F.sources_for(file, env={})[0]
+            self.assertTrue(src["base"].endswith("/resolve/" + F.UNBOUND_COMMIT), build)
+            self.assertEqual(F.urls_for(file, src), [f"https://huggingface.co/{F.UNBOUND_REPO}/resolve/{F.UNBOUND_COMMIT}/{file}"])
+        self.assertEqual(F.UNBOUND_FILES[T.BUILDS["Unbound-v3.1-IQ3_S"]["file"]],
+                         (11_635_624_096, "777066c24b4a97701d3db1fd06e1555613c7ff59a7948023bfea157de04ca8f1"))
+        self.assertRegex(F.UNBOUND_DSPARK_PIN[1], r"^[0-9a-f]{64}$")
+        self.assertIn(F.UNBOUND_DSPARK_PIN, F.pins_for(F.DSPARK_GGUF_FILE))
+
+    def test_the_unbound_planner_figures_come_from_the_files_headers(self):
+        # GGUF v3, 704 tensors, arch inkling2_loop, 120 Q8_0 attention tensors; expert bytes from the tensor sizes in each header
+        for build, bodies in zip(UNBOUND, (9.52, 8.76, 7.96, 7.24)):
+            b = T.BUILDS[build]
+            self.assertEqual(b["format"], "gguf", build)
+            self.assertEqual(b["bodies_gb"], bodies, build)
+            self.assertAlmostEqual(sum(b["expert_elems_e9"].values()), 24.46, delta=0.05, msg=build)
+            self.assertNotIn("NVFP4", b["expert_elems_e9"], build)
+            self.assertGreater(T.place(build, 12.0, 32.0, False, 32768, False)["vram_gb"], 0, build)
+
     def test_the_gsq_planner_figures_come_from_the_files_header(self):
         # read from the GGUF header at the pinned commit (704 tensors): routed experts 9,523,298,304 bytes, 25.4e9 expert elements in eight types, no NVFP4
         b = T.BUILDS["GSQ-RCO-IQ3_S"]
@@ -85,7 +113,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(F.pins_for(F.UNSLOTH_OFFERED_FILE), [F.FILES[F.UNSLOTH_OFFERED_FILE], (17_629_759_456, "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15")])
 
     def test_only_the_offered_files_are_downloads(self):
-        self.assertEqual(set(F.FILES), {F.SQ20_FILE, "Inkling-2-Mini-SQ-15.strata", "Inkling-2-Mini-SQ-10.strata", F.VISION_FILE, F.GSQ_IQ3S_FILE, F.UNSLOTH_OFFERED_FILE})
+        self.assertEqual(set(F.FILES), {F.SQ20_FILE, "Inkling-2-Mini-SQ-15.strata", "Inkling-2-Mini-SQ-10.strata", F.VISION_FILE, F.GSQ_IQ3S_FILE, *F.UNBOUND_FILES, F.UNSLOTH_OFFERED_FILE})
         for b in LEGACY:
             self.assertNotIn(T.BUILDS[b]["file"], F.FILES, b)
             self.assertIn(T.BUILDS[b]["file"], F.LEGACY_FILES, b)                    # but a file an install has is recognised
@@ -98,7 +126,7 @@ class Pins(unittest.TestCase):
             self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
 
     def test_every_download_goes_through_a_pinned_commit(self):
-        for name in (F.GSQ_IQ3S_FILE, F.UNSLOTH_OFFERED_FILE):
+        for name in (F.GSQ_IQ3S_FILE, *F.UNBOUND_FILES, F.UNSLOTH_OFFERED_FILE):
             for src in F.sources_for(name, env={}):
                 self.assertRegex(src["base"], r"/resolve/[0-9a-f]{40}$", name)
         # a quant that is no longer offered keeps its own (0.2.22) commit, so a check of a file already there still goes to the bytes it was pinned to
@@ -125,16 +153,18 @@ class Pins(unittest.TestCase):
 
     def test_the_shipped_sources_file_adds_nothing(self):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
-        self.assertEqual((data["sources"], data["gguf_sources"], data["gsq_sources"]), ([], [], []))
+        self.assertEqual((data["sources"], data["gguf_sources"], data["gsq_sources"], data["unbound_sources"]), ([], [], [], []))
         self.assertEqual(len(F.sources(env={})), 1)
         self.assertEqual(len(F.gguf_sources(env={})), 1)
         self.assertEqual(len(F.gsq_sources(env={})), 1)
+        self.assertEqual(len(F.unbound_sources(env={})), 1)
 
     def test_a_mirror_still_wins_for_every_file(self):
         env = {F.SOURCE_ENV: "https://example.org/mirror"}
         for name in (F.SQ20_FILE, F.GSQ_IQ3S_FILE, F.UNSLOTH_OFFERED_FILE):
             self.assertEqual(F.sources_for(name, env=env)[0]["base"], "https://example.org/mirror", name)
         self.assertEqual(F.sources_for(F.GSQ_IQ3S_FILE, env={F.GSQ_SOURCE_ENV: "https://example.org/g"})[0]["base"], "https://example.org/g")
+        self.assertEqual(F.sources_for(next(iter(F.UNBOUND_FILES)), env={F.UNBOUND_SOURCE_ENV: "https://example.org/u"})[0]["base"], "https://example.org/u")
 
     def test_credit_and_licences(self):
         self.assertEqual(F.BUILD_CREDIT["GSQ-RCO-IQ3_S"], "GSQ + RCO by IST Austria DASLab, Apache-2.0")
@@ -160,7 +190,7 @@ class Order(unittest.TestCase):
     def test_the_nine_other_unsloth_quants_are_legacy_and_everything_still_knows_them(self):
         self.assertEqual(T.LEGACY_ORDER, LEGACY)
         self.assertEqual(tuple(setup.INKLING_FAMILIES[F.FAMILY]["legacy_models"]), LEGACY)
-        self.assertEqual(set(T.GGUF_ORDER), {"GSQ-RCO-IQ3_S", "UD-Q4_K_XL", *LEGACY})
+        self.assertEqual(set(T.GGUF_ORDER), {"GSQ-RCO-IQ3_S", *UNBOUND, "UD-Q4_K_XL", *LEGACY})
         for b in LEGACY:
             self.assertIn(b, T.BUILDS)
             self.assertFalse(F.is_offered(b))
@@ -173,7 +203,7 @@ class Order(unittest.TestCase):
     def test_nothing_recommends_or_menus_a_legacy_quant(self):
         for vram, ram in ((4, 16), (8, 32), (12, 64), (16, 32), (24, 64), (48, 128)):
             self.assertIn(T.recommend(vram, ram, False)["build"], T.STRATA_ORDER)
-        self.assertEqual(len(setup.inkling_menu_lines(12.0, 32.0, False)), 5)
+        self.assertEqual(len(setup.inkling_menu_lines(12.0, 32.0, False)), len(OFFERED))
 
     def test_download_size_counts_the_model_the_vision_file_and_the_dflash2_file(self):
         for b in OFFERED:
@@ -278,6 +308,9 @@ class Order(unittest.TestCase):
         self.assertEqual(f(19_374_768_128, "Inkling-2-Mini-SQv2-20.strata"), "SQ-20")
         self.assertEqual(f(19_346_685_952, "Inkling-2-Mini-SQ-20.strata"), "SQ-20")
         self.assertEqual(f(11_425_259_648, "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"), "GSQ-RCO-IQ3_S")
+        for build, file in zip(UNBOUND, F.UNBOUND_FILES):
+            self.assertEqual(f(F.UNBOUND_FILES[file][0], file), build, file)
+        self.assertIsNone(F.unbound_build_for_file("Inkling-2-Mini-SQ-10.strata"))
         self.assertEqual(f(17_629_760_736, "Inkling-2-Mini-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL")
         for b in LEGACY:
             self.assertEqual(f(8_000_000_000, T.BUILDS[b]["file"]), b)

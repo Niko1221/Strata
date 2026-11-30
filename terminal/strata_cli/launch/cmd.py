@@ -87,7 +87,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                                                           "it is checked and installed instead of being fetched")
     g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards, or one .gguf or .strata file (your own fine-tune, merge or quantization of a model Strata runs)")
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
-    g.add_argument("--inkling-engine", metavar="STRATA-INKLING", help="serve a local Inkling .strata or PQ2_0 GGUF in this terminal with a specified native strata-inkling build")
+    g.add_argument("--inkling-engine", metavar="STRATA-INKLING", help="serve a local Inkling .strata or PQ2_0 GGUF with a specified native build; use --gpu-roles to reserve a game card or split the model across up to four NVIDIA cards")
     g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Strata's data folder)")
     g.add_argument("--move-data", action="store_true",
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "

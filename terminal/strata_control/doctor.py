@@ -98,7 +98,7 @@ def _item(name: str, path: Path, kind: str, *, required: bool = True) -> dict:
             "path": str(path), "kind": kind, "required": required}
 
 
-def _selected_indices(value: object) -> list[int] | None:
+def selected_gpu_indices(value: object) -> list[int] | None:
     if value is None:
         return None
     if isinstance(value, str):
@@ -122,7 +122,7 @@ def _selected_indices(value: object) -> list[int] | None:
     return result
 
 
-def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
+def nvidia_cards() -> tuple[list[dict] | None, str | None]:
     """One bounded, read-only host query. It does not establish engine compatibility."""
     tool = shutil.which("nvidia-smi")
     if tool is None:
@@ -163,7 +163,7 @@ def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
 
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     try:
-        selected = _selected_indices(cfg.get("gpu"))
+        selected = selected_gpu_indices(cfg.get("gpu"))
     except ValueError as exc:
         return ({"status": "invalid_selection", "selected_indices": None, "cards": []},
                 [{"code": "GPU_SELECTION_INVALID", "severity": "error", "message": str(exc)}])
@@ -174,7 +174,7 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
                  "reason": f"{backend} device numbering needs a qualified live probe"},
                 [{"code": "LIVE_GPU_PROBE_UNAVAILABLE", "severity": "error", "message":
                   f"{backend} device/driver verification is not implemented for this command"}])
-    cards, reason = _nvidia_cards()
+    cards, reason = nvidia_cards()
     if cards is None:
         severity = "error" if selected is not None or backend == "cuda" else "warning"
         return ({"status": "unavailable", "selected_indices": selected, "cards": [], "reason": reason},

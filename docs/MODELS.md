@@ -336,6 +336,23 @@ low-bit type, RCO chooses the type of every tensor under a size budget. The file
 system memory. Strata downloads exactly the file of one pinned repository commit, checked by size and SHA-256. We tune this build for speed; the
 card's numbers are the authors' own and have not been re-measured by Strata. Licence: Apache-2.0, inherited from the base model, whose Model Acceptable Use Policy applies as well (the model card, checked 2026-11-26). Credit: *GSQ + RCO by IST Austria DASLab, Apache-2.0.*
 
+**Unbound v3.1 GSQ-RCO GGUFs** ([Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF](https://huggingface.co/Abiray/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-GGUF), Apache-2.0)
+
+These four files are a surgical hybrid of two existing builds. The 3,072 routed experts are bit-exact to ISTA-DASLab's GSQ-RCO quants, the 120 attention matrices are Q8\_0 weights from nokeepai's Unbound v3.1, and the 56 control tensors plus the token embedding stay BF16. The publisher reports fewer thinking loops than the earlier `v3` files. Strata lists them in this order:
+
+| Build | File size | Typical hardware | In plain words |
+| --- | ---: | --- | --- |
+| **Unbound-v3.1-IQ3\_S** | 11.64 GB | 12–16 GB GPU or hybrid RAM | publisher's pick: highest fidelity of the four |
+| **Unbound-v3.1-IQ3\_XXS** | 10.87 GB | under 10 GB VRAM | strong 3-bit option |
+| **Unbound-v3.1-Q2\_K\_XL** | 10.07 GB | 12 GB GPU | middle size |
+| **Unbound-v3.1-IQ2\_S** | 9.28 GB | 12 GB GPU with long context | smallest build |
+
+```sh
+strata launch --family inkling-2-mini --model Unbound-v3.1-IQ3_S
+```
+
+Each download is pinned to one commit of the publisher's repository and checked by exact byte size and SHA-256. The optional BF16 image projector (`mmproj-Inkling-2-Mini-BF16.gguf`) has the same bytes as the ISTA-DASLab one already recognised. A DSpark drafter file is also in the repository; Strata does not fetch it, because DFlash 2 is this family's only drafter. **These four files are listed but not quality-qualified:** no generation, long-context or full-window test has been run on them in this release, and the earlier fqoir hybrid needed the llama.cpp path for correct answers. `releaseQualified=false` is unchanged. Credit: *Unbound by nokeepai; GSQ + RCO by IST Austria DASLab; base model by Thinking Machines, Apache-2.0.*
+
 **Unsloth Dynamic GGUF** ([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), Apache-2.0)
 
 | Build | File size | Typical hardware |

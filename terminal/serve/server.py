@@ -5843,22 +5843,6 @@ def igpu_split_warning(cfg: dict, archs: dict[int, str] | None = None) -> str | 
             "their own are faster alone (docs/STRIX_HALO.md). Turn it Off in the card roles, or name only the other card, to leave it out")
 
 
-def card_note(cfg: dict, env: dict) -> str | None:
-    """One plain line that ties the engine's own numbering to the person's: the engine counts the cards it is given from 0 ("GPU 0",
-    "CUDA0" in its log), so a person who chose GPU 1 would read "GPU 0" and think the choice was lost.  Said only when the two differ
-    (NVIDIA, numbered as nvidia-smi numbers them); None otherwise."""
-    if cfg.get("backend") == "hip" or not gpu_list(cfg):
-        return None
-    mine = [x.strip() for x in str((env or {}).get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip() != ""]
-    if not mine or mine == [str(i) for i in range(len(mine))]:
-        return None
-    names = [f"CUDA{i}" for i in range(len(mine))]
-    if len(mine) == 1:
-        return f"[strata] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
-    return (f"[strata] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "
-            f"{', '.join(names)} - the first runs the first layers and the picture reader, the last runs the head and the draft layer")
-
-
 def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict | None = None) -> str | None:
     """#4662: a compiled engine holds code for the architectures it was built for (BUILD.json "archs"); on a card of another one a long prompt
     ends in "unspecified launch failure" (the kernels it needs are a trap there).  One plain line when a card this run uses is not covered
@@ -7175,7 +7159,12 @@ class Service:
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
                 # slow card keeps the GPU at work while the host thread sleeps)
-                self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
+                def gpu_busy():
+                    now = self.telemetry.snapshot()["now"]
+                    return (now.get("gpu_util") or 0) >= 10 or any(
+                        (card.get("util") or 0) >= 10 for card in now.get("gpus") or ()
+                    )
+                self.engine.gpu_busy = gpu_busy
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:

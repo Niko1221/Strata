@@ -19,6 +19,18 @@ strata launch --gpu-roles 1=main,0=helper     # cards you do not name are Off
 
 Choose a model that fits the combined memory. A split can add capacity without adding speed.
 
+For a local Inkling CUDA engine built for both cards, the foreground launcher accepts the same physical card numbers.
+In this PowerShell example, card 0 drives the game and card 1 handles inference. Set the two paths to your native
+engine and Inkling model. Use the second command after closing the game and stopping the first server with Ctrl+C.
+
+```powershell
+py -3 terminal/strata.py launch --inkling-engine $engine --model-path $model --gpu-roles 0=off,1=main --context 4096
+py -3 terminal/strata.py launch --inkling-engine $engine --model-path $model --gpu-roles 0=main,1=helper --context 4096
+```
+
+Add `--plan --output json` to inspect the selected device UUIDs and native arguments before starting.
+The first command exposes only card 1 to the worker. The second lets the engine divide the model's layers between both cards.
+
 **Source checkout only:** `START-HERE.bat` and `./setup.sh` have their own card picker. Their flags are not `strata launch` flags:
 
 | Source setup flag | Meaning |

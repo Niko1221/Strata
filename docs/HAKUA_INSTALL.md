@@ -1,8 +1,8 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.8.12
+## Hakua 0.8.14
 
-Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.8.12/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
+Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.14/Strata-0.8.14-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.8.14/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.8.14/Strata-0.8.14-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
 
 ### Connect to Inkling2-OS
 
@@ -33,6 +33,12 @@ For a 1M window on the tested RTX 5060 Ti 16 GB and RTX 3080 10 GB pair, use the
 ```powershell
 .\start-inkling-gguf.ps1 -ModelPath ".\Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored.gguf" -ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf" -Gpu '0,1' -Context 1048576
 ```
+
+### Inkling Unbound v3.1 GGUFs and foreground card roles
+
+In the desktop **Models** list, choose `Unbound-v3.1-IQ3_S`, `Unbound-v3.1-IQ3_XXS`, `Unbound-v3.1-Q2_K_XL` or `Unbound-v3.1-IQ2_S` under Inkling-2-Mini and press install. The download is pinned to one publisher commit and checked by byte size and SHA-256. These files keep ISTA-DASLab's GSQ-RCO experts and add nokeepai's Unbound v3.1 attention matrices. Native generation quality has not been measured in this release; if answers are wrong, use the local llama.cpp connection described above. [Sizes and limits](MODELS.md#inkling-2-mini)
+
+From a source checkout, a foreground Inkling launch can reserve one physical card for a game or split the model across up to four NVIDIA cards. `--gpu-roles 0=off,1=main` exposes card 1 only; `--gpu-roles 0=main,1=helper` divides the layers between both. Add `--plan --output json` to inspect the selected device UUIDs before starting. [Details and examples](MULTI_GPU.md)
 
 ## 0.6.0 candidate and local dense GGUF
 

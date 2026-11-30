@@ -1112,6 +1112,9 @@ def card_note(cfg: dict, env: dict) -> str | None:
     if not mine or mine == [str(i) for i in range(len(mine))]:
         return None
     names = [f"CUDA{i}" for i in range(len(mine))]
+    if any(device.startswith("GPU-") for device in mine):
+        mapping = ", ".join(f"{name} = {device}" for name, device in zip(names, mine))
+        return f"[strata] visible CUDA devices: {mapping}"
     if len(mine) == 1:
         return f"[strata] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
     return (f"[strata] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "

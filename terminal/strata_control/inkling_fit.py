@@ -5,6 +5,7 @@ Thinking Machines Inkling-2-Mini (26.4B-A3.4B / 5.4B looped-active, 24 physical 
   - SQ-15 (14.35 GB / 13.36 GiB): flagship 16 GiB GPU / 24 GiB Mac / 12 GiB hybrid quality build
   - SQ-10 (10.47 GB / 9.75 GiB): compact 12 GiB 100%-VRAM / 8 GiB GPU / 16 GiB Mac / 780M (gfx1103) & Strix Point (gfx1150) iGPU build
   - GSQ-RCO-IQ3_S (11.43 GB): the GSQ-RCO GGUF of ISTA-DASLab, 3.50 bits per weight
+  - Unbound-v3.1 IQ3_S / IQ3_XXS / Q2_K_XL / IQ2_S (11.64 / 10.87 / 10.07 / 9.28 GB): Abiray's Unbound v3.1 hybrid GGUFs (same ISTA experts, Unbound Q8_0 attention)
   - UD-Q4_K_XL (17.63 GB): Unsloth's Dynamic GGUF (basic support)
 every build with the DFlash 2 drafter (dflash2.safetensors beside the model, 0.55 GB), plus an on-demand lossless BF16 Vision shard (`Inkling-2-Mini-Vision-v2.strata`, 0.64 GB / 0.59 GiB, loaded
 when images are enabled/attached). The other nine Unsloth quants of 0.2.22 stay in BUILDS (an install that has one keeps working) but are not offered (LEGACY_ORDER).
@@ -81,6 +82,13 @@ BUILDS = {
     # IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S gate_up and Q2_0/IQ4_NL down, no NVFP4 scale tensors; the 0.93 GB BF16 token embedding stays in system memory). dense_gb is the
     # shared GGUF trunk figure (the loader expands every non-expert tensor to BF16, the same 3.93 GB trunk): no engine run has measured it for this file yet.
     "GSQ-RCO-IQ3_S": {"file": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "footprint_gb": 11.43, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 9.52, "file_gb": 11.43, "format": "gguf", "expert_elems_e9": {"IQ1_S": 2.038, "IQ2_S": 2.038, "IQ2_XS": 1.359, "IQ2_XXS": 4.077, "IQ3_S": 2.718, "IQ3_XXS": 4.077, "IQ4_NL": 7.135, "Q2_0": 1.019}},
+    # Abiray's Unbound v3.1 hybrid: ISTA-DASLab GSQ-RCO routed experts (bit-exact), Unbound Q8_0 attention matrices and a BF16 control shield.
+    # bodies_gb / expert_elems_e9 are read from the GGUF headers at UNBOUND_COMMIT (704 tensors, arch inkling2_loop, 120 Q8_0 attention tensors,
+    # 57 BF16 control tensors). dense_gb / dense_gb_q8 reuse the shared GGUF trunk figures: no engine run has measured these files yet.
+    "Unbound-v3.1-IQ3_S": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf", "footprint_gb": 11.64, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 9.52, "file_gb": 11.64, "format": "gguf", "expert_elems_e9": {"IQ1_S": 2.038, "IQ2_S": 2.038, "IQ2_XS": 1.359, "IQ2_XXS": 4.077, "IQ3_S": 2.718, "IQ3_XXS": 4.077, "IQ4_NL": 7.135, "Q2_0": 1.019}},
+    "Unbound-v3.1-IQ3_XXS": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_XXS.gguf", "footprint_gb": 10.87, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 8.76, "file_gb": 10.87, "format": "gguf", "expert_elems_e9": {"IQ1_S": 2.038, "IQ2_S": 4.077, "IQ2_XS": 4.077, "IQ2_XXS": 4.077, "IQ3_S": 0.679, "IQ3_XXS": 1.359, "IQ4_NL": 6.115, "Q2_0": 2.038}},
+    "Unbound-v3.1-Q2_K_XL": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-Q2_K_XL.gguf", "footprint_gb": 10.07, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 7.96, "file_gb": 10.07, "format": "gguf", "expert_elems_e9": {"IQ1_M": 1.359, "IQ1_S": 3.397, "IQ2_S": 5.436, "IQ2_XS": 2.038, "IQ2_XXS": 3.397, "IQ3_XXS": 0.679, "IQ4_NL": 4.417, "Q2_0": 3.737}},
+    "Unbound-v3.1-IQ2_S": {"file": "Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf", "footprint_gb": 9.28, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 7.24, "file_gb": 9.28, "format": "gguf", "expert_elems_e9": {"IQ1_M": 2.038, "IQ1_S": 4.756, "IQ2_S": 2.038, "IQ2_XS": 4.077, "IQ2_XXS": 3.397, "IQ4_NL": 3.058, "Q2_0": 5.096}},
     "UD-Q8_K_XL": {"file": "Inkling-2-Mini-UD-Q8_K_XL.gguf", "footprint_gb": 22.87, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 19.62, "file_gb": 22.87, "format": "gguf", "expert_elems_e9": {"BF16": 4.077, "NVFP4": 20.384}},
     "UD-Q4_K_XL": {"file": "Inkling-2-Mini-UD-Q4_K_XL.gguf", "footprint_gb": 17.63, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 15.80, "file_gb": 17.63, "format": "gguf", "expert_elems_e9": {"NVFP4": 20.384, "Q8_0": 4.077}},
     "UD-Q4_K_M": {"file": "Inkling-2-Mini-UD-Q4_K_M.gguf", "footprint_gb": 16.61, "dense_gb": 2.45, "dense_gb_q8": 1.60, "bodies_gb": 14.78, "file_gb": 16.61, "format": "gguf", "expert_elems_e9": {"NVFP4": 20.384, "Q5_K": 2.718, "Q8_0": 1.359}},
@@ -95,7 +103,8 @@ BUILDS = {
 STRATA_ORDER = ("SQ-20", "SQ-15", "SQ-10")       # primary recommended native .strata builds, best quality first
 #: The 0.2.23 lineup (owner decision 2026-11-26): the three Strata packs, then GSQ-RCO IQ3_S (ISTA-DASLab), then Unsloth's UD-Q4_K_XL. This is the order of every list: setup,
 #: the launcher, the app. Nothing else is offered.
-OFFERED_GGUF_ORDER = ("GSQ-RCO-IQ3_S", "UD-Q4_K_XL")
+# The Abiray v3.1 hybrids sit with the other GSQ-RCO GGUFs, before Unsloth's UD-Q4_K_XL. Never reorder the three Strata packs.
+OFFERED_GGUF_ORDER = ("GSQ-RCO-IQ3_S", "Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS", "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S", "UD-Q4_K_XL")
 #: The other nine Unsloth quants that 0.2.22 offered. They stay in BUILDS (an install that already has one keeps running it: `base support`) but are never offered, listed for
 #: download, or recommended; the lists show one only when it is installed, as "no longer offered".
 LEGACY_UNSLOTH_ORDER = (

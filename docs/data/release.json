@@ -1,16 +1,16 @@
 {
   "_about": "Current Hakua Windows fork source release. Upstream references and immutable historical installers are declared independently; the checker never rewrites their URLs.",
-  "tag": "v0.8.12",
-  "product_version": "0.8.12",
+  "tag": "v0.8.14",
+  "product_version": "0.8.14",
   "control_version": "0.6.4",
   "engine_version": "0.8.5",
   "installer_names": [
     "Strata-{v}-windows-x64-setup.exe"
   ],
   "assets": [
-    "Strata-0.8.12-windows-x64-setup.exe",
-    "Strata-0.8.12-windows-x64.tar.7z",
-    "strata-inkling-0.8.12-windows-x86_64-cuda-cuda13.tar.gz",
+    "Strata-0.8.14-windows-x64-setup.exe",
+    "Strata-0.8.14-windows-x64.tar.7z",
+    "strata-inkling-0.8.14-windows-x86_64-cuda-cuda13.tar.gz",
     "start-inkling-gguf.ps1",
     "SHA256SUMS.txt"
   ],

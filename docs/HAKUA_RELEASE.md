@@ -1,5 +1,13 @@
 # Hakua Windows release qualification
 
+## 0.8.14 Windows candidate
+
+0.8.14 adds two host-side changes on top of the 0.8.13 engine: the four Abiray Unbound v3.1 GSQ-RCO GGUFs are now catalog builds of Inkling-2-Mini (pinned to commit `ec6c4d96f7c95951520558c7589ddf89df061d1f`, each checked by exact size and SHA-256 from the repository's LFS metadata), and a foreground Inkling launch accepts `--gpu-roles` to reserve a game card or split the model across up to four NVIDIA cards by physical GPU UUID. The local launcher reports the resolved `CUDA_VISIBLE_DEVICES` in its plan, and the host's GPU-busy check now reads every card instead of only the primary one.
+
+The GGUF headers were read back over HTTP ranges: 704 tensors with architecture `inkling2_loop`, 120 Q8_0 attention matrices, 57 BF16 tensors and per-quant routed-expert type counts summing to 24.46e9 weights. The planner's expert byte figures come from those headers; its dense/trunk figures are carried over from the shared GGUF path. No file was downloaded, loaded or generated from in this release, and no new speed or quality measurement is claimed. The earlier fqoir hybrid produced incorrect text on the native path, so `releaseQualified=false` remains. The card-role change was covered by 20 passing focused tests; one older ARM64 MMQ assertion and the wider pre-existing failures listed in the implementation log are not part of this qualification.
+
+The 0.8.13 measurements below were made on the previous published build. They are retained as historical measurements and were not repeated for 0.8.14.
+
 ## 0.8.13 Windows candidate
 
 The Inkling CUDA engine groups independent split-stage state transfers through pinned system memory and submits them with the CUDA 13.5 batch copy API. The change applies to paths where the GPUs cannot use peer access. The engine retries a smaller pinned allocation when the larger allocation runs out of memory.

@@ -6,11 +6,11 @@ Hakua / Strata は Windows でローカルモデルを使うためのデスク�
 
 ## Windows にインストール・上書きする
 
-Strata をタスクトレイから終了し、普段使っている Windows アカウントで x64 インストーラーを実行します。上書き後も、これまでのモデル保存先、チャット、設定を使えます。オフライン版には同じインストーラーと、標準・Inkling 用の CUDA エンジンが入っています。モデルの重みは別途入手してください。[Windows インストーラー](https://github.com/zapabob/Strata/releases/download/v0.8.13/Strata-0.8.13-windows-x64-setup.exe) · [チェックサムとオフライン版](https://github.com/zapabob/Strata/releases/tag/v0.8.13) · [導入ガイド](docs/HAKUA_INSTALL.md)
+Strata をタスクトレイから終了し、普段使っている Windows アカウントで x64 インストーラーを実行します。上書き後も、これまでのモデル保存先、チャット、設定を使えます。オフライン版には同じインストーラーと、標準・Inkling 用の CUDA エンジンが入っています。モデルの重みは別途入手してください。[Windows インストーラー](https://github.com/zapabob/Strata/releases/download/v0.8.14/Strata-0.8.14-windows-x64-setup.exe) · [チェックサムとオフライン版](https://github.com/zapabob/Strata/releases/tag/v0.8.14) · [導入ガイド](docs/HAKUA_INSTALL.md)
 
 ## Inkling の CUDA 高速化
 
-0.8.13 では、GPU 間のデータがシステムメモリを経由するときに一括転送を使います。RTX 5060 Ti と RTX 3080 の単体試験では、1トークン相当の転送時間の中央値が 521 µs から 128 µs になりました。fqoir 版 Inkling GGUF では、適応型転送が `Evolved GPU 0/1 transfer` を記録し、8,171トークンの Pagoda 入力で最適化なしと同じ出力ハッシュになりました。KV を VRAM に確保した両 GPU では中央のコードを正確に取得し、入力処理 321.79、生成 31.01 tokens/s でした。RTX 5060 Ti 1枚では 506.90 と 47.13 tokens/s です。自動配置は両 GPU を保持し、CUDA Graph は別の KV 構成で捕获しました。HTML は 8,192 トークンの出力上限までに完成しませんでした。[測定条件](docs/HAKUA_RELEASE.md#0813-windows-candidate)
+0.8.14 では、Abiray 版 Unbound v3.1 の GGUF 4種を Inkling のモデル一覧に追加し、フォアグラウンド起動で `--gpu-roles` によりゲーム用カードを予約したり、最大4枚の NVIDIA カードにモデルを分割できるようにしました。0.8.13 のエンジンは、GPU 間のデータがシステムメモリを経由するときに一括転送を使います。RTX 5060 Ti と RTX 3080 の単体試験では、1トークン相当の転送時間の中央値が 521 µs から 128 µs になりました。fqoir 版 Inkling GGUF では、適応型転送が `Evolved GPU 0/1 transfer` を記録し、8,171トークンの Pagoda 入力で最適化なしと同じ出力ハッシュになりました。KV を VRAM に確保した両 GPU では中央のコードを正確に取得し、入力処理 321.79、生成 31.01 tokens/s でした。RTX 5060 Ti 1枚では 506.90 と 47.13 tokens/s です。自動配置は両 GPU を保持し、CUDA Graph は別の KV 構成で捕获しました。HTML は 8,192 トークンの出力上限までに完成しませんでした。これらの数値は 0.8.13 での測定で、0.8.14 では再測定していません。[測定条件](docs/HAKUA_RELEASE.md#0813-windows-candidate)
 
 ## モデルと会話コンテキストを選ぶ
 
@@ -19,6 +19,8 @@ Strata をタスクトレイから終了し、普段使っている Windows ア�
 **Inkling 2 Mini CHiPS** を直接使うには、Inkling 用 CUDA エンジンを導入し、「モデル」→「ローカルのモデルファイルを使う」から完全な `.strata` ファイルを選んで、ファイルの確認と読み込みに進みます。後から会話コンテキストを変えるときは、同じカスタムモデルを選んで読み込み直すと、元のファイルやフォルダーを再利用できます。Inkling の設定上限は **1M（1,048,576 トークン）** です。実際に扱える入力長は、エンジンと空きメモリに左右されます。[CHiPS の導入手順](docs/HAKUA_INSTALL.md#inkling-2-mini-chips) · [モデル配布元](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated) · [実機での検証範囲](docs/HAKUA_RELEASE.md)
 
 **fqoir 版 GSQ-RCO-IQ3_S OpenUncensored** は、11.43 GB の GGUF を `start-inkling-gguf.ps1` で起動します。「設定」→「モデル」で OpenAI Chat Completions のカスタム接続を追加し、`http://127.0.0.1:18512/v1` を指定すると、チャットのモデル選択に表示されます。推論にはこの PC の GPU と llama.cpp を使います。[GGUF と画像プロジェクター](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF) · [起動コマンドと GPU の選び方](docs/HAKUA_INSTALL.md#inkling-gsq-rco-iq3_s-gguf)
+
+**Abiray 版 Unbound v3.1 GSQ-RCO GGUF** は、Inkling のモデル一覧から `Unbound-v3.1-IQ3_S`、`IQ3_XXS`、`Q2_K_XL`、`IQ2_S` を選びます。4つのファイルはいずれも ISTA-DASLab の GSQ-RCO エキスパートを保ち、Unbound v3.1 のアテンション行列を加えたものです。ダウンロードは発行元の1コミットに固定されます。ネイティブ経路での生成品質は未測定なので、回答がおかしい場合はローカルの llama.cpp 接続を使ってください。[サイズと制限](docs/MODELS.md#inkling-2-mini) · [カード役割の指定](docs/MULTI_GPU.md)
 
 32K 設定での生成速度は、RTX 5060 Ti 16 GB 単体で **44.06 トークン/秒**、RTX 3080 10 GB を加えた2枚で **8.92 トークン/秒**でした。どちらも計測した3回すべてで 1 から 50 まで正しく数え、青と緑の画像を識別できました。この構成で短いチャットを使うなら、5060 Ti 単体が速く動きます。[測定条件と長い入力の結果](docs/HAKUA_RELEASE.md)
 

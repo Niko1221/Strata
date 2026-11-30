@@ -869,6 +869,20 @@ INKLING_COMMUNITY_SOURCES = {
         "sha256": {inkling_family.GSQ_IQ3S_FILE: inkling_family.GSQ_IQ3S_PIN},
         "dflash2": inkling_family.DFLASH2_FILE,                 # the one drafter: fetched beside the model (no DSpark file, no mtp.safetensors)
     },
+    "unbound": {
+        "title": "Inkling-2-Mini (Unbound v3.1 GSQ-RCO GGUF, Abiray)",
+        "repo": inkling_family.UNBOUND_REPO,
+        "format": "gguf",
+        "arch": "inkling2_loop",
+        "exe": "component:strata-inkling",
+        "recommended_default": False,
+        "credit": inkling_family.BUILD_CREDIT["Unbound-v3.1-IQ3_S"],
+        "models": {b: {"file": inkling_fit.BUILDS[b]["file"], "ram_gb": int(-(-inkling_fit.BUILDS[b]["footprint_gb"] // 1)),
+                       "about": inkling_family.BUILD_ABOUT[b]} for b in ("Unbound-v3.1-IQ3_S", "Unbound-v3.1-IQ3_XXS",
+                                                                         "Unbound-v3.1-Q2_K_XL", "Unbound-v3.1-IQ2_S")},
+        "sha256": dict(inkling_family.UNBOUND_FILES),
+        "dflash2": inkling_family.DFLASH2_FILE,
+    },
     "gguf": {
         "title": "Inkling-2-Mini (Unsloth UD-Q4_K_XL GGUF)",
         "repo": inkling_family.UNSLOTH_REPO,
