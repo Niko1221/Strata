@@ -74,6 +74,8 @@ struct Manifest {
     std::unordered_map<std::string, TensorInfo> sec2;   // Section 2: rank map, lookahead routers, screen head
     std::string chat_template, tokenizer_json, model_type, family;
     int n_moe = 0, n_experts_per_layer = 0;
+    std::vector<int> dfly_taps;   // manifest "drafter": the target layers whose residual the DFly drafter reads ({5, 17, 23, 29, 41} on the real file)
+    int dfly_block = 0;           // "drafter".block_size (8)
 
     const TensorInfo* find(const std::string& n) const { auto it = trunk.find(n); return it == trunk.end() ? nullptr : &it->second; }
     const TensorInfo* find2(const std::string& n) const { auto it = sec2.find(n); return it == sec2.end() ? nullptr : &it->second; }
@@ -143,6 +145,11 @@ inline bool parse_manifest(const std::string& text, Manifest& m, std::string& er
         m.n_experts_per_layer = detail::geti(man, "n_experts_per_layer", c.n_exp);
         detail::load_table(man.get("trunk_tensors"), m.trunk);
         detail::load_table(man.get("section2_tensors"), m.sec2);
+        if (const json::JVal* dr = man.get("drafter")) {
+            m.dfly_block = detail::geti(*dr, "block_size", 0);
+            if (const json::JVal* tl = dr->get("tap_layers"))
+                for (const auto& v : tl->a) m.dfly_taps.push_back(static_cast<int>(v.i()));
+        }
         if (keep_text) {
             if (const json::JVal* t = man.get("chat_template")) m.chat_template = t->str();
             if (const json::JVal* t = man.get("tokenizer_json")) m.tokenizer_json = t->str();

@@ -86,6 +86,49 @@ struct Ling32Engine::StageCtx {
     int* h_pos = nullptr;       // pinned source of that copy
     void set_pos(int pos) { *h_pos = pos; cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st); }
     bool la_enabled = false;
+    // speculative decoding (DFly): see Ling32Engine::spec_*
+    DflyDrafter dfly;
+    SpecParams sp;
+    int sB = 0;                                  // drafted slots per block
+    float* taps = nullptr;                       // [Nmax][n_taps][D]: the residual at the tap layers
+    std::vector<int> tap_at;                     // layer -> tap index, -1 if none
+    bool taps_on = false, tap_pre = false;
+    float *snapS = nullptr, *snapH = nullptr;    // per-token KDA state snapshots [n_kda][snap_slots][S_sz]; conv history sequences [n_kda][3][C][ext_len]
+    int snap_slots = 0, ext_len = 0;
+    bool snap_active = false;                    // the running step is a verify batch: the KDA layers record snapshots
+    float* tv = nullptr;
+    int* ti = nullptr;                           // top-K of the verify rows [(sB + 1)][64]
+    int Kt = 1;
+    int* h_out = nullptr;                        // pinned copy of the result record (16 ints)
+    int h_dnext = 0;
+    bool upd_hook = false, upd_skip = false;     // forward(): append the drafter update after the body (prefill), unless this chunk is outside the drafter's window
+    float* tapn = nullptr;                       // scratch for a tap that goes through the final norm
+    void copy_tap(int j, int N) {
+        const float* src = x;
+        if ((sp.tap_norm >> j) & 1) { gpu::rmsnorm(x, m.final_norm, c.eps, tapn, N, D, st); src = tapn; }
+        cudaMemcpy2DAsync(taps + static_cast<size_t>(j) * D, static_cast<size_t>(c.D) * sizeof(float) * dfly.taps().size(), src, static_cast<size_t>(D) * sizeof(float), static_cast<size_t>(D) * sizeof(float), N,
+                          cudaMemcpyDeviceToDevice, st);
+    }
+    void enqueue_cycle(int N, int K);
+    // the maker's online controller (guide 4.4): K_max for the next block from the EMA of the first-draft acceptance and the tier
+    float ema = 0.70f;
+    int cooldown = 0, h_K = 0;
+    int select_k() const {
+        if (!sp.adaptive) return sp.block;
+        if (cooldown > 0) return 0;
+        if (sp.tier == 2 && !sp.turbo_ssd && sp.experts_per_layer < 140) return 0;
+        if (sp.tier == 1 && sp.experts_per_layer < 60 && ema < 0.72f) return 0;
+        int k = ema < 0.42f ? 0 : ema < 0.62f ? 1 : ema < 0.78f ? 2 : 3;
+        return std::min(k, sp.block);
+    }
+    void ctrl_update(int drafted, int accepted) {
+        if (drafted <= 0) { if (cooldown > 0) --cooldown; return; }
+        ema = 0.90f * ema + 0.10f * (accepted >= 1 ? 1.0f : 0.0f);
+        if (ema < 0.35f) { cooldown = 16; ema = 0.50f; }
+    }
+    int* d_uniq = nullptr;                       // diagnostics: per MoE layer, the sum over verify steps of the distinct routed experts of the batch
+    long uniq_calls = 0;
+    bool uniq_on = false;
     // profiling: event marks between sections
     enum Lab { L_EMBED, L_KDA_PROJ, L_KDA_REC, L_KDA_OUT, L_MLA_PROJ, L_MLA_ATT, L_MLA_OUT, L_DENSE, L_ROUTER, L_SHARED, L_MOE_GU, L_MOE_DN, L_HEAD, L_N };
     static constexpr const char* kLabName[L_N] = {"embedding", "KDA projections", "KDA recurrence", "KDA o_proj", "MLA projections", "MLA attention", "MLA out + dense", "dense MLP",
@@ -221,6 +264,9 @@ struct Ling32Engine::StageCtx {
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
         graphs.clear();
         gpu::moe_tc_free(tcw);
+        dfly.destroy();
+        f(taps); f(tapn); f(snapS); f(snapH); f(tv); f(ti); f(d_uniq);
+        if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         f(d_pos);
         f(ysh);
         if (st2) cudaStreamDestroy(st2);
@@ -266,11 +312,17 @@ struct Ling32Engine::StageCtx {
         gemv(K.qkvfg, a, N, proj, 5 * C, false);
         gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
         mark(L_KDA_PROJ);
+        float *sn = nullptr, *he = nullptr;
+        if (snap_active && N > 1) {   // speculative verify: per-token snapshots (the sequential recurrence, the one a single decode step runs)
+            const size_t k = static_cast<size_t>(S[il] - S_pool) / S_sz;
+            sn = snapS + k * snap_slots * S_sz;
+            he = snapH + k * 3 * C * ext_len;
+        }
         if (!(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && E.opt.fuse_kda) {
-            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st);
+            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len);
         } else {
-            gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st);
-            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st);
+            gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st, he, ext_len);
+            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn);
         }
         mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);
@@ -353,6 +405,7 @@ struct Ling32Engine::StageCtx {
         // branch B (st): router
         gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
         gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
+        if (uniq_on && N > 1) gpu::count_unique(ridx, N * c.top_k, c.n_exp, d_uniq + il, st);
         if (h_ridx[il]) {
             cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_rw[il], rw, static_cast<size_t>(N) * c.top_k * sizeof(float), cudaMemcpyDeviceToHost, st);
@@ -431,7 +484,9 @@ struct Ling32Engine::StageCtx {
         mark(L_EMBED);
         for (int il = layer_first; il < layer_last; ++il) {
             if (E.opt.capture) capture_in(il, N);
+            if (taps_on && tap_pre && tap_at[il] >= 0) copy_tap(tap_at[il], N);
             layer(il, N, pos0);
+            if (taps_on && !tap_pre && tap_at[il] >= 0) copy_tap(tap_at[il], N);
             if (E.opt.capture) capture_out(il, N);
         }
         if (has_head && n_logits > 0) {
@@ -590,6 +645,11 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
     }
+    if (spec_on_ && I.upd_hook && !I.upd_skip) {   // prefill under speculation: the drafter's conditioning rows of this chunk
+        I.dfly.update(I.taps, N);
+        I.dfly.set_nacc(N, 0, N - 1);
+        I.dfly.commit();
+    }
     cudaError_t e = cudaStreamSynchronize(I.st);
     I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
@@ -652,6 +712,245 @@ void Ling32Engine::checkpoint() {
         cudaStreamSynchronize(I.st);
     }
     ckpt_pos_ = pos_;
+}
+
+// ================================================================================================ speculative decoding (DFly)
+DflyDrafter* Ling32Engine::drafter() { return (p_ && !p_->stages.empty()) ? &p_->stages.front()->dfly : nullptr; }
+
+// ms per DflyDrafter::draft() with K slots rolled out (the backbone, the screen head sweep and D-cut), eager, from the current drafter state
+double Ling32Engine::debug_time_draft(int K, int reps) {
+    StageCtx& I = *p_->stages.front();
+    cudaEvent_t a, b;
+    cudaEventCreate(&a); cudaEventCreate(&b);
+    I.dfly.draft(I.h, I.ids, K);
+    cudaStreamSynchronize(I.st);
+    // as a captured graph: what the cycle graph pays (no launch gaps)
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ex = nullptr;
+    if (cudaStreamBeginCapture(I.st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+        I.dfly.draft(I.h, I.ids, K);
+        if (cudaStreamEndCapture(I.st, &g) == cudaSuccess && g) cudaGraphInstantiate(&ex, g, 0ULL);
+        if (g) cudaGraphDestroy(g);
+    }
+    cudaGetLastError();
+    cudaGraphLaunch(ex, I.st);
+    cudaStreamSynchronize(I.st);
+    cudaEventRecord(a, I.st);
+    for (int r = 0; r < reps; ++r) cudaGraphLaunch(ex, I.st);
+    cudaEventRecord(b, I.st);
+    cudaEventSynchronize(b);
+    if (ex) cudaGraphExecDestroy(ex);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    return ms / reps;
+}
+
+std::string Ling32Engine::debug_profile_draft(int K, int reps) { return p_->stages.front()->dfly.profile_report(p_->stages.front()->h, p_->stages.front()->ids, K, reps); }
+
+void Ling32Engine::spec_diag(bool on) {
+    StageCtx& I = *p_->stages.front();
+    if (on && !I.d_uniq) { cudaMalloc(reinterpret_cast<void**>(&I.d_uniq), static_cast<size_t>(m_->cfg.n_layers) * sizeof(int)); }
+    if (I.d_uniq) cudaMemset(I.d_uniq, 0, static_cast<size_t>(m_->cfg.n_layers) * sizeof(int));
+    I.uniq_on = on;
+    I.uniq_calls = 0;
+}
+
+double Ling32Engine::spec_unique_experts() {   // mean over the MoE layers and the verify steps with N > 1
+    StageCtx& I = *p_->stages.front();
+    if (!I.d_uniq || !I.uniq_calls) return 0.0;
+    std::vector<int> h(m_->cfg.n_layers);
+    cudaMemcpy(h.data(), I.d_uniq, h.size() * sizeof(int), cudaMemcpyDeviceToHost);
+    double s = 0;
+    for (int il = m_->cfg.first_k_dense; il < m_->cfg.n_layers; ++il) s += h[il];
+    return s / (static_cast<double>(m_->cfg.n_moe()) * I.uniq_calls);
+}
+
+// median wall time (ms) of forward() on N tokens, repeated from the same state (checkpoint / restore)
+double Ling32Engine::debug_time_forward(const int* ids, int N, int reps, std::string& err) {
+    std::vector<double> t;
+    checkpoint();
+    for (int r = 0; r < reps + 2; ++r) {
+        if (!forward(ids, N, N, nullptr, err)) return -1;
+        if (r >= 2) t.push_back(last_forward_ms);
+        restore();
+    }
+    std::sort(t.begin(), t.end());
+    return t[t.size() / 2];
+}
+
+bool Ling32Engine::debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    const int D = m_->cfg.D, nt = static_cast<int>(m_->dfl.taps.size());
+    reset();
+    taps.clear();
+    hfin.clear();
+    for (int t0 = 0; t0 < n; t0 += I.Nmax) {
+        const int nn = std::min(I.Nmax, n - t0);
+        if (!forward(ids + t0, nn, nn, nullptr, err)) return false;
+        const size_t a = taps.size(), b = hfin.size();
+        taps.resize(a + static_cast<size_t>(nn) * nt * D);
+        hfin.resize(b + static_cast<size_t>(nn) * D);
+        cudaMemcpy(taps.data() + a, I.taps, static_cast<size_t>(nn) * nt * D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hfin.data() + b, I.h, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    return true;
+}
+
+void Ling32Engine::spec_shutdown() {
+    if (!p_) return;
+    StageCtx& I = *p_->stages.front();
+    cudaStreamSynchronize(I.st);
+    for (auto it = I.graphs.begin(); it != I.graphs.end();) {   // the speculative cycle graphs (key >= 2^40) refer to the buffers freed below
+        if (it->first >= (1L << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
+    }
+    for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
+    I.dfly.destroy();
+    auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
+    f(I.taps); f(I.tapn); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
+    if (I.h_out) { cudaFreeHost(I.h_out); I.h_out = nullptr; }
+    I.taps_on = false;
+    spec_on_ = false;
+}
+
+bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    const Cfg& c = m_->cfg;
+    if (spec_on_) spec_shutdown();
+    if (p_->stages.size() > 1) { err = "speculative decoding runs on a single stage (one device) for now"; return false; }
+    if (!m_->dfl.loaded) { err = "speculative decoding needs the drafter (load the model with load_dfly)"; return false; }
+    I.sp = p;
+    I.sB = std::min(p.block, m_->dfl.B);
+    if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
+    if (opt.lookahead || opt.capture || provider_) { err = "speculative decoding is not combined with lookahead / capture / an expert provider yet"; return false; }
+    I.tap_at.assign(c.n_layers, -1);
+    const int nt = static_cast<int>(m_->dfl.taps.size());
+    for (int j = 0; j < nt; ++j) I.tap_at[m_->dfl.taps[j]] = j;
+    I.tap_pre = p.tap_after == 0;
+    I.snap_slots = I.sB;
+    I.ext_len = 3 + I.sB + 1;
+    I.Kt = p.temp > 0.0f ? std::max(1, std::min(p.top_k, 64)) : 1;
+    bool ok = I.alloc(I.tapn, static_cast<size_t>(I.Nmax) * c.D, err) && I.alloc(I.taps, static_cast<size_t>(I.Nmax) * nt * c.D, err) && I.alloc(I.snapS, static_cast<size_t>(I.n_kda) * I.snap_slots * I.S_sz, err) &&
+              I.alloc(I.snapH, static_cast<size_t>(I.n_kda) * 3 * I.C * I.ext_len, err) && I.alloc(I.tv, static_cast<size_t>(I.sB + 1) * 64, err) && I.alloc(I.ti, static_cast<size_t>(I.sB + 1) * 64, err) &&
+              cu(cudaMallocHost(reinterpret_cast<void**>(&I.h_out), 16 * sizeof(int)), "pinned", err);
+    if (!ok) return false;
+    SpecParams q = p;
+    q.block = I.sB;
+    if (!I.dfly.init(*m_, q, I.Nmax, opt.max_ctx, I.st, err)) return false;
+    I.taps_on = true;
+    spec_on_ = true;
+    sstats_ = SpecStats{};
+    return true;
+}
+
+bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    const Cfg& c = m_->cfg;
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    reset();
+    I.dfly.reset();
+    const int W = I.sp.ctx_window;
+    I.upd_hook = true;
+    for (int t0 = 0; t0 < n; t0 += chunk) {
+        const int nn = std::min(chunk, n - t0);
+        const bool last = t0 + nn >= n;
+        I.upd_skip = W > 0 && t0 + nn <= n - W;      // a chunk entirely before the drafter's window is never read
+        if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
+    }
+    I.upd_hook = false;
+    I.upd_skip = false;
+    gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
+    gpu::spec_first(I.dfly.cfg_dev(), I.dfly.state(), I.tv, I.ti, I.Kt, I.ids, I.st);
+    I.ema = 0.70f; I.cooldown = 0;
+    I.h_K = I.select_k();
+    I.dfly.draft(I.h, I.ids, I.h_K);
+    cudaMemcpyAsync(I.h_out, I.dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, I.st);
+    const cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("spec_start: ") + cudaGetErrorString(e); return false; }
+    first_token = I.h_out[1];
+    I.h_dnext = I.h_out[10];
+    sstats_.first_tokens++;
+    return true;
+}
+
+void Ling32Engine::StageCtx::enqueue_cycle(int N, int K) {
+    const Cfg& cc = c;
+    snap_active = N > 1;
+    enqueue_body(N, N, 0);
+    snap_active = false;
+    gpu::topk_rows(logits, N, cc.V, cc.V, Kt, tv, ti, st);
+    gpu::spec_accept(dfly.cfg_dev(), dfly.state(), tv, ti, Kt, N, ids, dfly.q_tok(), dfly.q_p(), dfly.q_n(), st);
+    if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, dfly.state(), st);
+    gpu::pos_advance(d_pos, dfly.state(), st);
+    dfly.update(taps, N);
+    dfly.commit();
+    dfly.draft(h, ids, K);
+    cudaMemcpyAsync(h_out, dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
+}
+
+bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    int N = std::min(I.h_dnext + 1, I.sB + 1);
+    N = std::min(N, opt.max_ctx - pos_);
+    if (N < 1) { err = "context full"; return false; }
+    const int Knext = I.select_k();    // slots the end of this cycle rolls out for the next one
+    const auto t0 = std::chrono::steady_clock::now();
+    if (spec_inject && N > 1) {
+        std::vector<int> d(N - 1, 0);
+        cudaMemcpyAsync(d.data(), I.ids + 1, static_cast<size_t>(N - 1) * sizeof(int), cudaMemcpyDeviceToHost, I.st);
+        cudaStreamSynchronize(I.st);
+        spec_inject(N - 1, d);
+        cudaMemcpyAsync(I.ids + 1, d.data(), static_cast<size_t>(N - 1) * sizeof(int), cudaMemcpyHostToDevice, I.st);
+        cudaStreamSynchronize(I.st);
+    }
+    I.set_pos(pos_);
+    const bool use_graph = opt.cuda_graph;
+    bool done = false;
+    if (use_graph) {
+        const long key = (1L << 40) + static_cast<long>(N) * 64 + Knext;
+        auto it = I.graphs.find(key);
+        if (it == I.graphs.end() && I.graph_seen.count(key)) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            if (cudaStreamBeginCapture(I.st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                I.enqueue_cycle(N, Knext);
+                if (cudaStreamEndCapture(I.st, &g) == cudaSuccess && g && cudaGraphInstantiate(&ex, g, 0ULL) == cudaSuccess) it = I.graphs.emplace(key, ex).first;
+                if (g) cudaGraphDestroy(g);
+            }
+            cudaGetLastError();
+        }
+        if (it != I.graphs.end()) {
+            cudaGraphLaunch(it->second, I.st);
+            done = true;
+        } else {
+            I.graph_seen.insert(key);
+        }
+    }
+    if (!done) I.enqueue_cycle(N, Knext);
+    const cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("spec_cycle: ") + cudaGetErrorString(e); return false; }
+    const cudaError_t e2 = cudaGetLastError();
+    if (e2 != cudaSuccess) { err = std::string("spec_cycle: ") + cudaGetErrorString(e2); return false; }
+    if (I.uniq_on && N > 1) I.uniq_calls++;
+    const int a = I.h_out[0];
+    if (a < 0 || a > N - 1) { err = "spec_cycle: corrupt result record"; return false; }
+    committed.assign(I.h_out + 1, I.h_out + 1 + a + 1);
+    pos_ += a + 1;
+    I.h_dnext = I.h_out[10];
+    sstats_.cycles++;
+    sstats_.committed += a + 1;
+    sstats_.drafted += N - 1;
+    sstats_.accepted += a;
+    sstats_.pos_hit[std::min(a, 16)]++;
+    if (N > 1) { sstats_.a0_n++; sstats_.a0_hit += a >= 1 ? 1 : 0; }
+    sstats_.k_used[std::min(N - 1, 16)]++;
+    I.ctrl_update(N - 1, a);
+    I.h_K = Knext;
+    last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    sstats_.verify_ms += last_forward_ms;
+    return true;
 }
 
 void Ling32Engine::restore() {

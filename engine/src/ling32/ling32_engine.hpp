@@ -6,6 +6,7 @@
 // rewind them (a speculative verify that accepts a prefix restores and re-runs it).
 #pragma once
 
+#include "ling32_dfly.hpp"
 #include "ling32_model.hpp"
 #include "strata/ling32/ling32_lookahead.hpp"
 
@@ -77,6 +78,29 @@ public:
     void checkpoint();                  // snapshot of the KDA states, conv histories and pos
     void restore();                     // back to the last checkpoint
 
+    // ---- speculative decoding with the DFly drafter (P3; needs the model loaded with LoadOptions::load_dfly).  One engine, one sequence.
+    // spec_init allocates the drafter, the per-token KDA snapshots and the tap buffer.  spec_start resets the engine, prefills the prompt (chunks of `chunk`, the drafter's cache is
+    // filled on the way), samples the first token and drafts the first block.  Each spec_cycle() verifies the current block in ONE target step (a captured CUDA graph with
+    // opt.cuda_graph), accepts / samples on the GPU, rolls the KDA state back to the accepted prefix, appends to the drafter's cache and drafts the next block; it hands back
+    // the committed tokens (accepted drafts then the bonus token).  Output tokens: first token, then the cycles' tokens in order.
+    bool spec_init(const SpecParams& p, std::string& err);
+    bool spec_active() const { return spec_on_; }
+    // diagnostics: run `ids` through the target (chunks, taps on) and return the tap rows [n][n_taps][D] and the final-normed hidden rows [n][D]
+    bool debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err);
+    double debug_time_draft(int K, int reps);   // ms per draft() rolling out K slots (needs a started spec run)
+    std::string debug_profile_draft(int K, int reps);   // per-stage GPU time of draft(K)
+    void spec_diag(bool on);              // count the distinct routed experts of every verify batch
+    double spec_unique_experts();         // their mean per MoE layer and verify step
+    double debug_time_forward(const int* ids, int N, int reps, std::string& err);
+    void spec_shutdown();               // free the drafter / snapshots (spec_init may be called again with other parameters)
+    bool spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err);
+    bool spec_cycle(std::vector<int>& committed, std::string& err);
+    const SpecStats& spec_stats() const { return sstats_; }
+    void spec_reset_stats() { sstats_ = SpecStats{}; }
+    DflyDrafter* drafter();
+    // test hook (greedy identity with controlled acceptance): called before each verify with the number of drafted tokens; may overwrite the drafts the drafter produced
+    std::function<void(int n_drafts, std::vector<int>& drafts)> spec_inject;
+
     void set_demand_sink(DemandSink* sink) { sink_ = sink; }
     // Expert store hook (Mode B / C, tiering). Called in every MoE layer right after the router, on the compute stream, before the routed-expert kernels. The provider returns the
     // device table of slab addresses (indexed by the global expert id = (il - first_k_dense) * n_exp + e) that the kernels of this layer read; it may enqueue copies or waits on
@@ -119,6 +143,8 @@ private:
     ExpertProvider* provider_ = nullptr;
     LookaheadStats stats_;
     std::vector<LayerCapture> cap_;
+    bool spec_on_ = false;
+    SpecStats sstats_;
 };
 
 }  // namespace strata::ling32

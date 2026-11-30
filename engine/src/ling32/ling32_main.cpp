@@ -143,6 +143,25 @@ struct RunOpts {
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
     std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
+    // speculative decoding with the DFly drafter
+    bool spec = false;                  // --spec dfly
+    int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
+    float spec_cut = 0.0f;              // --spec-cut F: D-cut threshold on the confidence product (0 = verify the whole block)
+    int spec_ctx = 96;                  // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
+    bool spec_rerank = true;            // --spec-rerank 0|1
+    int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
+    bool spec_diag = false;             // --spec-diag (with --spec dfly --ids ...): the checklist of the maker's guide
+    bool spec_split = true;             // --spec-split 0|1: split-K GEMV for the drafter
+    bool spec_q8 = false;               // --spec-q8 0|1: Q8_1 activations for the drafter backbone
+    bool spec_tc = false;                // --spec-tc 0|1: tensor-core GEMM for the drafter backbone
+    bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
+    std::string dump_cache;             // --dump-cache DIR (spec generation from --ids / --tokens): the drafter's cache rows of layers 0 and 4 after the run + the full token sequence
+    std::string dump_taps;            // --dump-taps DIR (with --spec dfly and --ids / --tokens): taps.f32 [n][5][D], hfin.f32 [n][D], ids.i32
+    std::string spec_sweep;            // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
+    std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
+    float spec_oracle_err = 0.3f;
+    std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
+    int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -410,6 +429,51 @@ void print_lookahead(const Ling32Engine& E, const Cfg& c, const std::string& jso
     if (!json_path.empty()) write_text(json_path, js.str());
 }
 
+// speculative generation: first token + cycles until `gen` tokens or a stop token (tokens past the stop are dropped, like the baseline loop)
+bool spec_generate(Ling32Engine& E, const RunOpts& o, const std::vector<int>& prompt, int gen, std::vector<int>& out, double& t_prefill, double& t_gen, std::string& err) {
+    out.clear();
+    std::vector<int> oracle;
+    std::mt19937 orng(12345);
+    if (!o.spec_oracle.empty()) {
+        std::ifstream of(o.spec_oracle);
+        std::stringstream ss;
+        ss << of.rdbuf();
+        oracle = parse_ids(ss.str());
+        E.spec_inject = [&](int n, std::vector<int>& d) {
+            for (int j = 0; j < n; ++j) {
+                const size_t at = out.size() + j;   // d_j predicts output position out.size() + j
+                const bool bad = at >= oracle.size() || std::uniform_real_distribution<float>(0, 1)(orng) < o.spec_oracle_err;
+                d[j] = bad ? static_cast<int>(orng() % 400) + 10 : oracle[at];
+            }
+        };
+    }
+    const double t0 = now_s();
+    int first = 0;
+    if (!E.spec_start(prompt.data(), static_cast<int>(prompt.size()), o.chunk, first, err)) return false;
+    t_prefill = now_s() - t0;
+    const double t1 = now_s();
+    if (gen > 0) out.push_back(first);
+    bool done = gen <= 1 || is_stop(o, first);
+    std::vector<int> com;
+    while (!done) {
+        if (!E.spec_cycle(com, err)) return false;
+        for (int t : com) {
+            out.push_back(t);
+            if (is_stop(o, t) || static_cast<int>(out.size()) >= gen) { done = true; break; }
+        }
+    }
+    t_gen = now_s() - t1;
+    E.spec_inject = nullptr;
+    return true;
+}
+
+void print_spec_stats(const SpecStats& s, double t_gen, size_t ntok) {
+    std::printf("spec: %ld verify cycles, %.3f tokens / verify, acceptance %.3f (%ld of %ld drafted), %.1f tok/s over %zu tokens; accepted-length histogram:", s.cycles, s.tokens_per_verify(), s.acceptance(), s.accepted,
+                s.drafted, ntok / std::max(1e-9, t_gen), ntok);
+    for (int i = 0; i < 10; ++i) std::printf(" %ld", s.pos_hit[i]);
+    std::printf("\n");
+}
+
 int cmd_run(const RunOpts& o) {
     std::string err;
     Ling32File f;
@@ -446,6 +510,7 @@ int cmd_run(const RunOpts& o) {
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
     lo.lock_mapped = o.lock_mapped;
+    lo.load_dfly = o.spec;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
     const double t0 = now_s();
@@ -501,6 +566,113 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
+    // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
+    auto spec_params = [&](const std::string& entry, std::string& label) {
+        SpecParams sp;
+        sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
+        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
+        std::stringstream es(entry);
+        std::string kv;
+        label.clear();
+        while (std::getline(es, kv, ',')) {
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "tap") sp.tap_after = v == "in" ? 0 : 1;
+            else if (k == "ctx") sp.ctx_window = std::atoi(v.c_str());
+            else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
+            else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "tc") sp.tc = std::atoi(v.c_str()) != 0;
+            else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
+            else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
+            else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
+            else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "label") label = v;
+        }
+        if (label.empty()) { label = entry; for (char& ch : label) if (ch == ',' || ch == '=') ch = '_'; }
+        return sp;
+    };
+    auto init_spec = [&](const SpecParams& sp) -> bool {
+        if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
+        std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
+                    sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
+        return true;
+    };
+    if (o.spec && o.jobs.empty() && o.genjobs.empty()) {
+        std::string lbl;
+        if (!init_spec(spec_params("", lbl))) return 1;
+    }
+    if (!o.genjobs.empty()) {   // continuation only, spec on or off: {"id","prompt_ids","gen"} per line -> DIR/<id>.gen.json (one directory per --spec-sweep entry)
+        std::vector<std::string> sweep;
+        if (o.spec && !o.spec_sweep.empty()) { std::stringstream ss(o.spec_sweep); std::string t; while (std::getline(ss, t, ';')) if (!t.empty()) sweep.push_back(t); }
+        else sweep.push_back("");
+        for (const std::string& entry : sweep) {
+        std::string label;
+        if (entry.find("spec=off") != std::string::npos) { E.spec_shutdown(); label = "base"; }   // the no-spec baseline of the same process
+        else if (o.spec) { if (!init_spec(spec_params(entry, label))) return 1; }
+        const std::string outdir = sweep.size() > 1 ? o.out + "/" + label : o.out;
+        if (sweep.size() > 1) std::printf("=== spec config %s\n", label.c_str());
+        std::filesystem::create_directories(outdir);
+        std::ifstream jf(o.genjobs);
+        std::string line;
+        long tot_tok = 0, tot_cyc = 0, tot_dr = 0, tot_acc = 0, tot_hist[17] = {};
+        double tot_s = 0;
+        while (std::getline(jf, line)) {
+            if (line.find('{') == std::string::npos) continue;
+            const json::JVal j = json::json_parse(line);
+            const std::string id = j.at("id").str();
+            std::vector<int> prompt, gen_ids;
+            for (const auto& v : j.at("prompt_ids").a) prompt.push_back(static_cast<int>(v.i()));
+            const int gen = j.get("gen") ? static_cast<int>(j.at("gen").i()) : 128;
+            double t_pre = 0, t_gen = 0;
+            if (E.spec_active()) {
+                E.spec_reset_stats();
+                if (!spec_generate(E, o, prompt, gen, gen_ids, t_pre, t_gen, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            } else {
+                E.reset();
+                std::vector<float> last;
+                const double ta = now_s();
+                if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                t_pre = now_s() - ta;
+                const double tb = now_s();
+                for (int i = 0; i < gen; ++i) {
+                    const int next = S.pick(last.data(), V);
+                    gen_ids.push_back(next);
+                    if (is_stop(o, next)) break;
+                    if (i + 1 < gen && !E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                }
+                t_gen = now_s() - tb;
+            }
+            std::ostringstream js;
+            const SpecStats& ss = E.spec_stats();
+            js << "{\"id\":\"" << id << "\",\"prompt_len\":" << prompt.size() << ",\"spec\":" << (E.spec_active() ? "true" : "false") << ",\"prefill_s\":" << t_pre << ",\"gen_s\":" << t_gen
+               << ",\"decode_tok_s\":" << (gen_ids.size() > 1 ? gen_ids.size() / std::max(1e-9, t_gen) : 0.0) << ",\"cycles\":" << ss.cycles << ",\"tokens_per_verify\":" << ss.tokens_per_verify() << ",\"acceptance\":"
+               << ss.acceptance() << ",\"drafted\":" << ss.drafted << ",\"accepted\":" << ss.accepted << ",\"gen_ids\":[";
+            for (size_t i = 0; i < gen_ids.size(); ++i) js << (i ? "," : "") << gen_ids[i];
+            js << "]}\n";
+            write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
+            std::printf("job %-12s prompt %5zu tok: prefill %.2f s, generated %zu tokens at %.1f tok/s", id.c_str(), prompt.size(), t_pre, gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen));
+            if (E.spec_active()) std::printf("  | %.2f tok/verify, acceptance %.3f", ss.tokens_per_verify(), ss.acceptance());
+            std::printf("\n");
+            tot_tok += static_cast<long>(gen_ids.size());
+            tot_s += t_gen;
+            tot_cyc += ss.cycles; tot_dr += ss.drafted; tot_acc += ss.accepted; for (int hh = 0; hh < 17; ++hh) tot_hist[hh] += ss.pos_hit[hh];
+        }
+        if (E.spec_active() && tot_cyc) {   // per-slot acceptance given all earlier slots accepted: P(a >= k + 1 | a >= k)
+            std::printf("accepted-length histogram (a = 0..8):");
+            for (int hh = 0; hh < 9; ++hh) std::printf(" %ld", tot_hist[hh]);
+            std::printf("\nper-slot conditional acceptance:");
+            long ge = tot_cyc;
+            for (int k = 0; k < 8; ++k) { long ge2 = 0; for (int hh = k + 1; hh < 17; ++hh) ge2 += tot_hist[hh]; std::printf(" %.2f", ge ? static_cast<double>(ge2) / ge : 0.0); ge = ge2; }
+            std::printf("\n");
+        }
+        std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
+        if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
+        std::printf("\n");
+        }
+        return 0;
+    }
 
     auto run_jobs = [&](Ling32Engine& E, const RunOpts& o, const std::string& outdir) -> int {
         std::filesystem::create_directories(outdir);
@@ -741,6 +913,101 @@ int cmd_run(const RunOpts& o) {
         std::printf("invariance: %d of %d rows bit-identical (N=1 steps vs one N=%d batch), worst |dlogit| %.3e\n", same, K, K, worst);
         return 0;
     }
+    if (E.spec_active() && o.spec_diag) {   // the maker's 60-second checklist (guide section 5): alpha_0, draft time, unique experts per layer, verify / single-token time
+        std::string e2;
+        std::vector<int> tok(ids.begin(), ids.end());
+        E.reset();
+        { int dummy = 0; (void)dummy; }
+        // target-only timings: one token and N tokens from the state after the prompt (no drafter involved)
+        std::vector<float> lg;
+        for (size_t t0 = 0; t0 < tok.size(); t0 += o.chunk) { const int n = static_cast<int>(std::min<size_t>(o.chunk, tok.size() - t0)); if (!E.forward(tok.data() + t0, n, 0, nullptr, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; } }
+        std::vector<int> probe(9, 1000);
+        for (int i = 0; i < 9; ++i) probe[i] = 1000 + 37 * i;
+        const double t1 = E.debug_time_forward(probe.data(), 1, 12, e2);
+        std::printf("DIAG t_single_tok %.3f ms (target decode step, forward() path%s)\n", t1, o.graph ? ", CUDA graph" : "");
+        for (int n : {2, 3, 4, 5, 9}) { const double tn = E.debug_time_forward(probe.data(), n, 12, e2); std::printf("DIAG t_verify(T=%d) %.3f ms = %.2fx t_single\n", n, tn, tn / t1); }
+        for (int K : {1, 2, 3, 8}) {
+            SpecParams sp;
+            sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
+            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
+            if (!E.spec_init(sp, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
+            E.spec_diag(true);
+            std::vector<int> out;
+            double tp = 0, tg = 0;
+            if (!spec_generate(E, o, ids, o.gen > 0 ? o.gen : 64, out, tp, tg, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
+            const SpecStats& ss = E.spec_stats();
+            const double td = E.debug_time_draft(K, 20);
+            if (K == 1 || K == 3) std::printf("%s", E.debug_profile_draft(K, 10).c_str());
+            std::printf("DIAG K_max=%d (cut %.2f): alpha_0 %.3f over %ld verifies, %.3f tokens / verify, acceptance %.3f, unique experts / layer %.1f (%.1f for the single token), t_draft %.3f ms, %.1f tok/s over %zu tokens\n", K, sp.cut,
+                        ss.alpha0(), ss.a0_n, ss.tokens_per_verify(), ss.acceptance(), E.spec_unique_experts(), 8.0, td, out.size() / std::max(1e-9, tg), out.size());
+        }
+        return 0;
+    }
+    if (E.spec_active() && !o.dump_taps.empty()) {   // the tap rows and final hidden rows of a token sequence (offline drafter experiments)
+        std::vector<float> tp, hf;
+        if (!E.debug_taps(ids.data(), static_cast<int>(ids.size()), tp, hf, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::filesystem::create_directories(o.dump_taps);
+        std::ofstream(o.dump_taps + "/taps.f32", std::ios::binary).write(reinterpret_cast<const char*>(tp.data()), static_cast<std::streamsize>(tp.size() * 4));
+        std::ofstream(o.dump_taps + "/hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
+        std::ofstream(o.dump_taps + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
+        std::printf("dumped %zu positions to %s\n", ids.size(), o.dump_taps.c_str());
+        return 0;
+    }
+    if (E.spec_active()) {
+        std::vector<int> out;
+        double t_pre = 0, t_gen = 0;
+        if (o.dist_n > 0) {   // N sampled continuations of the prompt: histogram of the first dist_len tokens (a distribution check against the no-spec sampler)
+            std::vector<std::vector<int>> toks;
+            for (int s = 0; s < o.dist_n; ++s) {
+                if (!spec_generate(E, o, ids, o.dist_len, out, t_pre, t_gen, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+                out.resize(o.dist_len, -1);
+                toks.push_back(out);
+            }
+            std::printf("DIST spec %d %d\n", o.dist_n, o.dist_len);
+            for (const auto& t : toks) { for (int v : t) std::printf("%d ", v); std::printf("\n"); }
+            print_spec_stats(E.spec_stats(), 1.0, 1);
+            return 0;
+        }
+        if (!spec_generate(E, o, ids, o.gen, out, t_pre, t_gen, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("prefill: %zu tokens in %.2f s (%.0f tok/s)\n", ids.size(), t_pre, ids.size() / std::max(1e-9, t_pre));
+        std::printf("generated %zu tokens in %.2f s (%.1f tok/s)\nGEN:", out.size(), t_gen, out.size() / std::max(1e-9, t_gen));
+        for (int t : out) std::printf(" %d", t);
+        std::printf("\n");
+        print_spec_stats(E.spec_stats(), t_gen, out.size());
+        if (!o.dump_cache.empty()) {   // the drafter cache against the rows a plain pass over the same tokens would produce (checked offline)
+            DflyDrafter* dr = E.drafter();
+            const int len = dr->cache_len();
+            std::filesystem::create_directories(o.dump_cache);
+            std::vector<int> all = ids;
+            all.insert(all.end(), out.begin(), out.end());
+            for (int li : {0, 4}) {
+                std::vector<float> rows;
+                dr->debug_cache(li, len, rows);
+                std::ofstream(o.dump_cache + "/cache" + std::to_string(li) + ".f32", std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * 4));
+            }
+            std::ofstream(o.dump_cache + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(all.data()), static_cast<std::streamsize>(all.size() * 4));
+            std::printf("drafter cache: %d rows after %zu prompt + %zu generated tokens (engine position %d)\n", len, ids.size(), out.size(), E.pos());
+        }
+        return 0;
+    }
+    if (o.dist_n > 0) {   // the same histogram from the baseline sampler (one process, one seed stream)
+        std::vector<int> out;
+        std::printf("DIST base %d %d\n", o.dist_n, o.dist_len);
+        for (int s = 0; s < o.dist_n; ++s) {
+            E.reset();
+            std::vector<float> last;
+            if (!prefill(E, o, ids, nullptr, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            out.clear();
+            for (int i = 0; i < o.dist_len; ++i) {
+                const int next = S.pick(last.data(), V);
+                out.push_back(next);
+                if (i + 1 < o.dist_len && !E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            }
+            for (int v : out) std::printf("%d ", v);
+            std::printf("\n");
+        }
+        return 0;
+    }
     E.reset();
     std::vector<float> last;
     const double tp = now_s();
@@ -852,6 +1119,25 @@ int main(int argc, char** argv) {
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
+        else if (a == "--spec") o.spec = nx() == "dfly";
+        else if (a == "--spec-block") o.spec_block = std::atoi(nx().c_str());
+        else if (a == "--spec-cut") o.spec_cut = static_cast<float>(std::atof(nx().c_str()));
+        else if (a == "--spec-ctx") o.spec_ctx = std::atoi(nx().c_str());
+        else if (a == "--spec-rerank") o.spec_rerank = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
+        else if (a == "--genjobs") o.genjobs = nx();
+        else if (a == "--spec-oracle") o.spec_oracle = nx();
+        else if (a == "--spec-sweep") o.spec_sweep = nx();
+        else if (a == "--dump-taps") o.dump_taps = nx();
+        else if (a == "--dump-cache") o.dump_cache = nx();
+        else if (a == "--spec-diag") o.spec_diag = true;
+        else if (a == "--spec-adaptive") o.spec_adaptive = true;
+        else if (a == "--spec-tc") o.spec_tc = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-q8") o.spec_q8 = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-split") o.spec_split = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
+        else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
+        else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--top-k") o.top_k = std::atoi(nx().c_str());
@@ -861,7 +1147,7 @@ int main(int argc, char** argv) {
     }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty())) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"

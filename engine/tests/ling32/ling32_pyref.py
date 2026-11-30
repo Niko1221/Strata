@@ -207,7 +207,7 @@ FIXTURE_CFG = dict(
 FIXTURE_CFG_WIDE = dict(FIXTURE_CFG, num_attention_heads=2, head_dim=128, kv_lora_rank=512, qk_nope_head_dim=128, v_head_dim=128)
 
 
-def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> None:
+def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False, dfly: bool = False) -> None:
     rng = np.random.default_rng(seed)
     c = FIXTURE_CFG_WIDE if wide else FIXTURE_CFG
     D, I_d, I_m, V = c["hidden_size"], c["intermediate_size"], c["moe_intermediate_size"], c["vocab_size"]
@@ -274,6 +274,13 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> No
             add1(f"{p}.mlp.shared_experts.gate_proj.weight", "S8_K", rn(I_m, D, s=sh_s))
             add1(f"{p}.mlp.shared_experts.up_proj.weight", "S8_K", rn(I_m, D, s=sh_s))
             add1(f"{p}.mlp.shared_experts.down_proj.weight", "S8_K", rn(D, I_m, s=0.08))
+    dfly_s2 = []
+    if dfly:   # the DFly drafter (80 model.dfly.* tensors + the screen head of Section 2) from its own generator: the other tensors stay identical to the plain fixture
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I does not put the script's folder on the path
+        import ling32_dflyref as DR
+        dt, dfly_s2 = DR.fixture_tensors(np.random.default_rng(seed + 77), c)
+        for dn, df, da in dt:
+            add1(dn, df, da)
     sec1_b = pad16k(bytes(sec1))
 
     # Section 3 + 4: slabs in (rank r, moe layer) order, rank_to_eid a random permutation per layer
@@ -315,6 +322,8 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> No
         for il in range(FK, NL):
             add2(f"lookahead_router_{tag}.layers.{il}.weight", "S8_K", [NE, D], encode_sk(rn(NE, D, s=0.12), 8))
             add2(f"lookahead_router_{tag}.layers.{il}.bias", "F32", [NE], rn(NE, s=0.05).tobytes())
+    for dn, df, da in dfly_s2:
+        add2(dn, df, list(da.shape), da.astype(np.int32).tobytes() if df == "I32" else encode_sk(da, int(df[1])))
     sec2_b = pad16k(bytes(sec2))
 
     # Section 5: golden self-check (docs: build_selfcheck_section_v11): 2560 weights per codec, x, dots
@@ -351,6 +360,8 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> No
         "chat_template": chat_template, "tokenizer_json": '{"version":"1.0"}',
         "trunk_tensors": idx1, "section2_tensors": idx2,
     }
+    if dfly:
+        manifest["drafter"] = {"type": "dfly_l5_b8_s4k", "tap_layers": [1, 2, 3, 4, 5], "block_size": 8}
     comp = zstd.ZstdCompressor(level=3, write_content_size=True).compress(json.dumps(manifest).encode())
     rem = len(comp) % PAGE
     if rem:
@@ -588,14 +599,14 @@ class Ling32Ref:
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
-    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true")
+    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true"); a.add_argument("--dfly", action="store_true")
     b = sp.add_parser("ref"); b.add_argument("file"); b.add_argument("--ids", required=True); b.add_argument("--out", required=True)
     b.add_argument("--clamp-order", default="silu_first"); b.add_argument("--max-layers", type=int, default=0)
     d = sp.add_parser("codec-vectors"); d.add_argument("out")
     i = sp.add_parser("info"); i.add_argument("file")
     args = ap.parse_args()
     if args.cmd == "make-fixture":
-        build_fixture(args.out, args.seed, args.wide)
+        build_fixture(args.out, args.seed, args.wide, args.dfly)
     elif args.cmd == "info":
         s = StrataV11(args.file)
         print(json.dumps({"sections": [{k: (v.hex()[:16] if k == "sha" else v) for k, v in x.items()} for x in s.sec],
