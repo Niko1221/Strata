@@ -12,6 +12,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -1031,102 +1032,14 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
     }
 }
 
-/// Tensor-core MLA adapted from project-maya's mla_attn_mma_kernel (third_party/project-maya/NOTICE.md).
-/// Each block processes 32 heads against shared KV rows.
-constexpr int kMmaH = 32;             ///< heads a block
-constexpr int kMmaC = 32;             ///< keys a tile
-constexpr int kMmaV = 512;            ///< the latent, and the width of the weighted sum
-constexpr int kMmaRot = 64;           ///< the rope key
-constexpr int kMmaD = kMmaV + kMmaRot;  ///< 576: the score's whole k extent
-constexpr int kMmaLd = kMmaD + 8;     ///< padded shared row, in halves (16 B keeps ldmatrix off one bank)
-constexpr float kMmaPScale = 16384.f;  ///< 2^14: exp(s - m) is in [0, 1], so this uses FP16's whole range
+/// The tensor-core path is Strata's own kernel: strata/kernels/mla_latent_attn.hpp, src/kernels/cuda/mla_latent_attn.cu.
+constexpr int kMmaH = 32;       ///< head multiple the path serves
+constexpr int kMmaTile = 16;    ///< heads one kernel block takes
+constexpr int kMmaC = 64;       ///< slots of one split-chunk unit (split counts are sized with it)
+constexpr int kMmaV = 512;      ///< latent width the path serves
+constexpr int kMmaRot = 64;     ///< rope width the path serves
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-
-/// ldmatrix needs sm_75 and this mma sm_80. Below that these compile to nothing and the dispatch never picks
-/// the kernel (it asks the device for its compute capability first).
-__device__ __forceinline__ void mma_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
-                                            const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
-#else
-    (void) p;
-    r0 = r1 = r2 = r3 = 0u;
-#endif
-}
-__device__ __forceinline__ void mma_ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-#else
-    (void) p;
-    r0 = r1 = 0u;
-#endif
-}
-/// The transposing form, which is what turns the [key][dim] latent tile into the weighted sum's B operand.
-__device__ __forceinline__ void mma_ldsm_x2_t(uint32_t& r0, uint32_t& r1, const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(r0), "=r"(r1) : "r"(a));
-#else
-    (void) p;
-    r0 = r1 = 0u;
-#endif
-}
-__device__ __forceinline__ void mma_m16n8k16(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                             uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
-}
-
-/// Eight cache elements to eight packed halves. The F16 cache is already the operand type and the operand
-/// width, so that path is one 16-byte load; the F32 one (STRATA_HY4_FLASH_KV_F32=1) converts.
-template <class KvT>
-__device__ __forceinline__ uint4 mma_pack8(const KvT* p) {
-    if constexpr (std::is_same<KvT, __half>::value) {
-        return *(const uint4*) p;
-    } else {
-        const float4 a = ((const float4*) p)[0], b = ((const float4*) p)[1];
-        __align__(16) __half h[8] = {__float2half_rn(a.x), __float2half_rn(a.y), __float2half_rn(a.z),
-                                     __float2half_rn(a.w), __float2half_rn(b.x), __float2half_rn(b.y),
-                                     __float2half_rn(b.z), __float2half_rn(b.w)};
-        return *(const uint4*) h;
-    }
-}
-
-/// Eight latent elements of token `slot`, from column `c` (a multiple of 8), as packed halves. For the Q8_0
-/// latent the eight codes share one scale - 8 divides 32 - and code x scale is rounded to F16 once, the same
-/// single rounding an F16 cache made when it stored the value.
-template <class KvT>
-__device__ __forceinline__ uint4 mma_lat8(const KvT* kv_cmpr, int slot, int c) {
-    return mma_pack8(kv_cmpr + (long long) slot * kMmaV + c);
-}
-template <>
-__device__ __forceinline__ uint4 mma_lat8<KvQ8>(const KvQ8* kv_cmpr, int slot, int c) {
-    const unsigned char* row = reinterpret_cast<const unsigned char*>(kv_row(kv_cmpr, (long long) slot, kMmaV));
-    const uint2 raw = *(const uint2*) (row + c);
-    const float d = __half2float(reinterpret_cast<const __half*>(row + kMmaV)[c >> 5]);
-    const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-    __align__(16) __half h[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) h[k] = __float2half_rn((float) q[k] * d);
-    return *(const uint4*) h;
-}
-
-/// The shared-memory bill: kQS query planes, one latent tile, kPS probability planes, one score tile.
-template <int kQS, int kPS>
-constexpr std::size_t mma_smem() {
-    return ((std::size_t) kQS * kMmaH * kMmaLd + (std::size_t) kMmaC * kMmaLd +
-            (std::size_t) kPS * kMmaH * (kMmaC + 8)) * sizeof(__half) +
-           (std::size_t) kMmaH * kMmaC * sizeof(float);
-}
 
 /// One bit a cache slot, rounded up to a 32-bit word, a query row.
 __host__ __device__ inline int sel_mask_words(int n_kv) { return (n_kv + 31) / 32; }
@@ -1204,339 +1117,6 @@ inline void sel_scatter(const int32_t* sel, int n_sel, int n_tok, const int32_t*
                         const int32_t* d_n_kv_q = nullptr) {
     launch_pdl(sel_scatter_k, dim3((unsigned) n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                sel, kv_pos, mask, n_sel, n_tok, n_kv, words, d_n_kv, d_n_kv_q);
-}
-
-/// Emit the same unnormalized partials as the scalar split path for mla_merge_k.
-template <class KvT, int kQS, int kPS, bool kPQ = false>
-__global__ __launch_bounds__(kBlock) void mla_attend_mma_k(
-    const float* q_absorbed_, const float* q_pe_,
-    const KvT* kv_cmpr_, const kv_pe_t<KvT>* k_pe_, int n_head, int n_tok, int n_kv_max,
-    int n_split, const int32_t* d_n_kv_, const int32_t* q_pos_,
-    const int32_t* kv_pos_, int causal_window, float kq_scale, float* part_,
-    float* pmd_, const uint32_t* sel_mask_, int mask_words, const int32_t* sel_slots_, int n_sel,
-    int skip_empty, bool decode_equivalent) {
-    // Everything this kernel reads is an activation (the queries) or the KV cache a kernel just appended to,
-    // so none of it may be loaded before the wait - see pdl.hpp on STRATA_PDL_RESTRICT.
-    const float* STRATA_PDL_RESTRICT q_absorbed = q_absorbed_;
-    const float* STRATA_PDL_RESTRICT q_pe = q_pe_;
-    const KvT* STRATA_PDL_RESTRICT kv_cmpr = kv_cmpr_;
-    const kv_pe_t<KvT>* STRATA_PDL_RESTRICT k_pe = k_pe_;
-    const int32_t* STRATA_PDL_RESTRICT d_n_kv = d_n_kv_;
-    const int32_t* STRATA_PDL_RESTRICT q_pos = q_pos_;
-    const int32_t* STRATA_PDL_RESTRICT kv_pos = kv_pos_;
-    float* STRATA_PDL_RESTRICT part = part_;
-    float* STRATA_PDL_RESTRICT pmd = pmd_;
-    const uint32_t* STRATA_PDL_RESTRICT sel_mask = sel_mask_;   // written by sel_scatter_k on this stream
-    const int32_t* STRATA_PDL_RESTRICT sel_slots = sel_slots_;  // or by sel_slots_k; never both
-    pdl_trigger();
-    pdl_wait();
-    const int s = (int) blockIdx.x, i = (int) blockIdx.y, h0 = (int) blockIdx.z * kMmaH;
-    const int all_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
-    const int n_kv = kPQ ? (int) d_n_kv[i] : decode_equivalent ? min(all_kv, q_pos[i] + 1) : all_kv;
-    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
-
-    // Bound the sliding-window scan by the earliest slot visible to any query in the chunk.
-    int kv_lo = 0;
-    if (causal_window > 0) {
-        const int lo_pos = q_pos[(kPQ || decode_equivalent) ? i : 0] - causal_window + 1;
-        if (lo_pos > 0) {
-            int a = 0, b = n_kv;
-            while (a < b) {                       // first slot with kv_pos[slot] >= lo_pos
-                const int m = (a + b) >> 1;
-                if (kv_pos[m] < lo_pos) a = m + 1; else b = m;
-            }
-            // Align the first slot to the tile boundary to preserve key indexing.
-            kv_lo = (a / kMmaC) * kMmaC;
-        }
-    }
-    // Empty tail chunks must still emit neutral partials for the merge.
-    const int span_lo = sel_slots != nullptr ? 0 : kv_lo;
-    const int span_hi = sel_slots != nullptr ? n_sel : n_kv;
-    const int live = span_hi - span_lo;
-    const int per = (live + n_split - 1) / n_split;
-    const int begin = span_lo + s * per;
-    const int end = min(span_hi, begin + per);
-    if (begin >= end) {
-        // Still has to say "nothing here": the merge reads every chunk's (max, denominator).
-        if (tid < kMmaH) {
-            const long long pm = ((long long) ((h0 + tid) * n_tok + i) * n_split + s) * 2;
-            pmd[pm] = -INFINITY;
-            pmd[pm + 1] = 0.f;
-        }
-        return;
-    }
-
-    extern __shared__ __align__(16) unsigned char mma_sm[];
-    __half* sQ = (__half*) mma_sm;                                      // kQS x kMmaH x kMmaLd
-    __half* sL = sQ + (std::size_t) kQS * kMmaH * kMmaLd;               // kMmaC x kMmaLd
-    __half* sP = sL + (std::size_t) kMmaC * kMmaLd;                     // kPS x kMmaH x (kMmaC + 8)
-    float* sS = (float*) (sP + (std::size_t) kPS * kMmaH * (kMmaC + 8));  // kMmaH x kMmaC
-    __shared__ float s_m[kMmaH], s_l[kMmaH], s_sc[kMmaH], s_qs[kMmaH];
-    __shared__ int s_ok[kMmaC];
-    __shared__ int s_any;      ///< does this tile hold a single visible key? see the loop
-    __shared__ int s_slot[kMmaC];  ///< the gathered path's cache slot per tile row; -1 where dead
-
-    // Stage the absorbed and rotary queries once per head tile.
-    constexpr int kQv = kMmaV / 32;               // 16 latent floats a lane
-#pragma unroll
-    for (int rr = 0; rr < kMmaH / 8; ++rr) {
-        const int r = warp * (kMmaH / 8) + rr;
-        const float4* qa4 =
-            (const float4*) (q_absorbed + ((long long) (h0 + r) * n_tok + i) * kMmaV);
-        const float2* qp2 = (const float2*) (q_pe + ((long long) i * n_head + h0 + r) * kMmaRot);
-        float v[kQv + 2];
-#pragma unroll
-        for (int u = 0; u < kQv / 4; ++u) {
-            const float4 t = qa4[u * 32 + lane];
-            v[4 * u] = t.x;
-            v[4 * u + 1] = t.y;
-            v[4 * u + 2] = t.z;
-            v[4 * u + 3] = t.w;
-        }
-        {
-            const float2 t = qp2[lane];
-            v[kQv] = t.x;
-            v[kQv + 1] = t.y;
-        }
-        float mx = 0.f;
-#pragma unroll
-        for (int u = 0; u < kQv + 2; ++u) mx = fmaxf(mx, fabsf(v[u]));
-        mx = warp_max_f(mx);
-        int ex = 0;
-        if (mx > 0.f) {
-            frexpf(mx, &ex);                      // mx is in [2^(ex-1), 2^ex)
-            ex = max(-60, min(60, 14 - ex));      // so mx * 2^ex lands in [2^13, 2^14)
-        }
-        const float f = ldexpf(1.0f, ex);
-#pragma unroll
-        for (int u = 0; u < kQv + 2; ++u) v[u] *= f;
-        // Column of v[u]: the latent in float4 groups, then the rope pair. The planes of one column go out
-        // together so that v[u] is read from the register file once.
-#pragma unroll
-        for (int pl = 0; pl < kQS; ++pl) {
-            __half* row = sQ + (std::size_t) pl * kMmaH * kMmaLd + r * kMmaLd;
-#pragma unroll
-            for (int u = 0; u < kQv / 4; ++u) {
-                __align__(8) __half h4[4];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    h4[k] = __float2half_rn(v[4 * u + k]);
-                    v[4 * u + k] -= __half2float(h4[k]);   // the next plane carries what this one dropped
-                }
-                *(uint2*) (row + u * 128 + lane * 4) = *(const uint2*) h4;
-            }
-            __align__(4) __half h2[2];
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                h2[k] = __float2half_rn(v[kQv + k]);
-                v[kQv + k] -= __half2float(h2[k]);
-            }
-            *(uint*) (row + kMmaV + lane * 2) = *(const uint*) h2;
-            // The eight columns past 576 are read by the 36th k-step like any other. The latent tile zeros
-            // its own, but a NaN left in shared memory here would still come out of the MMA as a NaN.
-            if (lane < 4) *(uint*) (row + kMmaD + lane * 2) = 0u;
-        }
-        if (lane == 0) s_qs[r] = ldexpf(1.0f, -ex);
-    }
-    if (tid < kMmaH) {
-        s_m[tid] = -INFINITY;                     // a PARTIAL: the sink belongs to the row and goes in at the merge
-        s_l[tid] = 0.0f;
-    }
-
-    // The C layout of m16n8: a thread owns rows lane / 4 and lane / 4 + 8, columns (lane % 4) * 2 and + 1.
-    // Warp w owns the weighted sum's columns [64 w, 64 w + 64) - eight n-tiles - of both m-tiles.
-    const int g = lane >> 2, q2 = (lane & 3) * 2;
-    float acc[2][8][4];
-#pragma unroll
-    for (int a = 0; a < 2; ++a)
-#pragma unroll
-        for (int b = 0; b < 8; ++b)
-#pragma unroll
-            for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.0f;
-
-    const int pos_i = q_pos[i];
-    for (int t0 = begin; t0 < end; t0 += kMmaC) {
-        __syncthreads();
-        if (tid == 0) s_any = 0;
-        __syncthreads();
-        // ---- which of this tile's keys exist and are visible. It is per key only, not per (key, head):
-        // every head in the block shares the query position.
-        if (tid < kMmaC) {
-            int ok = 0;
-            // The row's cache slot: the loop index itself on the dense path, an entry of the selection on
-            // the gathered one. A `-1` entry is a dead slot of a short row and reads nothing.
-            int slot = -1;
-            if (t0 + tid < end)
-                slot = sel_slots != nullptr ? (int) sel_slots[(long long) i * n_sel + t0 + tid]
-                                            : t0 + tid;
-            s_slot[tid] = slot;
-            if (slot >= 0) {
-                const int pos_j = kv_pos[slot];
-                // `causal_window` counts the positions a query may see INCLUDING itself, so 512 permits a
-                // lookback of 511 - which is what is_masked_swa does with p1 - p0 >= n_swa.
-                ok = !(pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window));
-                // Intersect the sparse selection with the causal window.
-                if (ok && sel_mask != nullptr)
-                    ok = (sel_mask[(long long) i * mask_words + (slot >> 5)] >> (slot & 31)) & 1u;
-            }
-            s_ok[tid] = ok;
-            if (ok) atomicOr(&s_any, 1);
-        }
-        __syncthreads();
-        // Skip key tiles invisible to every query in the block.
-        const bool work = !skip_empty || s_any != 0;
-        if (work) {
-        // Pad the latent and rotary key tile to the matrix stride.
-#pragma unroll
-        for (int u = 0; u < kMmaC * (kMmaV / 8) / kBlock; ++u) {
-            const int x = u * kBlock + tid;
-            const int r = x / (kMmaV / 8), c8 = x & (kMmaV / 8 - 1);
-            *(uint4*) (sL + r * kMmaLd + c8 * 8) =
-                s_ok[r] ? mma_lat8(kv_cmpr, s_slot[r], c8 * 8)
-                        : make_uint4(0u, 0u, 0u, 0u);
-        }
-        {
-            const int r = tid / (kMmaRot / 8), c8 = tid & (kMmaRot / 8 - 1);
-            *(uint4*) (sL + r * kMmaLd + kMmaV + c8 * 8) =
-                s_ok[r] ? mma_pack8(k_pe + (long long) s_slot[r] * kMmaRot + c8 * 8)
-                        : make_uint4(0u, 0u, 0u, 0u);
-            // The eight columns past 576 are read by the 36th k-step like any other, and the query's own
-            // are zero, but a NaN here would still come back out of the MMA.
-            if (tid < kMmaC) *(uint4*) (sL + tid * kMmaLd + kMmaD) = make_uint4(0u, 0u, 0u, 0u);
-        }
-        __syncthreads();
-        // Each warp computes a tile of query-key scores.
-        {
-            const int mt = warp >> 2, nt = warp & 3;
-            constexpr int kAcc = 8;
-            float sacc[kAcc][4] = {};
-#pragma unroll
-            for (int pl = 0; pl < kQS; ++pl) {
-                const __half* Qp = sQ + (std::size_t) pl * kMmaH * kMmaLd;
-#pragma unroll
-                for (int ks = 0; ks < kMmaD / 16; ++ks) {
-                    uint32_t a0, a1, a2, a3, b0, b1;
-                    mma_ldsm_x4(a0, a1, a2, a3, Qp + (mt * 16 + (lane & 15)) * kMmaLd + ks * 16 + (lane >> 4) * 8);
-                    mma_ldsm_x2(b0, b1, sL + (nt * 8 + (lane & 7)) * kMmaLd + ks * 16 + ((lane >> 3) & 1) * 8);
-                    mma_m16n8k16(sacc[ks % kAcc], a0, a1, a2, a3, b0, b1);
-                }
-            }
-            // Pairwise, so the eight are three levels and not a chain of eight.
-#pragma unroll
-            for (int w = kAcc / 2; w > 0; w >>= 1)
-#pragma unroll
-                for (int j = 0; j < w; ++j)
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) sacc[j][k] += sacc[j + w][k];
-            const float* tot = sacc[0];
-            const int r0 = mt * 16 + g, c0 = nt * 8 + q2;
-            const float fa = kq_scale * s_qs[r0], fb = kq_scale * s_qs[r0 + 8];
-            sS[r0 * kMmaC + c0] = tot[0] * fa;
-            sS[r0 * kMmaC + c0 + 1] = tot[1] * fa;
-            sS[(r0 + 8) * kMmaC + c0] = tot[2] * fb;
-            sS[(r0 + 8) * kMmaC + c0 + 1] = tot[3] * fb;
-        }
-        }   // if (work): the staging and the score MMA
-        __syncthreads();
-        // ---- the online softmax, eight threads to a head row and four keys each.
-        {
-            const int r = tid >> 3, j0 = (tid & 7) * 4;
-            float v[4], mx = -INFINITY;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                v[j] = s_ok[j0 + j] ? sS[r * kMmaC + j0 + j] : -INFINITY;
-                mx = fmaxf(mx, v[j]);
-            }
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float m_old = s_m[r], m_new = fmaxf(m_old, mx);
-            float sum = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                // m_new == -inf means nothing visible yet anywhere in this row: no contribution, and no
-                // inf - inf.
-                float e = (v[j] == -INFINITY || m_new == -INFINITY) ? 0.f : __expf(v[j] - m_new);
-                sum += e;
-                e *= kMmaPScale;
-#pragma unroll
-                for (int pl = 0; pl < kPS; ++pl) {
-                    const __half hv = __float2half_rn(e);
-                    sP[(std::size_t) pl * kMmaH * (kMmaC + 8) + r * (kMmaC + 8) + j0 + j] = hv;
-                    e -= __half2float(hv);
-                }
-            }
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            __syncwarp();
-            if ((tid & 7) == 0) {
-                // m_old == -inf: the accumulator is zero, so a scale of zero is both right and NaN-free.
-                const float sc = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
-                s_sc[r] = sc;
-                s_l[r] = s_l[r] * sc + sum;
-                s_m[r] = m_new;
-            }
-        }
-        __syncthreads();
-        // ---- O = O * scale(row) + P . L, over the first 512 columns only.
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const float sa = s_sc[mt * 16 + g], sb = s_sc[mt * 16 + g + 8];
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                acc[mt][nt][0] *= sa;
-                acc[mt][nt][1] *= sa;
-                acc[mt][nt][2] *= sb;
-                acc[mt][nt][3] *= sb;
-            }
-        }
-        if (work)
-#pragma unroll
-        for (int ks = 0; ks < kMmaC / 16; ++ks) {
-            uint32_t pa[kPS][2][4];
-#pragma unroll
-            for (int pl = 0; pl < kPS; ++pl)
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
-                    mma_ldsm_x4(pa[pl][mt][0], pa[pl][mt][1], pa[pl][mt][2], pa[pl][mt][3],
-                                sP + (std::size_t) pl * kMmaH * (kMmaC + 8) +
-                                    (mt * 16 + (lane & 15)) * (kMmaC + 8) + ks * 16 + (lane >> 4) * 8);
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                uint32_t b0, b1;
-                mma_ldsm_x2_t(b0, b1, sL + (ks * 16 + (lane & 15)) * kMmaLd + warp * 64 + nt * 8);
-#pragma unroll
-                for (int pl = 0; pl < kPS; ++pl)
-#pragma unroll
-                    for (int mt = 0; mt < 2; ++mt)
-                        mma_m16n8k16(acc[mt][nt], pa[pl][mt][0], pa[pl][mt][1], pa[pl][mt][2], pa[pl][mt][3],
-                                     b0, b1);
-            }
-        }
-    }
-    __syncthreads();
-
-    // ---- UNNORMALISED, with this chunk's own max, and the P planes' 2^14 taken back out.
-    if (tid < kMmaH) {
-        const long long pm = ((long long) ((h0 + tid) * n_tok + i) * n_split + s) * 2;
-        pmd[pm] = s_m[tid];
-        pmd[pm + 1] = s_l[tid];
-    }
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int ra = mt * 16 + g, rb = ra + 8;
-        // Every key masked: the accumulator is already zero and the merge skips the chunk anyway, but a
-        // zero factor is what keeps a stray inf out of `part` rather than relying on that.
-        const float ia = s_m[ra] == -INFINITY ? 0.f : 1.f / kMmaPScale;
-        const float ib = s_m[rb] == -INFINITY ? 0.f : 1.f / kMmaPScale;
-        float* oa = part + ((long long) ((h0 + ra) * n_tok + i) * n_split + s) * kMmaV;
-        float* ob = part + ((long long) ((h0 + rb) * n_tok + i) * n_split + s) * kMmaV;
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int c = warp * 64 + nt * 8 + q2;
-            *(float2*) (oa + c) = make_float2(acc[mt][nt][0] * ia, acc[mt][nt][1] * ia);
-            *(float2*) (ob + c) = make_float2(acc[mt][nt][2] * ib, acc[mt][nt][3] * ib);
-        }
-    }
 }
 
 #endif  // !HIP
@@ -1687,41 +1267,10 @@ int mla_sm_count() {
     return sms;
 }
 
-/// Number of FP16 planes used to represent each FP32 operand.
-int mla_mma_prec(int n_tok) {
-    static const int want = [] {
-        const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_MMA_PREC");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n >= 1 && n <= 3 ? n : 0;
-    }();
-    if (want != 0) return want;   // forced: both phases, which is what the A/B and the audit use
+/// Informational: Strata's kernel splits every fp32 operand into two fp16 planes (hi, lo).
+int mla_mma_prec(int) { return 2; }
 
-    // Select precision planes separately for prompt and decode occupancy.
-    static const int prompt = [] {
-        const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_MMA_PREC_PREFILL");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n >= 1 && n <= 3 ? n : 1;
-    }();
-    if (n_tok > kGemmT) return prompt;
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    // Ada's per-block limit fits one plane but not the default two-plane decode.
-    // Cache the limit per calling thread and refresh it if that thread changes devices.
-    static thread_local int cached_device = -1, decode_planes = 2;
-    int device = 0;
-    if (cudaGetDevice(&device) == cudaSuccess && device != cached_device) {
-        int bytes = 0;
-        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
-            decode_planes = size_t(bytes) >= mma_smem<2, 2>() ? 2 : 1;
-            cached_device = device;
-        }
-    }
-    return decode_planes;
-#else
-    return 2;
-#endif
-}
-
-/// The tensor-core path requires a layout compatible with the ldmatrix indexing.
+/// The tensor-core path serves the 512 + 64 geometry with a multiple of 32 heads.
 bool mla_mma_usable(int kv_lora, int n_rot, int n_head, bool kv_fp16) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     (void) kv_lora;
@@ -1753,7 +1302,7 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
         return v != nullptr ? std::atoi(v) : -1;
     }();
     if (override_to >= 1) return override_to < kMaxSplit ? override_to : kMaxSplit;
-    const long long rows = (long long) ((n_head + kMmaH - 1) / kMmaH) * n_tok;
+    const long long rows = (long long) ((n_head + kMmaTile - 1) / kMmaTile) * n_tok;
     if (rows <= 0) return 1;
     long long sp = (2ll * mla_sm_count() + rows - 1) / rows;
     const long long by_tile = (n_kv_reserved + kMmaC - 1) / kMmaC;
@@ -1764,50 +1313,44 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 
-/// Set the dynamic shared-memory limit for each device and kernel specialization.
-template <class KvT, int kQS, int kPS, bool kPQ = false>
-bool mma_smem_ready() {
-    static int ok[16] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (ok[dev] == 0) {
-        ok[dev] = cudaFuncSetAttribute((const void*) mla_attend_mma_k<KvT, kQS, kPS, kPQ>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       (int) mma_smem<kQS, kPS>()) == cudaSuccess
-                      ? 1
-                      : -1;
-        if (ok[dev] == -1) cudaGetLastError();
-    }
-    return ok[dev] == 1;
-}
-
-/// Explicit precision settings must fit the device as requested.
+/// One call of Strata's mla_latent_attn partial kernel: per (head, query, split) the unnormalised weighted latent sum and (max, denominator), in the
+/// layout mla_merge_k reads.  The reserved length `max_kv` sizes the chunks, never the live length, so a captured graph keeps its grid.
 template <class KvT>
-void mma_launch(int prec, dim3 grid, const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr,
-                const kv_pe_t<KvT>* k_pe, int n_head, int n_tok, int n_kv, int n_split, const int32_t* d_n_kv,
-                const int32_t* q_pos, const int32_t* kv_pos, int causal_window, float kq_scale, float* part,
-                float* pmd, void* stream, const uint32_t* sel_mask, int mask_words,
-                const int32_t* sel_slots, int n_sel, int skip_empty, bool per_query = false) {
-    const auto go = [&](auto qt, auto pt, auto pq) {
-        constexpr int kQS = decltype(qt)::value, kPS = decltype(pt)::value;
-        constexpr bool kPQ = decltype(pq)::value;
-        if (!mma_smem_ready<KvT, kQS, kPS, kPQ>())
-            throw std::runtime_error("mla_attention: the device refused " +
-                                     std::to_string(mma_smem<kQS, kPS>() >> 10) +
-                                     " KiB of shared memory for the tensor-core kernel");
-        launch_pdl(mla_attend_mma_k<KvT, kQS, kPS, kPQ>, grid, kBlock, mma_smem<kQS, kPS>(),
-                   static_cast<cudaStream_t>(stream),
-                   q_absorbed, q_pe, kv_cmpr, k_pe, n_head, n_tok, n_kv, n_split, d_n_kv, q_pos, kv_pos,
-                   causal_window, kq_scale, part, pmd, sel_mask, mask_words, sel_slots, n_sel,
-                   skip_empty, mat_decode_equivalent() && n_tok<=8);
-    };
-    const auto by_prec = [&](auto pq) {
-        if (prec <= 1) go(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, pq);
-        else if (prec == 2) go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, pq);
-        else go(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, pq);
-    };
-    if (per_query) by_prec(std::true_type{});
-    else by_prec(std::false_type{});
+void mma_launch(int max_kv, const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr, const kv_pe_t<KvT>* k_pe, int kv_lora, int n_rot,
+                int n_head, int n_tok, int n_kv, int n_split, const int32_t* d_n_kv, const int32_t* q_pos, const int32_t* kv_pos,
+                int causal_window, float kq_scale, float* part, float* pmd, void* stream, const uint32_t* sel_mask, int mask_words,
+                const int32_t* sel_slots, int n_sel, bool per_query) {
+    namespace sk = strata::kernels;
+    sk::MlaLatentArgs a;
+    a.n_head = n_head; a.n_tok = n_tok; a.R = kv_lora; a.P = n_rot; a.scale = kq_scale;
+    a.q_abs = q_absorbed; a.qa_tok = kv_lora; a.qa_head = (int64_t) n_tok * kv_lora;
+    a.q_rope = q_pe; a.qr_tok = (int64_t) n_head * n_rot; a.qr_head = n_rot;
+    if constexpr (std::is_same<KvT, __half>::value) {
+        a.type = sk::MlaCacheType::kF16;
+        a.lat = kv_cmpr; a.lat_stride = kv_lora;
+    } else if constexpr (std::is_same<KvT, KvQ8>::value) {
+        a.type = sk::MlaCacheType::kQ8_0;
+        a.lat = kv_cmpr; a.lat_stride = kv_lora + kv_lora / 16;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora; a.scale_stride = (kv_lora + kv_lora / 16) / 2;
+    } else {
+        throw std::runtime_error("mla_attention: the tensor-core kernel serves FP16 and Q8_0 latent rows only");
+    }
+    a.pe = k_pe; a.pe_stride = n_rot;
+    a.n_kv = n_kv;
+    if (d_n_kv != nullptr) { a.n_kv_dev = d_n_kv; a.n_kv_dev_stride = per_query ? 1 : 0; }
+    a.n_kv_cap_by_qpos = mat_decode_equivalent() && n_tok <= 8;
+    a.kv_pos = kv_pos; a.q_pos = q_pos; a.window = causal_window;
+    a.max_kv = max_kv;
+    a.sel = sel_slots; a.n_sel = n_sel; a.sel_tok = n_sel;
+    a.sel_mask = sel_mask; a.mask_words = mask_words;
+    a.part = part; a.pmd = pmd;
+    a.n_split = n_split;
+    a.bit_exact_per_query = per_query;
+    a.precision = sk::MlaPrecision::kTcSplit;
+    a.use_pdl = true;
+    const cudaError_t e = sk::mla_latent_attn_partials(a, static_cast<cudaStream_t>(stream));
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("mla_attention: mla_latent_attn_partials failed: ") + cudaGetErrorString(e));
 }
 
 #endif  // !HIP
@@ -1959,9 +1502,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Log the selected attention implementation once.
     [[maybe_unused]] static const bool said = [&] {
         std::fprintf(stderr, "hy4_flash attention: %s\n",
-                     mma ? (mla_mma_prec(n_tok) == 1   ? "tensor cores, 32 heads a block (1 FP16 plane)"
-                            : mla_mma_prec(n_tok) == 2 ? "tensor cores, 32 heads a block (2 FP16 planes)"
-                                                  : "tensor cores, 32 heads a block (3 query planes)")
+                     mma ? "tensor cores (Strata's mla_latent_attn, 16 heads a block, FP16 hi + lo planes)"
                      : fused ? "the scalar split-KV kernel"
                              : "the two-pass scalar kernels");
         return true;
@@ -2094,11 +1635,9 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
         if (mma) {
-            const dim3 grid((unsigned) n_split, (unsigned) n_tok, (unsigned) (n_head / kMmaH));
-            mma_launch<KvT>(mla_mma_prec(q_tok), grid, q_absorbed, q_pe, kv_cmpr, k_pe, n_head, n_tok, n_kv,
-                            n_split, pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale,
-                            part, pmd, stream, sel_mask, mask_words, sel_list, n_sel, attn_skip_empty(),
-                            pq != nullptr);
+            mma_launch<KvT>(kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
+                            pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
+                            stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
         } else
 #endif
         // The scalar split kernels below do not read the mask; the check beside `mma` has already refused a

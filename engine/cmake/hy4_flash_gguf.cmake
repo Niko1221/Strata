@@ -1,5 +1,9 @@
 include(${CMAKE_CURRENT_LIST_DIR}/hy4_flash_mmq.cmake)
 target_sources(strata_kernels PRIVATE src/kernels/cuda/q4_pair_reuse.cu)
+if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
+  target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)
+endif()
 set_source_files_properties(src/kernels/cuda/q4_pair_reuse.cu src/hy4flash_gguf/ihc_fused.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 add_library(strata_hy4_flash_cpu STATIC
