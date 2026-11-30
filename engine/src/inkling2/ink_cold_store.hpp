@@ -321,10 +321,13 @@ public:
                 std::free(pool_raw_);
 #endif
             }
-            pool_raw_ = nullptr;
-            pool_ = nullptr;
-            pool_bytes_ = 0;
         }
+        pool_raw_ = nullptr;
+        pool_ = nullptr;
+        pool_bytes_ = 0;
+        slot_stride_ = 0;
+        custom_alloc_ = false;
+        direct_ = false;
 #ifdef _WIN32
         if (h_ != INVALID_HANDLE_VALUE) { CloseHandle(h_); h_ = INVALID_HANDLE_VALUE; }
 #else
