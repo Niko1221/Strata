@@ -637,13 +637,79 @@ void gemv_small(const DevMat& M, const float* act, int N, float* out, int os, bo
     else k_gemv_s4_small<16><<<grid, 256, 0, st>>>(M.p, M.rows, M.cols, act, N, out, os, acc ? 1 : 0);
 }
 
+// [gate; up] stacked ([2I, K], S4_K) times N <= NT tokens with the SwiGLU as the epilogue: block r reads row r of the gate half (warps 0-3) and of the up half (warps 4-7), K split over 4
+// warps each; out[t * os + r] = silu(gate . x_t) * (up . x_t) -- no intermediate, one launch
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_s4_gu(const uint8_t* __restrict__ W, int I, int K, const float* __restrict__ act, int N, float* __restrict__ out, int os) {
+    constexpr int KS = 4;
+    __shared__ float part[8][NT];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int half = warp / KS, sp = warp % KS;
+    const int row = blockIdx.x + half * I, nsb = K / 256;
+    const int sb0 = nsb * sp / KS, sb1 = nsb * (sp + 1) / KS;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    const uint8_t* rowp = W + static_cast<size_t>(row) * nsb * gpu::dev::Sk<4>::kBytes + static_cast<size_t>(sb0) * gpu::dev::Sk<4>::kBytes;
+    gpu::dev::row_dot<4, NT, false>(rowp, sb1 - sb0, act + static_cast<size_t>(sb0) * 256, K, N, 0, lane, acc);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) part[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT && threadIdx.x < N) {
+        const int t = threadIdx.x;
+        float g = 0.0f, u = 0.0f;
+#pragma unroll
+        for (int q = 0; q < KS; ++q) { g += part[q][t]; u += part[KS + q][t]; }
+        out[static_cast<size_t>(t) * os + blockIdx.x] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+void gemv_gu_swiglu(const DevMat& M, int I, const float* act, int N, float* out, int os, cudaStream_t st) {
+    if (N <= 8) k_gemv_s4_gu<8><<<I, 256, 0, st>>>(M.p, I, M.cols, act, N, out, os);
+    else k_gemv_s4_gu<16><<<I, 256, 0, st>>>(M.p, I, M.cols, act, N, out, os);
+}
+
+// the five draft layers' cond_proj(g_anchor) in one launch (N = 1): grid (rows / 2, 5)
+struct Multi5 { const uint8_t* W[5]; float* out[5]; };
+__global__ void __launch_bounds__(256) k_gemv_s4_multi5(Multi5 m, int rows, int K, const float* __restrict__ act5, int D_act) {
+    constexpr int KS = 4, RPB = 2;
+    __shared__ float part[8];
+    const int prob = blockIdx.y;
+    const float* act = act5 + static_cast<size_t>(prob) * D_act;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rl = warp / KS, sp = warp % KS;
+    const int row = blockIdx.x * RPB + rl, nsb = K / 256;
+    const int sb0 = nsb * sp / KS, sb1 = nsb * (sp + 1) / KS;
+    float acc[1] = {0.0f};
+    if (row < rows) {
+        const uint8_t* rowp = m.W[prob] + static_cast<size_t>(row) * nsb * gpu::dev::Sk<4>::kBytes + static_cast<size_t>(sb0) * gpu::dev::Sk<4>::kBytes;
+        gpu::dev::row_dot<4, 1, false>(rowp, sb1 - sb0, act + static_cast<size_t>(sb0) * 256, K, 1, 0, lane, acc);
+    }
+    const float v = warp_sum(acc[0]);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (threadIdx.x < RPB) {
+        const int rr = blockIdx.x * RPB + threadIdx.x;
+        if (rr < rows) m.out[prob][rr] = part[threadIdx.x * KS] + part[threadIdx.x * KS + 1] + part[threadIdx.x * KS + 2] + part[threadIdx.x * KS + 3];
+    }
+}
+
+// the anchor rows g^(i)[grow] of the five layers, side by side: ga5[i][d]
+__global__ void k_gather_row5(const float* __restrict__ g, size_t layer_stride, const int* __restrict__ row, int D, float* __restrict__ ga5) {
+    const int i = blockIdx.y;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < D; d += gridDim.x * blockDim.x) ga5[static_cast<size_t>(i) * D + d] = g[i * layer_stride + static_cast<size_t>(*row) * D + d];
+}
+
 }  // namespace
 
 // ================================================================================================ the drafter
 struct DflyDrafter::Buf {
     float *c = nullptr, *g = nullptr, *kvt = nullptr, *lat[5] = {};
     float *e = nullptr, *cat = nullptr, *z0 = nullptr, *z = nullptr, *zn = nullptr, *zc = nullptr, *qkg = nullptr, *latblk = nullptr, *qabs = nullptr, *scores = nullptr,
-          *ctx = nullptr, *av = nullptr, *gg = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr;
+          *ctx = nullptr, *av = nullptr, *gg = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr, *cp5 = nullptr, *ga5 = nullptr;
     float *pe = nullptr, *cat2 = nullptr, *hg = nullptr, *ha = nullptr, *zh = nullptr, *hout = nullptr, *slog = nullptr, *cand_v = nullptr, *hout_all = nullptr, *slog_dbg = nullptr;
     int* cand_i = nullptr;
     int* ids_dbg = nullptr;
@@ -675,7 +741,7 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
     for (int i = 0; ok && i < 5; ++i) ok = al(b.lat[i], size_t(cap_) * Wd);
     ok = ok && al(b.e, D_) && al(b.cat, 2 * D_) && al(b.z0, D_) && al(b.z, size_t(B_) * D_) && al(b.zn, size_t(B_) * D_) && al(b.zc, size_t(B_) * D_) && al(b.qkg, size_t(B_) * (Hq + Wd + H_)) &&
          al(b.latblk, size_t(B_) * Wd) && al(b.qabs, size_t(B_) * H_ * KL_) && al(b.scores, size_t(H_) * B_ * nmax_) && al(b.ctx, size_t(B_) * H_ * KL_) &&
-         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * 2 * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
+         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * 2 * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.cp5, size_t(5) * D_) && al(b.ga5, size_t(5) * D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
          al(b.hg, 2 * D_) && al(b.ha, D_) && al(b.zh, D_) && al(b.hout, D_) && al(b.slog, Vs_) && al(b.cand_v, 64) && al(b.hout_all, size_t(B_) * D_) && al(b.slog_dbg, size_t(B_) * Vs_);
     ok = ok && cu(cudaMalloc(reinterpret_cast<void**>(&b.q8), size_t(B_) * (std::max(5120, std::max(I_, 4096)) / 64) * sizeof(gpu::Q8Blk)), "cudaMalloc (drafter q8)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&b.cand_i), 64 * sizeof(int)), "cudaMalloc (drafter)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&d_st_), sizeof(SpecDevState)), "cudaMalloc", err) &&
          cu(cudaMalloc(reinterpret_cast<void**>(&d_cfg_), sizeof(SpecCfgDev)), "cudaMalloc", err) && cu(cudaMalloc(reinterpret_cast<void**>(&q_tok_), size_t(B_) * 64 * sizeof(int)), "cudaMalloc", err) &&
@@ -696,7 +762,7 @@ void DflyDrafter::destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         Buf& b = *b_;
         f(b.c); f(b.g); f(b.kvt); for (auto*& p : b.lat) f(p);
-        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.qkg); f(b.latblk); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.aa); f(b.cp); f(b.ga);
+        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.qkg); f(b.latblk); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.aa); f(b.cp); f(b.ga); f(b.cp5); f(b.ga5);
         f(b.pe); f(b.cat2); f(b.hg); f(b.ha); f(b.zh); f(b.hout); f(b.slog); f(b.cand_v); f(b.hout_all); f(b.slog_dbg); f(b.cand_i); if (b.q8) { cudaFree(b.q8); b.q8 = nullptr; }
         delete b_;
         b_ = nullptr;
@@ -707,6 +773,17 @@ void DflyDrafter::destroy() {
 
 void DflyDrafter::reset() { k_reset_state<<<1, 32, 0, st_>>>(d_st_); }
 void DflyDrafter::commit() { k_commit<<<1, 32, 0, st_>>>(d_st_); }
+void DflyDrafter::set_sampling(float temp, float top_p, int top_k, uint64_t seed) {
+    params.temp = temp;
+    params.top_p = top_p;
+    params.top_k = top_k;
+    params.seed = seed;
+    SpecCfgDev hc{};
+    hc.temp = temp; hc.top_p = top_p; hc.top_k = top_k; hc.block = params.block; hc.cut = params.cut; hc.ctx_window = params.ctx_window; hc.rerank = params.rerank ? 1 : 0; hc.seed = seed;
+    cudaMemcpy(d_cfg_, &hc, sizeof hc, cudaMemcpyHostToDevice);   // blocking: nothing of the previous cycle is in flight when a request starts
+    const unsigned long long zero = 0;
+    cudaMemcpy(&d_st_->ctr, &zero, sizeof zero, cudaMemcpyHostToDevice);   // the Philox stream of a request restarts: the same seed gives the same tokens
+}
 void DflyDrafter::set_nacc(int nacc, int hrow, int grow) { k_set_nacc<<<1, 32, 0, st_>>>(d_st_, nacc, hrow, grow); }
 
 void DflyDrafter::update(const float* taps, int rows) {
@@ -763,12 +840,22 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     k_anchor_cat<<<1, 256, 0, st_>>>(b.e, hfin, &d_st_->hrow, W.enorm, W.hnorm, b.cat, D, eps);
     gemv(W.eh, b.cat, 1, b.z0, D, false);
     k_slot_add<<<(B * D + 255) / 256, 256, 0, st_>>>(b.z0, W.slot, b.z, B, D);
-    mark("anchor (eh_proj)");
+    // cond_proj(g_anchor[i]) of the five layers does not depend on z: one gather and one GEMV launch for all of them
+    const bool cond_batched = params.split && W.L[0].cond.code == 4 && D % 256 == 0;
+    if (cond_batched) {
+        k_gather_row5<<<dim3((D + 255) / 256, 5), 256, 0, st_>>>(b.g, static_cast<size_t>(rows_max_) * D, &d_st_->grow, D, b.ga5);
+        Multi5 m5;
+        for (int i = 0; i < 5; ++i) { m5.W[i] = W.L[i].cond.p; m5.out[i] = b.cp5 + static_cast<size_t>(i) * D; }
+        k_gemv_s4_multi5<<<dim3((D + 1) / 2, 5), 256, 0, st_>>>(m5, D, D, b.ga5, D);
+    }
+    mark("anchor (eh_proj + cond_proj of all layers)");
     for (int i = 0; i < 5; ++i) {
         const DflyLayerW& L = W.L[i];
-        k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
-        gemv(L.cond, b.ga, 1, b.cp, D, false);
-        k_rms_add<<<B, 256, 0, st_>>>(b.z, L.ln1, b.cp, b.zc, D, eps);
+        if (!cond_batched) {
+            k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
+            gemv(L.cond, b.ga, 1, b.cp, D, false);
+        }
+        k_rms_add<<<B, 256, 0, st_>>>(b.z, L.ln1, cond_batched ? b.cp5 + static_cast<size_t>(i) * D : b.cp, b.zc, D, eps);
         mark("layer: norm + cond_proj");
         gemv8(L.qkg, b.zc, B, b.qkg, Ltot, false);                         // [q | kv_a | gate logits] of the 8 slots in one pass
         const float* qp = b.qkg;
@@ -790,8 +877,12 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
         gemv8(L.dense, b.av, B, b.z, D, true);
         mark("layer: dense");
         gpu::rmsnorm(b.z, L.ln2, eps, b.zn, B, D, st_);
-        gemv8(L.gu, b.zn, B, b.gg, 2 * I_, false);                         // [gate | up] in one pass
-        gpu::swiglu(b.gg, 2 * I_, b.gg + I_, 2 * I_, 0.0f, true, b.aa, I_, B, I_, st_);
+        if (params.split && !params.q8 && L.gu.code == 4 && B <= 16) {
+            gemv_gu_swiglu(L.gu, I_, b.zn, B, b.aa, I_, st_);                // [gate | up] and the SwiGLU in one pass
+        } else {
+            gemv8(L.gu, b.zn, B, b.gg, 2 * I_, false);
+            gpu::swiglu(b.gg, 2 * I_, b.gg + I_, 2 * I_, 0.0f, true, b.aa, I_, B, I_, st_);
+        }
         mark("layer: gate / up / swiglu");
         gemv8(L.down, b.aa, B, b.z, D, true);
         mark("layer: down");
@@ -799,8 +890,11 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     // left-to-right sweep: hidden correction, confidence, screen head, pick
     for (int k = 0; k < K; ++k) {
         k_hc_in<<<1, 256, 0, st_>>>(m_->embed.p, ids + k, b.z + static_cast<size_t>(k) * D, W.hc_z, W.hc_e, b.cat2, D, eps);
-        gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
-        gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
+        if (params.split && W.hcgu.code == 4) gemv_gu_swiglu(W.hcgu, D, b.cat2, 1, b.ha, D, st_);
+        else {
+            gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
+            gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
+        }
         gemv(W.hc_down, b.ha, 1, b.zh, D, false);
         k_hc_out<<<1, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, W.final_norm, W.conf_w, W.conf_b, b.hout, d_st_, k, D, eps);
         mark("sweep: hidden correction");

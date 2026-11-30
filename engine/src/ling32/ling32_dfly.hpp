@@ -108,6 +108,7 @@ public:
     // The cache length does not move until commit() (a speculative verify keeps only the first nacc rows).
     void update(const float* taps, int rows);
     void commit();                                    // len += nacc
+    void set_sampling(float temp, float top_p, int top_k, uint64_t seed);   // per request: the sampling of the draft and of the accept kernel (temp <= 0: greedy)
     void set_nacc(int nacc, int hrow, int grow);      // enqueue: the kept rows and the anchor rows (prefill chunks: nacc = rows, hrow 0, grow rows - 1)
     // enqueue: draft a block.  hfin: the final-normed hidden rows of the target (row *hrow is the anchor position's); ids[0] is the anchor token x_c.
     // Writes ids[1..block], conf, the q records and dnext.
