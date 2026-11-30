@@ -4,7 +4,9 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
+#if !defined(STRATA_USE_HIP)
 #include <mma.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -156,24 +158,31 @@ template <int CODE, int MODE>
 __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride, int accumulate) {
     extern __shared__ __align__(128) uint8_t smem[];
     constexpr int SB = Stage<CODE>::kBytes;
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+    constexpr int NST = Stage<CODE>::kStages;
+    uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
+    __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTcM * kTcLd;
     __half* Xl = Xh + kTcN * kTcLd;
     __half* Xm = Xl + kTcN * kTcLd;   // third term, MODE & 1 only
-    float* Cb = reinterpret_cast<float*>(smem);   // the staging area again, after the last group
+    float* Cb = reinterpret_cast<float*>(smem);   // the staging area again, after the last group (AMD: one stage only, the epilogue tile reuses the tile area too)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = blockIdx.x * kTcM, tok0 = blockIdx.y * kTcN;
     const int nsb = K >> 8;
     const int wr = tid >> 1, half_ = (tid & 1) * 32;        // this thread decodes 32 weights of tile row wr
     const bool row_ok = row0 + wr < rows;
     const int xk4 = tid & 15, xtl = tid >> 4;                // activation tile: lane = float4 index within 64 k, 8 tokens per pass
+#if defined(STRATA_USE_HIP)
+    wacc_t tot[4];                                           // 4 token tiles of 16; element i = weight row warp * 16 + wmma_row_of(i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) tot[j] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#else
     const int gq = lane >> 2, tq = lane & 3;                 // MMA fragment coordinates
     const int rA = warp * 16 + gq, rB = rA + 8;              // the two tile rows of this lane's accumulators
     const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
     float tot[8][4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) tot[j][0] = tot[j][1] = tot[j][2] = tot[j][3] = 0.0f;
+#endif
     float4 xc[8], xn[8];
     auto fetch_x = [&](int gi, float4 (&xv)[8]) {
 #pragma unroll
@@ -183,10 +192,15 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
         }
     };
     const int grow = row_ok ? row0 + wr : row0;
+#if !defined(STRATA_USE_HIP)
     stage_issue<CODE>(stg[0], W, row0, rows, nsb, 0, tid);
     cp_async_commit();
+#endif
     fetch_x(0, xc);
     for (int sb = 0; sb < nsb; ++sb) {
+#if defined(STRATA_USE_HIP)
+        stage_issue<CODE>(stg[0], W, row0, rows, nsb, sb, tid);
+#else
         if (sb + 1 < nsb) {
             stage_issue<CODE>(stg[(sb + 1) & 1], W, row0, rows, nsb, sb + 1, tid);
             cp_async_commit();
@@ -194,12 +208,26 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
         } else {
             cp_async_wait<0>();
         }
+#endif
         __syncthreads();
         const uint8_t* blk = stage_row<CODE>(stg[sb & 1], W, grow, wr, nsb, sb);
+#if defined(STRATA_USE_HIP)
+        const uint8_t* blkR[8];
+        float DhR[8];
+        bool okR[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = warp * 16 + wmma_row_of(i, lane);
+            okR[i] = row0 + r < rows;
+            blkR[i] = stage_row<CODE>(stg[sb & 1], W, okR[i] ? row0 + r : row0, r, nsb, sb);
+            DhR[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(blkR[i][0] | (blkR[i][1] << 8))));
+        }
+#else
         const uint8_t* blkA = stage_row<CODE>(stg[sb & 1], W, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = stage_row<CODE>(stg[sb & 1], W, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
         const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(blkA[0] | (blkA[1] << 8))));
         const float DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(blkB[0] | (blkB[1] << 8))));
+#endif
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             if (gi + 1 < nsb * 4) fetch_x(gi + 1, xn);
@@ -219,6 +247,31 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
                 if (MODE & 1) *reinterpret_cast<uint2*>(Xm + (xtl + 8 * i) * kTcLd + xk4 * 4) = mid;
             }
             __syncthreads();
+#if defined(STRATA_USE_HIP)
+            wacc_t cg[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) cg[j] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int k16 = 0; k16 < 4; ++k16) {
+                const wfrag_t a = wmma_load(Ws + (warp * 16 + (lane & 15)) * kTcLd + k16 * 16, lane);
+#pragma unroll
+                for (int nb = 0; nb < 4; ++nb) {
+                    const int off = (nb * 16 + (lane & 15)) * kTcLd + k16 * 16;
+                    wacc_t c = (MODE & 2) ? wacc_t{0, 0, 0, 0, 0, 0, 0, 0} : cg[nb];
+                    c = wmma_f16(a, wmma_load(Xh + off, lane), c);
+                    if (MODE & 1) c = wmma_f16(a, wmma_load(Xm + off, lane), c);
+                    c = wmma_f16(a, wmma_load(Xl + off, lane), c);
+                    cg[nb] = (MODE & 2) ? cg[nb] + c : c;
+                }
+            }
+            float eff[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) eff[i] = okR[i] ? group_scale<CODE>(blkR[i], DhR[i], g) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tot[j][i] += eff[i] * cg[j][i];
+#else
             float cg[8][4];
 #pragma unroll
             for (int j = 0; j < 8; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
@@ -262,12 +315,21 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
                 tot[j][2] += effB * cg[j][2];
                 tot[j][3] += effB * cg[j][3];
             }
+#endif
             __syncthreads();
 #pragma unroll
             for (int i = 0; i < 8; ++i) xc[i] = xn[i];
         }
     }
     // epilogue: accumulators -> smem [token][row] -> global, rows contiguous
+#if defined(STRATA_USE_HIP)
+    Cb = reinterpret_cast<float*>(smem + NST * Stage<CODE>::kBytes);   // over the weight / activation tiles: the single staging area is smaller than the output tile
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Cb[(j * 16 + (lane & 15)) * (kTcM + 4) + warp * 16 + wmma_row_of(i, lane)] = tot[j][i];
+#else
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         Cb[(j * 8 + 2 * tq) * (kTcM + 4) + rA] = tot[j][0];
@@ -275,6 +337,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
         Cb[(j * 8 + 2 * tq) * (kTcM + 4) + rB] = tot[j][2];
         Cb[(j * 8 + 2 * tq + 1) * (kTcM + 4) + rB] = tot[j][3];
     }
+#endif
     __syncthreads();
     for (int i = tid; i < kTcN * kTcM; i += 128) {
         const int t = i / kTcM, r = i % kTcM;
@@ -308,8 +371,12 @@ int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact f
 
 template <int CODE, int MODE>
 static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-    constexpr size_t smem = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
+    constexpr size_t smem = Stage<CODE>::kStages * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
+#if defined(STRATA_USE_HIP)
+    static_assert(Stage<CODE>::kStages * Stage<CODE>::kBytes + 3 * kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging + tile area");
+#else
     static_assert(2 * Stage<CODE>::kBytes >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area");
+#endif
     static bool attr = false;
     if (!attr) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr = true; }
     gemm_sk_tc_kernel<CODE, MODE><<<dim3((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN), 128, smem, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);

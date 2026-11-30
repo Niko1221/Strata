@@ -606,6 +606,11 @@ DevInfo& dev_info() {
     return d;
 }
 
+#if defined(STRATA_USE_HIP)
+constexpr bool kTcCompiled = false;   // the mma.sync kernels are PTX: not built for AMD, the scalar fp32 kernels serve every precision
+#else
+constexpr bool kTcCompiled = true;
+#endif
 enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5 };
 
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
@@ -663,7 +668,7 @@ Chosen choose(const MlaLatentArgs& a) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
-        if (want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(a.type == MlaCacheType::kF16))) {
+        if (want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(a.type == MlaCacheType::kF16))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
             c.rm = 16;
         }
@@ -691,6 +696,11 @@ Chosen choose(const MlaLatentArgs& a) {
 
 template <typename Kern, typename... Args>
 cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool pdl, Args... args) {
+#if defined(STRATA_USE_HIP)
+    (void)pdl;   // no programmatic dependent launch on AMD
+    hipLaunchKernelGGL(k, g, b, smem, st, args...);
+    return hipGetLastError();
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = g; cfg.blockDim = b; cfg.dynamicSmemBytes = smem; cfg.stream = st;
     cudaLaunchAttribute at[1];
@@ -698,6 +708,7 @@ cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool 
     at[0].val.programmaticStreamSerializationAllowed = 1;
     if (pdl && dev_info().cc >= 90) { cfg.attrs = at; cfg.numAttrs = 1; }
     return cudaLaunchKernelEx(&cfg, k, args...);
+#endif
 }
 
 // The attribute is set once per (kernel, device) so that a launch inside a captured graph does no host-side configuration after the first call.

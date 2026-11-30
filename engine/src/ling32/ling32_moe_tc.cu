@@ -4,7 +4,9 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
+#if !defined(STRATA_USE_HIP)
 #include <mma.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -20,8 +22,12 @@ constexpr int kTn = 16;      // tokens per tile (one wmma n-fragment)
 constexpr int kTm = 64;      // weight rows per block (4 warps x 16)
 constexpr int kLd = 72;
 constexpr int kCl = kTm + 4;
-constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2;   // the largest case: three activation terms   // two S8_K stages (the largest) + the fp16 weight and activation tiles
+constexpr size_t kMoeSmem = Stage<8>::kStages * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2;   // the largest case: three activation terms   // the S8_K stages (the largest) + the fp16 weight and activation tiles
+#if defined(STRATA_USE_HIP)
+static_assert(Stage<4>::kStages * Stage<4>::kBytes + kTm * kLd * 2 >= kTn * kCl * 4, "epilogue tile fits the staging + tile area");
+#else
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
+#endif
 
 // grouping of the P = tokens * top_k pairs by expert; tiles of up to kTn pairs of one expert
 __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__ idx, int P, int n_exp, int* __restrict__ perm, int* __restrict__ exp_start, int* __restrict__ exp_cnt,
@@ -61,8 +67,9 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
 template <int CODE, bool DN, int MODE>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
     constexpr int SB = Stage<CODE>::kBytes;
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+    constexpr int NST = Stage<CODE>::kStages;
+    uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
+    __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTm * kLd;
     __half* Xl = Xh + kTn * kLd;
     __half* Xm = Xl + kTn * kLd;
@@ -75,12 +82,16 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     const int tk = tid >> 3, kk = (tid & 7) * 8;
     const bool t_ok = tk < nt;
     const int xrow = t_ok ? (DN ? pairs[tk] : pairs[tk] / top_k) : 0;
+#if defined(STRATA_USE_HIP)
+    wacc_t tot = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};   // 16 tokens (columns) x this warp's 16 weight rows; element i = row warp * 16 + wmma_row_of(i)
+#else
     const int gq = lane >> 2, tq = lane & 3;
     const int rA = warp * 16 + gq, rB = rA + 8;
     const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
     float tot[2][4];
 #pragma unroll
     for (int j = 0; j < 2; ++j) tot[j][0] = tot[j][1] = tot[j][2] = tot[j][3] = 0.0f;
+#endif
     float4 xc[2], xn[2];
     auto fetch_x = [&](int gi, float4 (&xv)[2]) {
         if (t_ok) {
@@ -91,10 +102,15 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
             xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
+#if !defined(STRATA_USE_HIP)
     stage_issue<CODE>(stg[0], wbase, row0, rows, nsb, 0, tid);
     cp_async_commit();
+#endif
     fetch_x(0, xc);
     for (int sb = 0; sb < nsb; ++sb) {
+#if defined(STRATA_USE_HIP)
+        stage_issue<CODE>(stg[0], wbase, row0, rows, nsb, sb, tid);
+#else
         if (sb + 1 < nsb) {
             stage_issue<CODE>(stg[(sb + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
             cp_async_commit();
@@ -102,12 +118,26 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
         } else {
             cp_async_wait<0>();
         }
+#endif
         __syncthreads();
         const uint8_t* blk = stage_row<CODE>(stg[sb & 1], wbase, grow, wr, nsb, sb);
+#if defined(STRATA_USE_HIP)
+        const uint8_t* blkR[8];
+        float DhR[8];
+        bool okR[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = warp * 16 + wmma_row_of(i, lane);
+            okR[i] = row0 + r < rows;
+            blkR[i] = stage_row<CODE>(stg[sb & 1], wbase, okR[i] ? row0 + r : row0, r, nsb, sb);
+            DhR[i] = __half2float(__ushort_as_half(static_cast<unsigned short>(blkR[i][0] | (blkR[i][1] << 8))));
+        }
+#else
         const uint8_t* blkA = stage_row<CODE>(stg[sb & 1], wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = stage_row<CODE>(stg[sb & 1], wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
         const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(blkA[0] | (blkA[1] << 8))));
         const float DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(blkB[0] | (blkB[1] << 8))));
+#endif
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             if (gi + 1 < nsb * 4) fetch_x(gi + 1, xn);
@@ -127,6 +157,21 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
                 if (MODE & 1) *reinterpret_cast<uint4*>(Xm + tk * kLd + kk) = make_uint4(mid0.x, mid0.y, mid1.x, mid1.y);
             }
             __syncthreads();
+#if defined(STRATA_USE_HIP)
+            wacc_t cg = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int k16 = 0; k16 < 4; ++k16) {
+                const wfrag_t a = wmma_load(Ws + (warp * 16 + (lane & 15)) * kLd + k16 * 16, lane);
+                const int off = (lane & 15) * kLd + k16 * 16;
+                wacc_t c = (MODE & 2) ? wacc_t{0, 0, 0, 0, 0, 0, 0, 0} : cg;
+                c = wmma_f16(a, wmma_load(Xh + off, lane), c);
+                if (MODE & 1) c = wmma_f16(a, wmma_load(Xm + off, lane), c);
+                c = wmma_f16(a, wmma_load(Xl + off, lane), c);
+                cg = (MODE & 2) ? cg + c : c;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tot[i] += (okR[i] ? group_scale<CODE>(blkR[i], DhR[i], g) : 0.0f) * cg[i];
+#else
             float cg[2][4];
 #pragma unroll
             for (int j = 0; j < 2; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
@@ -162,11 +207,18 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
                 tot[j][2] += effB * cg[j][2];
                 tot[j][3] += effB * cg[j][3];
             }
+#endif
             __syncthreads();
             xc[0] = xn[0];
             xc[1] = xn[1];
         }
     }
+#if defined(STRATA_USE_HIP)
+    Cb = reinterpret_cast<float*>(smem + NST * SB);   // over the weight / activation tiles
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) Cb[(lane & 15) * kCl + warp * 16 + wmma_row_of(i, lane)] = tot[i];
+#else
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         Cb[(j * 8 + 2 * tq) * kCl + rA] = tot[j][0];
@@ -174,6 +226,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
         Cb[(j * 8 + 2 * tq) * kCl + rB] = tot[j][2];
         Cb[(j * 8 + 2 * tq + 1) * kCl + rB] = tot[j][3];
     }
+#endif
     __syncthreads();
     for (int i = tid; i < kTn * kTm; i += 128) {
         const int c = i / kTm, r = i % kTm;

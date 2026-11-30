@@ -162,8 +162,20 @@ struct Stage {
     static constexpr int kB = Sk<CODE>::kBytes;
     static constexpr int kNw = (kB + 3 + 3) / 4;                          // words that cover a span of kB bytes starting at any byte offset
     static constexpr int kBytes = ((64 * kNw * 4) + 127) / 128 * 128;     // one stage (64 rows), padded to 128 B
+#if defined(STRATA_USE_HIP)
+    static constexpr int kStages = 1;    // no async copy on AMD: one stage (the LDS is 64 KiB per workgroup)
+#else
+    static constexpr int kStages = 2;
+#endif
 };
 
+#if defined(STRATA_USE_HIP)
+// no cp.async on AMD: the 4-byte copy goes through a register (the loads of one stage_issue are all in flight before the first store waits); commit / wait are no-ops
+__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) { *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gsrc); }
+__device__ __forceinline__ void cp_async_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {}
+#else
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
     const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(gsrc));
@@ -171,7 +183,7 @@ __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-
+#endif
 template <int CODE>
 __device__ __forceinline__ void stage_issue(uint8_t* stage, const uint8_t* wbase, int row0, int rows, int nsb, int sb, int tid) {
     constexpr int NW = Stage<CODE>::kNw, B = Stage<CODE>::kB;
@@ -193,6 +205,50 @@ __device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const 
 // ------------------------------------------------------------------------------------------------ exact-weight tensor-core helpers
 // The weights go to the tensor cores as small INTEGERS (exact in fp16): S8_K q, S4/5/6_K 2q - 2*half; the group scale (D * u / 255, times 1/2 for the odd-integer codes) is applied
 // to the fp32 group sums.  The float activations are split in two fp16 numbers (hi + lo, 22 bits), so a product costs two MMAs and has fp32-like accuracy.
+#if defined(STRATA_USE_HIP)
+// AMD WMMA (wave32), v_wmma_f32_16x16x16_f16.  gfx11 (RDNA3 / 3.5, gfx1151): A and B fragments are 16 halves per lane, lane l holds row (A) or column (B) l % 16 of the 16 k values (lanes 16..31 repeat lanes 0..15),
+// accumulator element i of lane l is (row 2 i + l / 16, column l % 16).  gfx12 (RDNA4, gfx1201): fragments are 8 halves, lane l holds row / column l % 16 and k = 8 (l / 16) .. 8 (l / 16) + 7,
+// accumulator element i of lane l is (row 8 (l / 16) + i, column l % 16).  Here A = the decoded weight tile (rows), B = the activation tile (tokens), so rows = M and tokens = N.
+#if defined(__GFX12__)
+typedef _Float16 wfrag_t __attribute__((ext_vector_type(8)));
+constexpr int kWfragHalves = 8;
+#else
+typedef _Float16 wfrag_t __attribute__((ext_vector_type(16)));
+constexpr int kWfragHalves = 16;
+#endif
+typedef float wacc_t __attribute__((ext_vector_type(8)));
+
+// the fragment of one tile row (a weight row or a token; fp16, k contiguous): row_k0 points at its first k of this 16-k step
+__device__ __forceinline__ wfrag_t wmma_load(const __half* row_k0, int lane) {
+    wfrag_t f;
+#if defined(__GFX12__)
+    const uint4 v = *reinterpret_cast<const uint4*>(row_k0 + (lane >> 4) * 8);
+    __builtin_memcpy(&f, &v, 16);
+#else
+    const uint4 v0 = *reinterpret_cast<const uint4*>(row_k0), v1 = *reinterpret_cast<const uint4*>(row_k0 + 8);
+    __builtin_memcpy(reinterpret_cast<char*>(&f), &v0, 16);
+    __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &v1, 16);
+#endif
+    return f;
+}
+__device__ __forceinline__ wacc_t wmma_f16(const wfrag_t& a, const wfrag_t& b, const wacc_t& c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(__GFX11__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    return c;   // host pass / non-WMMA targets: never run
+#endif
+}
+// the weight-row (M) index of accumulator element i
+__device__ __forceinline__ int wmma_row_of(int i, int lane) {
+#if defined(__GFX12__)
+    return 8 * (lane >> 4) + i;
+#else
+    return 2 * i + (lane >> 4);
+#endif
+}
+#else
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -203,7 +259,7 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
-
+#endif
 // 8 weights (two words of 4 bytes, see load_w8) -> 8 exact integers as fp16
 template <int CODE>
 __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
