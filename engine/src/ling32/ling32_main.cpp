@@ -644,6 +644,7 @@ int cmd_run(const RunOpts& o) {
             std::stringstream ps(cn);
             std::string part;
             while (std::getline(ps, part, '+')) {
+                { const size_t hh = part.find('#'); if (hh != std::string::npos) part.resize(hh); }   // "pfon#2": a label, so repeated configs get their own output directories
                 if (part == "lat32") e2.latent_fp32 = true;
                 else if (part == "lat16") e2.latent_fp32 = false;
                 else if (part == "rope32") e2.rope_fp32 = true;
