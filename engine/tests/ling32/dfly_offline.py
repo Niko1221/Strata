@@ -102,7 +102,7 @@ def main():
             head[t] = rows.row("lm_head.weight", t)
         return head[t]
     variants = {
-        "as the engine (ctx 64)": dict(W=64),
+        "as the engine (ctx 64)": dict(W=96),
         "ctx 8": dict(W=8),
         "ctx 1 (anchor row only)": dict(W=1),
         "ctx 256": dict(W=256),
@@ -115,7 +115,10 @@ def main():
     }
     positions = [p for p in range(first, min(T - B - 3, first + count))]
     print(f"{len(positions)} positions {positions[0]}..{positions[-1]} of {T}")
+    only = sys.argv[5] if len(sys.argv) > 5 else None
     for name, v in variants.items():
+        if only and only not in name:
+            continue
         hit = np.zeros(B)
         tot = 0
         top5 = np.zeros(B)

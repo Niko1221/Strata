@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::ling32 {
@@ -40,6 +41,9 @@ struct SpecParams {
     int tier = 0;                  // 0 = Mode A (all experts resident), 1 = Mode B (card + pinned RAM), 2 = Mode C (NVMe)
     int experts_per_layer = 512;   // routed experts per layer that stay on the card (the tier-aware bypass reads it)
     bool turbo_ssd = false;
+    bool split = true;             // split-K S4_K GEMV for the drafter's few-token projections (the generic kernel is latency bound there)
+    bool q8 = false;               // Q8_1 activations + dp4a for the backbone's 8-row projections (drafts only)
+    bool tc = false;                // tensor-core GEMM for the backbone's 8-row projections (drafts only: the verify is exact either way)
     int tap_norm = 0;              // bit j: tap j goes through the target's final RMSNorm first (HF output_hidden_states applies it to the last layer's output)
     int snap_slots = 0;            // set by the engine
 };
@@ -121,6 +125,9 @@ public:
     bool debug_cache(int layer, int rows, std::vector<float>& out);
     int cache_len();                                  // blocking
     SpecParams params;
+    std::string profile_report(const float* hfin, int* ids, int K, int reps);   // per-stage GPU time of draft(K)
+    bool prof = false;
+    std::vector<std::pair<std::string, cudaEvent_t>> marks;
     bool debug_keep = false;                          // keep the per-slot hidden / screen logits for debug_block
 
 private:

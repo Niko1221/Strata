@@ -121,6 +121,34 @@ struct LoaderImpl {
         return true;
     }
 
+    // S_K matrices of equal codec and width stacked row-wise in one slab; the parts stay addressable as views
+    bool mat_stack2(const std::vector<std::string>& names, const std::vector<int>& rows, int cols, DevMat& whole, const std::vector<DevMat*>& views) {
+        std::vector<const TensorInfo*> ts;
+        size_t total = 0;
+        int code = 0, all_rows = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const TensorInfo* t = find(names[i]);
+            if (!t || !shape_is(*t, {rows[i], cols})) return false;
+            if (!fmt_is_sk(t->fmt) || (code && fmt_sk_code(t->fmt) != code)) { err = "the stacked tensors " + names[i] + " differ in codec or are not S_K"; return false; }
+            code = fmt_sk_code(t->fmt);
+            ts.push_back(t);
+            total += t->bytes;
+            all_rows += rows[i];
+        }
+        const size_t at = slot(total);
+        size_t off = 0;
+        const uint8_t* base = dev(at);
+        for (size_t i = 0; i < ts.size(); ++i) {
+            if (!upload_raw(*ts[i], 1, at + off)) return false;
+            *views[i] = DevMat{base ? base + off : nullptr, code, rows[i], cols};
+            off += ts[i]->bytes;
+            ++m.trunk_tensors_loaded;
+        }
+        m.trunk_bytes += total;
+        whole = DevMat{base, code, all_rows, cols};
+        return true;
+    }
+
     // the five KDA input projections stacked in one slab (equal codec required)
     bool mat_stack(const std::vector<std::string>& names, int rows, int cols, DevMat& out) {
         std::vector<const TensorInfo*> ts;
@@ -306,8 +334,7 @@ struct LoaderImpl {
         W.inter = static_cast<int>(gp->shape[0]);
         W.Vs = static_cast<int>(sh->shape[0]);
         const std::string p = "model.dfly.";
-        if (!mat(p + "fc_proj.weight", D, W.n_taps * D, W.fc) || !mat(p + "eh_proj.weight", D, 2 * D, W.eh) || !mat(p + "hc_gate_proj.weight", D, 2 * D, W.hc_gate) ||
-            !mat(p + "hc_up_proj.weight", D, 2 * D, W.hc_up) || !mat(p + "hc_down_proj.weight", D, D, W.hc_down) || !mat("dfly_screen_head.weight", W.Vs, D, W.screen, 2))
+        if (!mat(p + "fc_proj.weight", D, W.n_taps * D, W.fc) || !mat(p + "eh_proj.weight", D, 2 * D, W.eh) || !mat_stack2({p + "hc_gate_proj.weight", p + "hc_up_proj.weight"}, {D, D}, 2 * D, W.hcgu, {&W.hc_gate, &W.hc_up}) || !mat(p + "hc_down_proj.weight", D, D, W.hc_down) || !mat("dfly_screen_head.weight", W.Vs, D, W.screen, 2))
             return false;
         if (!f32(p + "fc_proj.bias", D, W.fc_b) || !f32(p + "w_fuse", int64_t(DflyWeights::kLayers) * W.n_taps, W.w_fuse) || !f32(p + "enorm.weight", D, W.enorm) || !f32(p + "hnorm.weight", D, W.hnorm) ||
             !f32(p + "slot_pos_emb", int64_t(W.B) * D, W.slot) || !f32(p + "hc_z_norm.weight", D, W.hc_z) || !f32(p + "hc_e_norm.weight", D, W.hc_e) || !f32(p + "final_norm.weight", D, W.final_norm) ||
@@ -318,9 +345,9 @@ struct LoaderImpl {
             const std::string q = p + "layers." + std::to_string(i) + ".";
             if (!f32(p + "cond_norms." + std::to_string(i) + ".weight", D, W.cond_norms[i])) return false;
             if (!f32(q + "input_layernorm.weight", D, L.ln1) || !f32(q + "post_attention_layernorm.weight", D, L.ln2) || !f32(q + "kv_a_layernorm.weight", c.kv_lora, L.kvln) ||
-                !f32(q + "g_proj.weight", int64_t(c.H) * D, L.g) || !mat(q + "cond_proj.weight", D, D, L.cond) || !mat(q + "q_proj.weight", c.mla_q_dim(), D, L.q) ||
-                !mat(q + "kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, L.kva) || !mat(q + "dense.weight", D, c.H * c.vhead, L.dense) || !mat(q + "gate_proj.weight", W.inter, D, L.gate) ||
-                !mat(q + "up_proj.weight", W.inter, D, L.up) || !mat(q + "down_proj.weight", D, W.inter, L.down) || !dfly_kvb(q + "kv_b_proj.weight", L))
+                !mat(q + "cond_proj.weight", D, D, L.cond) ||
+                !mat_stack2({q + "q_proj.weight", q + "kv_a_proj_with_mqa.weight", q + "g_proj.weight"}, {c.mla_q_dim(), c.mla_latent_vals(), c.H}, D, L.qkg, {&L.q, &L.kva, &L.g}) ||
+                !mat(q + "dense.weight", D, c.H * c.vhead, L.dense) || !mat_stack2({q + "gate_proj.weight", q + "up_proj.weight"}, {W.inter, W.inter}, D, L.gu, {&L.gate, &L.up}) || !mat(q + "down_proj.weight", D, W.inter, L.down) || !dfly_kvb(q + "kv_b_proj.weight", L))
                 return false;
         }
         W.loaded = true;

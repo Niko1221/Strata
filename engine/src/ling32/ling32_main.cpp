@@ -133,6 +133,9 @@ struct RunOpts {
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
     bool spec_diag = false;             // --spec-diag (with --spec dfly --ids ...): the checklist of the maker's guide
+    bool spec_split = true;             // --spec-split 0|1: split-K GEMV for the drafter
+    bool spec_q8 = false;               // --spec-q8 0|1: Q8_1 activations for the drafter backbone
+    bool spec_tc = false;                // --spec-tc 0|1: tensor-core GEMM for the drafter backbone
     bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
     std::string dump_cache;             // --dump-cache DIR (spec generation from --ids / --tokens): the drafter's cache rows of layers 0 and 4 after the run + the full token sequence
     std::string dump_taps;            // --dump-taps DIR (with --spec dfly and --ids / --tokens): taps.f32 [n][5][D], hfin.f32 [n][D], ids.i32
@@ -366,7 +369,7 @@ int cmd_run(const RunOpts& o) {
     auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
         sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive;
+        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
         std::stringstream es(entry);
         std::string kv;
         label.clear();
@@ -379,6 +382,8 @@ int cmd_run(const RunOpts& o) {
             else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
             else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
             else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "tc") sp.tc = std::atoi(v.c_str()) != 0;
+            else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
             else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
             else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
             else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
@@ -656,7 +661,7 @@ int cmd_run(const RunOpts& o) {
         for (int K : {1, 2, 3, 8}) {
             SpecParams sp;
             sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap;
+            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
             if (!E.spec_init(sp, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
             E.spec_diag(true);
             std::vector<int> out;
@@ -664,6 +669,7 @@ int cmd_run(const RunOpts& o) {
             if (!spec_generate(E, o, ids, o.gen > 0 ? o.gen : 64, out, tp, tg, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
             const SpecStats& ss = E.spec_stats();
             const double td = E.debug_time_draft(K, 20);
+            if (K == 1 || K == 3) std::printf("%s", E.debug_profile_draft(K, 10).c_str());
             std::printf("DIAG K_max=%d (cut %.2f): alpha_0 %.3f over %ld verifies, %.3f tokens / verify, acceptance %.3f, unique experts / layer %.1f (%.1f for the single token), t_draft %.3f ms, %.1f tok/s over %zu tokens\n", K, sp.cut,
                         ss.alpha0(), ss.a0_n, ss.tokens_per_verify(), ss.acceptance(), E.spec_unique_experts(), 8.0, td, out.size() / std::max(1e-9, tg), out.size());
         }
@@ -828,6 +834,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-cache") o.dump_cache = nx();
         else if (a == "--spec-diag") o.spec_diag = true;
         else if (a == "--spec-adaptive") o.spec_adaptive = true;
+        else if (a == "--spec-tc") o.spec_tc = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-q8") o.spec_q8 = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-split") o.spec_split = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());

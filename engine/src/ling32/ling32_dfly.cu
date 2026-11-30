@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 namespace strata::ling32 {
 namespace {
@@ -202,16 +203,16 @@ __global__ void __launch_bounds__(256) k_cond(const float* __restrict__ c, const
 }
 
 // latent row: RMSNorm(kv[:KL]; ln) | kv[KL:]  -> dst row (dst_row0 + r) ; grid rows, block 256
-__global__ void __launch_bounds__(256) k_latent(const float* __restrict__ kv, const float* __restrict__ ln, float* __restrict__ dst, const int* __restrict__ d_row0, int KL, int rope, float eps) {
+__global__ void __launch_bounds__(256) k_latent(const float* __restrict__ kv, int src_ld, const float* __restrict__ ln, float* __restrict__ dst, const int* __restrict__ d_row0, int KL, int rope, float eps) {
     const int r = blockIdx.x, ld = KL + rope;
     __shared__ float sm[32];
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < KL; d += 256) { const float v = kv[static_cast<size_t>(r) * ld + d]; ss += v * v; }
+    for (int d = threadIdx.x; d < KL; d += 256) { const float v = kv[static_cast<size_t>(r) * src_ld + d]; ss += v * v; }
     const float tot = block_sum(ss, sm);
     const float rr = rsqrtf(tot / static_cast<float>(KL) + eps);
     float* o = dst + (static_cast<size_t>(d_row0 ? *d_row0 : 0) + r) * ld;
-    for (int d = threadIdx.x; d < KL; d += 256) o[d] = kv[static_cast<size_t>(r) * ld + d] * rr * ln[d];
-    for (int d = threadIdx.x; d < rope; d += 256) o[KL + d] = kv[static_cast<size_t>(r) * ld + KL + d];
+    for (int d = threadIdx.x; d < KL; d += 256) o[d] = kv[static_cast<size_t>(r) * src_ld + d] * rr * ln[d];
+    for (int d = threadIdx.x; d < rope; d += 256) o[KL + d] = kv[static_cast<size_t>(r) * src_ld + KL + d];
 }
 
 __global__ void k_gather_row(const float* __restrict__ src, const int* __restrict__ row, int D, float* __restrict__ dst) {
@@ -240,10 +241,10 @@ __global__ void k_add_bcast(const float* __restrict__ a, const float* __restrict
 }
 
 // q_abs[b][h][k] = sum_d wk[h][d][k] q[b][h][d]  (d < nope); grid (B, H), block 256
-__global__ void __launch_bounds__(256) k_qabs(const float* __restrict__ q, const float* __restrict__ wk, float* __restrict__ qabs, int H, int nope, int rope, int KL) {
+__global__ void __launch_bounds__(256) k_qabs(const float* __restrict__ q, int q_ld, const float* __restrict__ wk, float* __restrict__ qabs, int H, int nope, int rope, int KL) {
     const int b = blockIdx.x, h = blockIdx.y;
     extern __shared__ float qn[];
-    for (int d = threadIdx.x; d < nope; d += 256) qn[d] = q[static_cast<size_t>(b) * H * (nope + rope) + h * (nope + rope) + d];
+    for (int d = threadIdx.x; d < nope; d += 256) qn[d] = q[static_cast<size_t>(b) * q_ld + h * (nope + rope) + d];
     __syncthreads();
     for (int k = threadIdx.x; k < KL; k += 256) {
         float acc = 0.0f;
@@ -259,7 +260,7 @@ __device__ __forceinline__ int window_rows(const int* d_len, int W) {
 
 constexpr int kKeyTile = 64;
 // scores[h][b][k] = (qabs[b][h] . c_k + q_pe[b][h] . k_pe_k) * scale for the window rows of the cache then the B block rows.  grid (H, tiles), block 256, dynamic smem B * (KL + rope) floats
-__global__ void __launch_bounds__(256) k_scores(const float* __restrict__ qabs, const float* __restrict__ q, const float* __restrict__ lat, const float* __restrict__ latblk,
+__global__ void __launch_bounds__(256) k_scores(const float* __restrict__ qabs, const float* __restrict__ q, int q_ld, const float* __restrict__ lat, const float* __restrict__ latblk,
                                                 const int* __restrict__ d_len, int W, int B, int H, int nope, int rope, int KL, int nmax, float scale, float* __restrict__ scores) {
     const int h = blockIdx.x, k0 = blockIdx.y * kKeyTile;
     const int nw = window_rows(d_len, W), n = nw + B, start = *d_len - nw, Wd = KL + rope;
@@ -267,7 +268,7 @@ __global__ void __launch_bounds__(256) k_scores(const float* __restrict__ qabs, 
     extern __shared__ float qcat[];
     for (int i = threadIdx.x; i < B * Wd; i += 256) {
         const int b = i / Wd, d = i - b * Wd;
-        qcat[i] = d < KL ? qabs[(static_cast<size_t>(b) * H + h) * KL + d] : q[static_cast<size_t>(b) * H * (nope + rope) + h * (nope + rope) + nope + (d - KL)];
+        qcat[i] = d < KL ? qabs[(static_cast<size_t>(b) * H + h) * KL + d] : q[static_cast<size_t>(b) * q_ld + h * (nope + rope) + nope + (d - KL)];
     }
     __syncthreads();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -325,12 +326,12 @@ __global__ void __launch_bounds__(256) k_ctx(const float* __restrict__ scores, c
 }
 
 // av[b][h*vh + d] = sigmoid(gate[b][h]) * sum_k wv[h][d][k] ctx[b][h][k]; grid (B, H), block 256, dynamic smem KL floats
-__global__ void __launch_bounds__(256) k_vproj(const float* __restrict__ ctx, const float* __restrict__ wv, const float* __restrict__ gate, float* __restrict__ av, int H, int vh, int KL) {
+__global__ void __launch_bounds__(256) k_vproj(const float* __restrict__ ctx, const float* __restrict__ wv, const float* __restrict__ gate, int gate_ld, float* __restrict__ av, int H, int vh, int KL) {
     const int b = blockIdx.x, h = blockIdx.y;
     extern __shared__ float cs[];
     for (int k = threadIdx.x; k < KL; k += 256) cs[k] = ctx[(static_cast<size_t>(b) * H + h) * KL + k];
     __syncthreads();
-    const float gt = sigmoidf_(gate[static_cast<size_t>(b) * H + h]);
+    const float gt = sigmoidf_(gate[static_cast<size_t>(b) * gate_ld + h]);
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int d = w; d < vh; d += 8) {
         const float* wr = wv + (static_cast<size_t>(h) * vh + d) * KL;
@@ -430,16 +431,60 @@ __global__ void k_reset_state(SpecDevState* st) {
     if (threadIdx.x == 0) { st->len = 0; st->nacc = 0; st->hrow = 0; st->grow = 0; st->dnext = 0; }
 }
 
+// S4_K GEMV for a few tokens (N <= NT) with the K dimension split over KS = 4 warps per row (the generic kernel runs one warp per row: 2.5K rows leave the card mostly idle and every
+// warp walks its row alone, latency bound); the partial sums are reduced in shared memory in a fixed order.  out[t * out_stride + row] (+)= dot(W_row, act_t), float activations.
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_s4_small(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ act, int N, float* __restrict__ out, int out_stride, int accumulate) {
+    constexpr int KS = 4, RPB = 8 / KS;
+    __shared__ float part[8][NT];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rl = warp / KS, sp = warp % KS;
+    const int row = blockIdx.x * RPB + rl, nsb = K / 256;
+    const int sb0 = nsb * sp / KS, sb1 = nsb * (sp + 1) / KS;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (row < rows) {
+        const uint8_t* rowp = W + static_cast<size_t>(row) * nsb * gpu::dev::Sk<4>::kBytes + static_cast<size_t>(sb0) * gpu::dev::Sk<4>::kBytes;
+        gpu::dev::row_dot<4, NT, false>(rowp, sb1 - sb0, act + static_cast<size_t>(sb0) * 256, K, N, 0, lane, acc);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) part[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < RPB * NT) {
+        const int r2 = threadIdx.x / NT, t = threadIdx.x % NT;
+        const int rr = blockIdx.x * RPB + r2;
+        if (rr < rows && t < N) {
+            float v = 0.0f;
+#pragma unroll
+            for (int q = 0; q < KS; ++q) v += part[r2 * KS + q][t];
+            float* o = out + static_cast<size_t>(t) * out_stride + rr;
+            *o = accumulate ? *o + v : v;
+        }
+    }
+}
+
+void gemv_small(const DevMat& M, const float* act, int N, float* out, int os, bool acc, cudaStream_t st) {
+    if (M.code != 4 || N > 16 || M.cols % 256) { gpu::gemv_sk(M.p, M.code, M.rows, M.cols, act, false, N, out, os, acc, st); return; }
+    const int grid = (M.rows + 1) / 2;
+    if (N <= 8) k_gemv_s4_small<8><<<grid, 256, 0, st>>>(M.p, M.rows, M.cols, act, N, out, os, acc ? 1 : 0);
+    else k_gemv_s4_small<16><<<grid, 256, 0, st>>>(M.p, M.rows, M.cols, act, N, out, os, acc ? 1 : 0);
+}
+
 }  // namespace
 
 // ================================================================================================ the drafter
 struct DflyDrafter::Buf {
     float *c = nullptr, *g = nullptr, *kvt = nullptr, *lat[5] = {};
-    float *e = nullptr, *cat = nullptr, *z0 = nullptr, *z = nullptr, *zn = nullptr, *zc = nullptr, *q = nullptr, *kvb = nullptr, *latblk = nullptr, *gate = nullptr, *qabs = nullptr, *scores = nullptr,
-          *ctx = nullptr, *av = nullptr, *gg = nullptr, *uu = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr;
-    float *pe = nullptr, *cat2 = nullptr, *hg = nullptr, *hu = nullptr, *ha = nullptr, *zh = nullptr, *hout = nullptr, *slog = nullptr, *cand_v = nullptr, *hout_all = nullptr, *slog_dbg = nullptr;
+    float *e = nullptr, *cat = nullptr, *z0 = nullptr, *z = nullptr, *zn = nullptr, *zc = nullptr, *qkg = nullptr, *latblk = nullptr, *qabs = nullptr, *scores = nullptr,
+          *ctx = nullptr, *av = nullptr, *gg = nullptr, *aa = nullptr, *cp = nullptr, *ga = nullptr;
+    float *pe = nullptr, *cat2 = nullptr, *hg = nullptr, *ha = nullptr, *zh = nullptr, *hout = nullptr, *slog = nullptr, *cand_v = nullptr, *hout_all = nullptr, *slog_dbg = nullptr;
     int* cand_i = nullptr;
     int* ids_dbg = nullptr;
+    gpu::Q8Blk* q8 = nullptr;
 };
 
 bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int max_ctx, cudaStream_t st, std::string& err) {
@@ -465,11 +510,11 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
     auto al = [&](float*& ptr, size_t n) { return cu(cudaMalloc(reinterpret_cast<void**>(&ptr), n * sizeof(float)), "cudaMalloc (drafter)", err); };
     bool ok = al(b.c, size_t(rows_max_) * D_) && al(b.g, size_t(5) * rows_max_ * D_) && al(b.kvt, size_t(rows_max_) * Wd);
     for (int i = 0; ok && i < 5; ++i) ok = al(b.lat[i], size_t(cap_) * Wd);
-    ok = ok && al(b.e, D_) && al(b.cat, 2 * D_) && al(b.z0, D_) && al(b.z, size_t(B_) * D_) && al(b.zn, size_t(B_) * D_) && al(b.zc, size_t(B_) * D_) && al(b.q, size_t(B_) * Hq) && al(b.kvb, size_t(B_) * Wd) &&
-         al(b.latblk, size_t(B_) * Wd) && al(b.gate, size_t(B_) * H_) && al(b.qabs, size_t(B_) * H_ * KL_) && al(b.scores, size_t(H_) * B_ * nmax_) && al(b.ctx, size_t(B_) * H_ * KL_) &&
-         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * I_) && al(b.uu, size_t(B_) * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
-         al(b.hg, D_) && al(b.hu, D_) && al(b.ha, D_) && al(b.zh, D_) && al(b.hout, D_) && al(b.slog, Vs_) && al(b.cand_v, 64) && al(b.hout_all, size_t(B_) * D_) && al(b.slog_dbg, size_t(B_) * Vs_);
-    ok = ok && cu(cudaMalloc(reinterpret_cast<void**>(&b.cand_i), 64 * sizeof(int)), "cudaMalloc (drafter)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&d_st_), sizeof(SpecDevState)), "cudaMalloc", err) &&
+    ok = ok && al(b.e, D_) && al(b.cat, 2 * D_) && al(b.z0, D_) && al(b.z, size_t(B_) * D_) && al(b.zn, size_t(B_) * D_) && al(b.zc, size_t(B_) * D_) && al(b.qkg, size_t(B_) * (Hq + Wd + H_)) &&
+         al(b.latblk, size_t(B_) * Wd) && al(b.qabs, size_t(B_) * H_ * KL_) && al(b.scores, size_t(H_) * B_ * nmax_) && al(b.ctx, size_t(B_) * H_ * KL_) &&
+         al(b.av, size_t(B_) * H_ * vh_) && al(b.gg, size_t(B_) * 2 * I_) && al(b.aa, size_t(B_) * I_) && al(b.cp, D_) && al(b.ga, D_) && al(b.pe, D_) && al(b.cat2, 2 * D_) &&
+         al(b.hg, 2 * D_) && al(b.ha, D_) && al(b.zh, D_) && al(b.hout, D_) && al(b.slog, Vs_) && al(b.cand_v, 64) && al(b.hout_all, size_t(B_) * D_) && al(b.slog_dbg, size_t(B_) * Vs_);
+    ok = ok && cu(cudaMalloc(reinterpret_cast<void**>(&b.q8), size_t(B_) * (std::max(5120, std::max(I_, 4096)) / 64) * sizeof(gpu::Q8Blk)), "cudaMalloc (drafter q8)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&b.cand_i), 64 * sizeof(int)), "cudaMalloc (drafter)", err) && cu(cudaMalloc(reinterpret_cast<void**>(&d_st_), sizeof(SpecDevState)), "cudaMalloc", err) &&
          cu(cudaMalloc(reinterpret_cast<void**>(&d_cfg_), sizeof(SpecCfgDev)), "cudaMalloc", err) && cu(cudaMalloc(reinterpret_cast<void**>(&q_tok_), size_t(B_) * 64 * sizeof(int)), "cudaMalloc", err) &&
          al(q_p_, size_t(B_) * 64) && cu(cudaMalloc(reinterpret_cast<void**>(&q_n_), size_t(B_) * sizeof(int)), "cudaMalloc", err);
     if (!ok) return false;
@@ -488,8 +533,8 @@ void DflyDrafter::destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         Buf& b = *b_;
         f(b.c); f(b.g); f(b.kvt); for (auto*& p : b.lat) f(p);
-        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.q); f(b.kvb); f(b.latblk); f(b.gate); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.uu); f(b.aa); f(b.cp); f(b.ga);
-        f(b.pe); f(b.cat2); f(b.hg); f(b.hu); f(b.ha); f(b.zh); f(b.hout); f(b.slog); f(b.cand_v); f(b.hout_all); f(b.slog_dbg); f(b.cand_i);
+        f(b.e); f(b.cat); f(b.z0); f(b.z); f(b.zn); f(b.zc); f(b.qkg); f(b.latblk); f(b.qabs); f(b.scores); f(b.ctx); f(b.av); f(b.gg); f(b.aa); f(b.cp); f(b.ga);
+        f(b.pe); f(b.cat2); f(b.hg); f(b.ha); f(b.zh); f(b.hout); f(b.slog); f(b.cand_v); f(b.hout_all); f(b.slog_dbg); f(b.cand_i); if (b.q8) { cudaFree(b.q8); b.q8 = nullptr; }
         delete b_;
         b_ = nullptr;
     }
@@ -506,14 +551,16 @@ void DflyDrafter::update(const float* taps, int rows) {
     const DflyWeights& W = m_->dfl;
     const Cfg& c = m_->cfg;
     const int Wd = KL_ + rope_;
-    gpu::gemv_sk(W.fc.p, W.fc.code, W.fc.rows, W.fc.cols, taps, false, rows, b.c, D_, false, st_);
+    if (params.split && rows <= 16) gemv_small(W.fc, taps, rows, b.c, D_, false, st_);
+    else gpu::gemv_sk(W.fc.p, W.fc.code, W.fc.rows, W.fc.cols, taps, false, rows, b.c, D_, false, st_);
     CondNorms cn;
     for (int i = 0; i < 5; ++i) cn.p[i] = W.cond_norms[i];
     k_cond<<<rows, 256, 0, st_>>>(b.c, W.fc_b, taps, W.w_fuse, cn, b.g, rows_max_, D_, nt_, c.eps);
     for (int i = 0; i < 5; ++i) {
         const DflyLayerW& L = W.L[i];
-        gpu::gemv_sk(L.kva.p, L.kva.code, L.kva.rows, L.kva.cols, b.g + static_cast<size_t>(i) * rows_max_ * D_, false, rows, b.kvt, Wd, false, st_);
-        k_latent<<<rows, 256, 0, st_>>>(b.kvt, L.kvln, b.lat[i], &d_st_->len, KL_, rope_, c.eps);
+        if (params.split && rows <= 16) gemv_small(L.kva, b.g + static_cast<size_t>(i) * rows_max_ * D_, rows, b.kvt, Wd, false, st_);
+        else gpu::gemv_sk(L.kva.p, L.kva.code, L.kva.rows, L.kva.cols, b.g + static_cast<size_t>(i) * rows_max_ * D_, false, rows, b.kvt, Wd, false, st_);
+        k_latent<<<rows, 256, 0, st_>>>(b.kvt, Wd, L.kvln, b.lat[i], &d_st_->len, KL_, rope_, c.eps);
     }
 }
 
@@ -523,60 +570,117 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     if (K == 0) { k_dcut<<<1, 32, 0, st_>>>(d_cfg_, d_st_, 0); return; }
     const DflyWeights& W = m_->dfl;
     const Cfg& c = m_->cfg;
-    const int Wd = KL_ + rope_, Hq = H_ * (nope_ + rope_), B = B_, D = D_;
+    const int Wd = KL_ + rope_, Hq = H_ * (nope_ + rope_), B = B_, D = D_, Ltot = Hq + Wd + H_;
     const float eps = c.eps;
     const int Wwin = params.ctx_window > 0 ? nmax_ - B_ : 0;
     const float scale = 1.0f / std::sqrt(static_cast<float>(nope_ + rope_));
     const int tiles = (nmax_ + kKeyTile - 1) / kKeyTile;
-    auto gemv = [&](const DevMat& M, const float* act, int N, float* out, int os, bool acc) { gpu::gemv_sk(M.p, M.code, M.rows, M.cols, act, false, N, out, os, acc, st_); };
+    auto gemv = [&](const DevMat& M, const float* act, int N, float* out, int os, bool acc) {
+        if (params.split) gemv_small(M, act, N, out, os, acc, st_); else gpu::gemv_sk(M.p, M.code, M.rows, M.cols, act, false, N, out, os, acc, st_);
+    };
+    // the 8-row GEMVs of the backbone are FMA-bound (8 dot products per decoded weight): tensor-core tiles for N >= 8 when asked (fp16 tiles, fp32 accumulate; the draft only has to be good, the verify is exact)
+    const int tc_save = gpu::g_tc_min_n;
+    if (params.tc) gpu::g_tc_min_n = 8;
+    struct Restore { int v; ~Restore() { gpu::g_tc_min_n = v; } } restore_tc{tc_save};
+    // Q8_1 activations (dp4a) for the 8-row projections of the backbone: the float path decodes each weight and does 8 FMAs, this one 2 dp4a per token
+    auto gemv8 = [&](const DevMat& M, const float* act, int N, float* out, int os, bool acc) {
+        if (params.q8 && N > 1) {
+            gpu::quant_q8(act, b.q8, N, M.cols, false, st_);
+            gpu::gemv_sk(M.p, M.code, M.rows, M.cols, b.q8, true, N, out, os, acc, st_);
+        } else {
+            gemv(M, act, N, out, os, acc);
+        }
+    };
+    auto mark = [&](const char* name) { if (!prof) return; cudaEvent_t e; cudaEventCreate(&e); cudaEventRecord(e, st_); marks.emplace_back(name, e); };
+    mark("start");
     // anchor -> z block
     gpu::embed_s8k(m_->embed.p, D, ids, 1, b.e, st_);
     k_anchor_cat<<<1, 256, 0, st_>>>(b.e, hfin, &d_st_->hrow, W.enorm, W.hnorm, b.cat, D, eps);
     gemv(W.eh, b.cat, 1, b.z0, D, false);
     k_slot_add<<<(B * D + 255) / 256, 256, 0, st_>>>(b.z0, W.slot, b.z, B, D);
+    mark("anchor (eh_proj)");
     for (int i = 0; i < 5; ++i) {
         const DflyLayerW& L = W.L[i];
         gpu::rmsnorm(b.z, L.ln1, eps, b.zn, B, D, st_);
         k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
         gemv(L.cond, b.ga, 1, b.cp, D, false);
         k_add_bcast<<<(B * D + 255) / 256, 256, 0, st_>>>(b.zn, b.cp, b.zc, B, D);
-        gemv(L.q, b.zc, B, b.q, Hq, false);
-        gemv(L.kva, b.zc, B, b.kvb, Wd, false);
-        k_latent<<<B, 256, 0, st_>>>(b.kvb, L.kvln, b.latblk, nullptr, KL_, rope_, eps);
-        gpu::gemv_f32(L.g, H_, D, b.zc, B, b.gate, st_);
-        k_qabs<<<dim3(B, H_), 256, nope_ * 4, st_>>>(b.q, L.wk, b.qabs, H_, nope_, rope_, KL_);
-        k_scores<<<dim3(H_, tiles), 256, B * Wd * 4, st_>>>(b.qabs, b.q, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, nope_, rope_, KL_, nmax_, scale, b.scores);
+        mark("layer: norm + cond_proj");
+        gemv8(L.qkg, b.zc, B, b.qkg, Ltot, false);                         // [q | kv_a | gate logits] of the 8 slots in one pass
+        const float* qp = b.qkg;
+        k_latent<<<B, 256, 0, st_>>>(b.qkg + Hq, Ltot, L.kvln, b.latblk, nullptr, KL_, rope_, eps);
+        const float* gatep = b.qkg + Hq + Wd;
+        mark("layer: q / kv_a / g projections");
+        k_qabs<<<dim3(B, H_), 256, nope_ * 4, st_>>>(qp, Ltot, L.wk, b.qabs, H_, nope_, rope_, KL_);
+        k_scores<<<dim3(H_, tiles), 256, B * Wd * 4, st_>>>(b.qabs, qp, Ltot, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, nope_, rope_, KL_, nmax_, scale, b.scores);
         k_softmax<<<H_ * B, 256, 0, st_>>>(b.scores, &d_st_->len, Wwin, B, nmax_);
         k_ctx<<<dim3(H_, B), 256, 0, st_>>>(b.scores, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, KL_, rope_, nmax_, b.ctx);
-        k_vproj<<<dim3(B, H_), 256, KL_ * 4, st_>>>(b.ctx, L.wv, b.gate, b.av, H_, vh_, KL_);
-        gemv(L.dense, b.av, B, b.z, D, true);
+        k_vproj<<<dim3(B, H_), 256, KL_ * 4, st_>>>(b.ctx, L.wv, gatep, Ltot, b.av, H_, vh_, KL_);
+        mark("layer: attention kernels");
+        gemv8(L.dense, b.av, B, b.z, D, true);
+        mark("layer: dense");
         gpu::rmsnorm(b.z, L.ln2, eps, b.zn, B, D, st_);
-        gemv(L.gate, b.zn, B, b.gg, I_, false);
-        gemv(L.up, b.zn, B, b.uu, I_, false);
-        gpu::swiglu(b.gg, I_, b.uu, I_, 0.0f, true, b.aa, I_, B, I_, st_);
-        gemv(L.down, b.aa, B, b.z, D, true);
+        gemv8(L.gu, b.zn, B, b.gg, 2 * I_, false);                         // [gate | up] in one pass
+        gpu::swiglu(b.gg, 2 * I_, b.gg + I_, 2 * I_, 0.0f, true, b.aa, I_, B, I_, st_);
+        mark("layer: gate / up / swiglu");
+        gemv8(L.down, b.aa, B, b.z, D, true);
+        mark("layer: down");
     }
     // left-to-right sweep: hidden correction, confidence, screen head, pick
     for (int k = 0; k < K; ++k) {
         gpu::embed_s8k(m_->embed.p, D, ids + k, 1, b.pe, st_);
         gpu::rmsnorm(b.z + static_cast<size_t>(k) * D, W.hc_z, eps, b.cat2, 1, D, st_);
         gpu::rmsnorm(b.pe, W.hc_e, eps, b.cat2 + D, 1, D, st_);
-        gemv(W.hc_gate, b.cat2, 1, b.hg, D, false);
-        gemv(W.hc_up, b.cat2, 1, b.hu, D, false);
-        gpu::swiglu(b.hg, D, b.hu, D, 0.0f, true, b.ha, D, 1, D, st_);
+        gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
+        gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
         k_copy_f<<<(D + 255) / 256, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, D);
         gemv(W.hc_down, b.ha, 1, b.zh, D, true);
         gpu::rmsnorm(b.zh, W.final_norm, eps, b.hout, 1, D, st_);
         k_conf<<<1, 256, 0, st_>>>(b.hout, W.conf_w, W.conf_b, D, d_st_, k);
+        mark("sweep: hidden correction");
         gemv(W.screen, b.hout, 1, b.slog, Vs_, false);
+        mark("sweep: screen head gemv");
         gpu::topk_rows(b.slog, 1, Vs_, Vs_, 64, b.cand_v, b.cand_i, st_);
+        mark("sweep: top-64");
         k_pick<<<1, 256, 0, st_>>>(d_cfg_, d_st_, k, b.cand_v, b.cand_i, W.screen_ids, m_->head.p, D, b.hout, ids, q_tok_, q_p_, q_n_);
         if (debug_keep) {
             cudaMemcpyAsync(b.hout_all + static_cast<size_t>(k) * D, b.hout, D * 4, cudaMemcpyDeviceToDevice, st_);
             cudaMemcpyAsync(b.slog_dbg + static_cast<size_t>(k) * Vs_, b.slog, static_cast<size_t>(Vs_) * 4, cudaMemcpyDeviceToDevice, st_);
         }
     }
+    mark("sweep: pick (rerank + sample)");
     k_dcut<<<1, 32, 0, st_>>>(d_cfg_, d_st_, K);
+}
+
+std::string DflyDrafter::profile_report(const float* hfin, int* ids, int K, int reps) {
+    std::map<std::string, double> acc;
+    std::vector<std::string> order;
+    double total = 0;
+    prof = true;
+    draft(hfin, ids, K);   // warm-up
+    cudaStreamSynchronize(st_);
+    for (auto& m : marks) cudaEventDestroy(m.second);
+    for (int r = 0; r < reps; ++r) {
+        marks.clear();
+        draft(hfin, ids, K);
+        cudaStreamSynchronize(st_);
+        for (size_t i = 1; i < marks.size(); ++i) {
+            float ms = 0;
+            cudaEventElapsedTime(&ms, marks[i - 1].second, marks[i].second);
+            if (!acc.count(marks[i].first)) order.push_back(marks[i].first);
+            acc[marks[i].first] += ms;
+            total += ms;
+        }
+        for (auto& m : marks) cudaEventDestroy(m.second);
+        marks.clear();
+    }
+    prof = false;
+    std::string out;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "draft(K=%d) GPU time %.3f ms (eager, summed between stage marks)\n", K, total / reps);
+    out += buf;
+    for (const auto& n : order) { std::snprintf(buf, sizeof buf, "  %-34s %8.3f ms  %5.1f %%\n", n.c_str(), acc[n] / reps, 100.0 * acc[n] / std::max(1e-12, total)); out += buf; }
+    return out;
 }
 
 bool DflyDrafter::debug_block(std::vector<float>& z, std::vector<float>& hout, std::vector<float>& conf, std::vector<float>& screen) {

@@ -644,15 +644,29 @@ double Ling32Engine::debug_time_draft(int K, int reps) {
     cudaEventCreate(&a); cudaEventCreate(&b);
     I.dfly.draft(I.h, I.ids, K);
     cudaStreamSynchronize(I.st);
+    // as a captured graph: what the cycle graph pays (no launch gaps)
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ex = nullptr;
+    if (cudaStreamBeginCapture(I.st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+        I.dfly.draft(I.h, I.ids, K);
+        if (cudaStreamEndCapture(I.st, &g) == cudaSuccess && g) cudaGraphInstantiate(&ex, g, 0ULL);
+        if (g) cudaGraphDestroy(g);
+    }
+    cudaGetLastError();
+    cudaGraphLaunch(ex, I.st);
+    cudaStreamSynchronize(I.st);
     cudaEventRecord(a, I.st);
-    for (int r = 0; r < reps; ++r) I.dfly.draft(I.h, I.ids, K);
+    for (int r = 0; r < reps; ++r) cudaGraphLaunch(ex, I.st);
     cudaEventRecord(b, I.st);
     cudaEventSynchronize(b);
+    if (ex) cudaGraphExecDestroy(ex);
     float ms = 0;
     cudaEventElapsedTime(&ms, a, b);
     cudaEventDestroy(a); cudaEventDestroy(b);
     return ms / reps;
 }
+
+std::string Ling32Engine::debug_profile_draft(int K, int reps) { return p_->dfly.profile_report(p_->h, p_->ids, K, reps); }
 
 void Ling32Engine::spec_diag(bool on) {
     Impl& I = *p_;

@@ -66,9 +66,9 @@ struct Layer {
 // The DFly-L5-B8 drafter (model.dfly.* of Section 1 and the 64K screen head of Section 2).  S4_K matrices stay S4_K on the device (gemv_sk); the small ones are
 // widened to float32, kv_b_proj is split into wk [H, nope, kv_lora] / wv [H, v, kv_lora] (float32, absorbed attention).
 struct DflyLayerW {
-    DevMat cond, q, kva, dense, gate, up, down;
+    DevMat cond, q, kva, g, dense, gate, up, down;   // q / kva / g (the head-wise gate, S4_K [H, D]) and gate / up are views into the stacks below
+    DevMat qkg, gu;                // [q; kva; g] rows stacked ([Hq + 576 + H, D]) and [gate; up] ([2 * inter, D]): one GEMV each
     const float *ln1 = nullptr, *ln2 = nullptr, *kvln = nullptr;
-    const float* g = nullptr;      // [H, D]
     const float *wk = nullptr, *wv = nullptr;
 };
 struct DflyWeights {
@@ -76,6 +76,7 @@ struct DflyWeights {
     static constexpr int kLayers = 5;
     int n_taps = 5, B = 8, inter = 0, Vs = 0;
     std::vector<int> taps;         // target layers
+    DevMat hcgu;                   // [hc_gate; hc_up] stacked ([2D, 2D])
     DevMat fc, eh, hc_gate, hc_up, hc_down, screen;   // fc [D, n_taps*D], eh [D, 2D], hc_* , screen [Vs, D]
     const float *fc_b = nullptr, *w_fuse = nullptr, *enorm = nullptr, *hnorm = nullptr, *slot = nullptr, *hc_z = nullptr, *hc_e = nullptr, *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     const float* cond_norms[kLayers] = {};

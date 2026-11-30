@@ -85,6 +85,7 @@ public:
     // diagnostics: run `ids` through the target (chunks, taps on) and return the tap rows [n][n_taps][D] and the final-normed hidden rows [n][D]
     bool debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err);
     double debug_time_draft(int K, int reps);   // ms per draft() rolling out K slots (needs a started spec run)
+    std::string debug_profile_draft(int K, int reps);   // per-stage GPU time of draft(K)
     void spec_diag(bool on);              // count the distinct routed experts of every verify batch
     double spec_unique_experts();         // their mean per MoE layer and verify step
     double debug_time_forward(const int* ids, int N, int reps, std::string& err);
