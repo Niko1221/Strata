@@ -463,9 +463,18 @@ void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_exper
                const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                unsigned long long* grp_ptr, int32_t* grp_start, int32_t* grp_count,
                int32_t* grp_dst, int32_t* grp_tok, int32_t* grp_out_row, void* stream) {
-    peer_plan_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(
-        ids, n, k, res, n_expert, cache_base, slot_off, blob,
-        grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
+    if (n > 256) {   // the caller bounds n by a window's rows x top-10 (at most 160)
+        std::fprintf(stderr, "peer_plan: %d entries, at most 256\n", n);
+        std::exit(1);
+    }
+    if (n > 128)   // one thread per entry: a wider window (the 16-row build: 160 entries) takes the 256-thread block
+        peer_plan_kernel<256><<<1, 256, 0, (cudaStream_t) stream>>>(
+            ids, n, k, res, n_expert, cache_base, slot_off, blob,
+            grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
+    else
+        peer_plan_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(
+            ids, n, k, res, n_expert, cache_base, slot_off, blob,
+            grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {

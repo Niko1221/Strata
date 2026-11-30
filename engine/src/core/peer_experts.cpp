@@ -176,6 +176,8 @@ void PeerExperts::close() {
         if (d_gate_vals_) cudaFree(d_gate_vals_);
         if (h_gate_) cudaFreeHost((void*) h_gate_);
         if (h_done_seq_) cudaFreeHost((void*) h_done_seq_);
+        if (res_ev_) cudaEventDestroy(res_ev_);
+        if (h_res_pin_) cudaFreeHost((void*) h_res_pin_);
         if (d_res_peer_) cudaFree(d_res_peer_);
         if (d_slot_off_peer_) cudaFree(d_slot_off_peer_);
         if (d_plans_) cudaFree(d_plans_);
@@ -191,6 +193,9 @@ void PeerExperts::close() {
     d_gate_vals_ = nullptr;
     h_gate_ = nullptr;
     h_done_seq_ = nullptr;
+    res_ev_ = nullptr;
+    h_res_pin_ = nullptr;
+    res_ev_pending_ = false;
     d_done_seq_ = nullptr;
     d_blocks_finished_ = nullptr;
     d_res_peer_ = nullptr;
@@ -352,6 +357,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         cudaMalloc((void**) &d_blocks_finished_arr_, 256 * sizeof(int));
         cudaMemset(d_blocks_finished_arr_, 0, 256 * sizeof(int));
         autonomous_ = (d_res_peer_ != nullptr && d_plans_ != nullptr && d_blocks_finished_arr_ != nullptr);
+        if (autonomous_) {   // the table's later uploads (apply_pending, flip_pending) go from pinned memory and are ordered by an event
+            autonomous_ = cudaHostAlloc((void**) &h_res_pin_, res_.size() * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&res_ev_, cudaEventDisableTiming) == cudaSuccess;
+            if (!autonomous_) (void) cudaGetLastError();
+        }
     } else {
         autonomous_ = false;
     }
@@ -416,9 +426,13 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
     if (G < 1) G = 1;
     On on(device_);
     const cudaStream_t s = stream_;
+    // the residency table follows the swaps' copies on refill_: this window's plan kernels read it only after the upload landed
+    if (res_ev_pending_ && res_ev_ != nullptr) { cudaStreamWaitEvent(s, res_ev_, 0); res_ev_pending_ = false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native) return false;
 
+    // nothing is queued for a window the plan cannot hold: a refusal half way would leave the peer's wait kernels spinning
+    if ((int64_t) (G == 2 ? (T + 1) / 2 : T) * k > kPeerPlanCap || (int64_t) (G == 2 ? (T + 1) / 2 : T) * k > CAP) return false;
     const int64_t total_steps = (le - lb) * G;
     for (int64_t step = 0; step < total_steps; ++step) {
         const int64_t l = lb + step / G;
@@ -428,7 +442,7 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
         const int te = G == 2 ? (grp == 0 ? (T + 1) / 2 : T) : T;
         const int n = te - tb;
         const int n_entries = n * k;
-        if (n_entries > CAP) return false;
+        if (n_entries > CAP || n_entries > kPeerPlanCap) return false;   // (the plan's arrays hold kPeerPlanCap entries)
 
         const auto& f = lay.fmt[(size_t) l];
 
@@ -695,8 +709,19 @@ volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, st
     return h_gate_;
 }
 
+void PeerExperts::upload_device_table() {
+    if (d_res_peer_ == nullptr || h_res_pin_ == nullptr || res_ev_ == nullptr) return;
+    On on(device_);
+    cudaEventSynchronize(res_ev_);   // the previous upload has read the pinned copy (an event never recorded returns at once)
+    std::copy(res_.begin(), res_.end(), h_res_pin_);
+    cudaMemcpyAsync(d_res_peer_, h_res_pin_, res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, refill_);
+    cudaEventRecord(res_ev_, refill_);   // after the swaps' blob copies (queued earlier on refill_): a window that waits on it sees them landed
+    res_ev_pending_ = true;
+}
+
 void PeerExperts::flip_pending() {
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
+    upload_device_table();   // (STRATA_ADAPT_OVERLAP: the host table flips now; the device table must follow, not wait for apply_pending)
 }
 
 void PeerExperts::apply_pending(bool wait) {
@@ -707,10 +732,7 @@ void PeerExperts::apply_pending(bool wait) {
         else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
-    if (d_res_peer_) {
-        On on(device_);
-        cudaMemcpyAsync(d_res_peer_, res_.data(), res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, refill_);
-    }
+    upload_device_table();
     pending_.clear();
 }
 
