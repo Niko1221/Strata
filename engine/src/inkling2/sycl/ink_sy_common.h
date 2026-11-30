@@ -125,7 +125,13 @@ inline std::vector<sycl::device> enum_gpu_devices() {
         sy_setenv("ONEAPI_DEVICE_SELECTOR", (be && std::string(be) == "opencl") ? "opencl:gpu" : "level_zero:gpu", 1);
     }
     std::vector<sycl::device> all = sycl::device::get_devices(sycl::info::device_type::gpu);
-    if (all.empty()) return all;
+    if (all.empty()) {
+        // INK_SYCL_ALLOW_CPU=1 (test only, off by default): with no GPU in the SYCL runtime, run the same kernels on the OpenCL CPU device
+        // (ONEAPI_DEVICE_SELECTOR=opencl:cpu), a functional check of a build on a PC whose GPU driver is not usable.
+        const char* ac = std::getenv("INK_SYCL_ALLOW_CPU");
+        if (ac && ac[0] == '1') return sycl::device::get_devices(sycl::info::device_type::cpu);
+        return all;
+    }
     const char* be = std::getenv("INK_SYCL_BACKEND");
     const bool want_ocl = (be && std::string(be) == "opencl");
     const sycl::backend want_be = want_ocl ? sycl::backend::ext_oneapi_level_zero : sycl::backend::ext_oneapi_level_zero;
