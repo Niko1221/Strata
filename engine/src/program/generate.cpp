@@ -4504,6 +4504,7 @@ int main(int argc, char** argv) {
         int nd = 0, lo_major = 99, lo_minor = 99;   // the lowest compute capability of the visible cards
         uint64_t min_vram_b = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
+            std::vector<uint64_t> vram_b((size_t) nd, 0);
             for (int d = 0; d < nd; ++d) {
                 int m = 0, n = 0;
                 if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
@@ -4512,9 +4513,16 @@ int main(int argc, char** argv) {
                 const int mj = cc / 10, mn = cc % 10;
                 if (mj < lo_major || (mj == lo_major && mn < lo_minor)) { lo_major = mj; lo_minor = mn; }
                 cudaDeviceProp vp{};
-                if (cudaGetDeviceProperties(&vp, d) == cudaSuccess && vp.totalGlobalMem > 0)
-                    min_vram_b = min_vram_b == 0 ? (uint64_t) vp.totalGlobalMem
-                                                 : std::min<uint64_t>(min_vram_b, (uint64_t) vp.totalGlobalMem);
+                if (cudaGetDeviceProperties(&vp, d) == cudaSuccess) vram_b[(size_t) d] = (uint64_t) vp.totalGlobalMem;
+                else (void) cudaGetLastError();
+            }
+            {   // --peer-device without a layer split or a helper cache: the prompt loan comes out of the main card only (nv_chunk.hpp)
+                bool helpers = false;
+                for (int r = 0; r < 3; ++r) helpers = helpers || o.expert_cache_remote[(size_t) r] > 0 || o.expert_cache_remote_auto[(size_t) r];
+                const bool main_only = o.peer_device >= 1 && o.layer_split.empty() && !helpers;
+                const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
+                const int pd = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
+                min_vram_b = strata::core::nv_chunk_vram_basis(vram_b.data(), nd, pd, main_only);
             }
             const int64_t top = strata::core::nv_chunk_ceiling_for_vram(nv_chunk_env, strata::qwen_defaults_026(), min_vram_b);
             if (top > 0 && strata::core::nv_chunk_card_ok(lo_major, lo_minor)) {
