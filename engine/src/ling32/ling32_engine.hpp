@@ -32,6 +32,7 @@ struct EngineOptions {
     int tc_moe_min_n = 0;          // routed experts of batches with at least this many tokens (float activations): grouped by expert, tensor-core tiles; 0 = per-pair kernels
     bool cuda_graph = false;       // batches of 1..graph_max_n tokens run as one captured CUDA graph per (N, n_logits) (not with lookahead, capture, profile or an ExpertProvider)
     int graph_max_n = 16;
+    bool moe_q8 = false;           // routed experts of small batches (below tc_moe_min_n) on FWHT-128 + Q8_1 activations and dp4a (the Hadamard rotation flattens the outliers); the trunk stays float
     bool profile = false;          // GPU time per section (events between sections: adds a few % and no sync); profile_report()
     bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)

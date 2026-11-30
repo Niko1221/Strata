@@ -214,8 +214,8 @@ struct Ling32Engine::Impl {
     }
 
     // ---- building blocks
-    Act make_act(const float* src, int N, int K, bool fwht, int slot) {
-        if (E.opt.act_q8) {
+    Act make_act(const float* src, int N, int K, bool fwht, int slot, int q8mode = -1) {
+        if (q8mode < 0 ? E.opt.act_q8 : q8mode != 0) {
             gpu::quant_q8(src, q8[slot], N, K, fwht, st);
             return {q8[slot], true};
         }
@@ -291,10 +291,11 @@ struct Ling32Engine::Impl {
         gemv(M.sh_down, b, N, x, D, true);
         mark(L_SHARED);
         // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
-        Act ah = make_act(cur, N, D, true, 1);
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
+        const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
+        Act ah = make_act(cur, N, D, true, 1, rq8 ? 1 : 0);
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
         if (grouped) {
             const int P = N * c.top_k;
             gpu::moe_tc_route(tcw, ridx, P, st);
@@ -303,9 +304,9 @@ struct Ling32Engine::Impl {
             gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
         }
         mark(L_MOE_GU);
-        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st, slabs);
+        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
         if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
-        else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st, slabs);
+        else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
         mark(L_MOE_DN);
     }
