@@ -109,7 +109,7 @@ function ReasonText({ reason }: { reason: BoardReason }) {
 
 /* ------------------------------------------------------------------- card */
 
-function Card({ card, now, busy, canRun, run, openMenu }: { card: BoardCard; now: number; busy: boolean; canRun: boolean; run: (card: BoardCard, action: BoardAction) => void; openMenu: (card: BoardCard, anchor: HTMLElement) => void }) {
+function Card({ card, now, busy, canRun, run, openMenu, onDeleteTask }: { card: BoardCard; now: number; busy: boolean; canRun: boolean; run: (card: BoardCard, action: BoardAction) => void; openMenu: (card: BoardCard, anchor: HTMLElement) => void; onDeleteTask?: (taskId: string) => void }) {
   const titleId = `bcard-${card.key.replace(/[^a-z0-9]+/gi, '-')}`;
   const source = card.source === 'task' ? <><Icon name="clock" size={14}/>{tr('Scheduled task')}</> : card.source === 'chat' ? <><Icon name="chat" size={14}/>{tr('Chat')}</> : <><Icon name="refresh" size={14}/>{tr('Loop · {0}', [everyShort(card.everyMs ?? 0)])}</>;
   const where = card.folder || card.meta ? <div className="bcard__where">{card.folder ? <><Icon name="folder" size={14}/>{card.folder}</> : null}{card.folder && card.meta ? ' · ' : ''}{card.meta ? tr(card.meta.text, card.meta.params) : null}</div> : null;
@@ -119,6 +119,7 @@ function Card({ card, now, busy, canRun, run, openMenu }: { card: BoardCard; now
     return <Btn key={action} size="sm" variant={variant} icon={variant === 'ghost' ? undefined : a.icon} disabled={off} title={action === 'run-again' && !canRun ? tr('Load a model first') : undefined} onClick={() => run(card, action)}>{tr(a.label)}</Btn>;
   };
   const iconFor = (action: BoardAction, label?: string) => <IconBtn key={action} name={ACTION[action].icon ?? 'x'} title={tr(label ?? ACTION[action].label)} disabled={busy} onClick={() => run(card, action)}/>;
+  const canDeleteTask = card.source === 'task' && !card.busy && !!onDeleteTask;
 
   let actions: ReactNode;
   if (card.column === 'waiting') {
@@ -126,12 +127,16 @@ function Card({ card, now, busy, canRun, run, openMenu }: { card: BoardCard; now
       ? <>{button('approve', 'primary')}{button('deny', 'secondary')}<span className="spacer"/>{iconFor('open-chat')}</>
       : <>{button(card.primary, 'secondary')}</>;
   } else if (card.column === 'done') {
-    actions = <>{card.chip ? <span className={`bchip${card.chip.tone === 'good' ? ' bchip--good' : ''}`}><Icon name="check" size={12}/>{tr(card.chip.text)}</span> : null}<span className="spacer"/>{button(card.primary, 'ghost')}{iconFor('dismiss')}</>;
+    actions = <>{card.chip ? <span className={`bchip${card.chip.tone === 'good' ? ' bchip--good' : ''}`}><Icon name="check" size={12}/>{tr(card.chip.text)}</span> : null}<span className="spacer"/>{button(card.primary, 'ghost')}{canDeleteTask
+      ? <button type="button" className="st-btn st-btn--icon" aria-haspopup="menu" aria-label={tr('More actions for {0}', [card.title])} title={tr('More actions')} disabled={busy} onClick={e => openMenu(card, e.currentTarget)}><Icon name="ellipsis" size={19}/></button>
+      : iconFor('dismiss')}</>;
   } else {
     const variant = card.column === 'attention' ? 'primary' : 'secondary';
+    const hasMenu = card.menu.length > 1 || (canDeleteTask && card.menu.length >= 1);
     actions = <>{button(card.primary, variant)}<span className="spacer"/>
-      {card.menu.length === 1 ? iconFor(card.menu[0]) : card.menu.length > 1
-        ? <button type="button" className="st-btn st-btn--icon" aria-haspopup="menu" aria-label={tr('More actions for {0}', [card.title])} title={tr('More actions')} disabled={busy} onClick={e => openMenu(card, e.currentTarget)}><Icon name="ellipsis" size={19}/></button> : null}</>;
+      {hasMenu
+        ? <button type="button" className="st-btn st-btn--icon" aria-haspopup="menu" aria-label={tr('More actions for {0}', [card.title])} title={tr('More actions')} disabled={busy} onClick={e => openMenu(card, e.currentTarget)}><Icon name="ellipsis" size={19}/></button>
+        : card.menu.length === 1 ? iconFor(card.menu[0]) : canDeleteTask ? <IconBtn name="trash" title={tr('Delete {0}', [card.title])} disabled={busy} onClick={() => onDeleteTask(card.id)}/> : null}</>;
   }
 
   return <article className="bcard" aria-labelledby={titleId} data-source={card.source}>
@@ -147,7 +152,7 @@ function Card({ card, now, busy, canRun, run, openMenu }: { card: BoardCard; now
 
 /* ------------------------------------------------------------------ board */
 
-export function TaskBoard({ query, canRun, onViewResult }: { query: string; canRun: boolean; onViewResult: (taskId: string) => void }) {
+export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query: string; canRun: boolean; onViewResult: (taskId: string) => void; onDeleteTask?: (taskId: string) => void }) {
   const { board, ready, tasks } = useBoard();
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<{ card: BoardCard; anchor: HTMLElement } | null>(null);
@@ -200,15 +205,16 @@ export function TaskBoard({ query, canRun, onViewResult }: { query: string; canR
         return <section key={col.id} className={`bcol bcol--${col.id}`} data-tone={col.tone} aria-labelledby={headId}>
           <div className="bcol__head"><span className="bcol__dot" aria-hidden="true"/><h2 className="bcol__name" id={headId}>{tr(col.name)}</h2><span className="bcol__count" aria-label={tr('{0} cards', [cards.length])}>{cards.length}</span></div>
           {col.hint ? <p className="bcol__hint">{tr(col.hint)}</p> : null}
-          {cards.map(card => <Card key={card.key} card={card} now={now} busy={!!busy[card.key]} canRun={canRun} run={run} openMenu={openMenu}/>)}
+          {cards.map(card => <Card key={card.key} card={card} now={now} busy={!!busy[card.key]} canRun={canRun} run={run} openMenu={openMenu} onDeleteTask={onDeleteTask}/>)}
           {!cards.length ? <p className="bcol__empty">{ready ? tr(q && total ? 'No matching cards.' : 'Nothing here right now.') : tr('Loading tasks…')}</p> : null}
         </section>;
       })}
     </div>
     {board.upcoming.length ? <div className="upnext" role="region" aria-label={tr('Coming up')}><Icon name="clock" size={18}/><span className="navgroup__label">{tr('Coming up')}</span>
-      {board.upcoming.map((u, i) => <span className="upnext__item" key={u.id}>{i ? <span className="sep" aria-hidden="true"/> : null}<a href={`#/tasks/${u.id}`}>{u.title}</a> <span className="i">{day(u.at, now)}</span></span>)}</div> : null}
+      {board.upcoming.map((u, i) => <span className="upnext__item" key={u.id}>{i ? <span className="sep" aria-hidden="true"/> : null}<a href={`#/tasks/${u.id}`}>{u.title}</a> <span className="i">{day(u.at, now)}</span>{onDeleteTask ? <button type="button" className="upnext__del" aria-label={tr('Delete {0}', [u.title])} title={tr('Delete {0}', [u.title])} onClick={() => onDeleteTask(u.id)}><Icon name="trash" size={13}/></button> : null}</span>)}</div> : null}
     {menu ? <FloatingMenu anchor={menu.anchor} title={tr('More actions for {0}', [menu.card.title])} width={230} onClose={() => setMenu(null)}>
       {menu.card.menu.map(action => <div key={action}>{action === 'dismiss' && menu.card.menu.length > 1 ? <hr className="board-menu-sep"/> : null}<button type="button" role="menuitem" className="menu__item" onClick={() => { const card = menu.card; setMenu(null); void run(card, action); }}><Icon name={ACTION[action].icon ?? 'x'}/>{tr(ACTION[action].label)}</button></div>)}
+      {menu.card.source === 'task' && !menu.card.busy && onDeleteTask ? <><hr className="board-menu-sep"/><button type="button" role="menuitem" className="menu__item menu__item--danger" onClick={() => { const id = menu.card.id; setMenu(null); onDeleteTask(id); }}><Icon name="trash"/>{tr('Remove task')}</button></> : null}
     </FloatingMenu> : null}
   </div>;
 }

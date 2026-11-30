@@ -6958,6 +6958,56 @@ input[type='checkbox']:checked,
   background: color-mix(in srgb, var(--st-ink) 45%, var(--st-accent));
 }
 
+/* --- 9. Bottom Sidebar Tasks Item & Task Deletion Controls --- */
+.navitem > .navitem__badge {
+  margin-left: auto;
+}
+.app[data-rail='true'] .navitem {
+  position: relative;
+}
+.app[data-rail='true'] .navitem > .navitem__badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 15px;
+}
+.bcard__actions > .bchip {
+  flex-shrink: 0;
+}
+.upnext__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.upnext__del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin-left: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--st-ink-muted);
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    background-color var(--st-t-micro) var(--st-ease-standard),
+    color var(--st-t-micro) var(--st-ease-standard),
+    opacity var(--st-t-micro) var(--st-ease-standard);
+}
+.upnext__del:hover {
+  background: var(--st-fill-hover);
+  color: var(--st-danger-text);
+  opacity: 1;
+}
+
 
 
 

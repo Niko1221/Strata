@@ -1484,6 +1484,7 @@ async function api(req, res, path, method, url) {
     if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
+      if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
       if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
