@@ -113,6 +113,9 @@ struct MlaLatentPlan {
 // Chooses chunking and kernel for the device the call will run on (the current device).  Returns cudaSuccess or cudaErrorInvalidValue.
 cudaError_t mla_latent_plan(const MlaLatentArgs& a, MlaLatentPlan* plan);
 
+// The chunk count the planner picks for a 512 + 64 geometry (callers that size their own scratch, like the Hy4 adapter, use it).
+int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType type, MlaPrecision precision, bool bit_exact_per_query);
+
 // Full attention: partial kernel + merge (for n_split == 1 the partial kernel writes the final result directly).  `out` required.
 cudaError_t mla_latent_attn(const MlaLatentArgs& a, cudaStream_t stream);
 
