@@ -102,7 +102,7 @@ struct ExpertStore::Impl {
     struct Req { int fwd, il, k, n; std::vector<int> ranked; };
     bool spin_sync = false;                          // STRATA_L32_TIER_SPIN=1: the per-layer wait spins
     cudaEvent_t route_ev = nullptr;
-    int pf_lead = 0;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
+    int pf_lead = 2;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
     int pf_k = 0;                                   // which predictor drives prefetching and hints (0: the mode own: B k = 2, C k = 4); 1 / 2 / 4 for the measurements
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
