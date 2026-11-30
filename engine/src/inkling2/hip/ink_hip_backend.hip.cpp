@@ -3281,6 +3281,7 @@ public:
                 sub.want_logits.assign(batch.want_logits.begin() + off, batch.want_logits.begin() + off + sub_n);
                 sub.img_embeds = batch.img_embeds;
                 sub.capture_taps = batch.capture_taps;
+                sub.sampled_rows = batch.sampled_rows;
                 CandRows sub_out;
                 if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) return false;
                 if (sub_out.rows > 0) {
@@ -7677,7 +7678,8 @@ private:
         }
         const bool is_verify_graph = use_graph && !all_distinct_slots;
         const bool want_cand_graph = (cand_out != nullptr && r9700_ != nullptr);
-        const bool r9700_q4_cand_graph = (want_cand_graph && !r9700_->cfg.exact && r9700_->screen_q4_full_vocab > 0);
+        // The Q4 screen head only serves rows that are greedy (or drafted); a batch with a sampling row takes the exact unembed + top-128 (batch.sampled_rows, set by the serve loop).
+        const bool r9700_q4_cand_graph = (want_cand_graph && !r9700_->cfg.exact && r9700_->screen_q4_full_vocab > 0 && !batch.sampled_rows);
 
         auto finish_cand_extract = [&](int n_want, bool already_extracted = false) -> bool {
             if (!cand_out || !r9700_) return true;
@@ -7733,7 +7735,7 @@ private:
             (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
 
             hipGraphExec_t& g_exec = is_verify_graph ? graph_verify_exec_[B] : graph_exec_;
-            const bool r9700_cand_ok = (!r9700_ || r9700_->cand_in_graph == want_cand_graph);
+            const bool r9700_cand_ok = (!r9700_ || (r9700_->cand_in_graph == want_cand_graph && (!want_cand_graph || r9700_->cand_graph_q4 == r9700_q4_cand_graph)));
             const bool g_hit = r9700_cand_ok && (is_verify_graph
                 ? (g_exec != nullptr && vgraph_slot_[B] == rec_slot &&
                    vgraph_need_taps_[B] == need_taps && vgraph_kv_gen_[B] == kv_gen_sum && vgraph_scratch_B_[B] == scratch_B_)
@@ -10671,7 +10673,7 @@ private:
             hipError_t ie = hipGraphInstantiate(&g_exec, g, nullptr, nullptr, 0);
             (void)hipGraphDestroy(g);
             if (!hip_ok(ie, "hipGraphInstantiate", err)) return false;
-            if (r9700_) r9700_->cand_in_graph = want_cand_graph;
+            if (r9700_) { r9700_->cand_in_graph = want_cand_graph; r9700_->cand_graph_q4 = r9700_q4_cand_graph; }
             if (is_verify_graph) {
                 vgraph_slot_[B] = rec_slot;
                 vgraph_need_taps_[B] = need_taps;
@@ -10731,7 +10733,7 @@ private:
             if (n_want > 0) {
                 const int V = c_.vocab_unpadded;
                 const bool use_r9700_q4_head = (r9700_ && !r9700_->cfg.exact && !exact_rows_ &&
-                                                r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr);
+                                                r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
                     if (r9700_ || halo_) invalidate_graph();
@@ -10971,7 +10973,7 @@ private:
         const bool use_r9700_tgraph = (r9700_ && (B > 12 || sampled_mode));
         if (sampled_mode) {
             if (!r9700_ || !r9700_->ensure_cand_cap(B)) return false;
-            if (r9700_->cfg.exact || r9700_->screen_q4_full_vocab <= 0) {
+            {   // a sampling request takes the exact full-vocabulary rows in every mode (the Q4 screen only serves greedy rows and drafting)
                 const size_t lbytes = static_cast<size_t>(B) * c_.vocab_unpadded * sizeof(float);
                 if (sc_logits_.bytes < lbytes) {
                     invalidate_graph();
@@ -12420,12 +12422,7 @@ private:
         pm(9);
         const bool tree_head_already_q8 = fuse_tree_out_q8;
         if (sampled_mode && r9700_) {
-            if (!r9700_->cfg.exact && r9700_->screen_q4_full_vocab > 0) {
-                launch_r9700_q4_head(h_norm, nullptr, B, /*mode=*/0,
-                                     reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
-                                     reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
-                                     r9700_->d_cand_fin.dev_ptr, nullptr, nullptr, nullptr, tree_head_already_q8);
-            } else {
+            {
                 k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),

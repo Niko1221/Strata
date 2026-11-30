@@ -455,6 +455,7 @@ struct R9700State {
     GpuBuffer d_scr_scores512;   // float[cap, 512]
     GpuBuffer d_scr_lse256;      // float2[cap, 256]
     bool cand_in_graph = false;
+    bool cand_graph_q4 = false;  // the captured candidate graph ends in the Q4 screen head (greedy rows) and not in the exact unembed + top-128 (sampled rows)
     uint64_t graph_seen_gen = 0;
     int graph_seen_B = 0;
     int graph_seen_cnt = 0;
@@ -626,6 +627,7 @@ struct R9700State {
         free_gpu_buffer(d_scr_lse256);
         scr_cand_cap = 0;
         cand_in_graph = false;
+        cand_graph_q4 = false;
         graph_seen_gen = 0;
         graph_seen_B = 0;
         free_gpu_buffer(d_screen_q4);
