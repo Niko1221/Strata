@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (429)
+## Switches you can turn on (439)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -131,6 +131,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_ATTN_PROBE_NEEDLE` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_ELASTIC_1M` | text | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_FAST_KERNELS` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_INTELARC` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
 | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
@@ -142,24 +143,33 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_M5MAX_EXACT` | on / off | Mac | - |
 | `STRATA_INK_NUMA` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_PREFILL_CAP` | number | NVIDIA and AMD | - |
-| `STRATA_INK_R9700` | text | AMD | - |
+| `STRATA_INK_R9700` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_R9700_ASYNC_CKPT` | text | AMD | - |
 | `STRATA_INK_R9700_BSPEC_K` | text | AMD | - |
 | `STRATA_INK_R9700_CAND` | on / off | AMD | - |
-| `STRATA_INK_R9700_CHUNK` | on / off | AMD | - |
-| `STRATA_INK_R9700_EXACT` | text | AMD | - |
-| `STRATA_INK_R9700_EXACT_CHUNK` | text | AMD | - |
+| `STRATA_INK_R9700_CHUNK` | text | AMD | - |
+| `STRATA_INK_R9700_CODA_SF4` | text | AMD | - |
+| `STRATA_INK_R9700_DF2_FAST` | on / off | AMD | - |
+| `STRATA_INK_R9700_EXACT` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_INK_R9700_EXACT_CHUNK` | on / off | AMD | - |
 | `STRATA_INK_R9700_FIXED_SWA` | text | AMD | - |
 | `STRATA_INK_R9700_FP8_BLASLT` | number | AMD | - |
-| `STRATA_INK_R9700_FP8_DECODE` | on / off | AMD | - |
+| `STRATA_INK_R9700_FP8_DECODE` | text | AMD | - |
 | `STRATA_INK_R9700_FP8_MOE` | text | AMD | - |
 | `STRATA_INK_R9700_FP8_TAIL` | number | AMD | - |
 | `STRATA_INK_R9700_FP8_TAPS` | on / off | AMD | - |
 | `STRATA_INK_R9700_FP8_TRUNK` | text | AMD | - |
-| `STRATA_INK_R9700_FUSED_ATTN` | on / off | AMD | - |
+| `STRATA_INK_R9700_FUSED_ATTN` | text | AMD | - |
+| `STRATA_INK_R9700_GQA4` | text | AMD | - |
+| `STRATA_INK_R9700_GRAPH_WARM` | on / off | AMD | - |
 | `STRATA_INK_R9700_INT4_SCREEN` | number | AMD | - |
+| `STRATA_INK_R9700_KCOAL_MOE` | text | AMD | - |
 | `STRATA_INK_R9700_NT_MALL` | text | AMD | - |
+| `STRATA_INK_R9700_PREWARM` | text | AMD | - |
+| `STRATA_INK_R9700_Q4_SCREEN` | on / off | AMD | - |
+| `STRATA_INK_R9700_Q8_TRUNK` | text | AMD | - |
 | `STRATA_INK_R9700_SPEC` | text | AMD | - |
+| `STRATA_INK_R9700_TGRAPH_WARM` | on / off | AMD | - |
 | `STRATA_INK_R9700_TREE_FP8_MOE` | text | AMD | - |
 | `STRATA_INK_RAM_CAP_MB` | number | NVIDIA and AMD | - |
 | `STRATA_INK_SM120_BEAM` | number | NVIDIA | - |
@@ -480,7 +490,7 @@ version made it the default.
 | `STRATA_HIP_EXP8` | text | AMD | v0.2.20 | - |
 | `STRATA_HIP_MAPPED_COHERENT` | on / off | NVIDIA and AMD | v0.2.19 | - |
 | `STRATA_HIP_QUEUE_PRIME` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
-| `STRATA_HIP_RDNA2_GEMM` | on / off | AMD | - | - |
+| `STRATA_HIP_RDNA2_GEMM` | on / off | AMD | v0.2.23 | - |
 | `STRATA_I8_SM70` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_IGPU_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_IGPU_PROMPT_SET` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [RADEON_780M.md](RADEON_780M.md), [release-notes-0.2.1.md](release-notes-0.2.1.md) |
@@ -490,12 +500,12 @@ version made it the default.
 | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
-| `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_GGUF_COMPACT` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_GGUF_SPEC` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_IQ4NL_TC` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_IQ_TC` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_INK_IQ_TC_MASK` | number | NVIDIA and AMD | - | - |
+| `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | v0.2.23 | - |
+| `STRATA_INK_GGUF_COMPACT` | on / off | NVIDIA and AMD | v0.2.23 | - |
+| `STRATA_INK_GGUF_SPEC` | on / off | NVIDIA and AMD | v0.2.23 | - |
+| `STRATA_INK_IQ4NL_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
+| `STRATA_INK_IQ_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
+| `STRATA_INK_IQ_TC_MASK` | number | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_KEEP_MAPPED_PAGES` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_MOE_V1` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_NO_CAND` | on / off | NVIDIA and AMD | v0.2.21 | - |
@@ -505,12 +515,12 @@ version made it the default.
 | `STRATA_INK_PROMOTE_ASYNC` | text | AMD | v0.2.21 | - |
 | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_RTX5060TI` | text | NVIDIA | - | [INKLING_SM120.md](INKLING_SM120.md) |
-| `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | - | [INKLING_SM120.md](INKLING_SM120.md) |
-| `STRATA_INK_RTX5090` | text | NVIDIA | - | [INKLING_SM120.md](INKLING_SM120.md) |
-| `STRATA_INK_RTX5090_EXACT` | text | NVIDIA | - | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_RTX5060TI` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_RTX5090` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_RTX5090_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_SM120_PF` | number | NVIDIA | v0.2.21 | - |
-| `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | - | - |
+| `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | v0.2.23 | - |
 | `STRATA_INK_SPLIT` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_TIER` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |

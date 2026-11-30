@@ -1013,9 +1013,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:714",
-    "docs/AMD_HIP.md:717",
-    "docs/AMD_HIP.md:732"
+    "docs/AMD_HIP.md:721",
+    "docs/AMD_HIP.md:724",
+    "docs/AMD_HIP.md:739"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1323,7 +1323,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:478",
+    "docs/AMD_HIP.md:485",
     "docs/BATCHING.md:393",
     "docs/DETAILS.md:295",
     "docs/DETAILS.md:298",
@@ -3872,7 +3872,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:409"
+    "docs/AMD_HIP.md:416"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5115,7 +5115,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:516",
+    "docs/AMD_HIP.md:523",
     "docs/INTEL.md:468",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
@@ -5374,7 +5374,7 @@
     }
    ],
    "doc_mentions": [
-    "docs/AMD_HIP.md:537",
+    "docs/AMD_HIP.md:544",
     "docs/BATCHING.md:496",
     "docs/BATCHING.md:498",
     "docs/DETAILS.md:1215",
@@ -9041,7 +9041,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:602",
+    "docs/AMD_HIP.md:609",
     "docs/OLDER_GPUS.md:228",
     "docs/OLDER_GPUS.md:252",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
@@ -9086,7 +9086,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:516",
+    "docs/AMD_HIP.md:523",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:80",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:43"
    ],
@@ -9205,7 +9205,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:521"
+    "docs/AMD_HIP.md:528"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11917,7 +11917,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:578",
+    "docs/AMD_HIP.md:585",
     "docs/bench-results/2026-10-08-gfx906-qsa-query-swizzle/README.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -11986,7 +11986,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:578"
+    "docs/AMD_HIP.md:585"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12476,7 +12476,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:606",
+    "docs/AMD_HIP.md:613",
     "docs/OLDER_GPUS.md:260",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:11"
    ],
@@ -13039,7 +13039,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:607"
+    "docs/AMD_HIP.md:614"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13734,8 +13734,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:287",
-    "docs/AMD_HIP.md:520",
-    "docs/AMD_HIP.md:811",
+    "docs/AMD_HIP.md:527",
+    "docs/AMD_HIP.md:818",
     "docs/bench-results/README.md:157",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:1",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:57",
@@ -13817,7 +13817,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:307",
-    "docs/AMD_HIP.md:739",
+    "docs/AMD_HIP.md:746",
     "docs/MAC.md:145",
     "docs/MAC.md:280",
     "docs/QUANTS.md:166",
@@ -14168,7 +14168,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:459",
+    "docs/AMD_HIP.md:466",
     "docs/DETAILS.md:1313",
     "docs/DETAILS.md:1724",
     "docs/DGX_SPARK_LINUX.md:115",
@@ -14488,7 +14488,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 952,
+     "line": 955,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14521,7 +14521,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 959,
+     "line": 962,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14619,9 +14619,9 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:90",
     "docs/AMD_HIP.md:203",
-    "docs/AMD_HIP.md:565",
-    "docs/AMD_HIP.md:642",
-    "docs/AMD_HIP.md:659",
+    "docs/AMD_HIP.md:572",
+    "docs/AMD_HIP.md:649",
+    "docs/AMD_HIP.md:666",
     "docs/AMD_HIP_PERFORMANCE.md:20",
     "docs/RADEON_780M.md:56",
     "docs/STRIX_HALO.md:94",
@@ -14705,7 +14705,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:644",
+    "docs/AMD_HIP.md:651",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:150",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:218",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:67",
@@ -14818,31 +14818,31 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8469,
+     "line": 8540,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8671,
+     "line": 8742,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9576,
+     "line": 9647,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11580,
+     "line": 11737,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12015,
+     "line": 12172,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14875,13 +14875,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3528,
+     "line": 3573,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3528,
+     "line": 3573,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15059,13 +15059,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 891,
+     "line": 894,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 891,
+     "line": 894,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15138,7 +15138,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 965,
+     "line": 968,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15171,25 +15171,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3734,
+     "line": 3779,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3734,
+     "line": 3779,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7646,
+     "line": 7712,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7646,
+     "line": 7712,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15244,13 +15244,13 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:287",
-    "docs/AMD_HIP.md:516",
-    "docs/AMD_HIP.md:517",
-    "docs/AMD_HIP.md:563",
-    "docs/AMD_HIP.md:723",
+    "docs/AMD_HIP.md:523",
+    "docs/AMD_HIP.md:524",
+    "docs/AMD_HIP.md:570",
     "docs/AMD_HIP.md:730",
-    "docs/AMD_HIP.md:796",
-    "docs/AMD_HIP.md:807",
+    "docs/AMD_HIP.md:737",
+    "docs/AMD_HIP.md:803",
+    "docs/AMD_HIP.md:814",
     "docs/RADEON_780M.md:98",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:7",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:37",
@@ -15524,49 +15524,49 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3735,
+     "line": 3780,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3735,
+     "line": 3780,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5086,
+     "line": 5137,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5086,
+     "line": 5137,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10955,
+     "line": 11112,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10955,
+     "line": 11112,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12696,
+     "line": 12848,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12696,
+     "line": 12848,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15706,7 +15706,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:159",
     "docs/AMD_HIP.md:303",
-    "docs/AMD_HIP.md:455",
+    "docs/AMD_HIP.md:462",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:108",
     "docs/release-notes-0.2.0.md:56",
@@ -16544,7 +16544,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:462"
+    "docs/AMD_HIP.md:469"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -16579,7 +16579,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:461",
+    "docs/AMD_HIP.md:468",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:93",
     "docs/release-notes-0.2.1.md:41",
@@ -17474,25 +17474,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3461,
+     "line": 3506,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3461,
+     "line": 3506,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4664,
+     "line": 4715,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4664,
+     "line": 4715,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17565,7 +17565,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1697,
+     "line": 1702,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17672,13 +17672,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3423,
+     "line": 3468,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4974,
+     "line": 5025,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17711,7 +17711,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14229,
+     "line": 14381,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17744,7 +17744,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7767,
+     "line": 7834,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17810,7 +17810,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3340,
+     "line": 3368,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17850,13 +17850,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3736,
+     "line": 3781,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3736,
+     "line": 3781,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -17901,7 +17901,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3337,
+     "line": 3365,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18039,7 +18039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14230,
+     "line": 14382,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18349,7 +18349,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 943,
+     "line": 946,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18375,6 +18375,69 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_FAST_KERNELS",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1276,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 95,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1177
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1179
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:395"
+   ],
+   "first_commit": "318ff6b8b0",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Opt-in fast kernel set of the card (--fast-kernels; Terminal: strata launch --fast-kernels). On a verified Radeon AI PRO R9700 it turns on the whole R9700 fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384); answers differ slightly. Never the default. Any other GPU: one line, nothing changes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_GGUF_CHUNK256",
    "backends": [
     "cuda-hip",
@@ -18395,13 +18458,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1659,
+     "line": 1662,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1659,
+     "line": 1662,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18540,7 +18603,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 944,
+     "line": 947,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20016,7 +20079,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 1401,
+     "line": 1404,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20121,7 +20184,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1191,
+     "line": 1204,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20154,13 +20217,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 74,
+     "line": 84,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 78,
+     "line": 88,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 95,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 95,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20173,15 +20248,18 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:395",
+    "docs/AMD_HIP.md:398"
+   ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "0b9cdc1b27",
-   "last_date": "2026-11-27",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, chunk 8192). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20193,7 +20271,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 166,
+     "line": 185,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20226,7 +20304,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6320,
+     "line": 6371,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20259,7 +20337,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6316,
+     "line": 6367,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20292,7 +20370,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 208,
+     "line": 230,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -20325,7 +20403,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6324,
+     "line": 6375,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20358,7 +20436,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 167,
+     "line": 186,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20390,13 +20468,19 @@
    ],
    "reads": [
     {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 847,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 193,
+     "line": 212,
      "backend": "hip",
      "fn": "parse_env_int"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -20408,11 +20492,11 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "Prefill chunk of the R9700 kernels: 8192 in the default set, 16384 in the fast kernel set (2048 per step with --parallel 2 and more; 512 at 16 and more users in the default set); a value written out is honored up to 16384.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20424,7 +20508,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 188,
+     "line": 207,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20441,11 +20525,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20457,7 +20541,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4639,
+     "line": 4690,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20490,7 +20574,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 192,
+     "line": 211,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20507,11 +20591,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20523,7 +20607,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4602,
+     "line": 4653,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20556,7 +20640,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4606,
+     "line": 4657,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20589,7 +20673,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4647,
+     "line": 4698,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20622,7 +20706,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4699,
+     "line": 4750,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20655,7 +20739,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4643,
+     "line": 4694,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20688,7 +20772,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4695,
+     "line": 4746,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20721,7 +20805,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 83,
+     "line": 100,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20734,12 +20818,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:399"
+   ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "0b9cdc1b27",
-   "last_date": "2026-11-27",
+   "last_commit": "24691f9ea0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
@@ -20754,18 +20840,24 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 200,
+     "line": 220,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 201,
+     "line": 222,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 222,
      "backend": "hip",
      "fn": "parse_env_int"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -20777,8 +20869,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "last_commit": "79c7bbb4a0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
@@ -20793,19 +20885,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 173,
+     "line": 192,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 203,
+     "line": 225,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 204,
+     "line": 225,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20822,8 +20914,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "ee31112947",
-   "last_date": "2026-11-27",
+   "last_commit": "556bbf938b",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
@@ -20871,7 +20963,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 177,
+     "line": 196,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20904,7 +20996,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 175,
+     "line": 194,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20937,7 +21029,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3380,
+     "line": 3408,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20954,8 +21046,8 @@
    "first_commit": "8999231052",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "556bbf938b",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
@@ -20970,13 +21062,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14015,
+     "line": 14167,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14021,
+     "line": 14173,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21009,7 +21101,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 174,
+     "line": 193,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21026,8 +21118,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "last_commit": "556bbf938b",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
@@ -21042,7 +21134,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8672,
+     "line": 8743,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21075,7 +21167,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 178,
+     "line": 197,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21108,7 +21200,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 189,
+     "line": 208,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21125,11 +21217,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21141,7 +21233,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7653,
+     "line": 7719,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21174,7 +21266,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2431,
+     "line": 2436,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21207,7 +21299,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 190,
+     "line": 209,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21224,11 +21316,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21240,7 +21332,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 184,
+     "line": 203,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21273,7 +21365,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 161,
+     "line": 180,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21306,7 +21398,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3733,
+     "line": 3778,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21339,7 +21431,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 187,
+     "line": 206,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21372,7 +21464,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 186,
+     "line": 205,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21405,7 +21497,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 191,
+     "line": 210,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21422,11 +21514,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21438,7 +21530,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 181,
+     "line": 200,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21471,7 +21563,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 182,
+     "line": 201,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21504,7 +21596,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1356,
+     "line": 1359,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21537,7 +21629,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 180,
+     "line": 199,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21570,7 +21662,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 179,
+     "line": 198,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21587,11 +21679,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21603,7 +21695,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 185,
+     "line": 204,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21636,7 +21728,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 162,
+     "line": 181,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21669,7 +21761,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 10990,
+     "line": 11147,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21702,7 +21794,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 176,
+     "line": 195,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21735,7 +21827,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9577,
+     "line": 9648,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21752,11 +21844,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "63cf9f9f38",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "note": "R9700 fast kernel set: the 128-CTA MoE w2 kernel for 1..2 rows. Off by default (the 256-CTA kernel runs); W2_128CTA=1 with W2_256CTA=0 turns it on. Not faster than the 256-CTA kernel at one user and it changes answers slightly.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21768,7 +21860,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 183,
+     "line": 202,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21801,13 +21893,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9578,
+     "line": 9649,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12016,
+     "line": 12173,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21824,11 +21916,11 @@
    "first_commit": "15955de8c7",
    "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "63cf9f9f38",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "owner-hip",
-   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "note": "R9700 fast kernel set: the 256-CTA MoE w2 kernel for 1..2 rows. Default on in the fast kernel set; =0 turns it off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23717,7 +23809,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14005,
+     "line": 14157,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -23987,7 +24079,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 920,
+     "line": 923,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24020,13 +24112,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1159,
+     "line": 1163,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1263,
+     "line": 1281,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -24043,11 +24135,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1163
+     "line": 1167
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1165
+     "line": 1169
     }
    ],
    "engine_defaults": [],
@@ -24513,7 +24605,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1180,
+     "line": 1193,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24546,7 +24638,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1177,
+     "line": 1190,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32125,7 +32217,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:603"
+    "docs/AMD_HIP.md:610"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -35784,7 +35876,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:457",
+    "docs/AMD_HIP.md:464",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:110",
     "docs/STRIX_HALO.md:135",
@@ -36092,9 +36184,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:428",
-    "docs/AMD_HIP.md:526",
-    "docs/AMD_HIP.md:536",
+    "docs/AMD_HIP.md:435",
+    "docs/AMD_HIP.md:533",
+    "docs/AMD_HIP.md:543",
     "docs/DETAILS.md:1215",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:3",
@@ -37052,9 +37144,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:304",
-    "docs/AMD_HIP.md:516",
-    "docs/AMD_HIP.md:772",
-    "docs/AMD_HIP.md:800",
+    "docs/AMD_HIP.md:523",
+    "docs/AMD_HIP.md:779",
+    "docs/AMD_HIP.md:807",
     "docs/DETAILS.md:1211",
     "docs/DETAILS.md:1217",
     "docs/DETAILS.md:1357",
@@ -37940,9 +38032,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:309",
-    "docs/AMD_HIP.md:456",
-    "docs/AMD_HIP.md:800",
-    "docs/AMD_HIP.md:813",
+    "docs/AMD_HIP.md:463",
+    "docs/AMD_HIP.md:807",
+    "docs/AMD_HIP.md:820",
     "docs/RADEON_780M.md:85",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:109",
@@ -38694,7 +38786,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:309",
-    "docs/AMD_HIP.md:813",
+    "docs/AMD_HIP.md:820",
     "docs/GDN_CONTRACT.md:42",
     "docs/RADEON_780M.md:85",
     "docs/release-notes-0.2.2.md:16",
@@ -39379,7 +39471,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:801",
+    "docs/AMD_HIP.md:808",
     "docs/STRIX_HALO.md:128",
     "docs/STRIX_HALO.md:138",
     "docs/STRIX_HALO.md:144",
@@ -41168,7 +41260,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:313",
-    "docs/AMD_HIP.md:413"
+    "docs/AMD_HIP.md:420"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48081,8 +48173,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:517",
-    "docs/AMD_HIP.md:808",
+    "docs/AMD_HIP.md:524",
+    "docs/AMD_HIP.md:815",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:59"
    ],
    "first_commit": "4058aa782b",
@@ -48707,10 +48799,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:518",
-    "docs/AMD_HIP.md:697",
-    "docs/AMD_HIP.md:700",
-    "docs/AMD_HIP.md:730",
+    "docs/AMD_HIP.md:525",
+    "docs/AMD_HIP.md:704",
+    "docs/AMD_HIP.md:707",
+    "docs/AMD_HIP.md:737",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:13",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45",
     "docs/bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md:40",
@@ -48763,7 +48855,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:698",
+    "docs/AMD_HIP.md:705",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45"
    ],
    "first_commit": "4058aa782b",
@@ -48919,7 +49011,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:605"
+    "docs/AMD_HIP.md:612"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -50085,9 +50177,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:519",
-    "docs/AMD_HIP.md:725",
-    "docs/AMD_HIP.md:810",
+    "docs/AMD_HIP.md:526",
+    "docs/AMD_HIP.md:732",
+    "docs/AMD_HIP.md:817",
     "docs/DETAILS.md:1357",
     "docs/OLDER_GPUS.md:281",
     "docs/OLDER_GPUS.md:291",
@@ -50331,7 +50423,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:306",
-    "docs/AMD_HIP.md:458",
+    "docs/AMD_HIP.md:465",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:111",
     "docs/STRIX_HALO.md:137",

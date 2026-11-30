@@ -392,6 +392,13 @@ engine, and remove it to go back. If the engine runs in a systemd unit, limit it
 The RX 9070 / 9070 XT and the Radeon AI PRO R9700 run the same kernels as gfx1100: wave32, 64 KiB of LDS per workgroup, the
 signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are in [Speed switches](#speed-switches).
 
+- **Inkling-2-Mini fast kernel set (Radeon AI PRO R9700 32 GB only):** `--fast-kernels` (or `STRATA_INK_FAST_KERNELS=1`, also `STRATA_INK_R9700=1`)
+  runs the card's extra kernels: the Q8 trunk with the column-2027 pin, GQA-4 attention, K-coalesced MoE, the Q4 unembed screen, the
+  DFlash 2 fast path and a prefill chunk of 16384 (2048 with `--parallel 2` or more, 512 per step in the default set). Answers differ slightly from the default: it
+  is off unless you ask. Without it an R9700 runs what 0.2.23 ran (`STRATA_INK_R9700=0` turns every R9700 kernel off,
+  `STRATA_INK_R9700_EXACT=1` asks for the lossless form). On any other card the flag prints one line and changes nothing. A request
+  that samples (temperature above 0) always takes the exact full-vocabulary rows, and a prefill step whose scratch cannot be
+  allocated is read again in smaller pieces. The switches are in [SETTINGS.md](SETTINGS.md).
 - **Build and tests:** `-DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSTRATA_BUILD_TESTS=ON`. On an R9700,
   `ple_parity` (needs the Q2_0 fixture) and `expert_multi_test` (needs AVX-512) fail for reasons outside the GPU.
 - **Architecture check:** a gfx1100-only build stops on a gfx1201 card at startup with a plain message.
