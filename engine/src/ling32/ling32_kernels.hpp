@@ -75,6 +75,18 @@ void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const 
              cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr);
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs = nullptr);
+
+// ---- routed experts for token batches, grouped by expert (ling32_moe_tc.cu): the pairs are sorted by expert, each slab is read once per batch, tensor-core tiles of 16 pairs.
+// Float activations only.  A null slab address writes nothing.  Output rows are the pair index (p = token * top_k + slot), like moe_gu / moe_dn.
+struct MoeTcWork {
+    int *perm = nullptr, *tile_e = nullptr, *tile_j = nullptr, *exp_start = nullptr, *exp_cnt = nullptr, *ntiles = nullptr;
+    int max_tiles = 0, n_exp = 0;
+};
+bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp);
+void moe_tc_free(MoeTcWork& w);
+void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
+void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
+void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s);  // x[t] += sum_k w[t][k] * ye[t * top_k + k]
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);

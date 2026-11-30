@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <set>
+#include <string>
 #include <vector>
 
 using namespace strata::ling32;
@@ -79,6 +81,66 @@ int main(int argc, char** argv) {
             }
             cudaFree(W);
         }
+    }
+
+    if (what == "moe" || what == "all") {
+        const int D = 2560, I = 768, E = 512, top_k = 8;
+        std::printf("[routed experts of one MoE layer: %d experts, S5_K gate/up + S5_K down, slab %.2f MB; per-pair kernels vs grouped tensor-core tiles; ms per layer]\n", E, 3.82);
+        const size_t gu_b = size_t(2 * I) * (D / 256) * sbytes(5), dn_b = size_t(D) * (I / 256) * sbytes(5), slab = 2 * I + gu_b + dn_b;
+        std::vector<uint8_t> h(slab * E);
+        std::mt19937 rng(11);
+        for (auto& b : h) b = static_cast<uint8_t>(rng());
+        std::vector<ExpertDesc> descs(E);
+        for (int e = 0; e < E; ++e) {
+            uint8_t* sl = h.data() + slab * e;
+            for (int i = 0; i < I; ++i) { const __half v = __float2half(1.0f + (rng() & 7) / 8.0f); std::memcpy(sl + 2 * i, &v, 2); }
+            auto fix = [&](uint8_t* base, size_t nsb) {
+                for (size_t i = 0; i < nsb; ++i) {
+                    const __half d = __float2half(1e-3f);
+                    std::memcpy(base + i * sbytes(5), &d, 2);
+                    for (int g = 0; g < 4; ++g) base[i * sbytes(5) + 2 + g] = static_cast<uint8_t>(64 + (rng() & 127));
+                }
+            };
+            fix(sl + 2 * I, size_t(2 * I) * (D / 256));
+            fix(sl + 2 * I + gu_b, size_t(D) * (I / 256));
+            descs[e] = ExpertDesc{slab * e, 5, 5, int(2 * I + gu_b), int(slab)};
+        }
+        uint8_t* dsec;
+        ExpertDesc* dd;
+        CK(cudaMalloc(&dsec, h.size()));
+        CK(cudaMemcpy(dsec, h.data(), h.size(), cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&dd, E * sizeof(ExpertDesc)));
+        CK(cudaMemcpy(dd, descs.data(), E * sizeof(ExpertDesc), cudaMemcpyHostToDevice));
+        for (int N : {1, 4, 16, 64, 256, 1024}) {
+            const int P = N * top_k;
+            std::vector<int> idx(P), perm(E);
+            for (int t = 0; t < N; ++t) {
+                for (int e = 0; e < E; ++e) perm[e] = e;
+                for (int k = 0; k < top_k; ++k) std::swap(perm[k], perm[k + rng() % (E - k)]);
+                for (int k = 0; k < top_k; ++k) idx[t * top_k + k] = perm[k];
+            }
+            int* didx;
+            float *x, *act, *gu, *ye;
+            CK(cudaMalloc(&didx, P * 4));
+            CK(cudaMemcpy(didx, idx.data(), P * 4, cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&x, size_t(N) * D * 4));
+            CK(cudaMalloc(&act, size_t(P) * I * 4));
+            CK(cudaMalloc(&gu, size_t(P) * 2 * I * 4));
+            CK(cudaMalloc(&ye, size_t(P) * D * 4));
+            CK(cudaMemset(x, 0, size_t(N) * D * 4));
+            CK(cudaMemset(act, 0, size_t(P) * I * 4));
+            const double t_pair = time_ms([&] { moe_gu(dsec, dd, 0, didx, N, top_k, E, D, I, x, false, gu, 0); moe_dn(dsec, dd, 0, didx, N, top_k, E, D, I, act, false, ye, 0); }, 5);
+            MoeTcWork w;
+            moe_tc_alloc(w, P, E);
+            const double t_grp = time_ms([&] { moe_tc_route(w, didx, P, 0); moe_tc_gu(w, dsec, dd, 0, nullptr, P, top_k, D, I, x, gu, 0); moe_tc_dn(w, dsec, dd, 0, nullptr, P, top_k, D, I, act, ye, 0); }, 5);
+            std::set<int> used(idx.begin(), idx.end());
+            const double gb = used.size() * double(slab) / 1e9;
+            std::printf("  N=%5d (%3zu experts touched, %.2f GB of slabs)  per-pair %8.3f ms   grouped %8.3f ms (%5.0f GB/s)\n", N, used.size(), gb, t_pair, t_grp, gb / (t_grp * 1e-3));
+            moe_tc_free(w);
+            cudaFree(didx); cudaFree(x); cudaFree(act); cudaFree(gu); cudaFree(ye);
+        }
+        cudaFree(dsec);
+        cudaFree(dd);
     }
     return 0;
 }

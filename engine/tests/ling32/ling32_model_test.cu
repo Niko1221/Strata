@@ -3,7 +3,9 @@
 // Usage: ling32_model_test FILE.strata      (the fixture, or the real file: then only the counts are asserted that the real file defines)
 #include "ling32_model.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <random>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -122,6 +124,48 @@ int main(int argc, char** argv) {
         check(slabs && m.expert_bytes == f.section_bytes(4), "Section 4 resident as one block; sampled slabs identical to the file's");
         const bool ranks = m.rank_to_eid.size() == size_t(c.n_moe()) * c.n_exp;
         check(ranks, "Section 2 rank map loaded");
+        {   // routed experts of a batch, grouped by expert on tensor cores, against the per-pair float kernels
+            const int N = 40, P = N * c.top_k, Dm = c.D, I = c.I_moe;
+            std::mt19937 rng(5);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<int> idx(P), perm(c.n_exp);
+            for (int t = 0; t < N; ++t) {
+                for (int e = 0; e < c.n_exp; ++e) perm[e] = e;
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int k = 0; k < c.top_k; ++k) idx[t * c.top_k + k] = perm[k];
+            }
+            std::vector<float> x(size_t(N) * Dm), act(size_t(P) * I);
+            for (auto& v : x) v = nd(rng);
+            for (auto& v : act) v = nd(rng) * 0.5f;
+            float *dx, *dact, *gu1, *gu2, *ye1, *ye2;
+            int* didx;
+            cudaMalloc(&dx, x.size() * 4); cudaMalloc(&dact, act.size() * 4); cudaMalloc(&didx, idx.size() * 4);
+            cudaMalloc(&gu1, size_t(P) * 2 * I * 4); cudaMalloc(&gu2, size_t(P) * 2 * I * 4); cudaMalloc(&ye1, size_t(P) * Dm * 4); cudaMalloc(&ye2, size_t(P) * Dm * 4);
+            cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dact, act.data(), act.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice);
+            gpu::MoeTcWork w;
+            const bool wok = gpu::moe_tc_alloc(w, P, c.n_exp);
+            check(wok, "grouped MoE work buffers");
+            gpu::moe_gu(m.d_sec4, m.d_experts, 0, didx, N, c.top_k, c.n_exp, Dm, I, dx, false, gu1, 0, m.d_slab_ptrs);
+            gpu::moe_dn(m.d_sec4, m.d_experts, 0, didx, N, c.top_k, c.n_exp, Dm, I, dact, false, ye1, 0, m.d_slab_ptrs);
+            gpu::moe_tc_route(w, didx, P, 0);
+            gpu::moe_tc_gu(w, m.d_sec4, m.d_experts, 0, m.d_slab_ptrs, P, c.top_k, Dm, I, dx, gu2, 0);
+            gpu::moe_tc_dn(w, m.d_sec4, m.d_experts, 0, m.d_slab_ptrs, P, c.top_k, Dm, I, dact, ye2, 0);
+            cudaDeviceSynchronize();
+            auto rel = [&](const float* a, const float* b, size_t n) {
+                std::vector<float> ha(n), hb(n);
+                cudaMemcpy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost);
+                double e = 0, r = 0;
+                for (size_t i = 0; i < n; ++i) { e = std::fmax(e, std::fabs(ha[i] - hb[i])); r += double(ha[i]) * ha[i]; }
+                return e / std::sqrt(r / n + 1e-30);
+            };
+            const double e_gu = rel(gu1, gu2, size_t(P) * 2 * I), e_dn = rel(ye1, ye2, size_t(P) * Dm);
+            check(e_gu < 5e-3 && e_dn < 5e-3, "grouped tensor-core experts vs per-pair kernels: gate/up max error " + std::to_string(e_gu) + ", down " + std::to_string(e_dn) + " (of the rms)");
+            gpu::moe_tc_free(w);
+            cudaFree(dx); cudaFree(dact); cudaFree(didx); cudaFree(gu1); cudaFree(gu2); cudaFree(ye1); cudaFree(ye2);
+        }
     }
     size_t fr = 0, tot = 0;
     cudaMemGetInfo(&fr, &tot);

@@ -70,6 +70,7 @@ struct Ling32Engine::Impl {
     std::vector<std::unique_ptr<CbCtx>> cbs;
     std::vector<int*> h_ridx;
     std::vector<float*> h_rw;
+    gpu::MoeTcWork tcw;
     bool la_enabled = false;
     // profiling: event marks between sections
     enum Lab { L_EMBED, L_KDA_PROJ, L_KDA_REC, L_KDA_OUT, L_MLA_PROJ, L_MLA_ATT, L_MLA_OUT, L_DENSE, L_ROUTER, L_SHARED, L_MOE_GU, L_MOE_DN, L_HEAD, L_N };
@@ -120,6 +121,7 @@ struct Ling32Engine::Impl {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
+        if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
         // state
         S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
         hist_sz = static_cast<size_t>(3) * C * 3;
@@ -186,6 +188,7 @@ struct Ling32Engine::Impl {
         f(ridx); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
+        gpu::moe_tc_free(tcw);
         for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
         for (int ki = 0; ki < 2; ++ki) {
             for (auto*& p : d_pred[ki]) f(p);
@@ -279,10 +282,18 @@ struct Ling32Engine::Impl {
         Act ah = make_act(cur, N, D, true, 1);
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
-        gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
+        if (grouped) {
+            const int P = N * c.top_k;
+            gpu::moe_tc_route(tcw, ridx, P, st);
+            gpu::moe_tc_gu(tcw, m.d_sec4, m.d_experts, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
+        } else {
+            gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
+        }
         mark(L_MOE_GU);
         gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st, slabs);
-        gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st, slabs);
+        if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
+        else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st, slabs);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
         mark(L_MOE_DN);
     }

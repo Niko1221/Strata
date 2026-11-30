@@ -133,5 +133,61 @@ __device__ __forceinline__ void q8_store_warp(const float v[4], int lane, Q8Blk*
     }
 }
 
+
+// ------------------------------------------------------------------------------------------------ tensor-core tile helpers
+__device__ __forceinline__ uint32_t pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// 8 decoded weights (two words of 4 bytes, see load_w8) times the group scale -> 8 fp16 in one 16-byte word
+template <int CODE>
+__device__ __forceinline__ uint4 decode8_h(const uint32_t w[2], float eff) {
+    float q[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+        q[j] = ((CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : static_cast<float>(byte) - Sk<CODE>::kHalf) * eff;
+    }
+    return make_uint4(pack_h2(q[0], q[1]), pack_h2(q[2], q[3]), pack_h2(q[4], q[5]), pack_h2(q[6], q[7]));
+}
+
+__device__ __forceinline__ uint4 pack_x8(const float4& a, const float4& b) { return make_uint4(pack_h2(a.x, a.y), pack_h2(a.z, a.w), pack_h2(b.x, b.y), pack_h2(b.z, b.w)); }
+
+
+// Weight staging for the tensor-core kernels: the S_K superblock `sb` of 64 consecutive rows is copied into shared memory with 4-byte cp.async, consecutive lanes on consecutive
+// words of one row (a row is contiguous in memory).  A superblock is not 4-byte aligned in general, so the aligned words covering it are copied and the decoder starts at `off`.
+template <int CODE>
+struct Stage {
+    static constexpr int kB = Sk<CODE>::kBytes;
+    static constexpr int kNw = (kB + 3 + 3) / 4;                          // words that cover a span of kB bytes starting at any byte offset
+    static constexpr int kBytes = ((64 * kNw * 4) + 127) / 128 * 128;     // one stage (64 rows), padded to 128 B
+};
+
+__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gsrc) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(gsrc));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+template <int CODE>
+__device__ __forceinline__ void stage_issue(uint8_t* stage, const uint8_t* wbase, int row0, int rows, int nsb, int sb, int tid) {
+    constexpr int NW = Stage<CODE>::kNw, B = Stage<CODE>::kB;
+    for (int i = tid; i < 64 * NW; i += 128) {
+        const int r = i / NW, w = i - r * NW;
+        const int gr = row0 + r < rows ? row0 + r : row0;
+        const uint64_t ua = reinterpret_cast<uint64_t>(wbase + static_cast<size_t>(gr) * nsb * B + static_cast<size_t>(sb) * B);
+        if (w * 4 < static_cast<int>(ua & 3) + B) cp_async4(stage + (r * NW + w) * 4, reinterpret_cast<const void*>((ua & ~3ull) + 4u * w));
+    }
+}
+
+// start of the superblock of row r inside the staged tile
+template <int CODE>
+__device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const uint8_t* wbase, int row, int r, int nsb, int sb) {
+    const uint64_t ua = reinterpret_cast<uint64_t>(wbase + static_cast<size_t>(row) * nsb * Stage<CODE>::kB + static_cast<size_t>(sb) * Stage<CODE>::kB);
+    return stage + r * Stage<CODE>::kNw * 4 + (ua & 3);
+}
 }  // namespace dev
 }  // namespace strata::ling32::gpu
