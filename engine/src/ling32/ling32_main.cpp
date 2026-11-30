@@ -1166,6 +1166,7 @@ int cmd_run(const RunOpts&) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 0.2.24\n"); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
