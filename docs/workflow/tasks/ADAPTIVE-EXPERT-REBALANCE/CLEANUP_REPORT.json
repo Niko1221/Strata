@@ -1,0 +1,30 @@
+{
+  "taskId": "ADAPTIVE-EXPERT-REBALANCE",
+  "status": "PENDING",
+  "before": {
+    "branches": [],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "task/ADAPTIVE-EXPERT-REBALANCE"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "PENDING",
+  "zipCrc": "PENDING",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "task/ADAPTIVE-EXPERT-REBALANCE"
+    ],
+    "worktrees": []
+  }
+}
