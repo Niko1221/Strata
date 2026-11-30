@@ -365,6 +365,11 @@ struct ExpertStore::Impl {
         return best;
     }
 
+    std::string ring_summary() const {
+        int c[4] = {0, 0, 0, 0}, cur = 0, hold = 0;
+        for (const Ring& r : ring) { ++c[r.state & 3]; if (r.tag == step) ++cur; if (r.state == 1 && r.promote) ++hold; }
+        return "ring " + std::to_string(ring.size()) + " slots: free " + std::to_string(c[0]) + ", reading " + std::to_string(c[1]) + " (prefetch " + std::to_string(hold) + "), filled " + std::to_string(c[2]) + ", copying " + std::to_string(c[3]) + ", used this step " + std::to_string(cur);
+    }
     bool submit_read(int rs, int gi, bool prefetch, std::string& err) {
         const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
         ++S.ssd_reads;
@@ -513,12 +518,12 @@ struct ExpertStore::Impl {
         size_t at = 0;
         int held_ring = 0;
         for (int si : stage) if (!items[static_cast<size_t>(si)].src_host && items[static_cast<size_t>(si)].rslot >= 0) ++held_ring;
-        int cap_d = free0, cap_r = ringfree0 + held_ring;
+        int cap_d = free0, cap_r = ringfree0;   // group 0: the free ring slots, which only the experts without a slot of their own consume; later groups: the whole ring, every SSD expert takes one
         for (int gidx = 0; at < stage.size(); ++gidx) {
             groups.emplace_back();
             while (at < stage.size()) {
                 Item& it = items[static_cast<size_t>(stage[at])];
-                const bool ssd = !it.src_host;   // an SSD-sourced expert needs a ring slot, one it already holds or a new one
+                const bool ssd = !it.src_host && (gidx > 0 || it.rslot < 0);
                 if (cap_d <= 0 || (ssd && cap_r <= 0)) break;
                 --cap_d;
                 if (ssd) --cap_r;
@@ -578,7 +583,7 @@ struct ExpertStore::Impl {
                     cv.wait_for(lk, std::chrono::milliseconds(1));
                     ds = alloc_dyn(true, j, &old_ev);
                 }
-                if (ds < 0) fatal("no dynamic slot for a staged expert");
+                if (ds < 0) fatal("no dynamic slot for a staged expert: pass " + std::to_string(j) + " of " + std::to_string(n_pass) + ", group " + std::to_string(groups[static_cast<size_t>(j)].size()) + " items");
                 if (old_ev) waits.push_back(old_ev);
                 Dyn& d = dyn[static_cast<size_t>(ds)];
                 d.gi = it.gi; d.state = 2; d.pf = false; d.used = true; d.ev_valid = false; d.tag = step; d.pass_used = j; d.fwd = fwd_id; d.layer = cur_il;
@@ -596,7 +601,7 @@ struct ExpertStore::Impl {
                             cv.wait_for(lk, std::chrono::milliseconds(1));
                             rs = alloc_ring(true, j);
                         }
-                        if (rs < 0) fatal("no ring slot for a staged expert");
+                        if (rs < 0) fatal("no ring slot for a staged expert: " + ring_summary() + ", pass " + std::to_string(j) + " of " + std::to_string(n_pass) + ", group " + std::to_string(groups[static_cast<size_t>(j)].size()) + " items, layer " + std::to_string(cur_il) + ", step " + std::to_string(step));
                         Ring& r = ring[static_cast<size_t>(rs)];
                         r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = j; r.fwd = fwd_id; r.layer = cur_il;
                         ring_of[static_cast<size_t>(it.gi)] = rs;
