@@ -26,7 +26,7 @@ template <bool F16C> struct CsType { using type = float; };
 template <> struct CsType<true> { using type = __half; };
 
 constexpr size_t tc_smem_bytes(bool f16c) {
-    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4 + 8;
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4 + 20;
 }
 
 __device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -66,6 +66,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
     float* Fin = Corr + 16;                                                              // [32]
     int* Prow = reinterpret_cast<int*>(Fin + 32);                                        // [2][16]
     int* Pany = Prow + 2 * kBN;                                                          // [2] does the tile have a visible row
+    int* Pnext = Pany + 2;                                                               // [3] next tile index of the two buffers, [2] the first tile
 
     pdl_wait();
     const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
@@ -104,27 +105,36 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
             }
         }
         if (tid < 32) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end) : -1;
+            int tau0 = 0;
+            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any(a, t, nkv, qpos, tile_start(tau0), end, tid)) tau0 += 4;
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(tau0) + tid, end) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[0] = any != 0u ? 1 : 0;
+            if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
         }
         __syncthreads();
         ld.issue(a, Prow, tid);
         tc_commit(ld, Cs, tid);
     }
 
+    const int tau_first = nonempty ? Pnext[2] : 0;
     int buf = 0;
-    for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
-        const int jn = tile_start(tau + 1);
-        const bool has_next = jn < end;
-        if (tid < 32 && has_next) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
-            if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
-            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+    for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
+        if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
+            int tn = tau + 1;
+            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any(a, t, nkv, qpos, tile_start(tn), end, tid)) tn += 4;
+            const int jn = tile_start(tn);
+            if (jn < end) {
+                const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+                if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
+                const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+                if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+            }
+            if (tid == 0) Pnext[buf ^ 1] = tn;
         }
         __syncthreads();  // A
+        const int tau_nx = Pnext[buf ^ 1];
+        const bool has_next = tile_start(tau_nx) < end;
         const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
         if (nxt_valid) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
 
@@ -229,6 +239,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
         }
         __syncthreads();  // D
         if (nxt_valid) tc_commit(ld, Cs, tid);
+        tau = tau_nx;
     }
 
     // ---- epilogue

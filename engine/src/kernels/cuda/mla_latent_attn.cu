@@ -89,6 +89,13 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
     return slot;
 }
 
+// does any of the 64 slots of the unit starting at index u0 stay visible to the row's token?  Warp-wide: 2 slots a lane, one ballot.
+__device__ __forceinline__ bool unit_any(const DevArgs& a, int t, int nkv, int qpos, int u0, int end_idx, int lane) {
+    if (!(a.kv_pos || a.sel || a.sel_mask)) return true;   // causal-only: every slot below the end is visible
+    const int p0 = resolve_row(a, t, nkv, qpos, u0 + lane, end_idx), p1 = resolve_row(a, t, nkv, qpos, u0 + 32 + lane, end_idx);
+    return __ballot_sync(0xffffffffu, (p0 >= 0) | (p1 >= 0)) != 0u;
+}
+
 // multiplier that turns the unnormalised accumulator (relative to chunk max m, denominator l) into the final value, with an optional sink
 __device__ __forceinline__ float final_mult(float m, float l, const float* sinks, int h) {
     if (sinks) {
@@ -285,7 +292,7 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
 
 // ---------------------------------------------------------------------------------------------------------------- the fast fp32 kernel
 constexpr size_t fast_smem_bytes(int rm) {
-    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 8;
+    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 20;
 }
 
 template <int RM, int SR, int CT>
@@ -298,6 +305,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     float* Corr = Ps + kBN * RM;                      // [RM]
     int* Prow = reinterpret_cast<int*>(Corr + RM);    // [2][16]
     int* Pany = Prow + 2 * kBN;                       // [2] does the tile have a visible row
+    int* Pnext = Pany + 2;                            // [3] next tile index of the two buffers, [2] the first tile
     constexpr int RP = RM / 4;                        // rows per thread in the PV phase
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
@@ -333,10 +341,12 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             *reinterpret_cast<float4*>(Qs + r * kW + c * 4) = v;
         }
         if (tid < 32) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end) : -1;
+            int tau0 = 0;
+            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any(a, t, nkv, qpos, tile_start(tau0), end, tid)) tau0 += 4;
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(tau0) + tid, end) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[0] = any != 0u ? 1 : 0;
+            if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
         }
         __syncthreads();
     }
@@ -346,17 +356,24 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         ld.commit(Cs, tid);
     }
 
+    const int tau_first = nonempty ? Pnext[2] : 0;
     int buf = 0;
-    for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
-        const int jn = tile_start(tau + 1);
-        const bool has_next = jn < end;
-        if (tid < 32 && has_next) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
-            if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
-            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+    for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
+        if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
+            int tn = tau + 1;
+            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any(a, t, nkv, qpos, tile_start(tn), end, tid)) tn += 4;
+            const int jn = tile_start(tn);
+            if (jn < end) {
+                const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+                if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
+                const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+                if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+            }
+            if (tid == 0) Pnext[buf ^ 1] = tn;
         }
         __syncthreads();  // A: Cs holds this tile, Prow of the next tile is visible
+        const int tau_nx = Pnext[buf ^ 1];
+        const bool has_next = tile_start(tau_nx) < end;
         const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
         if (nxt_valid) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
 
@@ -479,6 +496,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         }
         __syncthreads();  // D
         if (nxt_valid) ld.commit(Cs, tid);
+        tau = tau_nx;
     }
 
     // ---- epilogue
@@ -704,6 +722,67 @@ bool mma_allowed(const MlaLatentArgs& a) {
 // caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
+// Blocks of the chosen kernel that fit one SM (registers and shared memory), from cudaFuncGetAttributes; cached per device / variant / cache type.
+int est_blocks_per_sm(int variant, MlaCacheType type, bool half_tile) {
+    static int cache[32][8][3][2];
+    static std::mutex mu;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 32) dev = 0;
+    const int ct = static_cast<int>(type);
+    std::lock_guard<std::mutex> lk(mu);
+    int& slot = cache[dev][variant][ct][half_tile ? 1 : 0];
+    if (slot != 0) return slot;
+    const void* fn = nullptr;
+    size_t dyn = 0;
+    switch (variant) {
+        case kVarFast16:
+            fn = ct == 0 ? (const void*) mla_fast_kernel<16, 8, 0> : ct == 1 ? (const void*) mla_fast_kernel<16, 8, 1> : (const void*) mla_fast_kernel<16, 8, 2>;
+            dyn = fast_smem_bytes(16);
+            break;
+        case kVarFast8:
+            fn = ct == 0 ? (const void*) mla_fast_kernel<8, 4, 0> : ct == 1 ? (const void*) mla_fast_kernel<8, 4, 1> : (const void*) mla_fast_kernel<8, 4, 2>;
+            dyn = fast_smem_bytes(8);
+            break;
+        case kVarTcFast:
+            fn = ct == 0 ? (const void*) mla_tc_kernel<0, false> : ct == 1 ? (const void*) mla_tc_kernel<1, false> : (const void*) mla_tc_kernel<2, false>;
+            dyn = tc_smem_bytes(ct == 1 || ct == 2);
+            break;
+        case kVarTcSplit:
+            fn = ct == 0 ? (const void*) mla_tc_kernel<0, true> : ct == 1 ? (const void*) mla_tc_kernel<1, true> : (const void*) mla_tc_kernel<2, true>;
+            dyn = tc_smem_bytes(ct == 1);
+            break;
+        default: return slot = 2;
+    }
+    cudaFuncAttributes at;
+    int per_sm_smem = 0, regs_sm = 65536;
+    cudaDeviceGetAttribute(&per_sm_smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
+    cudaDeviceGetAttribute(&regs_sm, cudaDevAttrMaxRegistersPerMultiprocessor, dev);
+    if (cudaFuncGetAttributes(&at, fn) != cudaSuccess) { cudaGetLastError(); return slot = 1; }
+    const int regs_block = ((at.numRegs * 32 + 255) / 256 * 256) * (kThreads / 32);
+    const int by_regs = regs_block > 0 ? regs_sm / regs_block : 8;
+    const size_t smem_block = dyn + at.sharedSizeBytes + 1024;
+    const int by_smem = smem_block > 0 ? static_cast<int>(static_cast<size_t>(per_sm_smem) / smem_block) : 8;
+    int n = by_regs < by_smem ? by_regs : by_smem;
+    if (n > 8) n = 8;
+    return slot = n < 1 ? 1 : n;
+}
+
+// Chunk count for `tiles` row tiles: enough blocks to fill the resident slots in whole waves, as few chunks (merge work) as the wave efficiency allows.
+int pick_splits(long tiles, long resident, int units) {
+    int best = 1;
+    double best_score = -1.0;
+    const int hi = units < kMaxSplit ? units : kMaxSplit;
+    for (int ns = 1; ns <= hi; ++ns) {
+        const long blocks = tiles * ns;
+        const long waves = (blocks + resident - 1) / resident;
+        const double eff = static_cast<double>(blocks) / static_cast<double>(waves * resident);
+        const double score = eff * (1.0 - 1.0 / (2.0 * static_cast<double>(waves))) - 0.002 * ns;
+        if (score > best_score + 1e-12) { best_score = score; best = ns; }
+    }
+    return best;
+}
+
 Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
     const Resolved rs = resolve_strides(a);
@@ -730,10 +809,9 @@ Chosen choose(const MlaLatentArgs& a) {
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else {
-        const long target = 2L * d.sm;
-        ns = static_cast<int>((target + tiles - 1) / tiles);
-        if (ns > kMaxSplit) ns = kMaxSplit;
-        if (ns > units) ns = units;
+        const bool half_tile = c.variant == kVarTcFast && (a.type == MlaCacheType::kF16 || a.type == MlaCacheType::kQ8_0);
+        const long resident = static_cast<long>(d.sm) * est_blocks_per_sm(c.variant, a.type, half_tile);
+        ns = pick_splits(tiles, resident, units);
     }
     if (ns < 1) ns = 1;
     c.n_split = ns;
@@ -860,6 +938,19 @@ void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
 }
 
 }  // namespace
+
+int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType type, MlaPrecision precision, bool bit_exact_per_query) {
+    // the plan depends on the geometry only: aligned dummy pointers stand in for the buffers
+    const float* f = reinterpret_cast<const float*>(static_cast<uintptr_t>(4096));
+    MlaLatentArgs a;
+    a.n_head = n_head; a.n_tok = n_tok; a.scale = 1.0f;
+    a.q_abs = f; a.qa_tok = static_cast<int64_t>(n_head) * 512; a.qa_head = 512;
+    a.q_rope = f; a.qr_tok = static_cast<int64_t>(n_head) * 64; a.qr_head = 64;
+    a.lat = f; a.type = type; a.pe = type == MlaCacheType::kF32 ? nullptr : f; a.lat_scales = f;
+    a.max_kv = max_kv; a.precision = precision; a.bit_exact_per_query = bit_exact_per_query;
+    MlaLatentPlan p;
+    return mla_latent_plan(a, &p) == cudaSuccess ? p.n_split : 1;
+}
 
 cudaError_t mla_latent_plan(const MlaLatentArgs& a, MlaLatentPlan* plan) {
     if (validate(a) != cudaSuccess) return cudaErrorInvalidValue;
