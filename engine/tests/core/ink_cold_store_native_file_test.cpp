@@ -25,6 +25,10 @@ int main() {
     constexpr uint64_t file_off = 12345;
     constexpr uint32_t body_bytes = 8192;
     constexpr uint32_t dn_off = 4096;
+    const size_t ring_align = ink2::InkColdStore::cold_16k_enabled() ? 16384u : 4096u;
+    const size_t slot_stride =
+        ((static_cast<size_t>(body_bytes) + 2u * ring_align + ring_align - 1u) / ring_align) * ring_align;
+    const size_t ring_budget = slot_stride * 16u;
     std::vector<uint8_t> file_bytes(65536);
     for (size_t i = 0; i < file_bytes.size(); ++i) {
         file_bytes[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
@@ -51,7 +55,7 @@ int main() {
 
     ink2::InkColdStore store;
     std::string err;
-    if (!store.open(path.string(), {desc}, body_bytes, body_bytes * 16u, 2, err)) {
+    if (!store.open(path.string(), {desc}, body_bytes, ring_budget, 2, err)) {
         std::cerr << "InkColdStore::open failed: " << err << "\n";
         fs::remove(path);
         return 1;
