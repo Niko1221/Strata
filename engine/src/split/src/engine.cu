@@ -335,6 +335,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+#if FNX_CUDA_PEER
+    // the peer build with the push on: the line below would say the opposite of the peer lines just printed
+    if (peer_on)
+        std::fprintf(stderr, "fnx: HOSTRING build with the peer push: decode pushes into the peers' memory (the lines above), the rest "
+                             "goes through page-locked host memory; IOMMU and BAR1 checks skipped\n");
+    else
+#endif
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
     for (int c = 0; c < NCARD; ++c) {
