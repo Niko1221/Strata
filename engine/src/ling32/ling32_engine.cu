@@ -33,10 +33,12 @@ void CUDART_CB la_callback(void* u) {
 }
 }  // namespace
 
-struct Ling32Engine::Impl {
+struct Ling32Engine::StageCtx {
     Ling32Engine& E;
     GpuModel& m;
     const Cfg& c;
+    int device = 0, layer_first = 0, layer_last = 0;   // this stage's device and its layers [first, last)
+    bool has_embed = true, has_head = true;            // the stage that embeds the ids / holds the final norm and lm_head
     cudaStream_t st = nullptr, la = nullptr, st2 = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr, ev_sh = nullptr;
     float* ysh = nullptr;   // shared expert output when it runs on st2
@@ -106,13 +108,13 @@ struct Ling32Engine::Impl {
         n_tok += ntok;
     }
 
-    Impl(Ling32Engine& e, GpuModel& mm) : E(e), m(mm), c(mm.cfg) {}
+    StageCtx(Ling32Engine& e, GpuModel& mm, int dev, int lf, int ll) : E(e), m(mm), c(mm.cfg), device(dev), layer_first(lf), layer_last(ll), has_embed(lf == 0), has_head(ll == mm.cfg.n_layers) {}
 
     template <class T> bool alloc(T*& p, size_t n, std::string& err) { return cu(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)), "cudaMalloc", err); }
 
     bool init(std::string& err) {
         const EngineOptions& o = E.opt;
-        if (!cu(cudaSetDevice(o.device), "cudaSetDevice", err)) return false;
+        if (!cu(cudaSetDevice(device), "cudaSetDevice", err)) return false;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream", err);
         cu(cudaStreamCreateWithFlags(&la, cudaStreamNonBlocking), "stream", err);
         cu(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking), "stream", err);
@@ -148,10 +150,10 @@ struct Ling32Engine::Impl {
         S.assign(c.n_layers, nullptr);
         hist.assign(c.n_layers, nullptr);
         cache.assign(c.n_layers, nullptr);
-        for (int il = 0; il < c.n_layers; ++il) n_kda += c.is_mla(il) ? 0 : 1;
+        for (int il = layer_first; il < layer_last; ++il) n_kda += c.is_mla(il) ? 0 : 1;
         if (!alloc(S_pool, S_sz * n_kda, err) || !alloc(hist_pool, hist_sz * n_kda, err)) return false;
         int k = 0;
-        for (int il = 0; il < c.n_layers; ++il) {
+        for (int il = layer_first; il < layer_last; ++il) {
             if (c.is_mla(il)) {
                 if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (latent cache)", err)) return false;
             } else {
@@ -400,14 +402,14 @@ struct Ling32Engine::Impl {
     // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
     void enqueue_body(int N, int n_logits, int pos0) {
         mark(L_EMBED);
-        gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
+        if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
         mark(L_EMBED);
-        for (int il = 0; il < c.n_layers; ++il) {
+        for (int il = layer_first; il < layer_last; ++il) {
             if (E.opt.capture) capture_in(il, N);
             layer(il, N, pos0);
             if (E.opt.capture) capture_out(il, N);
         }
-        if (n_logits > 0) {
+        if (has_head && n_logits > 0) {
             float* xl = x + static_cast<size_t>(N - n_logits) * c.D;
             gpu::rmsnorm(xl, m.final_norm, c.eps, h, n_logits, c.D, st);
             Act a;
@@ -455,30 +457,54 @@ struct Ling32Engine::Impl {
     }
 };
 
+// The stages of one engine, in layer order.  One stage (all layers on `opt.device`) today; the entry points below loop over the list.
+struct Ling32Engine::Impl {
+    std::vector<std::unique_ptr<StageCtx>> stages;
+    StageCtx& stage_of(int il) {
+        for (auto& s : stages)
+            if (il >= s->layer_first && il < s->layer_last) return *s;
+        return *stages.front();
+    }
+};
+
 bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
     destroy();
     opt = o;
     gpu::g_tc_min_n = o.tc_min_n;
     gpu::g_tc_mode = o.tc_mode;
     m_ = &model;
-    p_ = new Impl(*this, model);
-    if (!p_->init(err)) return false;
+    p_ = new Impl;
+    p_->stages.emplace_back(new StageCtx(*this, model, o.device, 0, model.cfg.n_layers));
+    for (auto& sp : p_->stages)
+        if (!sp->init(err)) return false;
     cap_.assign(model.cfg.n_layers, LayerCapture{});
     pos_ = ckpt_pos_ = 0;
     return true;
 }
 
 void Ling32Engine::destroy() {
-    if (p_) { p_->destroy(); delete p_; p_ = nullptr; }
+    if (p_) {
+        for (auto& sp : p_->stages) {
+            gpu::DeviceGuard dg(sp->device);
+            sp->destroy();
+        }
+        delete p_;
+        p_ = nullptr;
+    }
 }
 
 void Ling32Engine::reset() {
     pos_ = ckpt_pos_ = 0;
-    if (p_) p_->reset();
+    if (p_)
+        for (auto& sp : p_->stages) {
+            gpu::DeviceGuard dg(sp->device);
+            sp->reset();
+        }
 }
 
 bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
-    Impl& I = *p_;
+    StageCtx& I = *p_->stages.front();   // one stage today: with several, the loop over stages (embedding on the first, hand-off of x at every border, head on the last) goes here
+    gpu::DeviceGuard dg(I.device);
     const Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
@@ -528,7 +554,8 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
 }
 
 bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float>& x_out, std::string& err, int pos0) {
-    Impl& I = *p_;
+    StageCtx& I = p_->stage_of(il);
+    gpu::DeviceGuard dg(I.device);
     const Cfg& c = m_->cfg;
     I.set_pos(pos0);
     cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
@@ -546,16 +573,16 @@ bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float
 }
 
 std::string Ling32Engine::profile_report(bool reset) {
-    Impl& I = *p_;
+    StageCtx& I = *p_->stages.front();
     if (!opt.profile || I.n_fwd == 0) return "profiling is off or no forward ran\n";
     double tot = 0;
-    for (int i = 0; i < Impl::L_N; ++i) tot += I.acc[i];
+    for (int i = 0; i < StageCtx::L_N; ++i) tot += I.acc[i];
     std::string out;
     char b[200];
     std::snprintf(b, sizeof b, "profile: %ld forward calls, %ld tokens, %.1f ms GPU in sections (%.2f ms / call, %.3f ms / token)\n", I.n_fwd, I.n_tok, tot, tot / I.n_fwd, tot / std::max<long>(1, I.n_tok));
     out += b;
-    for (int i = 0; i < Impl::L_N; ++i) {
-        std::snprintf(b, sizeof b, "  %-28s %9.1f ms  %5.1f %%  %8.3f ms / token\n", Impl::kLabName[i], I.acc[i], tot > 0 ? 100.0 * I.acc[i] / tot : 0.0, I.acc[i] / std::max<long>(1, I.n_tok));
+    for (int i = 0; i < StageCtx::L_N; ++i) {
+        std::snprintf(b, sizeof b, "  %-28s %9.1f ms  %5.1f %%  %8.3f ms / token\n", StageCtx::kLabName[i], I.acc[i], tot > 0 ? 100.0 * I.acc[i] / tot : 0.0, I.acc[i] / std::max<long>(1, I.n_tok));
         out += b;
     }
     if (reset) { for (double& a : I.acc) a = 0; I.n_fwd = 0; I.n_tok = 0; }
@@ -563,23 +590,29 @@ std::string Ling32Engine::profile_report(bool reset) {
 }
 
 void Ling32Engine::checkpoint() {
-    Impl& I = *p_;
-    if (!I.S_ck) {
-        cudaMalloc(reinterpret_cast<void**>(&I.S_ck), I.S_sz * I.n_kda * sizeof(float));
-        cudaMalloc(reinterpret_cast<void**>(&I.hist_ck), I.hist_sz * I.n_kda * sizeof(float));
+    for (auto& sp : p_->stages) {
+        StageCtx& I = *sp;
+        gpu::DeviceGuard dg(I.device);
+        if (!I.S_ck) {
+            cudaMalloc(reinterpret_cast<void**>(&I.S_ck), I.S_sz * I.n_kda * sizeof(float));
+            cudaMalloc(reinterpret_cast<void**>(&I.hist_ck), I.hist_sz * I.n_kda * sizeof(float));
+        }
+        cudaMemcpyAsync(I.S_ck, I.S_pool, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+        cudaMemcpyAsync(I.hist_ck, I.hist_pool, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+        cudaStreamSynchronize(I.st);
     }
-    cudaMemcpyAsync(I.S_ck, I.S_pool, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
-    cudaMemcpyAsync(I.hist_ck, I.hist_pool, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
-    cudaStreamSynchronize(I.st);
     ckpt_pos_ = pos_;
 }
 
 void Ling32Engine::restore() {
-    Impl& I = *p_;
-    if (!I.S_ck) return;
-    cudaMemcpyAsync(I.S_pool, I.S_ck, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
-    cudaMemcpyAsync(I.hist_pool, I.hist_ck, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
-    cudaStreamSynchronize(I.st);
+    for (auto& sp : p_->stages) {
+        StageCtx& I = *sp;
+        if (!I.S_ck) return;
+        gpu::DeviceGuard dg(I.device);
+        cudaMemcpyAsync(I.S_pool, I.S_ck, I.S_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+        cudaMemcpyAsync(I.hist_pool, I.hist_ck, I.hist_sz * I.n_kda * sizeof(float), cudaMemcpyDeviceToDevice, I.st);
+        cudaStreamSynchronize(I.st);
+    }
     pos_ = ckpt_pos_;
 }
 
