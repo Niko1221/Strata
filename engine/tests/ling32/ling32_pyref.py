@@ -203,9 +203,13 @@ FIXTURE_CFG = dict(
 )
 
 
-def build_fixture(out_path: str, seed: int = 20261130) -> None:
+# the head geometry of the real model (KDA head dim 128, kv_lora 512, nope 128, v 128) on 2 heads: exercises the HD = 128 KDA kernel and the 512-wide latent
+FIXTURE_CFG_WIDE = dict(FIXTURE_CFG, num_attention_heads=2, head_dim=128, kv_lora_rank=512, qk_nope_head_dim=128, v_head_dim=128)
+
+
+def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> None:
     rng = np.random.default_rng(seed)
-    c = FIXTURE_CFG
+    c = FIXTURE_CFG_WIDE if wide else FIXTURE_CFG
     D, I_d, I_m, V = c["hidden_size"], c["intermediate_size"], c["moe_intermediate_size"], c["vocab_size"]
     H, hd = c["num_attention_heads"], c["head_dim"]
     KL, NOPE, ROPE, VH = c["kv_lora_rank"], c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
@@ -578,14 +582,14 @@ class Ling32Ref:
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
-    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130)
+    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true")
     b = sp.add_parser("ref"); b.add_argument("file"); b.add_argument("--ids", required=True); b.add_argument("--out", required=True)
     b.add_argument("--clamp-order", default="silu_first")
     d = sp.add_parser("codec-vectors"); d.add_argument("out")
     i = sp.add_parser("info"); i.add_argument("file")
     args = ap.parse_args()
     if args.cmd == "make-fixture":
-        build_fixture(args.out, args.seed)
+        build_fixture(args.out, args.seed, args.wide)
     elif args.cmd == "info":
         s = StrataV11(args.file)
         print(json.dumps({"sections": [{k: (v.hex()[:16] if k == "sha" else v) for k, v in x.items()} for x in s.sec],

@@ -72,9 +72,9 @@ int main(int argc, char** argv) {
     eo.capture = true;
     if (!E.init(m, eo, err)) { std::printf("init: %s\n", err.c_str()); return 2; }
     std::printf("activations: %s\n", q8 ? "Q8_1 (native)" : "float32 (accuracy reference)");
-    // float: the MLA latent cache is fp16 (relative 5e-4 per element), so the MLA layers sit at ~3e-4; the rest at 1e-6.  Q8 is INFORMATIONAL here:
+    // float: the MLA latent cache is fp16 (relative 5e-4 per element), so the MLA layers sit at 3e-4 (4e-4..9e-4 with the 512-wide latent); the rest at 1e-6.  Q8 is INFORMATIONAL here:
     // the fixture is a random model, which amplifies the ~0.5% error of 8-bit activations; the real gate is the real file against the golden set.
-    const double tol_layer = q8 ? 0.3 : 1e-3, tol_logit = q8 ? 6.0 : 2e-3;
+    const double tol_layer = q8 ? 0.3 : 1e-3, tol_logit = q8 ? 6.0 : 5e-3;
     const int D = c.D;
     auto ref = [&](const std::string& n) { return load<float>(dir + "/" + n + ".f32"); };
 
