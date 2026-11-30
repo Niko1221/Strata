@@ -58,6 +58,10 @@ int main() {
 
     constexpr uint32_t body_bytes = 8192;
     constexpr uint32_t dn_off = 4096;
+    const size_t ring_align = ink2::InkColdStore::cold_16k_enabled() ? 16384u : 4096u;
+    const size_t slot_stride =
+        ((static_cast<size_t>(body_bytes) + 2u * ring_align + ring_align - 1u) / ring_align) * ring_align;
+    const size_t ring_budget = slot_stride * 16u;
     constexpr uint64_t body_rel_off = 4096;
     std::vector<uint8_t> body(body_bytes);
     for (size_t i = 0; i < body.size(); ++i)
@@ -152,7 +156,7 @@ int main() {
     desc.dn_code = parsed.dn_code_id;
 
     ink2::InkColdStore cold;
-    if (!cold.open(path.string(), {desc}, body_bytes, body_bytes * 16u, 2, err)) {
+    if (!cold.open(path.string(), {desc}, body_bytes, ring_budget, 2, err)) {
         std::cerr << "InkColdStore::open failed: " << err << "\n";
         fs::remove(path);
         return 1;
