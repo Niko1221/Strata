@@ -318,9 +318,10 @@ static Result go(Case c) {
 }
 
 // batched call vs the one-token calls: bit-identical rows
-static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, int L) {
+static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, int L, bool vis = false) {
     Case c;
     c.name = name; c.H = H; c.T = T; c.L = L; c.type = type; c.sep_pe = (type == MlaCacheType::kQ8_0); c.bit_exact = true;
+    c.pos_window = vis; c.nkv_dev_array = vis;   // vis: per-query n_kv array + kv_pos / q_pos / sliding window
     Host h;
     gen(c, h);
     auto build = [&](int t0, int nt, std::vector<float>& out) {
@@ -337,13 +338,15 @@ static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, in
         a.q_rope = dqr + (size_t)t0 * h.qr_tok; a.qr_tok = h.qr_tok; a.qr_head = h.qr_head;
         a.lat = dlat; a.type = type; a.lat_stride = h.lat_stride; a.lat_scales = dsc; a.scale_stride = h.scale_stride; a.pe = dpe; a.pe_stride = h.pe_stride;
         a.kv_base = L - T + t0; a.max_kv = L + 8;
+        int *dkp = to_dev(h.kv_pos), *dqp = to_dev(h.q_pos), *dnk = to_dev(h.nkv);
+        if (vis) { a.kv_pos = dkp; a.q_pos = dqp + t0; a.window = c.window; a.n_kv_dev = dnk + t0; a.n_kv_dev_stride = 1; }
         a.out = dout; a.out_tok = (int64_t)H * c.R; a.out_head = c.R; a.bit_exact_per_query = true; a.precision = g_prec;
         MlaLatentPlan plan; CK(mla_latent_plan(a, &plan));
         void* ws = nullptr; if (plan.workspace_bytes) { CK(cudaMalloc(&ws, plan.workspace_bytes)); a.workspace = ws; a.workspace_bytes = plan.workspace_bytes; }
         CK(mla_latent_attn(a, 0)); CK(cudaDeviceSynchronize());
         out.resize((size_t)nt * H * c.R);
         CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
-        for (void* p : {(void*)dqa, (void*)dqr, dlat, dpe, dsc, (void*)dout, ws}) if (p) cudaFree(p);
+        for (void* p : {(void*)dqa, (void*)dqr, dlat, dpe, dsc, (void*)dout, ws, (void*)dkp, (void*)dqp, (void*)dnk}) if (p) cudaFree(p);
     };
     std::vector<float> batch, one, all;
     build(0, T, batch);
@@ -355,6 +358,63 @@ static void bit_exact_test(const char* name, MlaCacheType type, int H, int T, in
     std::printf("%-44s bit-exact rows %d/%d%s\n", name, T - bad, T, bad ? "   ^^^ FAIL" : "");
     ++g_cases;
     if (bad) ++g_fail;
+}
+
+// The captured-graph contract of the Ling engine: one graph, replayed at several positions that are only written to a device scalar.
+static void graph_test() {
+    Case c;
+    c.name = "graph replay"; c.H = 32; c.T = 2; c.L = 3000;
+    Host h;
+    gen(c, h);
+    float *dqa = to_dev(h.qa), *dqr = to_dev(h.qr), *dlat = to_dev(h.lat32);
+    int* dpos;
+    CK(cudaMalloc(&dpos, 4));
+    float* dout;
+    const size_t out_n = (size_t)c.T * c.H * c.R;
+    CK(cudaMalloc(&dout, out_n * 4));
+    MlaLatentArgs a;
+    a.n_head = c.H; a.n_tok = c.T; a.scale = (float)(1.0 / std::sqrt(192.0));
+    a.q_abs = dqa; a.qa_tok = h.qa_tok; a.qa_head = h.qa_head; a.q_rope = dqr; a.qr_tok = h.qr_tok; a.qr_head = h.qr_head;
+    a.lat = dlat; a.type = MlaCacheType::kF32; a.lat_stride = h.lat_stride;
+    a.kv_base_dev = dpos; a.max_kv = c.L + 8;
+    a.out = dout; a.out_tok = (int64_t)c.H * c.R; a.out_head = c.R;
+    a.precision = g_prec; a.use_pdl = true;
+    MlaLatentPlan plan;
+    CK(mla_latent_plan(a, &plan));
+    void* ws = nullptr;
+    if (plan.workspace_bytes) { CK(cudaMalloc(&ws, plan.workspace_bytes)); a.workspace = ws; a.workspace_bytes = plan.workspace_bytes; }
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    CK(mla_latent_attn(a, st));
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+    double worst = 0;
+    for (int pos0 : {0, 700, 2100, c.L - c.T}) {
+        CK(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice));
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> out(out_n);
+        CK(cudaMemcpy(out.data(), dout, out_n * 4, cudaMemcpyDeviceToHost));
+        Case cc = c;
+        cc.L = pos0 + c.T;   // token t sees pos0 + t + 1 slots
+        cc.name = "graph replay ref pos0=" + std::to_string(pos0);
+        std::vector<double> ref;
+        reference(cc, h, ref, nullptr);
+        for (int row = 0; row < c.T * c.H; ++row) {
+            double e2 = 0, n2 = 0;
+            for (int k = 0; k < c.R; ++k) { const double d = out[(size_t)row * c.R + k] - ref[(size_t)row * c.R + k]; e2 += d * d; n2 += ref[(size_t)row * c.R + k] * ref[(size_t)row * c.R + k]; }
+            worst = std::max(worst, std::sqrt(e2 / n2));
+        }
+    }
+    std::printf("%-44s %-14s ns=%-2d  worst rel over 4 replays (pos0 written to a device scalar): %.2e%s\n", "graph capture + replay (pdl requested)", plan.name, plan.n_split, worst,
+                worst <= 3e-5 * g_tol_mult ? "" : "   ^^^ FAIL");
+    ++g_cases;
+    if (!(worst <= 3e-5 * g_tol_mult)) ++g_fail;
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+    for (void* p : {(void*)dqa, (void*)dqr, (void*)dlat, (void*)dpos, (void*)dout, ws}) if (p) cudaFree(p);
 }
 
 static void quick() {
@@ -390,6 +450,9 @@ static void quick() {
     bit_exact_test("bit-exact batch vs one-token f32 T=16", MlaCacheType::kF32, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token f16 T=16", MlaCacheType::kF16, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token q8 T=8", MlaCacheType::kQ8_0, 32, 8, 900);
+    bit_exact_test("bit-exact f16 per-query n_kv + window", MlaCacheType::kF16, 32, 12, 1500, true);
+    bit_exact_test("bit-exact f32 per-query n_kv + window", MlaCacheType::kF32, 32, 12, 1500, true);
+    graph_test();
 }
 
 int main(int argc, char** argv) {
@@ -399,6 +462,7 @@ int main(int argc, char** argv) {
     std::printf("device %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     struct M { MlaPrecision p; const char* n; double tol; bool am; };
     std::vector<M> modes = {{MlaPrecision::kSimt, "simt", 1.0, true}};
+    modes.push_back({MlaPrecision::kAuto, "auto", 3.0, true});
     if (prop.major >= 8) { modes.push_back({MlaPrecision::kTcSplit, "tc-split", 3.0, true}); modes.push_back({MlaPrecision::kTcFast, "tc-fast", 1e3, false}); }
     for (const M& m : modes) {
         g_prec = m.p; g_tol_mult = m.tol; g_check_argmax = m.am;
