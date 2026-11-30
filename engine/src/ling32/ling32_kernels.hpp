@@ -58,6 +58,11 @@ void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, v
               bool cache_f32, bool rope_f32, cudaStream_t s);
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s);
 void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s);
+// Strata's own latent-attention kernel (strata/kernels/mla_latent_attn.hpp) behind the same arguments as mla_attn.  mode: 1 scalar fp32, 2 tensor cores with hi/lo split
+// (about fp32 accuracy), 3 tensor cores fp16 operands (fast, lossy).  The scratch buffer comes from the caller: size it with mla_attn_fast_workspace (max over 1..n_max tokens).
+size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora, int max_ctx, bool cache_f32, int mode);
+void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32,
+                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.

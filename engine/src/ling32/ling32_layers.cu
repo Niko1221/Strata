@@ -2,6 +2,7 @@
 // absorbed MLA (latent KV cache, pair-interleaved RoPE, absorbed attention), the ALF-LB router (also the lookahead ranking), SwiGLU with the
 // per-layer clamp, and the routed-expert GEMVs.  The maths is the upstream modeling file's (BailingMoeV3*) and fla's KDA kernels.
 #include "ling32_dev.cuh"
+#include "strata/kernels/mla_latent_attn.hpp"
 
 #include <cuda_fp16.h>
 
@@ -610,6 +611,40 @@ void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, i
 
 void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) {
     mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, cache, d_pos0, ctx, H, nope, rope, kv_lora, scale, cache_f32 ? 1 : 0);
+}
+
+static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope,
+                                                    int kv_lora, float scale, bool cache_f32, int max_ctx, int mode) {
+    namespace sk = strata::kernels;
+    sk::MlaLatentArgs a;
+    a.n_head = H; a.n_tok = N; a.R = kv_lora; a.P = rope; a.scale = scale;
+    a.q_abs = qabs; a.qa_tok = static_cast<int64_t>(H) * kv_lora; a.qa_head = kv_lora;
+    a.q_rope = q + nope; a.qr_tok = static_cast<int64_t>(H) * (nope + rope); a.qr_head = nope + rope;
+    a.lat = cache; a.type = cache_f32 ? sk::MlaCacheType::kF32 : sk::MlaCacheType::kF16; a.lat_stride = kv_lora + rope;
+    a.kv_base_dev = d_pos0; a.max_kv = max_ctx;
+    a.out = ctx; a.out_tok = static_cast<int64_t>(H) * kv_lora; a.out_head = kv_lora;
+    a.precision = mode == 2 ? sk::MlaPrecision::kTcSplit : mode == 3 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kSimt;
+    return a;
+}
+
+size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora, int max_ctx, bool cache_f32, int mode) {
+    // only the plan is evaluated here: any aligned non-null pointers will do
+    const float* dummy = reinterpret_cast<const float*>(static_cast<uintptr_t>(4096));
+    size_t mx = 0;
+    for (int n = 1; n <= n_max; ++n) {
+        strata::kernels::MlaLatentArgs a = mla_fast_args(dummy, dummy, dummy, reinterpret_cast<const int*>(dummy), const_cast<float*>(dummy), n, H, nope, rope, kv_lora, 1.0f, cache_f32, max_ctx, mode);
+        strata::kernels::MlaLatentPlan p;
+        if (strata::kernels::mla_latent_plan(a, &p) == cudaSuccess && p.workspace_bytes > mx) mx = p.workspace_bytes;
+    }
+    return mx;
+}
+
+void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32,
+                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s) {
+    strata::kernels::MlaLatentArgs a = mla_fast_args(qabs, q, cache, d_pos0, ctx, N, H, nope, rope, kv_lora, scale, cache_f32, max_ctx, mode);
+    a.workspace = ws; a.workspace_bytes = ws_bytes;
+    const cudaError_t e = strata::kernels::mla_latent_attn(a, s);
+    if (e != cudaSuccess) { std::fprintf(stderr, "ling32: mla_latent_attn failed: %s\n", cudaGetErrorString(e)); std::abort(); }
 }
 
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s) {
