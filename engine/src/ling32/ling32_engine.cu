@@ -270,7 +270,7 @@ struct Ling32Engine::Impl {
                 if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, la); ac = {la_q8, true}; }
                 else ac = {la_u, false};
                 gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, la);
-                gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, c.topk_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, la);
+                gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, la);
                 cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, la);
                 pred_ok[ki][il] = 1;
                 if (E.sink_) {
