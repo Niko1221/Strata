@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -162,6 +163,17 @@ bool prefill(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, std
     return true;
 }
 
+// prefill `ids` in chunks, handing the logits of every position (rows of V floats) to `sink` chunk by chunk, so a long prompt never holds them all
+bool prefill_rows(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, const std::function<void(const float*, int)>& sink, std::string& err) {
+    for (size_t t0 = 0; t0 < ids.size(); t0 += o.chunk) {
+        const int n = static_cast<int>(std::min<size_t>(o.chunk, ids.size() - t0));
+        std::vector<float> lg;
+        if (!E.forward(ids.data() + t0, n, n, &lg, err)) return false;
+        sink(lg.data(), n);
+    }
+    return true;
+}
+
 void top_k_row(const float* lg, int V, int K, int* ids, float* vals, float* lse) {
     std::vector<int> idx(V);
     std::iota(idx.begin(), idx.end(), 0);
@@ -272,13 +284,30 @@ int cmd_run(const RunOpts& o) {
             if (const json::JVal* c = j.get("cont_ids")) for (const auto& v : c->a) cont.push_back(static_cast<int>(v.i()));
             const int gen = j.get("gen") ? static_cast<int>(j.at("gen").i()) : 128;
             const int tf = j.get("tf") ? static_cast<int>(j.at("tf").i()) : 64;
-            const int K = o.topk;
             // teacher-forced: the prompt (all positions), then the first `tf` continuation tokens one decode step at a time
             E.reset();
             const double ta = now_s();
-            std::vector<float> all;
-            if (!prefill(E, o, prompt, &all, nullptr, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const int K = o.topk;
+            std::vector<int32_t> tid;
+            std::vector<float> tv, lse;
+            bool nan = false;
+            std::vector<float> last_prompt_row;
+            auto sink = [&](const float* rows, int n) {
+                for (int r = 0; r < n; ++r) {
+                    const float* row = rows + static_cast<size_t>(r) * V;
+                    last_prompt_row.assign(row, row + V);
+                    for (int v = 0; v < V; ++v) nan = nan || !std::isfinite(row[v]);
+                    const size_t at = tid.size() / K;
+                    tid.resize((at + 1) * K);
+                    tv.resize((at + 1) * K);
+                    lse.resize(at + 1);
+                    top_k_row(row, V, K, tid.data() + at * K, tv.data() + at * K, lse.data() + at);
+                }
+            };
+            if (!prefill_rows(E, o, prompt, sink, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
             const double t_pre = now_s() - ta;
+            const std::vector<float> after_prompt = last_prompt_row;   // the distribution that starts the greedy continuation
+            E.checkpoint();                                            // state after the prompt: the teacher-forced pass below moves on, the greedy pass restarts here
             const int nfed = std::min<int>(tf, static_cast<int>(cont.size()));
             double t_dec = 0;
             for (int i = 0; i < nfed; ++i) {
@@ -286,16 +315,9 @@ int cmd_run(const RunOpts& o) {
                 const double tb = now_s();
                 if (!E.forward(&cont[i], 1, 1, &lg, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
                 t_dec += now_s() - tb;
-                all.insert(all.end(), lg.begin(), lg.end());
+                sink(lg.data(), 1);
             }
-            const int P = static_cast<int>(all.size() / V);
-            std::vector<int32_t> tid(static_cast<size_t>(P) * K);
-            std::vector<float> tv(static_cast<size_t>(P) * K), lse(P);
-            bool nan = false;
-            for (int p = 0; p < P; ++p) {
-                for (int v = 0; v < V; ++v) nan = nan || !std::isfinite(all[static_cast<size_t>(p) * V + v]);
-                top_k_row(all.data() + static_cast<size_t>(p) * V, V, K, tid.data() + static_cast<size_t>(p) * K, tv.data() + static_cast<size_t>(p) * K, lse.data() + p);
-            }
+            const int P = static_cast<int>(lse.size());
             {
                 std::ofstream b(std::filesystem::path(o.out) / (id + ".tf.bin"), std::ios::binary);
                 const int32_t hdr[2] = {P, K};
@@ -308,11 +330,9 @@ int cmd_run(const RunOpts& o) {
             std::vector<int> gen_ids;
             double t_gen = 0, t_pre2 = 0;
             if (gen > 0) {
-                E.reset();
-                const double tc = now_s();
-                std::vector<float> last;
-                if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
-                t_pre2 = now_s() - tc;
+                E.restore();
+                std::vector<float> last = after_prompt;
+                t_pre2 = t_pre;
                 RunOpts g = o;
                 g.temp = 0;
                 Sampler gs(g);
