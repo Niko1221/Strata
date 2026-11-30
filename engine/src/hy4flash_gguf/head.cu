@@ -4,11 +4,9 @@
 #include "strata/hy4flash_gguf/ihc.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 
-#include "pgemm/dense_gemm.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -62,7 +60,7 @@ void embed_tokens(const void* token_embd, int type, const int32_t* tokens, int n
     float* rows = static_cast<float*>(scratch);
     for (int t = 0; t < n_tok; ++t) {
         if (tokens[t] < 0) throw std::invalid_argument("embed_tokens: a negative token id");
-        strata::hy4_flash::pgemm::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream);
+        own::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream);
     }
     // Then the broadcast into all hc streams, reading the scratch and writing `out` - so no element is read
     // after being overwritten, which an in-place version would have had to reason about.
@@ -80,7 +78,7 @@ std::size_t output_head_scratch_bytes(int n_embd, int hc, int vocab, int n_tok) 
     b += (std::size_t) hc * n_tok * f;                            // the mixes
     b += (std::size_t) hc * n_tok * f;                            // the pre gate
     b += (std::size_t) n_embd * n_tok * f;                        // the reduced hidden
-    b += kernels::native_q8_1_bytes_wide(n_embd, n_tok);               // for the LM head
+    b += own::act_size(n_embd, n_tok);               // for the LM head
     return b + 256;
 }
 
@@ -107,7 +105,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     float* mixes = (float*) take((std::size_t) hc * n_tok * f);
     float* pre = (float*) take((std::size_t) hc * n_tok * f);
     float* reduced = (float*) take((std::size_t) n_embd * n_tok * f);
-    void* q8 = take(kernels::native_q8_1_bytes_wide(n_embd, n_tok));
+    void* q8 = take(own::act_size(n_embd, n_tok));
 
     // The final residual reduction uses only the pre-mix coefficients.
     hc_pre(x, hc_fn, hc_scale, hc_base, n_embd, hc, n_tok, /*n_out=*/hc, rms_eps, hc_eps,
@@ -129,13 +127,13 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     if (logits_rows < 0) logits_rows = n_tok;
     if (logits_rows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
     reduced += (std::size_t) (n_tok - logits_rows) * n_embd;
-    if (output_type != 30) kernels::native_quantize_q8_1_wide(reduced, q8, n_embd, logits_rows, stream);
+    if (output_type != 30) own::quantize_act(reduced, q8, n_embd, logits_rows, stream);
     // Keep the output head on the matvec path to bound workspace use.
     if (output_type == 30)
-        kernels::bf16_gemv_fp32_mmvf_cols(reduced, static_cast<const uint16_t*>(output), logits,
+        own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
                                         n_embd, vocab, logits_rows, stream);
     else
-        kernels::native_mmvq(output_type, output, q8, logits, n_embd, vocab, logits_rows, stream);
+        own::mmvq(output_type, output, q8, logits, n_embd, vocab, logits_rows, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("output_head: ") + cudaGetErrorString(e));

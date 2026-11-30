@@ -77,17 +77,17 @@ enum MatSite : unsigned {
 bool mat_gemm_path(const MatCtx* mc, int T, unsigned site = kSiteAll);
 
 /// `x` quantised to Q8_1 in `q8`, plus its FP16 image on the GEMM path: the pair a projection reads.
-/// Replaces a bare `native_quantize_q8_1` at a site whose output feeds a matrix.
+/// Replaces a bare `own::quantize_act` at a site whose output feeds a matrix.
 MatIn mat_stage(MatCtx* mc, const float* x, void* q8, std::int64_t n, int T, void* stream,
                 unsigned site = kSiteAll);
 
-/// The same for a site whose Q8_1 image came from a FUSED kernel (`native_rms_norm_quantize_q8_1`,
-/// `native_swiglu_quantize_q8_1`): the blocks exist already, so only the FP16 image is made here.
+/// The same for a site whose Q8_1 image came from a FUSED kernel (`own::swiglu_quantize_act`,
+/// the SwiGLU quantiser): the blocks exist already, so only the FP16 image is made here.
 MatIn mat_staged(MatCtx* mc, const float* x, const void* q8, std::int64_t n, int T, void* stream,
                  unsigned site = kSiteAll);
 
 /// A pair that is Q8_1 only - what a caller outside any prompt chunk hands over, and what every decode step
-/// hands over. `mat_apply` on it is `native_mmvq`, with no branch that can do anything else.
+/// hands over. `mat_apply` on it is `own::mmvq`, with no branch that can do anything else.
 inline MatIn mat_q8_only(const void* q8, std::int64_t n) {
     MatIn in;
     in.q8 = q8;

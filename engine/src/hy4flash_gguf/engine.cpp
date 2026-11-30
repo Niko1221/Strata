@@ -17,7 +17,7 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/cpu/expert_layout.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_runtime.h>
 
@@ -653,12 +653,6 @@ int run(int argc, char** argv) {
                 (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) / (1024.0 * 1024.0),
                 kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
 
-    // Use the reference VDR=2 dot grouping only for this model's Q6_K tensors.
-    kernels::native_mmvq_set_q6_c50(true);
-    // Select the reference multi-column layout for compatible projections.
-    kernels::native_mmvq_set_multi_exact(false);
-    // Set the row grouping for small-K Q4_K expert projections.
-    kernels::native_mmvq_set_rows(2);
 
     // Optionally log selected expert IDs per step and block.
     struct RouteDump { std::FILE* f; int step; };
@@ -1001,7 +995,7 @@ int run(int argc, char** argv) {
                 if (!ok) { ++fails; std::printf("VX_FAIL %s W=%d offset=%d m=%d\n", what, w, o, m); }
             };
             std::printf("VX_CONF depth=%d graphs=eligible(exact-candidate) multi_exact=%d experts_resident=1 sel_blocks=%zu\n", depth,
-                        kernels::native_mmvq_multi_exact() ? 1 : 0, cap.sel_blocks.size());
+                        own::mmvq_multi_exact() ? 1 : 0, cap.sel_blocks.size());
             std::vector<RowCap> sink;
             for (int W2 : widths) {
                 if (W2 < 1 || W2 > DflyDrafter::kMaxK + 1) continue;
@@ -1256,7 +1250,7 @@ int run(int argc, char** argv) {
             std::printf("VP_CONF depth=%d W=%d per_query=%d multi_exact=%d graphs=%d experts_resident=%d "
                         "width=%d top_k=%d\n",
                         depth, W, env_on("STRATA_HY4_FLASH_VERIFY_PER_QUERY", false) ? 1 : 0,
-                        kernels::native_mmvq_multi_exact() ? 1 : 0, env_on("STRATA_HY4_FLASH_GRAPHS", true) ? 1 : 0,
+                        own::mmvq_multi_exact() ? 1 : 0, env_on("STRATA_HY4_FLASH_GRAPHS", true) ? 1 : 0,
                         resident ? 1 : 0, g.hc_width(), g.top_k);
 
             // A: eager single-token reference, every block kept.
@@ -1505,7 +1499,7 @@ int run(int argc, char** argv) {
         const auto a = summary(ar);
         std::printf("VB_CONF depth=%d reps=%d ar_steps=%d multi_exact=%d experts_resident=%d free_mib=%zu "
                     "total_mib=%zu\n",
-                    depth, reps, ar_steps, kernels::native_mmvq_multi_exact() ? 1 : 0, resident ? 1 : 0,
+                    depth, reps, ar_steps, own::mmvq_multi_exact() ? 1 : 0, resident ? 1 : 0,
                     vfree >> 20, vtotal >> 20);
         std::printf("VB,W,mode,depth,median_ms,p10_ms,p90_ms,n,ratio_to_ar\n");
         std::printf("VB,1,ar,%d,%.3f,%.3f,%.3f,%zu,1.000\n", depth, a.med, a.p10, a.p90, ar.size());

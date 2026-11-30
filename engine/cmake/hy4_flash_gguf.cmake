@@ -1,5 +1,6 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
-add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/norm.cu src/hy4flash_gguf/own/router.cu)
+add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/rms_norm.cu src/hy4flash_gguf/own/router.cu
+    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
@@ -61,7 +62,7 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
 endif()
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   add_executable(hy4_flash_window_pair_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/window_pair_test.cu)
-  target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_kernels CUDA::cudart)
+  target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_hy4_flash_own CUDA::cudart)
 endif()
 if(STRATA_BUILD_TESTS)
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)
@@ -152,7 +153,7 @@ if(STRATA_BUILD_TESTS)
 
   add_executable(hy4_flash_expert_window_parity tests/hy4flash_gguf/expert_window_parity.cpp)
   target_include_directories(hy4_flash_expert_window_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_expert_window_parity PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
+  target_link_libraries(hy4_flash_expert_window_parity PRIVATE strata_hy4_flash_own strata_kernels strata_artifact ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_expert_window_parity COMMAND hy4_flash_expert_window_parity)
   set_tests_properties(hy4_flash_expert_window_parity PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -174,4 +175,19 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME hy4_flash_ihc_parity COMMAND hy4_flash_ihc_parity)
   # its hc_pre reference is the unfused path, so the fusion switch must not leak in from the caller
   set_tests_properties(hy4_flash_ihc_parity PROPERTIES ENVIRONMENT "STRATA_HY4_FLASH_HC_FUSE=0")
+
+  # the own decode kernels (own_decode.hpp) and the own RMS norm: float64 oracles, golden vectors, bit-identity
+  if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    add_executable(hy4_flash_decode_test tests/hy4flash_gguf/decode_test.cu)
+    target_link_libraries(hy4_flash_decode_test PRIVATE strata_hy4_flash_own CUDA::cudart)
+    add_test(NAME hy4_flash_decode_test COMMAND hy4_flash_decode_test
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/format_vectors)
+    set_tests_properties(hy4_flash_decode_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hy4_flash_rms_norm_test tests/hy4flash_gguf/rms_norm_test.cu)
+    target_link_libraries(hy4_flash_rms_norm_test PRIVATE strata_hy4_flash_own CUDA::cudart)
+    add_test(NAME hy4_flash_rms_norm_test COMMAND hy4_flash_rms_norm_test)
+    set_tests_properties(hy4_flash_rms_norm_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hy4_flash_decode_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/decode_bench.cu)
+    target_link_libraries(hy4_flash_decode_bench PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
+  endif()
 endif()

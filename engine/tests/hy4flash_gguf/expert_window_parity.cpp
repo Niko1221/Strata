@@ -1,7 +1,7 @@
 // Exact window matvecs versus the one-token grouped calls on the same Q8_1 bytes.
 // Synthetic cases always run; STRATA_HY4_FLASH_GGUF adds real gate/up and both down types.
 #include "strata/artifact/gguf_reader.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -31,7 +31,7 @@ void compare(const std::vector<float>& a, const std::vector<float>& b) {
 }
 void run(const char* name, int type, int ni, int no, const void* wa, const void* wb, cudaStream_t stream) {
     using namespace strata::kernels;
-    const auto ws = native_mmvq_weight_bytes(type, ni, no);
+    const auto ws = strata::hy4_flash::own::mmvq_weight_bytes(type, ni, no);
     constexpr int experts = 16, k = 4;
     Device w(ws * experts), w2(ws * experts);
     ck(cudaMemcpy(w.p, wa, ws * experts, cudaMemcpyHostToDevice));
@@ -46,21 +46,21 @@ void run(const char* name, int type, int ni, int no, const void* wa, const void*
         std::sort(ids.begin(), ids.end());
         std::vector<float> inputs(std::size_t(ni) * groups);
         for (float& v : inputs) v = dist(rng);
-        const auto xs = native_q8_1_bytes(ni, 1), bytes = std::size_t(no) * groups * 4;
+        const auto xs = strata::hy4_flash::own::act_size(ni, 1), bytes = std::size_t(no) * groups * 4;
         Device in(inputs.size() * 4), q(xs * groups), di(groups * 4), out(bytes), out2(bytes), ref(bytes), ref2(bytes);
         ck(cudaMemcpy(in.p, inputs.data(), inputs.size() * 4, cudaMemcpyHostToDevice));
         ck(cudaMemcpy(di.p, ids.data(), groups * 4, cudaMemcpyHostToDevice));
-        native_quantize_q8_1_wide(in.as<float>(), q.p, ni, groups, stream);
+        strata::hy4_flash::own::quantize_act(in.as<float>(), q.p, ni, groups, stream);
         auto oracle = [&] {
             for (int g = 0; g < groups; ++g) {
-                native_mmvq_grouped_context(type, w.p, ws, q.as<char>() + g * xs, xs,
+                strata::hy4_flash::own::mmvq_grouped_context(type, w.p, ws, q.as<char>() + g * xs, xs,
                     ref.as<float>() + g * no, ni, no, 1, stream, di.as<int32_t>() + g, 1);
-                if (wb) native_mmvq_grouped_context(type, w2.p, ws, q.as<char>() + g * xs, xs,
+                if (wb) strata::hy4_flash::own::mmvq_grouped_context(type, w2.p, ws, q.as<char>() + g * xs, xs,
                     ref2.as<float>() + g * no, ni, no, 1, stream, di.as<int32_t>() + g, 1);
             }
         };
         auto window = [&] {
-            if (!native_mmvq_window(type, w.p, ws, q.p, xs, out.as<float>(), ni, no, groups, stream,
+            if (!strata::hy4_flash::own::mmvq_window(type, w.p, ws, q.p, xs, out.as<float>(), ni, no, groups, stream,
                                     di.as<int32_t>(), wb ? w2.p : nullptr, ws, wb ? out2.as<float>() : nullptr))
                 throw std::runtime_error("window refused supported case");
         };
@@ -90,7 +90,7 @@ void run(const char* name, int type, int ni, int no, const void* wa, const void*
 }
 std::vector<uint8_t> synthetic(int type, int ni, int no, unsigned seed) {
     const int block = type == 12 ? 144 : 210;
-    std::vector<uint8_t> w(strata::kernels::native_mmvq_weight_bytes(type, ni, no) * 16);
+    std::vector<uint8_t> w(strata::hy4_flash::own::mmvq_weight_bytes(type, ni, no) * 16);
     std::mt19937 rng(seed);
     for (auto& b : w) b = uint8_t(rng());
     for (std::size_t p = 0; p < w.size(); p += block) {
@@ -105,7 +105,6 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     try {
-        strata::kernels::native_mmvq_set_q6_c50(true);
         strata::kernels::pdl_scope() = strata::kernels::pdl_supported();
         cudaStream_t stream; ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         for (int type : {12, 14}) for (int ni : {1536, 3072}) {

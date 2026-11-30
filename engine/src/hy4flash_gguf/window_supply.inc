@@ -401,7 +401,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
         std::vector<std::unique_ptr<WindowLayer>> layers(pool_of.size());
         // Repeated input/Q8 and per-entry GU/quantized intermediate, shared by all layers.
         const std::size_t bytes=(std::size_t)kWindowEntries*(expert_dim*4+2*expert_ff*4+
-            kernels::native_q8_1_bytes(expert_dim,1)+kernels::native_q8_1_bytes(expert_ff,1))+1024;
+            own::act_size(expert_dim,1)+own::act_size(expert_ff,1))+1024;
         window_exec.scratch=Buf(bytes);if(!window_exec.scratch.p)return false;
         for(std::size_t il=0;il<pool_of.size();++il)if(pool_of[il]>=0) {
             auto a=std::make_unique<WindowLayer>();a->block=(int)il;a->pool=pool_of[il];
