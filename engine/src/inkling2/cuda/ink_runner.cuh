@@ -2209,7 +2209,8 @@ struct InkCudaModel {
                 return false;
             }
             hybrid.ssd_only = true;
-            const size_t copyback_bytes = (max_cold_body + 255ull) & ~255ull;
+            // A cold expert can be promoted to VRAM and later copied back; size the bounce buffer for the largest model expert.
+            const size_t copyback_bytes = (max_body_all + 255ull) & ~255ull;
             INK_CK(cudaHostAlloc(&hybrid.h_copyback_buf, copyback_bytes, cudaHostAllocDefault));
             hybrid.h_copyback_bytes = copyback_bytes;
             std::fprintf(stderr, "[inkling-cuda] GGUF+SSD adapter streaming: %zu RAM, %zu cold experts "
