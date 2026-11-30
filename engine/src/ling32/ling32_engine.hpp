@@ -42,6 +42,9 @@ struct EngineOptions {
     int kda_seq_max_n = 16;        // batches of up to this many tokens use the sequential KDA recurrence (bit-identical to decode steps: verify batches); larger ones the chunk-parallel form
     bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)
+    int lookahead_ks = 3;          // which predictors to evaluate: bit 0 = k 2, bit 1 = k 4 (the tiers use one)
+    bool lookahead_k1 = false;     // L32-TIER: also a k = 1 prediction per MoE layer (its own router on the residual entering it); needs `lookahead` and a demand sink
+    bool lookahead_stats = true;  // log prediction vs truth (off in a tier run unless asked: it costs host time per layer)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
     bool capture = false;          // keep every layer's input / output residual and routing on the host (tests)
     int device = 0;
@@ -81,6 +84,23 @@ public:
     struct ExpertProvider {
         virtual ~ExpertProvider() = default;
         virtual const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) = 0;  // stream = the cudaStream_t of the compute stream
+        // Multi-pass layers (L32-TIER): after prepare(), passes() >= 1 says how many times the engine runs gu / act / dn for this layer; pass j >= 1 uses next_pass(j, stream), a table
+        // whose non-null entries are the experts of that pass.  A kernel skips a null entry, and the results of the other passes' pairs stay as they are.
+        virtual int passes() { return 1; }
+        // called right before prepare(): the device routing weights [N * top_k] and the pair rows of ye [N * top_k, D] of this layer (--turbo-ssd renormalises the weights and clears skipped rows)
+        virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
+        virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }
+        // the forward() boundaries (the store counts tokens, and drops predictions of an earlier forward)
+        virtual void begin_forward(int /*n_tokens*/) {}
+        virtual void end_forward() {}
+        // CPU co-execution of cold misses (L32-TIER; float activations only, single-token layers).  cpu_pending() after prepare(): some pairs of this layer are computed on the CPU, whose table entry
+        // points to a stub slab (only its S_xd is real).  cpu_begin hands over the layer buffers; the CPU gu result is copied into gu before moe_act, the CPU dn runs while the GPU runs
+        // moe_dn, and its result is copied into ye before moe_combine.  The CPU arithmetic is bit-identical to the kernels (ling32_cpu_expert.hpp).
+        virtual bool cpu_pending() { return false; }
+        virtual void cpu_begin(int /*il*/, int /*n_tokens*/, const float* /*d_ah*/, float* /*d_gu*/, float* /*d_actp*/, float* /*d_ye*/, void* /*stream*/) {}
+        virtual void cpu_after_gu(void* /*stream*/) {}
+        virtual void cpu_after_act(void* /*stream*/) {}
+        virtual void cpu_before_combine(void* /*stream*/) {}
     };
     void set_expert_provider(ExpertProvider* p) { provider_ = p; }
     const LookaheadStats& lookahead_stats() const { return stats_; }

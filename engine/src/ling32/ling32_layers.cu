@@ -571,6 +571,7 @@ __global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict
     const int token = p / top_k;
     const ExpertDesc d = desc[layer_base + idx[p]];
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
+    if (!slab) return;   // a null entry of the table: this expert belongs to another pass of the layer (tiering)
     const int code = DN ? d.dn_code : d.gu_code;
     const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
     const uint8_t* rowp = slab + (DN ? d.dn_off : 0) + (DN ? 0 : 2 * (rows / 2)) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row) * (K >> 8) * sbb;
@@ -592,7 +593,9 @@ template <bool Q8>
 __global__ void moe_act_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu,
                                int I, float lim, int post_silu, void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
     const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
-    const __half* sxd = reinterpret_cast<const __half*>(slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off);
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
+    if (!slab) return;   // another pass of the layer (tiering)
+    const __half* sxd = reinterpret_cast<const __half*>(slab);
     const float* g = gu + static_cast<size_t>(p) * 2 * I;
     float v[4];
 #pragma unroll
