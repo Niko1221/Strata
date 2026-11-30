@@ -3676,5 +3676,17 @@
   "s9199": "Démarre Strata automatiquement lorsque vous vous connectez à votre ordinateur.",
   "s9200": "Charge automatiquement le dernier modèle utilisé au démarrage de Strata s’il est prêt sur le disque.",
   "s9201": "Utilise le modèle actif pour donner un titre court à une nouvelle conversation après la première réponse.",
-  "s9202": "Vérifie discrètement une fois par jour au démarrage si une nouvelle version de Strata est disponible, sans rien télécharger."
+  "s9202": "Vérifie discrètement une fois par jour au démarrage si une nouvelle version de Strata est disponible, sans rien télécharger.",
+  "s9203": "Application de la mise à jour…",
+  "s9204": "Navigateur",
+  "s9205": "Inspection",
+  "s9206": "Mise à jour",
+  "s9207": "Navigation",
+  "s9208": "Bureau",
+  "s9209": "Mobile",
+  "s9210": "Ouvrir dans l’aperçu",
+  "s9211": "Fermer le navigateur",
+  "s9212": "Démarrage du navigateur…",
+  "s9213": "Étapes récentes",
+  "s9214": "Navigateur en direct"
 }

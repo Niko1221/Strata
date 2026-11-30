@@ -46,10 +46,8 @@ test('the sidebar update card renders the button only while an update waits or t
   assert.match(sidebar, /<SidebarUpdateCard collapsed=\{collapsed\}\/>/);
   assert.doesNotMatch(bar, /'Pause for update'/, 'moved out of top-right chat header into sidebar');
   assert.match(card, /const updateWaiting = useStrataUpdateWaiting\(\);/);
-  assert.match(card, /if \(!paused && !updateWaiting\) return null;/);
-  assert.match(card, /\{\(paused \|\| updateWaiting\) && <Btn /, 'hidden unless an update waits or the pause is on (then it is Resume agents)');
-  assert.equal((card.match(/'Pause for update'/g) ?? []).length, 1, 'the label appears once, inside that condition');
-  assert.match(card, /tr\(paused \? 'Resume agents' : 'Pause for update'\)/);
+  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !starting\) return null;/);
+  assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
 });
 
 test('the hook reads only kept state: no network, no host call of its own', () => {

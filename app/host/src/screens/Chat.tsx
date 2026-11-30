@@ -11,11 +11,14 @@ import { ArtifactCard } from '../components/ArtifactCard';
 import { ChatMedia } from '../components/ChatMedia';
 import { closePreviewTab } from '../lib/preview-tabs';
 import { endPreviewDeferral, previewsDeferred } from '../lib/recovery';
+import { syncDraftToResume } from '../lib/ui-resume';
 import { messageArtifacts, openItem, syncArtifacts } from '../lib/preview-merge';
 import { createImeGuard } from '../lib/ime-enter';
 import { useImeKeys } from '../lib/ime-keys';
 import { allCodePreviews, mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
+import { LiveBrowserPanel } from '../components/LiveBrowserPanel';
+import { browserTabId, closeBrowserSession, useBrowserView } from '../lib/browser-view';
 import { PreviewResizeHandle } from '../components/PreviewResizeHandle';
 import { DEFAULT_PREVIEW_FRACTION, PREVIEW_SPLIT_KEY, previewWidth } from '../lib/preview-layout';
 import { ComposerControls } from '../components/ComposerControls';
@@ -169,14 +172,29 @@ export function ChatScreen() {
     const planShown = planTab.length > 0 && selectedPreview === planTabId;
     const planRunId = plan?.state === 'running' ? plan.id : '';
     useEffect(() => { if (planRunId && planTabId && !session?.closedPreviews?.includes(planTabId)) setSelectedPreview(planTabId); }, [planRunId]);
+    const browserView = useBrowserView(session?.id);
+    const liveBrowserId = session ? browserTabId(session.id) : '';
+    const browserTab = browserView?.active ? [{ id: liveBrowserId, title: tr('Browser'), icon: 'computer' as const, controls: 'browser-content' }] : [];
+    const browserShown = browserTab.length > 0 && selectedPreview === liveBrowserId;
+    const latestBrowserStepId = browserView?.active ? (browserView.steps.at(-1)?.id ?? 'active') : '';
+    const seenBrowserStepRef = useRef<string>('');
+    useEffect(() => {
+        if (!session || !liveBrowserId || !latestBrowserStepId) return;
+        const key = `${session.id}:${latestBrowserStepId}`;
+        if (seenBrowserStepRef.current === key) return;
+        seenBrowserStepRef.current = key;
+        endPreviewDeferral();
+        setPreviewTabClosed(session.id, liveBrowserId, false, liveBrowserId);
+        setSelectedPreview(liveBrowserId);
+    }, [session?.id, liveBrowserId, latestBrowserStepId]);
     // The chat shows every run of this chat (a running one has no files yet, so no tab); the sidebar tabs only those with something to compare.
     const allTimeSkipRuns = session?.timeSkips ?? [];
-    const extraTabs = [...runTabs, ...planTab];
+    const extraTabs = [...browserTab, ...runTabs, ...planTab];
     const selectedRun = timeSkipRuns.find(run => timeSkipTabId(run.id) === selectedPreview);
-    const inlinePreview = splitWidth >= (selectedRun || planShown ? 760 : 840);
+    const inlinePreview = splitWidth >= (selectedRun || planShown || browserShown ? 760 : 840);
     const paneWidth = previewWidth(splitWidth, previewFraction);
     const splitStyle = inlinePreview && selectedPreview && !expanded ? { gridTemplateColumns: `minmax(0,1fr) ${paneWidth}px` } : undefined;
-    const resizeHandle = !setupVisible && inlinePreview && selectedPreview && !expanded ? <PreviewResizeHandle container={splitRef} total={splitWidth} fraction={previewFraction} onChange={setPreviewFraction} controls={selectedRun ? 'time-skip-content' : planShown ? 'plan-content' : 'artifact-content'}/> : null;
+    const resizeHandle = !setupVisible && inlinePreview && selectedPreview && !expanded ? <PreviewResizeHandle container={splitRef} total={splitWidth} fraction={previewFraction} onChange={setPreviewFraction} controls={selectedRun ? 'time-skip-content' : planShown ? 'plan-content' : browserShown ? 'browser-content' : 'artifact-content'}/> : null;
     const runCount = timeSkipRuns.length;
     const previewCount = session?.messages.reduce((n, m) => n + (m.artifacts?.length ?? 0), 0) ?? 0;
     useEffect(() => {
@@ -233,6 +251,9 @@ export function ChatScreen() {
     }, [lastReply?.id, lastReply?.streaming]);
     useEffect(() => { setSelectedPreviewId(setupVisible ? null : selectedPreview); return () => setSelectedPreviewId(null); }, [selectedPreview, setupVisible]);
     function closeTab(id: string) {
+        if (session && id === liveBrowserId) {
+            void closeBrowserSession(session.id);
+        }
         const next = closePreviewTab([...previews.map(p => ({ id: p.id })), ...extraTabs], selectedPreview, id);
         setPreviews(previews.filter(p => p.id !== id));
         setSelectedPreview(next.selected);
@@ -657,7 +678,8 @@ export function ChatScreen() {
         </DropZone>
         {tr(!setupVisible && selectedRun && session ? <Suspense fallback={null}><TimeSkipPanel key={selectedRun.id} run={selectedRun} sessionId={session.id} inline={inlinePreview} expanded={expanded} onCompare={setExpanded} onPreview={openPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }}/></Suspense> : null)}
         {tr(!setupVisible && planShown ? <PlanPanel chatId={session?.id}/> : null)}
-        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
+        {tr(!setupVisible && browserShown && browserView ? <LiveBrowserPanel view={browserView} inline={inlinePreview} onOpenHtmlPreview={openPreview} onClose={() => closeTab(liveBrowserId)}/> : null)}
+        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown || browserShown ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
         {tr(resizeHandle)}
       </div>
       <BranchChatDialog request={branchRequest} onClose={() => setBranchRequest(null)}/>
@@ -824,12 +846,14 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         if (immediate) {
             if (value) sessionStorage.setItem(draftKey, value);
             else sessionStorage.removeItem(draftKey);
+            syncDraftToResume(draftKey, value);
             return;
         }
         persistTimer.current = setTimeout(() => {
             persistTimer.current = null;
             if (value) sessionStorage.setItem(draftKey, value);
             else sessionStorage.removeItem(draftKey);
+            syncDraftToResume(draftKey, value);
         }, 250);
     }, [draftKey]);
     const setDraft = useCallback((value: string) => {

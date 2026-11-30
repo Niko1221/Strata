@@ -33,6 +33,9 @@ import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandov
 import type { Task } from './tasks';
 import { postWithFolderFallback } from './folder-pick';
 import { copyChatFolder, folderCopied } from './chat-folder';
+import { endPreviewDeferral } from './recovery';
+import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot } from './ui-resume';
+import { applyBrowserViewEvent } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
 import { createSessionWriter, exportSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
 import { createHttpTransport, hydrateChats, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
@@ -1081,6 +1084,9 @@ function applyEvent(e: StreamEvent) {
     case 'agent':
       if (typeof data.sessionId === 'string') patchSession(data.sessionId, s => ({ ...s, agents: updateAgent(s.agents ?? [], data.agent) }));
       break;
+    case 'browser-view':
+      applyBrowserViewEvent(data);
+      break;
     default:
       break;
   }
@@ -1503,6 +1509,11 @@ export function flushSessions(): Promise<SaveResult> {
 
 /** The page is going away: send what can still be sent, and keep a last-moment copy of what the host has not confirmed (taken back at the next start). */
 function leavingPage() {
+  saveUiResumeSnapshot({
+    activeSession: state.activeSession,
+    remoteModel: state.remoteModel,
+    previewOpen: state.sessions.find(s => s.id === state.activeSession)?.previewOpen ?? null,
+  });
   void sessionWriter.flush();
   const unconfirmed = sessionWriter.notOnHost();
   if (unconfirmed.length) keepLastMomentCopy(browserStorage, unconfirmed);
@@ -1535,6 +1546,10 @@ export async function loadChatsFromHost() {
   const sessions = result.sessions.map(fixSession);
   for (const s of sessions) { const rev = result.revs.get(s.id); if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev); }
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer });
+  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
+  if (!state.activeSession && resumed?.activeSession && sessions.some(s => s.id === resumed.activeSession)) {
+    set({ activeSession: resumed.activeSession });
+  }
   // Whatever the host does not have yet (a chat it refused during the move, a last-moment copy) is sent now; a refusal raises the notice.
   sessionWriter.schedule(sessions);
   sessionWriter.enable();
@@ -1665,9 +1680,11 @@ export function continueTaskInNewChat(task: Task) {
 
 export function selectSession(id: string) {
   // A chat comes back in the workspace it was made in, so its next turn runs in the same folder (#3754).
-  const workspace = workspaceIdForSession(state.workspaces, state.sessions.find(s => s.id === id));
+  const target = state.sessions.find(s => s.id === id);
+  const workspace = workspaceIdForSession(state.workspaces, target);
   const change = workspace && workspace !== state.activeWorkspace;
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
+  saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
   markRead(id);
 }

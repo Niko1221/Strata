@@ -3676,5 +3676,17 @@
   "s9199": "Startet Strata automatisch, wenn Sie sich an Ihrem Computer anmelden.",
   "s9200": "Lädt das zuletzt verwendete Modell beim Start von Strata automatisch, sofern es auf dem Datenträger bereitsteht.",
   "s9201": "Verwendet das aktive Modell, um nach der ersten Antwort einen kurzen Titel für das neue Gespräch zu erstellen.",
-  "s9202": "Prüft beim Start einmal täglich unaufdringlich im Hintergrund auf neue Strata-Versionen, ohne etwas herunterzuladen."
+  "s9202": "Prüft beim Start einmal täglich unaufdringlich im Hintergrund auf neue Strata-Versionen, ohne etwas herunterzuladen.",
+  "s9203": "Update wird angewendet…",
+  "s9204": "Browser",
+  "s9205": "Prüft",
+  "s9206": "Aktualisiert",
+  "s9207": "Surft",
+  "s9208": "Desktop",
+  "s9209": "Mobil",
+  "s9210": "In Vorschau öffnen",
+  "s9211": "Browser schließen",
+  "s9212": "Browser wird gestartet…",
+  "s9213": "Letzte Schritte",
+  "s9214": "Live-Browser"
 }

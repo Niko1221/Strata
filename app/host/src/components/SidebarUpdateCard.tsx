@@ -1,24 +1,30 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { tr } from '../lib/i18n';
 import { api } from '../lib/client';
-import { useNative } from '../lib/native';
-import { releaseVersionBadge } from '../lib/app-version';
-import { pauseForUpdate, resumeAfterUpdate } from '../lib/agent-pause';
-import { useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
-import { go, setNavOpen, setSettingsSection } from '../lib/store';
-import { Btn, Icon } from './ui';
+import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { resumeAfterUpdate } from '../lib/agent-pause';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useStrataUpdateWaiting } from '../lib/update-check';
+import { flushSessions, getState, pushToast } from '../lib/store';
+import { plainFailureText } from '../lib/plain-errors';
+import { saveUiResumeSnapshot } from '../lib/ui-resume';
+import { Icon } from './ui';
 
 /**
- * Celebratory update card in the left sidebar footer when a newer Strata release is waiting
- * (or while agents are paused for an update). Replaces the technical header button so the chat
- * toolbar stays calm and people immediately see where to review and install the new release.
+ * Minimal one-click update button in the left sidebar footer.
+ *
+ * Shows a clean icon + text button when an update is waiting (`Update available`). Clicking starts
+ * downloading in the background while the loaded model and open chat continue normally; once ready,
+ * the host snapshots the loaded model configuration, pauses agents, unloads the model, installs the
+ * update, restarts Strata, and restores the exact model configuration and open chat/window.
  */
 export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [paused, setPaused] = useState(false);
   const [pausing, setPausing] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const watchedJobId = useRef<string | null>(null);
   const updateWaiting = useStrataUpdateWaiting();
+  const installedVersions = useInstalledVersions();
   const native = useNative();
-  const lastCheck = useLastUpdateCheck(useInstalledVersions());
 
   useEffect(() => {
     let alive = true;
@@ -28,61 +34,89 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     return () => { alive = false; window.removeEventListener('strata:agents-paused', changed); };
   }, []);
 
-  if (!paused && !updateWaiting) return null;
+  const runningJob = native?.jobs?.find(j => j.kind === 'update-strata' && j.state === 'running') ?? null;
 
-  const rawVer = lastCheck?.strata?.latestVersion ?? native?.engine?.updateAvailable?.app ?? null;
-  const verBadge = rawVer ? releaseVersionBadge(rawVer) : null;
+  useEffect(() => {
+    const id = watchedJobId.current;
+    if (!id || !native?.jobs) return;
+    const job = native.jobs.find(j => j.id === id);
+    if (!job || job.state === 'running') return;
+    watchedJobId.current = null;
+    if (job.state === 'done') {
+      void fetchUpdateCheck().then(res => publishUpdateCheck(res, installedVersions)).catch(() => undefined);
+      if (job.result?.reloadWindow === true) {
+        window.location.reload();
+        return;
+      }
+      if (job.summary) pushToast('success', job.summary);
+    } else if (job.state === 'error' && job.error) {
+      pushToast('error', plainFailureText(job.error).message);
+    }
+  }, [native?.jobs, installedVersions]);
 
-  const openUpdates = () => {
-    setNavOpen(false);
-    setSettingsSection('About');
-    go('settings');
+  if (!paused && !updateWaiting && !runningJob && !starting) return null;
+
+  const busy = starting || !!runningJob;
+  const pct = typeof runningJob?.result?.install?.download?.percent === 'number'
+    ? Math.max(0, Math.min(100, Math.round(runningJob.result.install.download.percent)))
+    : null;
+  const applying = runningJob?.step === 'applying' || /pausing|applying|reloading|restart/i.test(runningJob?.summary ?? '');
+
+  const startUpdate = async () => {
+    if (busy) return;
+    setStarting(true);
+    try {
+      const snap = getState();
+      const active = snap.sessions.find(s => s.id === snap.activeSession);
+      saveUiResumeSnapshot({
+        activeSession: snap.activeSession,
+        remoteModel: snap.remoteModel,
+        previewOpen: active?.previewOpen ?? null,
+        fromUpdate: true,
+      });
+      await flushSessions().catch(() => undefined);
+      const job = await nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } });
+      if (job?.id) watchedJobId.current = job.id;
+    } catch (err) {
+      pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);
+    } finally {
+      setStarting(false);
+    }
   };
 
-  const togglePause = async () => {
+  const handleResume = async () => {
     setPausing(true);
     try {
       if (paused) { if (await resumeAfterUpdate()) setPaused(false); }
-      else if (await pauseForUpdate()) setPaused(true);
     } finally {
       setPausing(false);
     }
   };
 
-  if (collapsed) {
-    return (
-      <button
-        type="button"
-        className="navitem nav-update-rail"
-        data-paused={paused || undefined}
-        title={tr(paused ? 'Resume agents' : 'Update available')}
-        aria-label={tr(paused ? 'Resume agents' : 'Update available')}
-        onClick={paused ? () => void togglePause() : openUpdates}
-      >
-        <Icon name={paused ? 'refresh' : 'download'} size={18}/>
-        <i className="nav-update__dot" aria-hidden="true"/>
-      </button>
-    );
-  }
+  const isResumeOnly = paused && !busy && !updateWaiting;
+  const label = busy
+    ? (applying ? tr('Applying update…') : pct !== null ? `${tr('Downloading…')} ${pct}%` : tr('Downloading…'))
+    : tr(isResumeOnly ? 'Resume agents' : 'Update available');
+  const title = isResumeOnly ? tr('Let the paused agents work again') : label;
+  const progressStyle = busy && pct !== null ? ({ '--update-scale': (pct / 100).toFixed(3) } as CSSProperties) : undefined;
 
   return (
-    <section className="nav-update" data-paused={paused || undefined} aria-label={tr("Update available")}>
-      <button type="button" className="nav-update__main" onClick={openUpdates} title={tr("Check for updates")}>
-        <span className="nav-update__badge" aria-hidden="true">
-          <Icon name={paused ? 'refresh' : 'download'} size={15}/>
-          <i className="nav-update__dot"/>
-        </span>
-        <span className="nav-update__copy">
-          <span className="nav-update__head">
-            <strong>{tr("Update available")}</strong>
-            {verBadge ? <span className="nav-update__ver">{verBadge}</span> : null}
-          </span>
-          <small>{tr("Get update")}</small>
-        </span>
-      </button>
-      <div className="nav-update__actions">
-        {(paused || updateWaiting) && <Btn size="sm" icon={paused ? 'refresh' : 'pause'} disabled={pausing} title={tr(paused ? 'Let the paused agents work again' : 'Save progress and pause all agents for an update')} onClick={togglePause}>{tr(paused ? 'Resume agents' : 'Pause for update')}</Btn>}
-      </div>
-    </section>
+    <button
+      type="button"
+      className={collapsed ? 'navitem nav-update-btn nav-update-btn--rail' : 'navitem nav-update-btn'}
+      data-loading={busy || undefined}
+      data-paused={isResumeOnly || undefined}
+      style={progressStyle}
+      disabled={busy || pausing}
+      aria-busy={busy || pausing || undefined}
+      title={title}
+      aria-label={collapsed ? label : undefined}
+      onClick={isResumeOnly ? () => void handleResume() : () => void startUpdate()}
+    >
+      <span className="nav-update-btn__icon" aria-hidden="true">
+        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 18 : 16} className={busy ? 'nav-update-btn__spin' : undefined}/>
+      </span>
+      {collapsed ? null : <span className="nav-update-btn__label">{label}</span>}
+    </button>
   );
 }

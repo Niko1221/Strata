@@ -49,7 +49,7 @@ test('the host route resumes only when no "Update Strata" job is running; the pa
   assert.match(chat, /id: 'resume-agents', label: '\/resume-agents', hint: 'Let the paused agents work again'/);
   assert.match(chat, /onResumeAfterUpdate=\{resumeAfterUpdate\}/);
   assert.match(card, /\/api\/agent\/status/);
-  assert.match(card, /tr\(paused \? 'Resume agents' : 'Pause for update'\)/);
+  assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
   assert.match(card, /if \(paused\) \{ if \(await resumeAfterUpdate\(\)\) setPaused\(false\); \}/);
 });
 

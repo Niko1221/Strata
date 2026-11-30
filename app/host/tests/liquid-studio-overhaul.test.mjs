@@ -337,7 +337,7 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
   assert.match(telemetry, /ppts/);
   assert.match(resize, /className="preview-resize-handle__grip"/);
   assert.match(deliver, /className="fcard__preview"/);
-  assert.match(chat, /splitWidth >= \(selectedRun \|\| planShown \? 760 : 840\)/);
+  assert.match(chat, /splitWidth >= \(selectedRun \|\| planShown \|\| browserShown \? 760 : 840\)/);
   assert.doesNotMatch(chat, /<ChatTelemetry\b/, 'bottom telemetry strip moved to header');
   assert.match(chat, /!m\.reasoning && workLog && hasMeaningfulWorkSteps\(workLog\.steps\)/, 'Work log never stacks below ReasoningBlock');
   assert.match(tasks, /className="task-cadence-badge"/);

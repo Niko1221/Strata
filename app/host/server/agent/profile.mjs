@@ -69,6 +69,7 @@ export const SEARCH_PLUGIN = fileURLToPath(new URL('./plugins/strata-search.mjs'
 export const CUSTOM_TOOLS_SCRIPT = fileURLToPath(new URL('./custom-tools-mcp.mjs', import.meta.url));
 /** Run as administrator (#5968): the app's one-tool server that asks Windows for the rights, one command at a time. */
 export const ADMIN_TOOL_SCRIPT = fileURLToPath(new URL('./admin-tool-mcp.mjs', import.meta.url));
+export const VISUAL_BROWSER_SCRIPT = fileURLToPath(new URL('./visual-browser-mcp.mjs', import.meta.url));
 
 /** The search service as the person knows it, for the question that comes before the first web search in a chat. */
 const SEARCH_NAMES = Object.freeze({ builtin: 'DuckDuckGo, or Bing when DuckDuckGo is busy', exa: 'Exa', perplexity: 'Perplexity', deepseek: 'DeepSeek' });
@@ -328,7 +329,7 @@ function hasEnabledSkills(skillsDir) {
   }
 }
 
-export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null }) {
+export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null }) {
   const providers = {};
   const env = {};
   const routes = [];
@@ -454,7 +455,25 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     ? [{ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: [tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath] } }] : [];
   // Run as administrator (#5968): only when the person turned it on, on Windows. Manual asks first; Windows asks for every call.
   const adminRows = tools.runAsAdminEnabled ? [{ id: 'mcp-strata-admin', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-admin', transport: 'stdio', command: process.execPath, args: [ADMIN_TOOL_SCRIPT] } }] : [];
-  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...adminRows];
+  const visualBrowserRows = visualBrowser?.api && visualBrowser?.token ? (() => {
+    env.STRATA_VISUAL_BROWSER_API = String(visualBrowser.api);
+    env.STRATA_VISUAL_BROWSER_TOKEN = String(visualBrowser.token);
+    return [{
+      id: 'mcp-strata-visual-browser',
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: {
+        serverName: 'strata-visual-browser',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [VISUAL_BROWSER_SCRIPT],
+        env: {
+          STRATA_VISUAL_BROWSER_API: '@@JS:process.env.STRATA_VISUAL_BROWSER_API@@',
+          STRATA_VISUAL_BROWSER_TOKEN: '@@JS:process.env.STRATA_VISUAL_BROWSER_TOKEN@@',
+        },
+      },
+    }];
+  })() : [];
+  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...visualBrowserRows, ...adminRows];
   // Web search: DuckDuckGo with no key unless the person chose a keyed service AND saved its key (then that one; never a half-set-up one).
   const searchOn = !tools.off.has('search');
   const keyed = ['exa', 'perplexity', 'deepseek'].includes(tools.search.provider) && tools.search.key ? tools.search.provider : null;

@@ -102,12 +102,19 @@ const VERBS = {
 const GENERIC_VERBS = ['Using a tool', 'Used a tool', 'The tool failed'];
 /** The browser tool server's tools (Settings -> Tools): the card says what happened to the page, not the tool's internal name. */
 const BROWSER_VERBS = {
+  browser_search: ['Searching in the browser', 'Searched in the browser', "Couldn't search in the browser"],
+  browser_open: ['Opening a page in the browser', 'Opened a page in the browser', "Couldn't open the page"],
   browser_navigate: ['Opening a page in the browser', 'Opened a page in the browser', "Couldn't open the page"],
   browser_click: ['Clicking on the page', 'Clicked on the page', "Couldn't click on the page"],
   browser_hover: ['Pointing at the page', 'Pointed at the page', "Couldn't point at the page"],
   browser_type: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
   browser_fill_form: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
+  browser_press: ['Pressing a key on the page', 'Pressed a key on the page', "Couldn't press the key"],
   browser_press_key: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
+  browser_scroll: ['Scrolling the page', 'Scrolled the page', "Couldn't scroll the page"],
+  browser_set_viewport: ['Resizing browser viewport', 'Resized browser viewport', "Couldn't resize viewport"],
+  browser_inspect_design: ['Inspecting page design', 'Inspected page design', "Couldn't inspect page design"],
+  browser_update_html: ['Updating live HTML preview', 'Updated live HTML preview', "Couldn't update HTML preview"],
   browser_snapshot: ['Looking at the page', 'Looked at the page', "Couldn't look at the page"],
   browser_take_screenshot: ['Looking at the page', 'Looked at the page', "Couldn't look at the page"],
   browser_evaluate: ['Running a small program on the page', 'Ran a small program on the page', "Couldn't run the program on the page"],
@@ -118,13 +125,14 @@ const BROWSER_VERBS = {
   browser_close: ['Closing the browser page', 'Closed the browser page', "Couldn't close the browser page"],
 };
 const BROWSER_GENERIC = ['Using the browser', 'Used the browser', 'The browser step failed'];
-const BROWSER_PREFIX = 'mcp__browser__', INSTRUCTIONS_PREFIX = 'mcp__strata-instructions__', COMMANDS_PREFIX = 'mcp__strata-commands__';
+const BROWSER_PREFIX = 'mcp__browser__', VISUAL_BROWSER_PREFIX = 'mcp__strata-visual-browser__', INSTRUCTIONS_PREFIX = 'mcp__strata-instructions__', COMMANDS_PREFIX = 'mcp__strata-commands__';
 /** The person's own tool's name as they wrote it (spaces for underscores). */
 const ownToolName = name => name.replace(/^mcp__strata-(?:instructions|commands)__/, '').replace(/_/g, ' ');
 /** The three sentences (running, worked, failed) for a tool, and whether this is one the app knows by name. */
 function verbsFor(name) {
   if (VERBS[name]) return { verbs: VERBS[name], known: true };
   if (name.startsWith(BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[name.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
+  if (name.startsWith(VISUAL_BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[name.slice(VISUAL_BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
   if (name.startsWith(INSTRUCTIONS_PREFIX)) return { verbs: ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"], known: true };
   if (name.startsWith(COMMANDS_PREFIX)) return { verbs: ['Running your tool', 'Ran your tool', 'Your tool failed'], known: true };
   return { verbs: GENERIC_VERBS, known: false };

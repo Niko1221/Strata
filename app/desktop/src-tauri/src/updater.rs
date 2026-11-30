@@ -206,6 +206,11 @@ struct Progress {
     error: Option<String>,
 }
 
+struct StagedUpdate {
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+}
+
 impl Progress {
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -254,20 +259,11 @@ async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     Ok(out)
 }
 
-async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>) {
-    let fail = |message: String| {
-        let mut p = progress.lock().unwrap();
-        p.state = "error";
-        p.error = Some(message);
-    };
-    let updater = match updater_for(&app) {
-        Ok(u) => u,
-        Err(e) => return fail(e),
-    };
-    let update = match updater.check().await {
-        Ok(Some(update)) => update,
-        Ok(None) => return fail("There is no newer version of the Strata app.".into()),
-        Err(e) => return fail(e.to_string()),
+async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Result<StagedUpdate, String> {
+    let updater = updater_for(app)?;
+    let update = match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => update,
+        None => return Err("There is no newer version of the Strata app.".into()),
     };
     {
         let mut p = progress.lock().unwrap();
@@ -281,17 +277,15 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>) {
             p.total = total.unwrap_or(p.total);
         }
     };
-    let on_finish = {
-        let progress = progress.clone();
-        move || progress.lock().unwrap().state = "installing"
-    };
-    // Tauri checks the installer's minisign signature when it downloads it. Installing is done here, not by the plugin's
-    // download_and_install: on Windows this app lives in a kill-on-close Job Object, and an installer the plugin starts is in
-    // that job, so it is ended the moment the app exits and the update never happens. `launch_installer` starts it outside
-    // the job; the app then exits and the installer (passive: a progress window, no questions) replaces it and starts it again.
-    let bytes = match update.download(on_chunk, on_finish).await {
-        Ok(bytes) => bytes,
-        Err(e) => return fail(e.to_string()),
+    let bytes = update.download(on_chunk, || {}).await.map_err(|e| e.to_string())?;
+    Ok(StagedUpdate { update, bytes })
+}
+
+async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
+    let fail = |message: String| {
+        let mut p = progress.lock().unwrap();
+        p.state = "error";
+        p.error = Some(message);
     };
     progress.lock().unwrap().state = "installing";
     #[cfg(windows)]
@@ -300,12 +294,14 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>) {
         let app_stop = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || crate::stop_host(&app_stop)).await;
     }
-    match launch_installer(&update.version, &bytes) {
+    // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
+    // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
+    match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
             progress.lock().unwrap().state = "done";
             app.exit(0);
         }
-        Err(first) => match update.install(&bytes) {
+        Err(first) => match staged_update.update.install(&staged_update.bytes) {
             Ok(()) => {
                 progress.lock().unwrap().state = "done";
                 app.restart();
@@ -313,6 +309,37 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>) {
             Err(e) => fail(format!("{first}; {e}")),
         },
     }
+}
+
+async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
+    match stage_download(&app, &progress).await {
+        Ok(ready) => {
+            *staged.lock().unwrap() = Some(ready);
+            progress.lock().unwrap().state = "staged";
+        }
+        Err(message) => {
+            let mut p = progress.lock().unwrap();
+            p.state = "error";
+            p.error = Some(message);
+        }
+    }
+}
+
+async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
+    let existing = staged.lock().unwrap().take();
+    let ready = match existing {
+        Some(s) => s,
+        None => match stage_download(&app, &progress).await {
+            Ok(s) => s,
+            Err(message) => {
+                let mut p = progress.lock().unwrap();
+                p.state = "error";
+                p.error = Some(message);
+                return;
+            }
+        },
+    };
+    apply_bytes(app, ready, progress).await;
 }
 
 /// Windows: write the verified installer to a temp folder and start it detached and outside the app's Job Object.
@@ -382,7 +409,14 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
-fn handle(mut stream: TcpStream, app: &AppHandle, token: &str, host_port: u16, progress: &Arc<Mutex<Progress>>) {
+fn handle(
+    mut stream: TcpStream,
+    app: &AppHandle,
+    token: &str,
+    host_port: u16,
+    progress: &Arc<Mutex<Progress>>,
+    staged: &Arc<Mutex<Option<StagedUpdate>>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -409,6 +443,37 @@ fn handle(mut stream: TcpStream, app: &AppHandle, token: &str, host_port: u16, p
             Ok(value) => respond(&mut stream, "200 OK", &value),
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
+        ("POST", "/app-update/download") => {
+            {
+                let mut p = progress.lock().unwrap();
+                if p.state == "downloading" || p.state == "installing" {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                if p.state == "staged" && staged.lock().unwrap().is_some() {
+                    return respond(&mut stream, "200 OK", &p.json());
+                }
+                *p = Progress { state: "downloading", ..Default::default() };
+            }
+            tauri::async_runtime::spawn(download_only(app.clone(), progress.clone(), staged.clone()));
+            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+        }
+        ("POST", "/app-update/apply") => {
+            let ready = {
+                let mut p = progress.lock().unwrap();
+                if p.state == "downloading" || p.state == "installing" {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                let taken = staged.lock().unwrap().take();
+                if taken.is_none() {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "No downloaded app update is staged." }));
+                }
+                p.state = "installing";
+                taken.unwrap()
+            };
+            let snap = progress.lock().unwrap().json();
+            respond(&mut stream, "202 Accepted", &snap);
+            tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
+        }
         ("POST", "/app-update/install") => {
             {
                 let mut p = progress.lock().unwrap();
@@ -417,7 +482,7 @@ fn handle(mut stream: TcpStream, app: &AppHandle, token: &str, host_port: u16, p
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
             }
-            tauri::async_runtime::spawn(install(app.clone(), progress.clone()));
+            tauri::async_runtime::spawn(install(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
@@ -464,11 +529,12 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let progress = Arc::new(Mutex::new(Progress::default()));
+    let staged = Arc::new(Mutex::new(None));
     let app = app.clone();
     let secret = token.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            handle(stream, &app, &secret, host_port, &progress);
+            handle(stream, &app, &secret, host_port, &progress, &staged);
         }
     });
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })

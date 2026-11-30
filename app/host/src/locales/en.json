@@ -3676,5 +3676,17 @@
   "s9199": "Starts Strata automatically when you sign in to your computer.",
   "s9200": "Loads the model you used last automatically when Strata starts, if it is ready on disk.",
   "s9201": "Uses the active model to name a new conversation with a short title after the first reply.",
-  "s9202": "Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything."
+  "s9202": "Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything.",
+  "s9203": "Applying update…",
+  "s9204": "Browser",
+  "s9205": "Inspecting",
+  "s9206": "Updating",
+  "s9207": "Browsing",
+  "s9208": "Desktop",
+  "s9209": "Mobile",
+  "s9210": "Open in Preview",
+  "s9211": "Close browser",
+  "s9212": "Starting browser…",
+  "s9213": "Recent steps",
+  "s9214": "Live Browser"
 }

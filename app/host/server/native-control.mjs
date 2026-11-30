@@ -149,7 +149,69 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   preferences=next;
   return promptCacheSpread();
  }
- let autoLoadTriggered=false;
+ let autoLoadTriggered=false,updateResumeTriggered=false;
+ const resumePath=join(directory,'update-resume.json');
+ const RESUME_MAX_AGE_MS=2*60*60*1000;
+ function normalizeLoadArgs(args,port){
+  if(!args?.model)return null;
+  return {
+   model:String(args.model),
+   ...(args.context!==undefined?{context:args.context}:{}),
+   ...(args.kv!==undefined?{kv:args.kv}:{}),
+   ...(args.lowRam!==undefined?{lowRam:args.lowRam}:{}),
+   ...(Array.isArray(args.gpus)?{gpus:[...args.gpus]}:{}),
+   ...(args.gpusFromRecommendation!==undefined?{gpusFromRecommendation:args.gpusFromRecommendation}:{}),
+   ...(args.gpuRoles&&typeof args.gpuRoles==='object'?{gpuRoles:structuredClone(args.gpuRoles)}:{}),
+   ...(Array.isArray(args.layerSplit)?{layerSplit:[...args.layerSplit]}:{}),
+   ...(args.vision!==undefined?{vision:args.vision}:{}),
+   ...(args.resourceProfile!==undefined?{resourceProfile:args.resourceProfile}:{}),
+   ...(args.values&&typeof args.values==='object'?{values:structuredClone(args.values)}:{}),
+   ...(Number.isInteger(port)?{port}:{}),
+  };
+ }
+ function captureResumeSnapshot(){
+  const live=[...instances.values()].filter(i=>i.status==='ready'||i.status==='loading');
+  if(!live.length)return null;
+  const list=live.map(i=>i.loadArgs??normalizeLoadArgs({model:i.model,resourceProfile:i.resourceProfile??undefined,vision:i.vision?'yes':'no',gpus:i.gpus?.length?i.gpus:undefined},i.port)).filter(Boolean);
+  if(!list.length)return null;
+  return {version:1,createdAt:new Date().toISOString(),defaultModel:instances.get(defaultId)?.model??list[0].model,instances:list};
+ }
+ function writeUpdateResume(){
+  const snap=captureResumeSnapshot();
+  if(!snap){try{rmSync(resumePath,{force:true});}catch{}return null;}
+  try{const temp=resumePath+'.tmp';writeFileSync(temp,JSON.stringify(snap,null,2),{mode:0o600});renameSync(temp,resumePath);return snap;}catch{return snap;}
+ }
+ function consumeUpdateResume(){
+  if(!existsSync(resumePath))return null;
+  const snap=readJson(resumePath,null);
+  try{rmSync(resumePath,{force:true});}catch{}
+  if(!snap||!Array.isArray(snap.instances)||!snap.instances.length)return null;
+  const age=Date.now()-Date.parse(String(snap.createdAt??''));
+  if(!Number.isFinite(age)||age<0||age>RESUME_MAX_AGE_MS)return null;
+  return snap;
+ }
+ async function reloadFromResumeSnapshot(snap){
+  if(!snap?.instances?.length)return;
+  for(let idx=0;idx<snap.instances.length;idx++){
+   const entry=snap.instances[idx];
+   if(!entry?.model||closing)break;
+   const installed=snapshot.installed?.models?.find(m=>m.model===entry.model&&m.ready);
+   if(!installed||engineRefusal(snapshot.catalog,entry.model,snapshot.engineInfo))continue;
+   try{
+    const job=operation('load',{...entry,multiple:idx>0});
+    const deadline=Date.now()+600000;
+    while(Date.now()<deadline&&!closing){
+     const cur=jobs.get(job.id);
+     if(!cur||cur.state!=='running')break;
+     await new Promise(r=>setTimeout(r,400));
+    }
+   }catch(error){updateLog(`post-update model resume skipped ${entry.model}: ${String(error?.message??error).slice(0,200)}`);}
+  }
+  if(snap.defaultModel){
+   const match=[...instances.values()].find(i=>i.model===snap.defaultModel&&i.status==='ready');
+   if(match){defaultId=match.id;emit();}
+  }
+ }
  /* Opt-in auto-load of the last ready model at startup (default off). */
  function autoLoad(){
   return {enabled:preferences.autoLoadLastModel===true,lastLoaded:preferences.lastLoaded??null};
@@ -208,7 +270,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  /* Does the engine in this release serve DFlash2? Control knows (strata_control/drafting.py); asked once, false until it answers. The Models screen offers the choice only when true. */
  let dflash2Served=null,dflash2Support=null,dflash2Selq4=false,dflash2Split=false;
  function probeDrafting(){if(!packaged||dflash2Served!==null||typeof control.draftingPlan!=='function')return;dflash2Served=false;control.draftingPlan({mode:'auto'}).then(p=>{dflash2Served=p.serves===true;dflash2Support=p.serves===true&&p.support&&p.support_line?{level:p.support,line:p.support_line}:null;dflash2Selq4=p.serves===true&&p.selq4===true;dflash2Split=p.split===true;emit();}).catch(()=>{});}
- function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;return {...snapshot,checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:nativeFields(),instances:[...instances.values()].map(({key,configPath,fingerprint,mcpServers,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{responses:sourceText().includes('/v1/responses'),updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
+ function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;return {...snapshot,checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:nativeFields(),instances:[...instances.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{responses:sourceText().includes('/v1/responses'),updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
  let sourceCache={path:'',time:0,text:''};
  function sourceText(){try{const path=join(packaged?control.control.dir:repo(),'serve/server.py'),time=statSync(path).mtimeMs;if(sourceCache.path===path&&sourceCache.time===time)return sourceCache.text;sourceCache={path,time,text:readFileSync(path,'utf8')};return sourceCache.text;}catch{return '';}}
  function nativeFields(){const source=sourceText();return NATIVE_FIELDS.map(field=>({...field,supported:APP_OWNED_FIELDS.includes(field.id)||field.id.startsWith('vision_')||field.id.startsWith('mcp_')||field.id==='vram_reserve_mib'||field.id==='prompt_cache_spread'||source.includes(field.id)}));}
@@ -285,7 +347,18 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function refresh(force=false){
   if(ready)await ready.catch(()=>{});
   if(closing)return state();
+  const maybeResumeAfterUpdate=()=>{
+   if(updateResumeTriggered||!existsSync(resumePath))return false;
+   if(!snapshot.available||instances.size||externalRunning().length||[...jobs.values()].some(j=>j.state==='running'))return false;
+   updateResumeTriggered=true;
+   const snap=consumeUpdateResume();
+   if(!snap)return false;
+   updateLog(`resuming ${snap.instances.length} model(s) after update`);
+   void reloadFromResumeSnapshot(snap);
+   return true;
+  };
   const maybeAutoLoadLastModel=()=>{
+   if(maybeResumeAfterUpdate())return true;
    if(autoLoadTriggered||preferences.autoLoadLastModel!==true)return false;
    const last=preferences.lastLoaded;
    if(!last?.model||!snapshot.available||instances.size||externalRunning().length||[...jobs.values()].some(j=>j.state==='running'))return false;
@@ -693,7 +766,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!args.multiple){if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish or cancel native requests before switching models.');for(const id of [...instances.keys()])await unload(id);}else if(matching)await unload(matching.id);
   if(job.state!=='running')return;
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
-  const instance={id,apiModelId,fingerprint,context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch??null),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+  const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch??null),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
   /* Another model on the same graphics card: the engine takes the card's free memory, so a second one usually finds none. Loading goes on (recommend, never force); if it fails, the reason is said. */
   const sharedWith=instance.gpus.length?[...instances.values()].find(i=>i.id!==id&&i.status!=='error'&&i.model!==args.model&&i.gpus.some(g=>instance.gpus.includes(g))):null;
   const sharedSentence=sharedWith?`GPU ${instance.gpus.find(g=>sharedWith.gpus.includes(g))+1} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.`:null;
@@ -797,6 +870,21 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  const appInstalledFor=new Set();
  async function program(job,args){
   if(job.kind!=='update-strata')return programRun(job,args);
+  if(args?.seamless===true){
+   let paused=false;
+   const pauseAgentsOnce=async()=>{
+    if(paused)return;
+    await beforeUpdate();
+    paused=true;
+    if(closing||job.state!=='running')throw new Error('The Strata update was cancelled.');
+   };
+   try{
+    return await programRun(job,{...args,pauseAgentsOnce});
+   }finally{
+    if(appInstalledFor.delete(job.id))updateLog('the app installer took over; agent work stays paused until the restart');
+    else if(paused){try{await afterUpdate();}catch(error){updateLog(`could not resume agent work after the update: ${String(error?.message??error).slice(0,200)}`);}}
+   }
+  }
   try{
    await beforeUpdate();
    if(closing || job.state!=='running') throw new Error('The Strata update was cancelled.');
@@ -807,7 +895,37 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
  }
  async function programRun(job,args){
-  if(packaged)return componentProgram(job,args);if(externalRunning().length)throw new Error('Stop the native server running outside this UI before changing engine files.');await dropFailedInstances();if(instances.size)throw new Error('Unload native models before changing engine files.');const folder=repo();let {command,args:prefix}=python(),argv;
+  if(packaged)return componentProgram(job,args);
+  if(externalRunning().length)throw new Error('Stop the native server running outside this UI before changing engine files.');
+  await dropFailedInstances();
+  if(job.kind==='update-strata'&&args?.seamless===true){
+   const folder=repo();
+   const status=await execute('git',['status','--porcelain'],folder);
+   if(status.trim())throw new Error('This Strata checkout has local edits. Save or commit them before updating.');
+   const remote=await execute('git',['remote','get-url','origin'],folder);
+   if(!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote))throw new Error('The native installation must use the official Strata repository to update here.');
+   job.step='downloading';job.summary='Downloading update…';emit();
+   await execute('git',['fetch','origin'],folder);
+   job.step='applying';job.summary='Pausing model and applying update…';emit();
+   const savedResume=writeUpdateResume();
+   let unloaded=false;
+   try{
+    if(typeof args.pauseAgentsOnce==='function')await args.pauseAgentsOnce();
+    if(instances.size){unloaded=true;for(const id of [...instances.keys()])await unload(id,true);}
+    await execute('git',['pull','--ff-only'],folder);
+    const {command,args:prefix}=python();
+    await new Promise((resolve,reject)=>{const proc=spawnProcess(command,[...prefix,join(folder,'setup.py'),'--update'],{cwd:folder,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});job.process=proc;for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{chunk.toString().split('\n').filter(Boolean).forEach(line=>append(job.id,line));job.summary=chunk.toString().trim().slice(-500);emit();});proc.on('error',reject);proc.on('exit',code=>{delete job.process;code===0?resolve():reject(new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));});});
+    try{rmSync(resumePath,{force:true});}catch{}
+    lastRead=0;await refresh(true).catch(()=>{});
+    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    return {summary:'Strata is updated.',result:{reloadWindow:true}};
+   }catch(error){
+    try{rmSync(resumePath,{force:true});}catch{}
+    if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume).catch(()=>{});
+    throw error;
+   }
+  }
+  if(instances.size)throw new Error('Unload native models before changing engine files.');const folder=repo();let {command,args:prefix}=python(),argv;
   if(job.kind==='calibrate'||job.kind==='tune'){if(!state().capabilities.calibration)throw new Error('This installation calibrates NVIDIA GPUs only. Use the short benchmark on other devices.');const model=args.model??snapshot.installed?.models?.[0]?.model;const chosen=record(model);if(!chosen.entry.ready)throw new Error('Prepare this model before calibrating.');command=venvPython(folder);prefix=[];if(!existsSync(command))throw new Error('Prepare the Python environment first.');argv=['-c','import sys; from pathlib import Path; import setup; sys.exit(0 if setup.calibrate_config(Path(sys.argv[1])) else 1)',chosen.path];}
   else if(job.kind==='rollback'){if(!previousEngine())throw new Error('No saved previous engine is available.');argv=[join(folder,'setup.py'),'--rollback-engine'];}
   else if(job.kind==='update-engine'){if(!snapshot.installed?.models?.length)throw new Error('Prepare a model first. Its installer downloads the matching engine.');argv=[join(folder,'setup.py'),'--update'];}
@@ -822,7 +940,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!COMPONENT_KINDS.includes(job.kind)||typeof control.update!=='function')throw new Error(NO_INSTALL);
   repairAllControlPaths();
   await dropFailedInstances();
-  if(instances.size&&!(job.kind==='update-engine'&&args.stopModel===true))throw new Error('Unload native models before changing engine files.');
+  if(instances.size&&!(job.kind==='update-engine'&&args.stopModel===true)&&!(job.kind==='update-strata'&&args.seamless===true))throw new Error('Unload native models before changing engine files.');
   job.abort=new AbortController();
   const subject=job.kind==='update-strata'?'Strata':'engine';
   try{return await withUpdateLock(job,()=>componentSteps(job,subject,args));}catch(error){updateLog(`${job.kind} failed: ${String(error?.message??error).slice(0,400)}`);throw error?.details!==undefined&&error.message?error:plainError(error,subject,args?.firstRun===true?'Continue':undefined);}
@@ -876,6 +994,76 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    const gate=args.stopModel===true&&instances.size?updateGate(job):null;
    try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);if(args.firstRun===true&&args.withControl===true&&!gate)await firstRunControl(job,onEvent);return {summary:updateSummary(done),result:done};}
    catch(error){gate?.finish(false);if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});throw error;}
+  }
+  if(job.kind==='update-strata'&&args.seamless===true){
+   job.step='downloading';job.summary='Downloading update…';emit();
+   const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
+   updateLog(`Control step finished (seamless): ${updateSummary(done)}`);
+   const notes=[updateSummary(done)];
+   const controlChanged=(done.results??[]).some(x=>x.status==='updated');
+   const engineWaiting=!!snapshot.engine?.updateAvailable?.engine;
+   let verdict={available:false};
+   if(appUpdater){
+    let checkProblem=null;
+    try{verdict=await appUpdater.check();}
+    catch(error){
+     if(job.abort.signal.aborted)throw error;
+     const unavailable=error?.code==='app-update-unavailable';
+     checkProblem=unavailable?'the app updater is not available':'the check did not work';
+     updateLog(`app check: ${checkProblem} (${String(error?.message??error).slice(0,300)})`);
+     if(unavailable&&appUpdater.unavailable)notes.push(appUpdater.unavailable);
+     else if(!controlChanged&&!engineWaiting){notes.length=0;notes.push(unavailable?APP_UPDATER_NOT_READY:APP_CHECK_FAILED);}
+    }
+    if(!checkProblem)updateLog(`app check: ${verdict.available?`version ${verdict.version} is available`:'no newer app version'}`);
+    if(verdict.available&&typeof appUpdater.download==='function'){
+     await appUpdater.download({
+      signal:job.abort.signal,
+      onProgress:p=>{
+       if(p.total){
+        const pct=Math.round(100*p.downloaded/p.total);
+        job.summary=`Downloading update: ${pct}%`;
+        job.result={install:{step:job.summary,download:{file:'Strata app',percent:pct}}};
+        emit();
+       }
+      },
+     });
+    }
+   }
+   if(!controlChanged&&!engineWaiting&&!verdict.available){
+    return {summary:notes.filter(Boolean).join(' '),result:done};
+   }
+   job.step='applying';job.summary='Pausing model and applying update…';emit();
+   const savedResume=writeUpdateResume();
+   let unloaded=false;
+   try{
+    if(typeof args.pauseAgentsOnce==='function')await args.pauseAgentsOnce();
+    if(instances.size){unloaded=true;for(const id of [...instances.keys()])await unload(id,true);}
+    if(engineWaiting){
+     const engDone=await control.update({engine:true,control:false,force:true,onEvent,signal:job.abort.signal});
+     done.results=[...(done.results??[]),...(engDone.results??[])];
+    }
+    switchControl();
+    if(verdict.available&&appUpdater){
+     job.appUpdateFrom=thisAppVersion();job.appUpdateTo=verdict.version??null;emit();
+     updateLog(`app update to ${verdict.version??'?'} applying; the installer will restart Strata`);
+     const applyFn=typeof appUpdater.apply==='function'?appUpdater.apply:appUpdater.install;
+     await applyFn({signal:job.abort.signal,onProgress:p=>{if(p.total){const pct=Math.round(100*p.downloaded/p.total);job.summary=`Applying update: ${pct}%`;emit();}}});
+     appInstalledFor.add(job.id);
+     if(notes[0]===CONTROL_UPDATED)notes[0]='Strata is updated.';
+     notes.push('The app update is installed. Strata will restart.');
+     return {summary:notes.filter(Boolean).join(' '),result:done};
+    }
+    try{rmSync(resumePath,{force:true});}catch{}
+    lastRead=0;await refresh(true).catch(()=>{});
+    if(savedResume){job.summary='Reloading your model…';emit();await reloadFromResumeSnapshot(savedResume);}
+    return {summary:updateSummary(done)==='Everything is already up to date.'?notes.filter(Boolean).join(' '):updateSummary(done),result:{...done,reloadWindow:true}};
+   }catch(error){
+    if(!appInstalledFor.has(job.id)){
+     try{rmSync(resumePath,{force:true});}catch{}
+     if(unloaded&&savedResume)await reloadFromResumeSnapshot(savedResume).catch(()=>{});
+    }
+    throw error;
+   }
   }
   const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
   updateLog(`Control step finished: ${updateSummary(done)}`);
@@ -1116,5 +1304,5 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  // Remove nonserializable process references from public jobs.
  const publicState=()=>{const value=state();value.jobs=value.jobs.map(({process,engineAbort,rawResult,...job})=>job);return value;};
  async function localPreview(path){if(!packaged)throw new Error('Checking local model files is part of the Strata app.');if(typeof path!=='string'||!path.trim()||[...path].some(c=>c.charCodeAt(0)<32))throw new Error('Choose a folder.');return control.importPlan(path.trim());}
- return {state:publicState,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,settingsFile,openSettingsFile,operation,dismissRestart,cancel,unload,resolveInstance,poll,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
+ return {state:publicState,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,settingsFile,openSettingsFile,operation,dismissRestart,cancel,unload,resolveInstance,poll,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
 }

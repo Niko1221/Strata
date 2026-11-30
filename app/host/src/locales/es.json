@@ -3676,5 +3676,17 @@
   "s9199": "Inicia Strata automáticamente al iniciar sesión en el equipo.",
   "s9200": "Carga automáticamente el último modelo utilizado al iniciar Strata si está listo en disco.",
   "s9201": "Usa el modelo activo para poner un título corto a una conversación nueva tras la primera respuesta.",
-  "s9202": "Comprueba en segundo plano una vez al día al iniciar si hay una nueva versión de Strata, sin descargar nada."
+  "s9202": "Comprueba en segundo plano una vez al día al iniciar si hay una nueva versión de Strata, sin descargar nada.",
+  "s9203": "Aplicando actualización…",
+  "s9204": "Navegador",
+  "s9205": "Inspeccionando",
+  "s9206": "Actualizando",
+  "s9207": "Navegando",
+  "s9208": "Escritorio",
+  "s9209": "Móvil",
+  "s9210": "Abrir en vista previa",
+  "s9211": "Cerrar navegador",
+  "s9212": "Iniciando navegador…",
+  "s9213": "Pasos recientes",
+  "s9214": "Navegador en vivo"
 }

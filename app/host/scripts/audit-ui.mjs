@@ -86,6 +86,7 @@ const BLUR_ALLOWED = new Set([
   '.jumplatest', // floating scroll control over moving transcript
   '.quote-selection', // floating quote pill over transcript
   '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.vb-cursor__tag', // floating virtual cursor label over live browser screencast
 ]);
 
 /**
@@ -129,6 +130,9 @@ const ELEVATION_ALLOWED = new Set([
   '.st-toggle::after', // same: the knob needs to read against its track
   '.family-switch button[aria-selected="true"]', // a selected segmented control, like .st-tab
   '.native-choice__col .native-resource-choice button[data-selected="true"]', // same
+  '.vb-viewport', // framed live browser viewport stage
+  '.vb-cursor__tag', // floating virtual cursor label pill over live browser frame
+  '.vb-vp-btn[data-active=\'true\']', // selected viewport preset pill
 ]);
 
 /**

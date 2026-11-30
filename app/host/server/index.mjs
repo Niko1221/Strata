@@ -24,6 +24,9 @@ import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, com
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
+import { createVisualBrowserManager } from './visual-browser.mjs';
+import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
+import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
@@ -214,10 +217,26 @@ async function pictureRefusal(connection, model) {
   return `"${model.name}" is set not to read pictures (or its server says it cannot: a llama-server started without --mmproj, or a text-only model). If that is wrong, ${fix}. Otherwise choose a model that reads pictures.`;
 }
 const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
+const visualBrowserToken = randomBytes(32).toString('hex');
+const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
+const visualBrowser = createVisualBrowserManager({
+  hostPort: () => PORT,
+  forbiddenPorts: () => [
+    ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
+    ...(shellBridgePort ? [shellBridgePort] : []),
+  ],
+  publish: view => hub.send('browser-view', view),
+});
+const activeVisualTurns = new Map();
+let latestVisualChatId = null;
+
 const agent = createAgentBridge({
   contextOptimizer: optimizerSettings,
   tools: () => agentTools.profileView(),
   skillsDir: () => AGENT_SKILLS,
+  visualBrowser: () => (visualBrowser.available().found
+    ? { api: `http://127.0.0.1:${PORT}/api/visual-browser`, token: visualBrowserToken }
+    : null),
   onGoal: (chatId, goal) => hub.send('goal', { chatId, goal }),
   // The person's Response settings (thinking budget, Expert sampling) reach the agent's model through this host's own forwarding endpoint.
   proxyBase: `http://127.0.0.1:${PORT}/api/internal/agent-llm`,
@@ -1114,6 +1133,65 @@ async function api(req, res, path, method, url) {
   if (storageChanging && !['GET', 'OPTIONS'].includes(method)) return error(res, 409, 'Wait for the model folder check to finish.');
   // --- events -------------------------------------------------------------
   if (path === '/api/events') return hub.add(res);
+  if (path.startsWith('/api/visual-browser')) {
+    const stageMatch = /^\/api\/visual-browser\/stage\/([a-f0-9]{16,64})$/.exec(path);
+    if (stageMatch && method === 'GET') {
+      const page = visualBrowser.getStagePage(stageMatch[1]);
+      if (!page) return error(res, 404, 'No staged preview page.');
+      const htmlBuf = Buffer.from(page.html, 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': htmlBuf.byteLength,
+        'cache-control': 'no-store',
+        'cross-origin-opener-policy': 'same-origin',
+        'referrer-policy': 'no-referrer',
+      });
+      res.end(htmlBuf);
+      return undefined;
+    }
+    if (path === '/api/visual-browser/state' && method === 'GET') {
+      const sid = url.searchParams.get('sessionId') || '';
+      return json(res, 200, { state: sid ? visualBrowser.getState(sid) : null, available: visualBrowser.available() });
+    }
+    if (path === '/api/visual-browser/viewport' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      if (!sid) return error(res, 400, 'Missing sessionId.');
+      const out = await visualBrowser.setViewport(sid, { preset: body.preset ?? 'desktop' });
+      return json(res, 200, { state: visualBrowser.getState(sid), snapshot: out.snapshot });
+    }
+    if (path === '/api/visual-browser/close' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      await visualBrowser.close(sid || null);
+      return json(res, 200, { closed: true });
+    }
+    if (path === '/api/visual-browser/call' && method === 'POST') {
+      const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (!sameSecret(supplied, visualBrowserToken)) return error(res, 401, 'Unauthorized visual browser call.');
+      const body = await readBody(req);
+      const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+        ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+        ?? { sessionId: body.sessionId || latestVisualChatId || 'default', workspacePath: WORKSPACE, mode: 'manual', history: [], vision: false };
+      try {
+        const out = await executeVisualBrowserTool(visualBrowser, {
+          sessionId: ctx.sessionId,
+          name: body.name,
+          args: body.args ?? {},
+          workspacePath: ctx.workspacePath,
+          mode: ctx.mode,
+          history: ctx.history,
+        });
+        return json(res, 200, {
+          text: out?.text ?? 'Done.',
+          frame: out?.frame ?? null,
+          includeImage: ctx.vision === true && body.name === 'browser_inspect_design',
+        });
+      } catch (e) {
+        return error(res, 400, e.message ?? 'Visual browser tool failed.');
+      }
+    }
+  }
   if(path.startsWith('/api/native')){try{
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
@@ -2373,12 +2451,137 @@ async function api(req, res, path, method, url) {
       : null;
     if (chatId && !agentSkip) {
       const capability = agent.status();
+      const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
       if (capability.state !== 'unavailable') {
         const skipped = mcpSkippedNotices(capability.skippedServers);
         for (const notice of skipped) res.write(`${JSON.stringify({ type: 'notice', ...notice })}\n`);
-        await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        latestVisualChatId = chatId;
+        activeVisualTurns.set(chatId, {
+          sessionId: chatId,
+          workspacePath: turnCwd,
+          mode: typeof body.mode === 'string' ? body.mode : 'manual',
+          history: Array.isArray(body.history) ? body.history : [],
+          vision: !body.remoteModel && !!native.readyInstances().find(i => i.id === (body.nativeModelId ?? native.state().defaultId))?.vision,
+        });
+        try {
+          await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        } finally {
+          activeVisualTurns.delete(chatId);
+        }
         res.end();
         return undefined;
+      }
+      let priorArtifactHtml = null;
+      try {
+        const storedSession = await savedChat(chatId);
+        const arts = (storedSession?.messages ?? []).flatMap(m => m?.artifacts ?? []).filter(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim());
+        if (arts.length) priorArtifactHtml = arts.at(-1).content;
+      } catch { priorArtifactHtml = null; }
+      const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        hasActiveBrowser: !!visualBrowser.getState(chatId)?.active || !!priorArtifactHtml,
+        explicit: body.visualBrowser === true,
+      });
+      if (wantsVisual) {
+        let endpoint = null;
+        let servingEntry = null;
+        const turnStarted = Date.now();
+        const turnCancel = new AbortController();
+        const turnSignal = AbortSignal.any([controller.signal, turnCancel.signal]);
+        if (body.remoteModel) {
+          try {
+            const resolved = modelProviders.resolve(body.remoteModel);
+            if (resolved.connection.protocol === 'openai-chat') {
+              endpoint = {
+                baseUrl: resolved.connection.baseUrl,
+                apiKey: resolved.connection.apiKey || '',
+                modelId: resolved.model.id,
+                label: resolved.model.name || resolved.model.id,
+                contextMax: resolved.model.contextMax ?? 128000,
+                vision: resolved.model.vision !== false,
+                remoteModel: true,
+              };
+              servingEntry = serving.open({
+                client: 'Strata chat',
+                endpoint: '/chat/completions',
+                model: `${resolved.connection.name} · ${resolved.model.name}`,
+                cancel: () => turnCancel.abort(),
+              });
+            }
+          } catch { endpoint = null; }
+        } else if (native.hasLive() || body.nativeModelId) {
+          try {
+            const instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId);
+            const hy4Local = instance.arch === 'hy4flash' || /^hy4-flash/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const thinkKey = String(body.thinking ?? 'high').toLowerCase();
+            const effortWord = hy4Local
+              ? (thinkKey === 'xhigh' ? 'max' : ({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max' }[thinkKey] ?? 'high'))
+              : inklingLocal
+                ? ({ off: 'none', xhigh: 'max', minimal: 'minimal' }[thinkKey] ?? thinkKey)
+                : ({ off: 'none', max: 'high' }[thinkKey] ?? (thinkKey === 'xhigh' ? 'high' : thinkKey));
+            const tBudget = Number.isInteger(body.thinkingBudget) && body.thinkingBudget > 0 ? Math.min(body.thinkingBudget, 262144) : 0;
+            endpoint = {
+              baseUrl: `http://127.0.0.1:${instance.port}/v1`,
+              apiKey: instance.key,
+              modelId: instance.apiModelId,
+              label: instance.label,
+              contextMax: instance.metrics?.engine?.max_context ?? instance.context ?? 32768,
+              vision: !!instance.vision,
+              remoteModel: false,
+              extra: {
+                reasoning_effort: effortWord,
+                ...(tBudget > 0 && thinkKey !== 'off' ? { reasoning_budget_tokens: tBudget } : {}),
+              },
+            };
+            servingEntry = serving.open({
+              client: 'Strata chat',
+              endpoint: '/chat/completions',
+              model: instance.apiModelId,
+              instanceId: instance.id,
+              gpuIds: instance.gpus.map(String),
+              cancel: () => turnCancel.abort(),
+            });
+          } catch { endpoint = null; }
+        }
+        if (endpoint) {
+          if (servingEntry) serving.mark(servingEntry.id, { state: 'generating' });
+          const applied = selectSkills(skillState, message, workspaceId);
+          try {
+            const out = await runVisualBrowserTurn({
+              visualBrowser,
+              sessionId: chatId,
+              message: withSkills(skillState, message, workspaceId),
+              history: historyWithSkills(skillState, Array.isArray(body.history) ? body.history : [], workspaceId),
+              savedHtml: priorArtifactHtml,
+              images,
+              systemPrompt: [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n'),
+              workspacePath: turnCwd,
+              mode: typeof body.mode === 'string' ? body.mode : 'manual',
+              endpoint,
+              skills: applied.map(s => s.name),
+              signal: turnSignal,
+              onFrame: frame => {
+                if (!res.writableEnded && !res.destroyed) {
+                  res.write(`${JSON.stringify({ ...frame, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+                }
+              },
+            });
+            if (servingEntry) {
+              serving.mark(servingEntry.id, { tokensIn: out.tokensIn, tokensOut: out.tokensOut, tps: out.tps, promptTps: out.promptTps, usageSource: 'reported' });
+              serving.finish(servingEntry.id, { tokensOut: out.tokensOut, durationMs: Date.now() - turnStarted });
+            }
+          } catch (err) {
+            const msg = turnSignal.aborted ? 'Request cancelled. Partial output is preserved.' : (err?.message ?? 'Browser turn failed.');
+            if (servingEntry) serving.finish(servingEntry.id, { durationMs: Date.now() - turnStarted, error: msg });
+            if (!res.writableEnded && !res.destroyed && !turnSignal.aborted) {
+              res.write(`${JSON.stringify({ type: 'error', message: msg, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+            }
+          }
+          res.end();
+          return undefined;
+        }
       }
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
     } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
@@ -2657,7 +2860,7 @@ server.listen(PORT, HOST, () => {
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
-  if (control && process.env.STRATA_PACKAGED !== '1' && native.autoLoad().enabled) Promise.resolve(native.refresh(false)).catch(() => {});
+  if (process.env.STRATA_PACKAGED !== '1' && (native.hasPendingResume?.() || (control && native.autoLoad().enabled))) Promise.resolve(native.refresh(false)).catch(() => {});
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
@@ -2670,7 +2873,7 @@ const shutdown = async () => {
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };
