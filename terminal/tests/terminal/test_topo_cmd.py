@@ -132,6 +132,18 @@ class Topo(unittest.TestCase):
         self.assertIsNone(topo_cmd.find_exe(str(Path(self.exe).with_name("nope"))))
         self.assertEqual(topo_cmd.find_exe(self.exe), Path(self.exe))
 
+    def test_the_child_gets_the_quiet_crash_environment(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with mock.patch.object(subprocess, "run", fake_run):
+            topo_cmd.run_probe(Path(self.exe), ["--json"], 5.0)
+        self.assertEqual(seen["env"]["GGML_NO_BACKTRACE"], "1")
+        self.assertEqual(seen["timeout"], 5.0)
+
     def test_help_lists_the_command_and_nothing_else_changed(self):
         code, out, _ = run_cli(["topo", "--help"])
         self.assertEqual(code, 0)

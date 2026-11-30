@@ -1,7 +1,7 @@
 // src/mgpu/topo_main.cpp - `strata-topo`: probe the GPUs and print the topology (text, or JSON with --json).
 //
 //   strata-topo [--json] [--out FILE] [--no-measure] [--devices 0,1] [--reps N] [--mib N]
-//               [--no-doorbell] [--force-doorbell] [--no-p2p] [--keep-p2p]
+//               [--no-doorbell] [--force-doorbell] [--no-p2p] [--force-p2p] [--keep-p2p]
 //
 // stdout carries only the report (JSON with --json); problems go to stderr.  Exit 0: at least one device was probed; 3: the runtime has none.
 // The Terminal's `strata topo --json` runs this program.  It changes nothing on the machine: a few hundred MiB of buffers while it measures, freed on exit.
@@ -17,11 +17,12 @@ namespace {
 
 void usage() {
     std::fputs("usage: strata-topo [--json] [--out FILE] [--no-measure] [--devices 0,1] [--reps N] [--mib N]\n"
-               "                   [--no-doorbell] [--force-doorbell] [--no-p2p] [--keep-p2p]\n"
+               "                   [--no-doorbell] [--force-doorbell] [--no-p2p] [--force-p2p] [--keep-p2p]\n"
                "  Probes every GPU the runtime enumerates: PCIe link, copy and memory bandwidth, and for every pair the P2P path, the\n"
                "  staged route and the mapped-flag round trip (all measured).  --json prints the topology as JSON on stdout.\n"
                "  --no-measure  only what the runtime and the OS say, no copies and no kernels\n"
                "  --no-p2p      never enable peer access (same as STRATA_PEER_NO_P2P=1)\n"
+               "  --force-p2p   try peer access even on a host-bridge board (#2666 shape: can fault a CUDA context there; for machines you can lose)\n"
                "  --keep-p2p    leave peer access enabled on the pairs that were proven\n"
                "  --force-doorbell  measure the flag round trip even on a card with a display watchdog\n",
                stderr);
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-doorbell") opt.doorbell = false;
         else if (a == "--force-doorbell") opt.force_doorbell = true;
         else if (a == "--no-p2p") opt.allow_p2p = false;
+        else if (a == "--force-p2p") opt.force_p2p = true;
         else if (a == "--keep-p2p") opt.keep_peer_access = true;
         else if (a == "--reps") opt.reps = std::max(1, std::atoi(next("--reps")));
         else if (a == "--mib") opt.bw_bytes = (size_t) std::max(4, std::atoi(next("--mib"))) << 20;

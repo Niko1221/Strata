@@ -19,11 +19,11 @@ namespace {
 
 bool p2p_path(Path p) { return p == Path::P2PNvlink || p == Path::P2PDirect; }
 
-// P2P is usable when the runtime allows it, the data test passed, and it is not worse than staging through the host
-bool peer_copy_ok(const Link& l, std::string* why) {
+// P2P can run when the runtime allows it and the data test passed; it is chosen when it is also not worse than staging through the host (need_fast)
+bool peer_copy_ok(const Link& l, std::string* why, bool need_fast = true) {
     if (!p2p_path(l.path)) { if (why) *why += "no P2P path on this pair" + (l.why.empty() ? std::string() : " (" + l.why + ")") + "; "; return false; }
     if (!l.data_ok) { if (why) *why += "P2P data test did not pass; "; return false; }
-    if (l.path == Path::P2PNvlink) return true;
+    if (l.path == Path::P2PNvlink || !need_fast) return true;
     const bool fast = l.gbps_p2p >= 0.8 * l.gbps_staged;
     const bool lat = l.lat_staged_us <= 0.0 || l.lat_p2p_us <= 0.0 || l.lat_p2p_us <= l.lat_staged_us;
     if (!fast || !lat) { if (why) *why += "P2P is slower than staging through the host on this pair; "; return false; }
@@ -72,12 +72,13 @@ Mode choose_mode(const DeviceSet& s, size_t a, size_t b, const ChoiceInput& in, 
     const Link& fwd = s.link(a, b);
     const Link& back = s.link(b, a);
     std::string pw;
-    const bool peer = peer_copy_ok(fwd, &pw) && peer_copy_ok(back, nullptr);
+    const bool peer = peer_copy_ok(fwd, &pw) && peer_copy_ok(back, &pw);   // fast enough to prefer, both ways
+    const bool can = peer_copy_ok(fwd, nullptr, false) && peer_copy_ok(back, nullptr, false);   // able to run, both ways
     if (!peer && pw.empty()) pw = "P2P is not proven in the other direction; ";
 
     switch (in.requested) {
         case Mode::PeerCopy:
-            if (peer) { *w = "peer copy as asked"; return Mode::PeerCopy; }
+            if (can) { *w = peer ? "peer copy as asked" : "peer copy as asked (P2P is proven and exact but slower than staging through the host on this pair)"; return Mode::PeerCopy; }
             *w = "peer copy asked for but " + pw + "using host-staged instead";
             return Mode::HostStaged;
         case Mode::HostStaged:

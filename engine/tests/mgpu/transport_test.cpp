@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -176,6 +177,7 @@ int main() {
     po.reps = 2;
     po.lat_samples = 30;
     po.doorbell = false;
+    if (const char* f = std::getenv("MGPU_TEST_FORCE_P2P"); f != nullptr && f[0] == '1') po.force_p2p = true;   // a host-bridge box whose driver says P2P is OK (a rented machine you can lose)
     const DeviceSet s = probe(po);
     if (s.size() < 2) { std::puts("SKIPPED: mgpu_transport_test needs two GPUs"); return 77; }
     std::fputs(s.to_text().c_str(), stdout);
@@ -205,7 +207,10 @@ int main() {
         if (t) {
             std::printf("peer-copy request on this pair gave %s: %s\n", mode_name(t->mode()), why.c_str());
             if (p2p && s.link(ia, ib).data_ok && s.link(ib, ia).data_ok) {
-                check(t->mode() == Mode::PeerCopy || why.find("slower") != std::string::npos, "a proven P2P pair gets peer copy unless staging is faster: " + why);
+                check(t->mode() == Mode::PeerCopy, "peer copy asked for by name on a proven, exact P2P pair gets peer copy: " + why);
+                std::string why_auto;
+                auto ta = make_transport(s, ia, ib, Mode::Auto, to, &why_auto);
+                std::printf("auto on this pair gave %s: %s\n", ta ? mode_name(ta->mode()) : "(none)", why_auto.c_str());
             } else {
                 check(t->mode() == Mode::HostStaged && !why.empty(), "a pair without proven P2P falls back to host-staged with a reason");
             }

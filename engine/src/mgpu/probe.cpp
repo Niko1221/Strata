@@ -395,7 +395,7 @@ void probe_pair(PairCtx& c) {
     std::string off;
     if (!o.allow_p2p || env_on("STRATA_PEER_NO_P2P")) off = "peer access disabled by the caller or STRATA_PEER_NO_P2P";
     else if (!(ca && cb)) off = "the runtime reports no peer access between these cards";
-    else if (!safe) off = "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried";
+    else if (!safe && !o.force_p2p) off = "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried";
     else if (!o.measure) off = "not measured";
     fij.why = fji.why = off;
 
@@ -454,8 +454,7 @@ void probe_pair(PairCtx& c) {
             fji.lat_p2p_us = p2p_latency_us(dj.ordinal, di.ordinal, o.lat_samples);
             const Path p = (fij.atomics && fji.atomics) ? Path::P2PNvlink : Path::P2PDirect;
             fij.path = fji.path = p;
-            fij.why.clear();
-            fji.why.clear();
+            fij.why = fji.why = safe ? std::string() : std::string("P2P proven by an exact copy although the board has no shared PCIe bridge (forced past the host-bridge rule)");
         }
     } else {
         fij.why = fji.why = "peer access could not be enabled";

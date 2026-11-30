@@ -48,6 +48,18 @@ int main() {
         s.link_mut(0, 1).data_ok = false;
         check(choose_mode(s, 0, 1, autoc, &why) == Mode::HostStaged && has(why, "data test"), "P2P whose data test failed: host-staged: " + why);
     }
+    // 3b. asking for peer copy by name is honoured when it can run, even where Auto would not pick it (the rented A6000 pair: 10.1 and 7.1 GB/s against 11.3 staged)
+    {
+        DeviceSet s = pair();
+        set_p2p(s, 0, 1, 20.0, 9.0, false);
+        s.link_mut(1, 0).gbps_p2p = 0.3 * s.link(1, 0).gbps_staged;   // fast one way, slow the other
+        ChoiceInput c;
+        check(choose_mode(s, 0, 1, c, &why) == Mode::HostStaged && has(why, "slower than staging"), "Auto: slow in one direction is host-staged, and the reason says so: " + why);
+        c.requested = Mode::PeerCopy;
+        check(choose_mode(s, 0, 1, c, &why) == Mode::PeerCopy && has(why, "slower"), "peer copy asked for by name runs when P2P is proven and exact, and says it is slower: " + why);
+        s.link_mut(1, 0).data_ok = false;
+        check(choose_mode(s, 0, 1, c, &why) == Mode::HostStaged, "but never when the data test failed");
+    }
     // 4. a pair is judged by its worse direction
     {
         DeviceSet s = pair();

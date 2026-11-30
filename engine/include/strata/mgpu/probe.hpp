@@ -24,6 +24,7 @@ struct ProbeOptions {
     int reps = 5;                      // repeats of a bandwidth copy (best taken) / of a latency sample set (median taken)
     int lat_samples = 200;             // 64-byte hops per latency figure
     bool allow_p2p = true;             // false: never enable peer access
+    bool force_p2p = false;            // try peer access even where the host-bridge rule (#2666) says no; that can fault a CUDA context on some boards: use it on a machine you can lose
     bool keep_peer_access = false;     // leave peer access enabled on the pairs that were proven
     bool doorbell = true;              // measure the mapped-flag round trip (skipped on a card with a display watchdog unless force_doorbell)
     bool force_doorbell = false;

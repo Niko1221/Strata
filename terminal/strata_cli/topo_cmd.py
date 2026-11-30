@@ -62,7 +62,8 @@ def find_exe(explicit: str | None = None) -> Path | None:
 
 
 def run_probe(exe: Path, args: list[str], timeout: float) -> tuple[int, str, str]:
-    done = subprocess.run([str(exe), *args], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(exe.parent),
+    from strata_control.childenv import quiet_crash_env
+    done = subprocess.run([str(exe), *args], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(exe.parent), env=quiet_crash_env(dict(os.environ)),
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return done.returncode, done.stdout, done.stderr
 
