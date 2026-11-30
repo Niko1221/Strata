@@ -28,7 +28,8 @@ bool supported(int ggml_type);
 /// A kernel configuration exists for `w_rows` rows of this type. False never aborts: the caller keeps its own path.
 bool fits(int ggml_type, std::int64_t w_rows);
 
-/// Bytes of `rows` quantised activation rows of `cols` values (the row is padded; see the .cu).
+/// Bytes of `rows` quantised activation rows of `cols` values: `ceil(cols / 32)` blocks of 40 bytes (own/act_format.hpp,
+/// rule D) per row, no padding. `xq` must be 4-byte aligned (the engine's arenas are 16).
 std::size_t q8_bytes(std::int64_t rows, std::int64_t cols);
 
 /// Bytes of one `[rows, cols]` weight matrix in `type` (rows x cols/block x block bytes).
@@ -75,7 +76,14 @@ public:
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
+    /// True when `run` would launch this product (type, K multiple of the block, 2-byte aligned weights, 4-byte aligned
+    /// activation image, a device of compute capability >= 6.1). `run` of a product that fails this launches nothing.
+    bool can_run(const Product& p) const;
     void run(const Product& p, void* stream);
 };
+
+/// Test hook: path 0 = automatic (tensor cores on sm_80+, else dp4a), 1 = force the dp4a path; cfg -1 = automatic tile
+/// configuration, 0..2 = force one. Every combination gives the same bits.
+void test_force(int path, int cfg);
 
 }  // namespace strata::hy4_flash::pgemm

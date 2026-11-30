@@ -1,5 +1,5 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
-add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm_stub.cpp src/hy4flash_gguf/own/norm.cu src/hy4flash_gguf/own/router.cu)
+add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/own/norm.cu src/hy4flash_gguf/own/router.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
