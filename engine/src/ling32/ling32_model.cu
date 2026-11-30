@@ -391,8 +391,16 @@ struct LoaderImpl {
                 }
                 size_t cap = static_cast<size_t>(std::min<uint64_t>(kGiB, (remaining + 16 * kMiB + 64 * kMiB - 1) / (64 * kMiB) * (64 * kMiB)));
                 void* h = nullptr;
+#if defined(_WIN32)
+                // hipHostMalloc memory counts against the same ~63 GiB the driver lets a process allocate for the GPU as device memory does; ordinary pages registered with the driver do not
+                h = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!h) { err = "VirtualAlloc failed for a pinned chunk of the routed experts"; return false; }
+                cudaError_t e = cudaHostRegister(h, cap, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                if (e != cudaSuccess) { cudaGetLastError(); VirtualFree(h, 0, MEM_RELEASE); err = cuda_err(e, "cudaHostRegister (pinned chunk of the routed experts)"); return false; }
+#else
                 cudaError_t e = cudaHostAlloc(&h, cap, cudaHostAllocMapped | cudaHostAllocPortable);
                 if (e != cudaSuccess) { cudaGetLastError(); err = cuda_err(e, "cudaHostAlloc (pinned chunk of the routed experts)"); return false; }
+#endif
                 m.exp_chunks_.push_back({h, true});
                 void* dp = h;
                 if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess) { cudaGetLastError(); dp = h; }
@@ -667,7 +675,15 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(slab_tab_);
-    for (auto& c : exp_chunks_) { if (c.second) cudaFreeHost(c.first); else cudaFree(c.first); }
+    for (auto& c : exp_chunks_) {
+        if (!c.second) { cudaFree(c.first); continue; }
+#if defined(_WIN32)
+        cudaHostUnregister(c.first);
+        VirtualFree(c.first, 0, MEM_RELEASE);
+#else
+        cudaFreeHost(c.first);
+#endif
+    }
     exp_chunks_.clear();
     seg_tab_host_.clear();
     experts_segmented = false;
