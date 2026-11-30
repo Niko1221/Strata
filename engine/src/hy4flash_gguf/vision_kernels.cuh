@@ -86,6 +86,11 @@ __global__ void epilogue(float* x, const float* bias, int size, int channels, Ac
     x[i] = v;
 }
 
+/// Max for the block reduction (cub::Max left CUB with CUDA 13).
+struct MaxOp {
+    __device__ float operator()(float a, float b) const { return a > b ? a : b; }
+};
+
 __global__ void softmax(float* scores, int keys) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ typename Reduce::TempStorage scratch;
@@ -94,7 +99,7 @@ __global__ void softmax(float* scores, int keys) {
     float v = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += blockDim.x)
         v = fmaxf(v, row[j]);
-    float mx = Reduce(scratch).Reduce(v, cub::Max());
+    float mx = Reduce(scratch).Reduce(v, MaxOp());
     if (!threadIdx.x)
         peak = mx;
     __syncthreads();
