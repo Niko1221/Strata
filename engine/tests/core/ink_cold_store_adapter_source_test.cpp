@@ -11,6 +11,13 @@
 #include <vector>
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("STRATA_INK_COLD_16K", "0");
+    _putenv_s("STRATA_INK_ELASTIC_1M", "0");
+#else
+    unsetenv("STRATA_INK_COLD_16K");
+    unsetenv("STRATA_INK_ELASTIC_1M");
+#endif
     constexpr uint32_t body_bytes = 96;
     constexpr size_t align = 4096;
     const size_t slot_stride =
