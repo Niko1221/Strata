@@ -87,6 +87,8 @@ public:
     const SpecStats& spec_stats() const { return sstats_; }
     void spec_reset_stats() { sstats_ = SpecStats{}; }
     DflyDrafter* drafter();
+    // test hook (greedy identity with controlled acceptance): called before each verify with the number of drafted tokens; may overwrite the drafts the drafter produced
+    std::function<void(int n_drafts, std::vector<int>& drafts)> spec_inject;
 
     void set_demand_sink(DemandSink* sink) { sink_ = sink; }
     // Expert store hook (Mode B / C, tiering). Called in every MoE layer right after the router, on the compute stream, before the routed-expert kernels. The provider returns the

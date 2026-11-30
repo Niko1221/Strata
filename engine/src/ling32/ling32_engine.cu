@@ -692,6 +692,14 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     N = std::min(N, opt.max_ctx - pos_);
     if (N < 1) { err = "context full"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
+    if (spec_inject && N > 1) {
+        std::vector<int> d(N - 1, 0);
+        cudaMemcpyAsync(d.data(), I.ids + 1, static_cast<size_t>(N - 1) * sizeof(int), cudaMemcpyDeviceToHost, I.st);
+        cudaStreamSynchronize(I.st);
+        spec_inject(N - 1, d);
+        cudaMemcpyAsync(I.ids + 1, d.data(), static_cast<size_t>(N - 1) * sizeof(int), cudaMemcpyHostToDevice, I.st);
+        cudaStreamSynchronize(I.st);
+    }
     I.set_pos(pos_);
     const bool use_graph = opt.cuda_graph;
     bool done = false;

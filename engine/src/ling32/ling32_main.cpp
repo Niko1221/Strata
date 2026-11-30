@@ -132,6 +132,8 @@ struct RunOpts {
     int spec_ctx = 512;                 // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
+    std::string spec_oracle;            // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
+    float spec_oracle_err = 0.3f;
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
@@ -265,6 +267,21 @@ void print_lookahead(const Ling32Engine& E, const Cfg& c, const std::string& jso
 // speculative generation: first token + cycles until `gen` tokens or a stop token (tokens past the stop are dropped, like the baseline loop)
 bool spec_generate(Ling32Engine& E, const RunOpts& o, const std::vector<int>& prompt, int gen, std::vector<int>& out, double& t_prefill, double& t_gen, std::string& err) {
     out.clear();
+    std::vector<int> oracle;
+    std::mt19937 orng(12345);
+    if (!o.spec_oracle.empty()) {
+        std::ifstream of(o.spec_oracle);
+        std::stringstream ss;
+        ss << of.rdbuf();
+        oracle = parse_ids(ss.str());
+        E.spec_inject = [&](int n, std::vector<int>& d) {
+            for (int j = 0; j < n; ++j) {
+                const size_t at = out.size() + j;   // d_j predicts output position out.size() + j
+                const bool bad = at >= oracle.size() || std::uniform_real_distribution<float>(0, 1)(orng) < o.spec_oracle_err;
+                d[j] = bad ? static_cast<int>(orng() % 400) + 10 : oracle[at];
+            }
+        };
+    }
     const double t0 = now_s();
     int first = 0;
     if (!E.spec_start(prompt.data(), static_cast<int>(prompt.size()), o.chunk, first, err)) return false;
@@ -281,6 +298,7 @@ bool spec_generate(Ling32Engine& E, const RunOpts& o, const std::vector<int>& pr
         }
     }
     t_gen = now_s() - t1;
+    E.spec_inject = nullptr;
     return true;
 }
 
@@ -698,6 +716,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-rerank") o.spec_rerank = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
         else if (a == "--genjobs") o.genjobs = nx();
+        else if (a == "--spec-oracle") o.spec_oracle = nx();
+        else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(nx().c_str()));
