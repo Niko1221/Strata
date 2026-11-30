@@ -194,15 +194,17 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         if (cfg.prefill_chunk < 512) cfg.prefill_chunk = 512;
         if (cfg.prefill_chunk > 16384) cfg.prefill_chunk = 16384;
     } else {
-        // In EXACT mode, chunk defaults to 0 (baseline 512) unless explicitly overridden;
-        // fixed_swa_ring activates automatically for large EXACT chunks (>512) or high concurrency (parallel>=16)
-        // so single-slot EXACT at default chunk matches OFF 100% bit-identically on every prompt!
-        cfg.prefill_chunk = detail::env_set("STRATA_INK_R9700_EXACT_CHUNK")
-            ? std::max(512, std::min(16384, detail::parse_env_int("STRATA_INK_R9700_EXACT_CHUNK", 512)))
-            : 0;
-        cfg.fixed_swa_ring = detail::env_set("STRATA_INK_R9700_FIXED_SWA")
-            ? detail::parse_env_truthy("STRATA_INK_R9700_FIXED_SWA", false)
-            : (cfg.prefill_chunk > 512);
+        // EXACT is the lossless form (tokens equal to STRATA_INK_R9700=0): its prefill chunk is 0 (the baseline 512) and it NEVER uses the fixed SWA ring. FIXED_SWA keeps the ring at the
+        // window with no margin, so a later row of a small batch overwrites a key an earlier row still reads (KLD 0.0144 at width 16, measured); a bigger chunk therefore cannot be
+        // bought with it in EXACT. STRATA_INK_R9700_EXACT_CHUNK above 512 and STRATA_INK_R9700_FIXED_SWA=1 are ignored here, with one line on stderr.
+        cfg.prefill_chunk = detail::env_set("STRATA_INK_R9700_EXACT_CHUNK") ? 512 : 0;
+        cfg.fixed_swa_ring = false;
+        if (detail::env_set("STRATA_INK_R9700_EXACT_CHUNK") && detail::parse_env_int("STRATA_INK_R9700_EXACT_CHUNK", 512) > 512) {
+            std::fprintf(stderr, "[ink-hip] STRATA_INK_R9700_EXACT_CHUNK above 512 ignored: EXACT keeps the baseline chunk (a bigger one needs the fixed SWA ring, which changes tokens)\n");
+        }
+        if (detail::env_set("STRATA_INK_R9700_FIXED_SWA") && detail::parse_env_truthy("STRATA_INK_R9700_FIXED_SWA", false)) {
+            std::fprintf(stderr, "[ink-hip] STRATA_INK_R9700_FIXED_SWA ignored in EXACT mode (it changes tokens)\n");
+        }
     }
 
     cfg.bspec_k = std::max(1, std::min(3, detail::parse_env_int("STRATA_INK_R9700_BSPEC_K", 2)));
