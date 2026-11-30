@@ -1,10 +1,11 @@
 // engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp
 // Configuration & strict per-ordinal hardware gate for AMD Radeon AI PRO R9700 32GB (gfx1201).
-// The master switch STRATA_INK_R9700 is ON by default (kDefaultOn = true): on a verified R9700 the FAST set below runs unless
-// STRATA_INK_R9700=0 (everything off, zero HIP calls, zero behavior change) or STRATA_INK_R9700_EXACT=1 (lossless form) is set.
-// Every other card refuses silently. Each sub-switch has its own default, written in resolve_config() (the second argument of
-// parse_env_truthy: true = on by default, false = opt-in). "FAST only" on a field below means the switch is not used in EXACT mode,
-// not that it is off by default.
+// The master switch STRATA_INK_R9700 is ON by default (kDefaultOn = true): a verified R9700 then runs the 0.2.23 set (FP8 prompt rows, fused RelPos attention, chunk 8192, the
+// shipped DFlash 2 and MoE kernels). The fast kernel set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384) is opt-in:
+// --fast-kernels, STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 written out (the older name); answers differ slightly. STRATA_INK_R9700=0 turns every R9700 kernel off
+// (zero HIP calls, zero behavior change), STRATA_INK_R9700_EXACT=1 is the lossless form. Every other card refuses silently. Each sub-switch has its own default, written in
+// resolve_config(): the second argument of parse_env_truthy is true (on by default), false (opt-in) or F (on in the fast kernel set only). "FAST only" on a field below
+// means the switch is not used in EXACT mode, not that it is on by default.
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 #pragma once
 
@@ -71,12 +72,12 @@ inline int parse_env_int(const char* name, int default_val) noexcept {
     return std::atoi(v);
 }
 
-// The FAST set is on by default for a verified R9700 (gfx1201, >= 28 GiB, name R9700; every other card refuses silently); STRATA_INK_R9700=0 turns it off, STRATA_INK_R9700_EXACT=1 asks
-// for the exact form. What the default set contains (all measured with DFlash 2 on p620, owner review 11-27): the FP8 trunk and FP8 MoE for prompt rows only (the layers the drafter taps and
-// the drafter's window before the prompt's end stay exact), the fused RelPos attention and a bigger prefill chunk (0.2.23: 8192, see the note below). Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in.
-// Since the R9700 SQ-20 merge (after 0.2.23) the default set is bigger and two defaults changed meaning: STRATA_INK_R9700_CHUNK defaults to 16384 (one user; 2048 at --parallel 2.., see Config::prefill_chunk) and
-// STRATA_INK_R9700_FP8_TAIL defaults to 0 under FAST when the Q8 trunk and KCOAL_MOE are on (was 2304: the drafter's tap window now reads FP8 prompt rows too). STRATA_INK_R9700_FP8_TRUNK
-// does nothing while the Q8 trunk is built. Q8_TRUNK, GQA4, FUSED_ATTN, KCOAL_MOE, Q4_SCREEN, DF2_FAST, CODA_SF4, SPEC and CAND are on by default.
+// The master switch is on by default for a verified R9700 (gfx1201, >= 28 GiB, name R9700; every other card refuses silently); STRATA_INK_R9700=0 turns it off, STRATA_INK_R9700_EXACT=1 asks
+// for the exact form. What the DEFAULT set contains (the 0.2.23 set): the FP8 trunk and FP8 MoE for prompt rows only (the layers the drafter taps and the drafter's window before the prompt's
+// end stay exact; STRATA_INK_R9700_FP8_TAIL defaults to 2304), the fused RelPos attention, prefill chunk 8192 (512 per step at 16 and more users, 2048 at 2..15), exact verify rows for
+// the drafter. Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in. The FAST KERNEL SET (--fast-kernels, STRATA_INK_FAST_KERNELS=1, STRATA_INK_R9700=1) adds Q8_TRUNK, GQA4,
+// KCOAL_MOE, Q4_SCREEN, DF2_FAST and CODA_SF4 (each of them can also be switched on by hand), prefill chunk 16384 (2048 at 2 and more users; STRATA_INK_R9700_CHUNK set explicitly is honored up to
+// 16384) and FP8_TAIL 0 (the drafter's tap window then reads FP8 prompt rows too). STRATA_INK_R9700_FP8_TRUNK does nothing while the Q8 trunk is built (its BF16 weights are freed).
 inline constexpr bool kDefaultOn = true;
 
 inline bool master_explicit() noexcept {
