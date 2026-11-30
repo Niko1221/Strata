@@ -459,6 +459,14 @@ public:
             err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        // A positive expert budget skips COMPACT in the native single-GPU loader, including its refusal checks.
+        // Clear the dependent fast paths before choosing the K/V format, workspace reserve and drafting policy.
+        if (mf.is_native_strata() && all_gpus.size() == 1 && opts.layer_split.empty() &&
+            opts.vram_experts_gb > 0.0 && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+            std::fprintf(stderr, "[Ink5060Ti] COMPACT refused: --vram-experts-gb %.2f skips the compact layout; the old path (every RTX 50 part off) runs\n",
+                         opts.vram_experts_gb);
+            strata::ink::sm120_compact_refuse(gpu_id_);
+        }
         {
             // the card's table row (RTX 50 fast mode); every flag is false and every number the shipped one when no switch is set
             const auto& s120 = strata::ink::sm120_cfg(gpu_id_);
