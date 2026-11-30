@@ -28,6 +28,7 @@ struct EngineOptions {
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call
+    bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
     bool capture = false;          // keep every layer's input / output residual and routing on the host (tests)

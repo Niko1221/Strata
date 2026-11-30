@@ -108,6 +108,7 @@ struct RunOpts {
     uint64_t seed = 1;
     std::vector<int> stop = {156895, 156892};
     std::string lookahead_json;
+    bool kda_seq = false;               // --kda seq: the sequential recurrence for prompts too
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     bool latent_f16 = false;            // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -267,6 +268,7 @@ int cmd_run(const RunOpts& o) {
     eo.max_tokens = o.chunk;
     eo.lookahead = o.lookahead;
     eo.lookahead_group_mask = !o.la_nomask;
+    eo.kda_chunked = !o.kda_seq;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.device = o.device;
@@ -393,6 +395,7 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "rope32") e2.rope_fp32 = true;
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
+                else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.rfind("chunk", 0) == 0) { o2.chunk = std::max(1, std::atoi(part.c_str() + 5)); e2.max_tokens = o2.chunk; }
                 else if (part != "base") { std::fprintf(stderr, "strata-ling32: unknown config part '%s'\n", part.c_str()); return 2; }
@@ -480,6 +483,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") o.lookahead = true;
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
+        else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();

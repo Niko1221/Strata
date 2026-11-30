@@ -46,7 +46,8 @@ void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv,
               cudaStream_t s);
 // S [H, hd, hd] is read and updated in place; out [N, H*hd] is the gated, normed head output (before o_proj).
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
-              const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s);
+              const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s);
+// chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 
 // ---- absorbed MLA.  cache: fp16 (or fp32 with cache_f32) [max_ctx, kv_lora + rope] latent rows [RMSNorm(c) | rope(k_pe)]; rope_f32: float32 angles like a float32 framework.
 void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, int pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,

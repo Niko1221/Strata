@@ -145,6 +145,121 @@ __global__ void __launch_bounds__(HD) kda_step_kernel(float* __restrict__ S, con
     for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
 }
 
+
+// The chunk-parallel (UT / WY) form of the same recurrence, float32, chunks of CH tokens: inside a chunk with G = cumsum(g) (every exponent below is <= 0)
+//   A[t][i]  = sum_d k[t][d] k[i][d] e^(G[t][d] - G[i][d])           (i < t)       Aq[t][i] = the same with q[t] (i <= t)
+//   U[t]     = beta[t] (v[t] - (k[t] e^G[t])^T S0 - sum_{i<t} A[t][i] U[i])
+//   o[t]     = (q[t] e^G[t])^T S0 + sum_{i<=t} Aq[t][i] U[i]
+//   S'       = e^G[last] S0 + sum_i (k[i] e^(G[last] - G[i])) U[i]^T
+// The sequential recurrence of the kernel above accumulates fp32 rounding over thousands of tokens (each step feeds its error back through k^T S); this form rounds once
+// per chunk, and the result tracks an exact (float64) recurrence far better on long prompts.  Same thread layout: thread v owns column v of S.
+template <int HD, int CH>
+__global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vc,
+                                                       const float* __restrict__ f_raw, int fs, const float* __restrict__ g_raw, int gs, const float* __restrict__ beta_raw,
+                                                       const float* __restrict__ A_log, const float* __restrict__ dt_bias, const float* __restrict__ o_norm, float lower_bound,
+                                                       float eps, float* __restrict__ out, int N, int H) {
+    constexpr int LD = HD + 1;  // row stride: odd, so a column of the [CH][HD] tiles hits distinct banks
+    const int h = blockIdx.x, v = threadIdx.x, C = H * HD;
+    extern __shared__ float dyn[];
+    float* k_s = dyn;
+    float* q_s = k_s + CH * LD;
+    float* G_s = q_s + CH * LD;
+    float* kE_s = G_s + CH * LD;
+    float* qE_s = kE_s + CH * LD;
+    float* A_s = qE_s + CH * LD;
+    float* Aq_s = A_s + CH * CH;
+    float* b_s = Aq_s + CH * CH;
+    float* eGl = b_s + CH;
+    __shared__ float red[40];
+    float s[HD];
+    float* Sh = S + static_cast<size_t>(h) * HD * HD;
+#pragma unroll
+    for (int d = 0; d < HD; ++d) s[d] = Sh[static_cast<size_t>(d) * HD + v];
+    const float a_exp = expf(A_log[h]);
+    for (int s0 = 0; s0 < N; s0 += CH) {
+        const int c = min(CH, N - s0);
+        float run = 0.0f, vt[CH];
+#pragma unroll
+        for (int t = 0; t < CH; ++t) {
+            vt[t] = 0.0f;
+            if (t < c) {
+                const size_t tok = static_cast<size_t>(s0 + t);
+                k_s[t * LD + v] = kn[tok * C + h * HD + v];
+                q_s[t * LD + v] = qn[tok * C + h * HD + v];
+                run += lower_bound * sigmoidf(a_exp * (f_raw[tok * fs + h * HD + v] + dt_bias[h * HD + v]));
+                G_s[t * LD + v] = run;
+                vt[t] = vc[tok * C + h * HD + v];
+            }
+        }
+        if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
+        __syncthreads();
+        for (int p = v; p < c * c; p += HD) {
+            const int t = p / c, i = p % c;
+            if (i > t) continue;
+            float a = 0.0f, aq = 0.0f;
+            for (int d = 0; d < HD; ++d) {
+                const float kk = k_s[i * LD + d] * expf(G_s[t * LD + d] - G_s[i * LD + d]);
+                a += k_s[t * LD + d] * kk;
+                aq += q_s[t * LD + d] * kk;
+            }
+            A_s[t * CH + i] = (i < t) ? a : 0.0f;
+            Aq_s[t * CH + i] = aq;
+        }
+        __syncthreads();
+        {
+            const float Gl = G_s[(c - 1) * LD + v];
+            eGl[v] = expf(Gl);
+            for (int t = 0; t < c; ++t) {
+                const float e = expf(G_s[t * LD + v]), kv = k_s[t * LD + v];
+                kE_s[t * LD + v] = kv * e;
+                qE_s[t * LD + v] = q_s[t * LD + v] * e;
+                k_s[t * LD + v] = kv * expf(Gl - G_s[t * LD + v]);  // k e^(G_last - G_i), for the state update
+            }
+        }
+        __syncthreads();
+        float U[CH];
+#pragma unroll
+        for (int t = 0; t < CH; ++t) {
+            U[t] = 0.0f;
+            if (t < c) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int d = 0; d < HD; ++d) acc += kE_s[t * LD + d] * s[d];
+                float sub = 0.0f;
+#pragma unroll
+                for (int i = 0; i < t; ++i) sub += A_s[t * CH + i] * U[i];
+                const float bt = b_s[t];
+                U[t] = bt * (vt[t] - acc) - bt * sub;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < CH; ++t) {
+            if (t < c) {  // uniform over the block
+                float o = 0.0f;
+#pragma unroll
+                for (int d = 0; d < HD; ++d) o += qE_s[t * LD + d] * s[d];
+#pragma unroll
+                for (int i = 0; i <= t; ++i) o += Aq_s[t * CH + i] * U[i];
+                const float ss = block_sum(o * o, red);
+                const float r = 1.0f / sqrtf(ss / static_cast<float>(HD) + eps);
+                const size_t tok = static_cast<size_t>(s0 + t);
+                out[tok * C + h * HD + v] = o * r * o_norm[v] * sigmoidf(g_raw[tok * gs + h * HD + v]);
+            }
+        }
+#pragma unroll
+        for (int d = 0; d < HD; ++d) {
+            float acc = eGl[d] * s[d];
+#pragma unroll
+            for (int i = 0; i < CH; ++i)
+                if (i < c) acc += k_s[i * LD + d] * U[i];
+            s[d] = acc;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
+}
+
 // ============================================================================================ MLA
 // angle of rotary pair j at `pos`: double precision by default (the angle reduced to [0, 2 pi) before the float sin / cos); rope_f32 = what a float32 framework
 // does (inv_freq and pos * inv_freq in float32), to compare with a float32 reference
@@ -465,7 +580,19 @@ void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const
 }
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
-              const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s) {
+              const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s) {
+    if (chunked && N > 1) {
+        constexpr int CH = 32;
+        auto launch = [&](auto kern, int HDv) {
+            const size_t smem = (5ull * CH * (HDv + 1) + 2ull * CH * CH + CH + HDv) * sizeof(float);
+            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            kern<<<H, HDv, smem, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
+        };
+        if (hd == 128) launch(kda_chunk_kernel<128, CH>, 128);
+        else if (hd == 64) launch(kda_chunk_kernel<64, CH>, 64);
+        else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
+        return;
+    }
     if (hd == 128) kda_step_kernel<128><<<H, 128, 0, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
     else if (hd == 64) kda_step_kernel<64><<<H, 64, 0, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
