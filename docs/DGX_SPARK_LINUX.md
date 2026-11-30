@@ -209,7 +209,7 @@ cmake -S engine/src/inkling2 -B build-inkling -G Ninja \
 cmake --build build-inkling --target strata-inkling
 mpirun -np 2 --host "$SPARK1:1,$SPARK2:1" --map-by ppr:1:node --bind-to none \
   "$INKLING" --serve --mpi-experts --native "$MODEL" --vision "$VISION" \
-  --parallel 4 --max-context 262144 --draft dspark
+  --parallel 4 --max-context 262144 --draft dflash2
 ```
 
 Set `INKLING`, `MODEL` and `VISION` to absolute paths. Configure the appropriate
@@ -220,7 +220,7 @@ beginning with `strata-inkling` and forward metadata queries such as `--info`
 to the coordinator's binary outside MPI.
 
 Each rank loads half the routed experts. Rank 0 owns the tokenizer-facing
-protocol, routing, attention, KV, ShortConv, sampling, vision and DSpark.
+protocol, routing, attention, KV, ShortConv, sampling, vision and drafting.
 The peer returns weighted expert rows. Rank 0 puts each row in its original
 top-k position before the native reduction. The rank-local weight allocations
 exclude the other rank's expert bodies. KV lives on the coordinator, so use
@@ -246,6 +246,8 @@ For the generic comparison, set `STRATA_INK_SM120=0` on the single host.
 For the fast comparison, set `STRATA_INK_SM120=1`, `STRATA_INK_SM120_COMPACT=0`,
 `STRATA_INK_SM120_FP8_INPLACE=0` and `STRATA_INK_SM120_PREFILL=0` on
 the single host and enable `STRATA_INK_MPI_FAST=1` on both MPI ranks.
+Put the matching `dflash2.safetensors` beside the model on the coordinator.
+The check compares generation with drafting off and with DFlash 2 active.
 
 ```sh
 c++ -std=c++17 -Iengine/include -Iengine/src/inkling2/cuda \

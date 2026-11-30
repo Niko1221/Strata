@@ -68,8 +68,12 @@ def measure(executable, model, mpi, draft, timeout):
             startup = until("READY")
             info = next(row for row in startup if row[0] == "INFO")
             backend = "cuda-mpi-experts" if mpi else "cuda"
-            if "backend="+backend not in info or "batch_slots=4" not in info or "drafting="+draft not in info:
+            if "backend="+backend not in info or "batch_slots=4" not in info:
                 raise AssertionError(info)
+            # Inkling 0.1.71 reports an active DFlash 2 sidecar as drafting=dspark.
+            expected_drafting = "off" if draft == "off" else "dspark"
+            if "drafting="+expected_drafting not in info:
+                raise AssertionError(f"Expected {draft} drafting. Check dflash2.safetensors beside the model: {info}")
             runs = []
             for frame in frames:
                 send(frame)
@@ -134,7 +138,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.timeout > 0:
         parser.error("--timeout must be positive")
-    for draft in ("off","dspark"):
+    for draft in ("off","dflash2"):
         single = measure(args.single, args.model, False, draft, args.timeout)
         pair = measure(args.pair, args.model, True, draft, args.timeout)
         if single != pair:
