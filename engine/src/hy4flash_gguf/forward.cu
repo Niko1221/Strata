@@ -48,6 +48,8 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/fp8.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/device.hpp"
+#include "own/host_alloc.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <algorithm>
@@ -279,7 +281,7 @@ public:
         std::size_t bytes = 0;
         for (const auto& range : chunks) {
             const auto status = cudaHostRegister(reinterpret_cast<void*>(range.first),
-                range.second - range.first, cudaHostRegisterReadOnly | cudaHostRegisterPortable);
+                range.second - range.first, cudaHostRegisterReadOnly | cudaHostRegisterPortable);   // already Portable
             if (status != cudaSuccess) {
                 std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP failed: %s; bytes=%zu registered=%zu; falling back to staged copies\n",
                              cudaGetErrorString(status), std::size_t(range.second - range.first), registered_expert_ranges_.size());
@@ -392,10 +394,10 @@ public:
         }
         total = (total + 255) & ~(std::size_t) 255;
         std::size_t before=0, device_total=0, after=0;
-        cudaMemGetInfo(&before, &device_total);
+        strata::hy4_flash::own::mem_info(&before, &device_total);
         Buf candidate(total);
         if (!candidate.p) { err = "dense arena allocation failed: " + std::to_string(total); return false; }
-        cudaMemGetInfo(&after, &device_total);
+        strata::hy4_flash::own::mem_info(&after, &device_total);
         const char* inject = std::getenv("STRATA_HY4_FLASH_DENSE_ARENA_FAIL_STAGE");
         const int fail_stage = inject ? std::atoi(inject) : 0;
         auto fail = [&](const char* why) {
@@ -633,9 +635,8 @@ private:
 /// Leave enough device memory for forward scratch when admitting weights to the cache.
 bool room_for(std::size_t bytes) {
     const std::size_t headroom = (std::size_t) 5 << 30;
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
-    return free_b > bytes + headroom;
+    const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
+    return budget.free_b > bytes + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
 }
 
 /// Read only the selected expert's gate, up and down matrices.
@@ -1479,7 +1480,7 @@ struct ExpertSlices {
                 const std::size_t bytes=pool_of.size()*2*sizeof(uint32_t);
                 if(!bytes || cudaMalloc((void**)&async_epoch_arena,bytes)!=cudaSuccess ||
                    cudaMemset(async_epoch_arena,0,bytes)!=cudaSuccess ||
-                   cudaDeviceSynchronize()!=cudaSuccess)return false;
+                   strata::hy4_flash::own::device_sync()!=cudaSuccess)return false;
                 std::fprintf(stderr,"HY4_FLASH_DEVICE_EPOCH active=1 layers=%zu bytes=%zu\n",pool_of.size(),bytes);
             } else if(epoch_requested) {
                 std::fprintf(stderr,"HY4_FLASH_DEVICE_EPOCH active=0 fallback=legacy requires-device-plan-fused-router-permanent-slots\n");
@@ -1490,12 +1491,12 @@ struct ExpertSlices {
 
             const char* direct=std::getenv("HY4_FLASH_CAUSAL_DIRECT_MMAP");async_direct=direct&&std::atoi(direct)!=0;
             const char* abort=std::getenv("HY4_FLASH_ASYNC_ABORT_LAYER");async_abort_layer=abort?std::atoi(abort):-1;
-            if(cudaGetDevice(&async_device)!=cudaSuccess)return false;
+            async_device=strata::hy4_flash::own::engine_device();
             std::size_t max_stride[3]={};
             for(int pi=0;pi<n_pools;++pi)for(int r=0;r<3;++r)max_stride[r]=std::max(max_stride[r],pools[pi].stride_r[r]);
             for(int w=0;w<kWays;++w)for(int r=0;r<3;++r)if(pin_bytes[w][r]<max_stride[r]) {
                 if(pin[w][r])cudaFreeHost(pin[w][r]);pin[w][r]=nullptr;
-                if(cudaHostAlloc(&pin[w][r],max_stride[r],cudaHostAllocDefault)!=cudaSuccess)return false;
+                if(cudaHostAlloc(&pin[w][r],max_stride[r],strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess)return false;
                 pin_bytes[w][r]=max_stride[r];
             }
             const std::size_t max_host=(max_stride[0]+max_stride[1]+max_stride[2])*kWays;
@@ -1514,13 +1515,13 @@ struct ExpertSlices {
                     a->destination[r]=static_cast<char*>(tier.p)+pools[pi].plane[r];a->destination_stride[r]=pools[pi].stride_r[r];
                     a->host_plane[r]=a->host_stride;a->host_stride+=a->stride[r];
                 }
-                if(cudaHostAlloc((void**)&a->host,sizeof(ExpertAsyncMailbox),cudaHostAllocMapped)!=cudaSuccess)return false;
+                if(cudaHostAlloc((void**)&a->host,sizeof(ExpertAsyncMailbox),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess)return false;
                 std::memset(a->host,0,sizeof(ExpertAsyncMailbox));
                 // The GPU branch's two stamps, mapped like the mailbox so the device writes them where the
                 // host reads them. Allocated per layer and kept for the engine's life, so the address the
                 // graph captured stays valid; `fixed` allocates nothing and launches no stamp node.
                 if(cpu_max && cpu_split!=CpuSplit::Fixed) {
-                    if(cudaHostAlloc((void**)&a->split_stats_host,2*sizeof(unsigned long long),cudaHostAllocMapped)!=cudaSuccess)return false;
+                    if(cudaHostAlloc((void**)&a->split_stats_host,2*sizeof(unsigned long long),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess)return false;
                     a->split_stats_host[0]=a->split_stats_host[1]=0;
                     if(cudaHostGetDevicePointer((void**)&a->group.split_stats,a->split_stats_host,0)!=cudaSuccess)return false;
                 }
@@ -1559,9 +1560,9 @@ struct ExpertSlices {
                     a->cpu_dim=(int)gate->shape[0];
                     const std::size_t input_bytes=(std::size_t)a->cpu_dim*sizeof(float);
                     const std::size_t result_bytes=input_bytes*kWays;
-                    if(cudaHostAlloc((void**)&a->cpu_input_host,input_bytes,cudaHostAllocMapped)!=cudaSuccess ||
+                    if(cudaHostAlloc((void**)&a->cpu_input_host,input_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess ||
                         cudaHostGetDevicePointer((void**)&a->group.cpu_input,a->cpu_input_host,0)!=cudaSuccess ||
-                        cudaHostAlloc((void**)&a->cpu_output_host,result_bytes,cudaHostAllocDefault)!=cudaSuccess ||
+                        cudaHostAlloc((void**)&a->cpu_output_host,result_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess ||
                         cudaMalloc((void**)&a->cpu_output_device,result_bytes)!=cudaSuccess)return false;
                     std::memset(a->cpu_output_host,0,result_bytes);
                     a->group.cpu_parts=a->cpu_output_device;
@@ -1624,7 +1625,7 @@ struct ExpertSlices {
             // Wake GPU waiters on error/destruction before any mapped memory is released.
             for(auto& a:async_layers)if(a && a->host)flag_store(&a->host->error,async_failed.load()?async_failed.load():6);
             async_thread.join();
-            cudaStreamSynchronize(copy);cudaDeviceSynchronize();
+            cudaStreamSynchronize(copy);strata::hy4_flash::own::device_sync();
         }
         if(async_producer.joinable()) {
             {std::lock_guard<std::mutex> lock(producer_mutex);producer_stop=true;}
@@ -1926,8 +1927,7 @@ struct ExpertSlices {
     void prefill_schedule(std::size_t at, cudaStream_t stream) {
         if (!prefill_host_async()) { prefill_prepare(at, stream); return; }
         if (!prefill_issuer.joinable()) {
-            int device = 0;
-            if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("prefill issuer: no device");
+            const int device = strata::hy4_flash::own::engine_device();
             prefill_issue_stop = false;
             prefill_issuer = std::thread([this, device] {
                 for (;;) {
@@ -2000,7 +2000,7 @@ struct ExpertSlices {
         }
         for (int r = 0; r < 3; ++r) {
             pring.pin_bytes[r] = (std::size_t) slots * q.stride_r[r];
-            if (cudaHostAlloc(&pring.pin[r], pring.pin_bytes[r], cudaHostAllocDefault) != cudaSuccess) {
+            if (cudaHostAlloc(&pring.pin[r], pring.pin_bytes[r], strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
                 cudaGetLastError();
                 err = "prefill ring: no pinned staging";
                 return false;
@@ -2356,7 +2356,7 @@ struct ExpertSlices {
         bool in_flight[kRing] = {};
         bool bad = false;
         for (int i = 0; i < kRing && !bad; ++i) {
-            if (cudaHostAlloc(&stage[i], kChunk, cudaHostAllocDefault) != cudaSuccess) bad = true;
+            if (cudaHostAlloc(&stage[i], kChunk, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) bad = true;
             else if (cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming) != cudaSuccess) bad = true;
         }
         const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
@@ -2503,7 +2503,7 @@ struct ExpertSlices {
                     if (pin[w][r] != nullptr) cudaFreeHost(pin[w][r]);
                     pin[w][r] = nullptr;
                     pin_bytes[w][r] = 0;
-                    if (cudaHostAlloc(&pin[w][r], stride[r], cudaHostAllocDefault) != cudaSuccess) return false;
+                    if (cudaHostAlloc(&pin[w][r], stride[r], strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) return false;
                     pin_bytes[w][r] = stride[r];
                 }
             }
@@ -3019,7 +3019,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             wk.slices.stop_window();
             if(!wk.slices.drain_async()){err="prefill borrow: async drain failed";return false;}
             wk.slices.stop_async();wk.slices.prefill_ring_close();
-            if(cudaDeviceSynchronize()!=cudaSuccess){err="prefill borrow: GPU consumers failed";return false;}
+            if(strata::hy4_flash::own::device_sync()!=cudaSuccess){err="prefill borrow: GPU consumers failed";return false;}
             const auto graph_start=std::chrono::steady_clock::now();
             wk.invalidate_token_graph();for(auto& graph:wk.attn_graph)if(graph){cudaGraphExecDestroy(graph);graph=nullptr;}
             wk.invalidate_window_graphs();
@@ -3392,15 +3392,14 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 s.pools[i].ram_spare = total;
                 total += s.pools[i].slot_bytes;
             }
-            const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, cudaHostAllocDefault);
+            const auto status = cudaHostAlloc((void**)&s.pinned_ram, total, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault));
             if (status == cudaSuccess) {
                 const bool overlap = [] {
                     if (const char* value = std::getenv("STRATA_HY4_FLASH_RESIDENT_PLANE_STREAMS"))
                         return std::atoi(value) != 0;
-                    int device = 0;
+                    const int device = strata::hy4_flash::own::engine_device();
                     cudaDeviceProp props{};
-                    if (cudaGetDevice(&device) != cudaSuccess ||
-                        cudaGetDeviceProperties(&props, device) != cudaSuccess)
+                    if (cudaGetDeviceProperties(&props, device) != cudaSuccess)
                         return false;
                     constexpr size_t gib = size_t(1) << 30;
                     return std::strstr(props.name, "RTX 4090") != nullptr &&
@@ -3429,7 +3428,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             std::fprintf(stderr, "HY4_FLASH_RESIDENT transport=staged pageable_bytes=%zu\n", ram_bytes);
         }
     }
-    if (cudaHostAlloc((void**)&s.exchange, 2*s.slot_bytes, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**)&s.exchange, 2*s.slot_bytes, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
         err = "expert exchange staging allocation failed"; return false;
     }
     size_t uploads = 0;
@@ -3506,7 +3505,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         LayerMajorCall lm;float* host=nullptr;
         lm.state_device=layer_major_state_device();
         lm.state_bytes=width*tokens.size()*sizeof(float);
-        if(!lm.state_device && cudaHostAlloc((void**)&host,lm.state_bytes,cudaHostAllocDefault)!=cudaSuccess){
+        if(!lm.state_device && cudaHostAlloc((void**)&host,lm.state_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess){
             err="layer-major: host activation buffer allocation failed";return false;}
         struct Scope{float* host;~Scope(){g_layer_major=nullptr;if(host)cudaFreeHost(host);}}scope{host};
         g_layer_major=&lm;logits_out.clear();
@@ -3606,7 +3605,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             }
             // An exception can interrupt the shared-expert branch before its join. A failed verify
             // must drain that stream too, before the caller resets or releases captured buffers.
-            if (verify_barrier && !completed) cudaDeviceSynchronize();
+            if (verify_barrier && !completed) strata::hy4_flash::own::device_sync();
             cudaStreamDestroy(s);
         }
     } guard{stream};
@@ -3901,7 +3900,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         std::size_t free_bytes=0,total_bytes=0;
-        if(cudaMemGetInfo(&free_bytes,&total_bytes)!=cudaSuccess){err="automatic chunk: memory query failed";return false;}
+        if(strata::hy4_flash::own::mem_info(&free_bytes,&total_bytes)!=cudaSuccess){err="automatic chunk: memory query failed";return false;}
         std::int64_t heads=0;int slots=0;std::size_t layer_bytes=0;
         for(int pi=0;pi<wk.slices.n_pools;++pi)slots=std::max(slots,wk.slices.pools[pi].n);
         for(int il=0;il<n_blocks;++il){
@@ -4663,7 +4662,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             S e_sc = sc_pool.get(Scratch::kEngramSc, engram_scratch);
             if (!e_sc.p) {
                 size_t free_bytes = 0, total_bytes = 0;
-                cudaMemGetInfo(&free_bytes, &total_bytes);
+                strata::hy4_flash::own::mem_info(&free_bytes, &total_bytes);
                 cudaGetLastError();
                 err = "forward_prefill: cannot allocate Engram buffers for " + std::to_string(nt) +
                       " tokens (scratch " + std::to_string(engram_scratch >> 20) + " MiB, " +
@@ -4725,7 +4724,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!hcfn.p || !qa.p || !qb.p || !kvm.p || !kb.p || !vb.p || !agate.p || !wo.p || !pan.p) {
             // Include available VRAM when reporting allocation failures.
             std::size_t mfree = 0, mtot = 0;
-            cudaMemGetInfo(&mfree, &mtot);
+            strata::hy4_flash::own::mem_info(&mfree, &mtot);
             cudaGetLastError();
             err = "forward_prefill: block " + std::to_string(il) + "'s attention weights did not fit (" +
                   std::to_string((long) (mfree / (1024 * 1024))) + " MiB free of " +
@@ -5522,7 +5521,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!hfn.p || !ow.p || !sc.p) {
             // Include the failing allocation in the error report.
             std::size_t mfree = 0, mtot = 0;
-            cudaMemGetInfo(&mfree, &mtot);
+            strata::hy4_flash::own::mem_info(&mfree, &mtot);
             cudaGetLastError();
             const double mb = 1.0 / (1024.0 * 1024.0);
             err = "forward_prefill: the output head did not fit beside a " + std::to_string(nt) +
@@ -5886,7 +5885,7 @@ bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, in
 }
 
 DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::string& err) {
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
         cudaGetLastError();
         err = "dfly_abort_reset: the device did not drain; restart the worker";
         return DflyResetResult::restart_worker;
@@ -5909,7 +5908,7 @@ bool dfly_indexer_snapshot(const DenseResidency& res, std::vector<unsigned char>
     const int32_t host[3] = {c.n_pool, c.carry, c.valid_pos};
     put(host, sizeof host);
     int32_t dev[2] = {-1, -1};
-    if (cudaDeviceSynchronize() != cudaSuccess ||
+    if (strata::hy4_flash::own::device_sync() != cudaSuccess ||
         cudaMemcpy(dev, c.counters, sizeof dev, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
         err = "dfly_indexer_snapshot: the device counters could not be read";

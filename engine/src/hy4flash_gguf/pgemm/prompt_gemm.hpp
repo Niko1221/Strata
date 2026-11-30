@@ -33,9 +33,14 @@ bool fits(int ggml_type, std::int64_t w_rows);
 /// dequantise-to-fp16 + cuBLAS (DenseGemm) is as fast at 128 tokens and about 1.2 to 3 times faster from 256 tokens up for every Q8_0 dense
 /// shape of the model, and 1.7 times faster at the 1024-token chunk; the int8 kernel only wins below ~100 tokens, and only on
 /// large matrices. The answer does not depend on the token count on purpose: a token must not get different rounding
-/// (int8 activation blocks vs fp16 inputs) because it landed in a short last chunk. K-quant dense weights (none occur in the
-/// model) stay on the int8 kernel. STRATA_PGEMM_DENSE_INT8=1 forces the int8 kernel for Q8_0 too (A/B).
+/// (int8 activation blocks vs fp16 inputs) because it landed in a short last chunk. K-quant dense weights (none occur in the model) take the
+/// cuBLAS path as well (it handles them). STRATA_PGEMM_DENSE_INT8=1 sends every dense projection to the int8 kernel (A/B).
 bool dense_fits(int ggml_type, std::int64_t w_rows, std::int64_t w_cols);
+
+/// Whether any dense projection can take the int8 prompt GEMM in this process. Only STRATA_PGEMM_DENSE_INT8=1 makes it so: dense Q8_0 goes to
+/// cuBLAS, and no dense K-quant weight occurs in the model (should one, its projection takes the cuBLAS path too, which handles K-quants).
+/// The caller (mat_ctx) allocates the int8 activation images only when this is true.
+bool dense_int8_possible();
 
 /// Bytes of `rows` quantised activation rows of `cols` values: `ceil(cols / 32)` blocks of 40 bytes (own/act_format.hpp,
 /// rule E) per row, no padding. `xq` must be 4-byte aligned (the engine's arenas are 16).

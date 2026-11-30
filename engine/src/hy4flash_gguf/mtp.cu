@@ -11,6 +11,8 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/device.hpp"
+#include "own/host_alloc.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -185,7 +187,7 @@ struct Mtp::Impl {
             p = nullptr;
         }
         void map_host(std::size_t n) {
-            const auto status = cudaHostAlloc(&host, n, cudaHostAllocMapped);
+            const auto status = cudaHostAlloc(&host, n, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped));
             if (status == cudaErrorInvalidValue && n > chunk_bytes) {
                 // Some drivers reject a single large pinned allocation under MPOL_BIND.
                 // Keep the same NUMA policy and a contiguous plane for CPU and GPU readers.
@@ -196,7 +198,7 @@ struct Mtp::Impl {
                     const std::size_t off = registered;
                     const std::size_t size = std::min(chunk_bytes, n - off);
                     auto* part = static_cast<char*>(host) + off;
-                    check(cudaHostRegister(part, size, cudaHostRegisterMapped), "register MTP weight chunk");
+                    check(cudaHostRegister(part, size, strata::hy4_flash::own::host_register_flags(cudaHostRegisterMapped)), "register MTP weight chunk");
                     registered += size;
                     void* device = nullptr;
                     check(cudaHostGetDevicePointer(&device, part, 0), "map MTP weight chunk");
@@ -333,11 +335,11 @@ struct Mtp::Impl {
         }
         const char* workers = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
         c->pool = std::make_unique<CpuExperts>(workers ? std::atoi(workers) : 8);
-        check(cudaHostAlloc((void**)&c->host, sizeof(DraftMailbox), cudaHostAllocMapped));
+        check(cudaHostAlloc((void**)&c->host, sizeof(DraftMailbox), strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));
         new (c->host) DraftMailbox{};
         check(cudaHostGetDevicePointer((void**)&c->device.mailbox, c->host, 0));
         const std::size_t io_floats = (std::size_t)(1 + g.top_k) * g.expert_dim;
-        check(cudaHostAlloc((void**)&c->io, io_floats * sizeof(float), cudaHostAllocMapped));
+        check(cudaHostAlloc((void**)&c->io, io_floats * sizeof(float), strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));
         std::fill_n(c->io, io_floats, 0.f);
         float* io_device = nullptr;
         check(cudaHostGetDevicePointer((void**)&io_device, c->io, 0));

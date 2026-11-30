@@ -82,8 +82,9 @@ struct WindowConditional {
         if(!on)return stream;
         auto checked=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(std::string("window conditional: ")+cudaGetErrorString(e));};
         // Create the side stream during eager warmup, never lazily inside capture.
-        static thread_local cudaStream_t side=nullptr;
-        if(!side)checked(cudaStreamCreateWithFlags(&side,cudaStreamNonBlocking));
+        // One side stream per device (strata::hy4_flash::own::device_side_stream: created while that device is current).
+        cudaStream_t side=strata::hy4_flash::own::device_side_stream();
+        if(!side)throw std::runtime_error("window conditional: the side stream could not be created");
         cudaStreamCaptureStatus status;cudaGraph_t graph=nullptr;
         checked(cudaStreamGetCaptureInfo(stream,&status,nullptr,&graph));
         if(status!=cudaStreamCaptureStatusActive)return stream;

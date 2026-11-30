@@ -18,6 +18,8 @@
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/cpu/expert_layout.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/device.hpp"
+#include "own/host_alloc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +34,7 @@
 #include <exception>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -94,7 +97,7 @@ bool load_pack(const std::string& pack, const std::string& shard, const Geometry
     if (const cudaError_t ce = cudaMalloc(&out.arena, out.arena_bytes); ce != cudaSuccess) {
         cudaGetLastError();
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        own::mem_info(&free_b, &total_b);
         err = "cudaMalloc(" + std::to_string(out.arena_bytes) + ") for the weight arena failed (" +
               cudaGetErrorString(ce) + "): " + std::to_string(free_b >> 20) + " MiB of " +
               std::to_string(total_b >> 20) + " MiB free";
@@ -517,6 +520,58 @@ int run(int argc, char** argv) {
         return 2;
     }
 
+    // --hy4-device N / STRATA_HY4_FLASH_DEVICE: run on that CUDA device (the guard makes it current for the whole call and puts the old one back).
+    // Not given: no cudaSetDevice at all, the engine runs on the process default exactly as before. --hy4-peer-device N /
+    // STRATA_HY4_FLASH_PEER_DEVICE only records a second device and makes the engine's pinned host memory Portable; nothing uses the peer yet.
+    std::optional<own::DeviceGuard> device_guard;
+    struct DeviceOptionsReset {
+        bool armed = false;
+        ~DeviceOptionsReset() {
+            if (armed) {
+                own::set_selected_device(-1);
+                own::set_peer_device(-1);
+                own::set_peer_portable(false);
+            }
+        }
+    } device_options_reset;
+    {
+        const auto parse_device = [&](const char* flag, const char* env, int& out) -> int {   // 0 not given, 1 ok, -1 bad
+            const char* v = flag_value(argc, argv, flag);
+            if (v == nullptr) v = std::getenv(env);
+            if (v == nullptr || *v == '\0') return 0;
+            char* end = nullptr;
+            const long d = std::strtol(v, &end, 10);
+            int n = 0;
+            if (*end != '\0' || d < 0 || cudaGetDeviceCount(&n) != cudaSuccess || d >= n) {
+                cudaGetLastError();
+                std::fprintf(stderr, "hy4_flash: %s / %s: '%s' is not a CUDA device index (this machine has %d)\n", flag, env, v, n);
+                return -1;
+            }
+            out = (int) d;
+            return 1;
+        };
+        int dev = -1, peer = -1;
+        const int r = parse_device("--hy4-device", "STRATA_HY4_FLASH_DEVICE", dev);
+        const int rp = parse_device("--hy4-peer-device", "STRATA_HY4_FLASH_PEER_DEVICE", peer);
+        if (r < 0 || rp < 0) return 2;
+        if (r > 0) {
+            device_options_reset.armed = true;
+            own::set_selected_device(dev);
+            device_guard.emplace(dev);
+        }
+        if (rp > 0) {
+            int primary = 0;
+            cudaGetDevice(&primary);
+            if (peer == primary) {
+                std::fprintf(stderr, "hy4_flash: --hy4-peer-device must differ from the engine's device (%d)\n", primary);
+                return 2;
+            }
+            device_options_reset.armed = true;
+            own::set_peer_device(peer);
+            own::set_peer_portable(true);
+        }
+    }
+
     ForwardOptions fo{};
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
@@ -894,7 +949,7 @@ int run(int argc, char** argv) {
             resident = dense_experts_complete(dense);
             if (!resident && !allow_partial) {
                 std::size_t vfree = 0, vtotal = 0;
-                cudaMemGetInfo(&vfree, &vtotal);
+                own::mem_info(&vfree, &vtotal);
                 std::fprintf(stderr,
                              "\nhy4_flash: --verify-bench needs the expert tier COMPLETE and it is not "
                              "(%zu MiB free of %zu). The tier is filled from the VRAM free at the first "
@@ -1495,7 +1550,7 @@ int run(int argc, char** argv) {
         }
         cache.len = depth;
         std::size_t vfree = 0, vtotal = 0;
-        cudaMemGetInfo(&vfree, &vtotal);
+        own::mem_info(&vfree, &vtotal);
         const auto a = summary(ar);
         std::printf("VB_CONF depth=%d reps=%d ar_steps=%d multi_exact=%d experts_resident=%d free_mib=%zu "
                     "total_mib=%zu\n",

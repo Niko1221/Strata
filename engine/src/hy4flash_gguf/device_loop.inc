@@ -83,13 +83,13 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
     try {
         sampler.prepare_loop(g.vocab_size,T,stops);
         for(auto p:{&r.stream,&r.body,&r.copy})ck(cudaStreamCreateWithFlags(p,cudaStreamNonBlocking));
-        ck(cudaHostAlloc((void**)&r.host,sizeof(LoopEngram),cudaHostAllocMapped));new(r.host)LoopEngram{};
+        ck(cudaHostAlloc((void**)&r.host,sizeof(LoopEngram),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));new(r.host)LoopEngram{};
         ck(cudaHostGetDevicePointer((void**)&r.dev,r.host,0));
-        ck(cudaHostAlloc((void**)&r.output,sizeof(LoopOutput),cudaHostAllocMapped));new(r.output)LoopOutput{};
+        ck(cudaHostAlloc((void**)&r.output,sizeof(LoopOutput),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));new(r.output)LoopOutput{};
         ck(cudaHostGetDevicePointer((void**)&r.dout,r.output,0));
         const int cols=g.engram_heads,dim=g.engram_head_dim,nb=g.trunk_blocks;
         const size_t row_count=(size_t)nb*T*cols*dim,valid_count=(size_t)nb*T*cols;
-        ck(cudaHostAlloc((void**)&r.pinned,(row_count+valid_count)*4,cudaHostAllocDefault));
+        ck(cudaHostAlloc((void**)&r.pinned,(row_count+valid_count)*4,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)));
         result={base,remaining,history.back(),0,0,0,0,0,0};
         ck(cudaMemcpy(state.p,&result,sizeof result,cudaMemcpyHostToDevice));
         ck(cudaMemcpy(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice));

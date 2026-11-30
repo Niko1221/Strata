@@ -94,7 +94,7 @@ void stop_window() {
                      c->fits,c->solves,(int)c->cost.ready(),c->cpu_total,c->pcie_total,
                      c->cpu_stall,c->pcie_stall,c->cost.a,c->cost.c,c->cost.d,c->cost.g0,c->cost.g);
     }
-    cudaStreamSynchronize(copy);cudaDeviceSynchronize();
+    cudaStreamSynchronize(copy);strata::hy4_flash::own::device_sync();
     std::fprintf(stderr,"HY4_FLASH_WINDOW_STATS layers=%llu entries=%llu unique=%llu transfers=%llu h2d_bytes=%llu\n",
         window_exec.windows,window_exec.entries,window_exec.unique,window_exec.transfers,window_exec.bytes);
 }
@@ -385,7 +385,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
         cudaStreamDestroy(copy);
         if(cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking)!=cudaSuccess)return false;
         if(!exclusive && !file.expert_pin_ready() && !window_exec.staging) {
-            if(!pool || cudaHostAlloc((void**)&window_exec.staging,kWindowStage*slot_bytes,cudaHostAllocDefault)!=cudaSuccess)
+            if(!pool || cudaHostAlloc((void**)&window_exec.staging,kWindowStage*slot_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess)
                 return false;
         }
         if (!configure_cpu_experts()) return false;
@@ -394,7 +394,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             cpu=std::make_unique<WindowCpu>();
             auto& c=*cpu;
             c.input_elements=size_t(kWindowTokens)*expert_dim;
-            if(cudaHostAlloc((void**)&c.host,c.input_elements*(1+kWindowTopK)*sizeof(float),cudaHostAllocMapped)!=cudaSuccess ||
+            if(cudaHostAlloc((void**)&c.host,c.input_elements*(1+kWindowTopK)*sizeof(float),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess ||
                cudaHostGetDevicePointer((void**)&c.device,c.host,0)!=cudaSuccess)return false;
             std::fprintf(stderr,"HY4_FLASH_WINDOW_CPU enabled cap_per_token=%d\n",cpu_max);
         }
@@ -418,7 +418,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 a->device.cpu_input=c->device;
                 a->device.cpu_parts=c->device+c->input_elements;
             }
-            if(cudaHostAlloc((void**)&a->host,sizeof(WindowMailbox),cudaHostAllocMapped)!=cudaSuccess)return false;
+            if(cudaHostAlloc((void**)&a->host,sizeof(WindowMailbox),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess)return false;
             std::memset(a->host,0,sizeof(WindowMailbox));
             if(cudaHostGetDevicePointer((void**)&a->device.mailbox,a->host,0)!=cudaSuccess ||
                cudaMalloc((void**)&a->device.index,sizeof(a->host->index))!=cudaSuccess)return false;
@@ -429,7 +429,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             a->device.scratch=window_exec.scratch.p;
             layers[il]=std::move(a);
         }
-        if(cudaGetDevice(&window_exec.device)!=cudaSuccess)return false;
+        window_exec.device=strata::hy4_flash::own::engine_device();
         int khz=0;   // cudaDevAttrClockRate is kHz, which is cycles a millisecond
         if(cudaDeviceGetAttribute(&khz,cudaDevAttrClockRate,window_exec.device)==cudaSuccess&&khz>0)
             window_exec.cycles_per_ms=khz;
