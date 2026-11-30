@@ -17,6 +17,12 @@
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
+#include "ling32_serve.hpp"
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #endif
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -71,6 +77,16 @@ int cmd_info(const std::string& file) {
     return 0;
 }
 
+// one key=value line for the launcher: arch=ling32 layers=42 vocab=157184 drafter=dfly|none images=0 tiers=A,B,C
+int cmd_info_kv(const std::string& file) {
+    Ling32File f;
+    std::string err;
+    if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=0 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    return 0;
+}
+
 int cmd_selfcheck(const std::string& file) {
     Ling32File f;
     std::string err;
@@ -109,6 +125,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 // ------------------------------------------------------------------------------------------------ the run
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
+    bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
     int gen = 0, ctx = 8192, chunk = 1024, device = 0, topk = 64;
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
@@ -475,6 +492,16 @@ void print_spec_stats(const SpecStats& s, double t_gen, size_t ntok) {
 }
 
 int cmd_run(const RunOpts& o) {
+    if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports, self-check, store logs) at stderr
+        std::fflush(stdout);
+#ifdef _WIN32
+        serve_detail::g_out = _fdopen(_dup(1), "w");
+        _dup2(2, 1);
+#else
+        serve_detail::g_out = fdopen(dup(1), "w");
+        dup2(2, 1);
+#endif
+    }
     std::string err;
     Ling32File f;
     if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -566,6 +593,43 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
+    if (o.serve) {   // the line protocol of serve (Python): INFO / READY, then GEN / STOP / QUIT
+        ServeCfg sc;
+        sc.max_ctx = o.ctx;
+        sc.chunk = o.chunk;
+        sc.layers = f.cfg().n_layers;
+        sc.vocab = V;
+        sc.eos[0] = f.cfg().eos_id;
+        sc.eos[1] = f.cfg().pad_id;
+        sc.vram_ranks = f.cfg().n_exp;   // Mode A: every routed expert is on the card
+        sc.model_base = o.model;
+        const size_t sl = sc.model_base.find_last_of("/\\");
+        if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
+        for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+#if __has_include("ling32_tier_store.hpp")   // with the tier store (f-ling32-tier merged): the plan fills INFO, the store's counters fill STAT / DONE
+        if (tiered) {
+            sc.tier = plan.mode == TierMode::B ? "B" : "C";
+            sc.vram_ranks = plan.vram_ranks;
+            sc.ram_ranks = plan.ram_ranks;
+            sc.ssd_ranks = std::max(0, f.cfg().n_exp - plan.vram_ranks - plan.ram_ranks);
+            sc.dyn_slots = plan.dyn_slots;
+            sc.lookahead_k = plan.lookahead_k;
+            sc.prefetch = plan.prefetch;
+            sc.turbo_ssd = plan.turbo_ssd;
+            ExpertStore* st = store.get();
+            sc.counters = [st]() {
+                const TierStats s = st->stats();
+                ServeCounters c;
+                c.hits = s.hit_dyn_pf;
+                c.lookups = s.uniq > s.hit_vram ? s.uniq - s.hit_vram : 0;
+                c.h2d_bytes = static_cast<double>(s.b_h2d_prefetch + s.b_h2d_demand);
+                c.ssd_bytes = static_cast<double>(s.b_ssd_prefetch + s.b_ssd_demand);
+                return c;
+            };
+        }
+#endif
+        return ling32_serve(E, sc);
+    }
     // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
     auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
@@ -1057,6 +1121,7 @@ int cmd_run(const RunOpts&) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
@@ -1077,6 +1142,7 @@ int main(int argc, char** argv) {
         else if (a == "--act") o.act_q8 = nx() == "q8";
         else if (a == "--clamp") o.clamp_after = nx() != "before";
         else if (a == "--lookahead") o.lookahead = true;
+        else if (a == "--serve") o.serve = true;
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
@@ -1148,7 +1214,7 @@ int main(int argc, char** argv) {
     }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty())) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && !o.serve)) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"
