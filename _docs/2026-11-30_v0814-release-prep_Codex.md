@@ -58,3 +58,11 @@ User request: build, overwrite-install, rewrite README, release. Scope decisions
 - `verify-0814.ps1` printed `INSTALLED_VERIFICATION_OK`. Installed version is 0.8.14; the new `0.8.14-windows-x86_64-cuda-cuda13` component sits beside the older 0.8.8/0.8.12/0.8.13 components.
 - Publishing has not been performed. `releaseQualified=false` remains; no new inference measurement was taken for 0.8.14.
 
+
+## Publication (2026-11-30 22:29)
+
+- `publish-0814.ps1` verified every `SHA256SUMS.txt` line and printed `checksums verified`; the tree was clean.
+- `git push origin HEAD:main` advanced `ab631e1af..e2010aa3f`; immutable tag `v0.8.14` created and pushed; mutable `latest` forced from `6bc148d44` to `d921363b7`; `gh release create` exited 0.
+- `gh release view v0.8.14 --repo zapabob/Strata`: draft=false, prerelease=false, immutable=true, published `2026-11-30T13:29:42Z`, URL `https://github.com/zapabob/Strata/releases/tag/v0.8.14`, 11 assets (installer, tar.7z, standard 0.8.5 engine, Inkling 0.8.14 component, SHA256SUMS, BUNDLE-SHA256SUMS, INSTALL-v0814, frozen-assets, build-complete, inkling-component, native-build-source).
+- Anonymous-download readback was not performed for the new assets. `releaseQualified=false` remains; no 0.8.14 inference measurement was taken.
+
