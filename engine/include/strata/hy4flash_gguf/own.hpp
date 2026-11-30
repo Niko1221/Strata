@@ -12,7 +12,29 @@
 #define STRATA_HY4_NAP(ns) __nanosleep(ns)
 #endif
 
+#include <atomic>
+
 namespace strata::hy4_flash::own {
+
+/// Acquire load / release store of a flag word shared with another thread or a device (host code; MSVC has no
+/// __atomic_* builtins, and its volatile accesses are ordered by the fences here).
+template <class T> inline T load_acquire(const volatile T* p) {
+#if defined(_MSC_VER)
+    const T v = *p;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+template <class T> inline void store_release(volatile T* p, T x) {
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+    *p = x;
+#else
+    __atomic_store_n(p, x, __ATOMIC_RELEASE);
+#endif
+}
 
 /// out[r][c] = x[r][c] * rsqrt(mean_c(x[r][c]^2) + eps) * (w ? w[c] : 1) for `rows` rows of `cols` floats.
 /// `out` may be `x` (in place). fp32 throughout; the sum of squares is a fixed-shape reduction (one block a row), so a

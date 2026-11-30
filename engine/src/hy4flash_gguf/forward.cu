@@ -946,8 +946,8 @@ struct ExpertSlices {
     }
 
 
-    static uint32_t flag_load(const volatile uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-    static void flag_store(volatile uint32_t* p, uint32_t x) { std::atomic_thread_fence(std::memory_order_seq_cst); __atomic_store_n(p, x, __ATOMIC_RELEASE); }
+    static uint32_t flag_load(const volatile uint32_t* p) { return own::load_acquire(p); }
+    static void flag_store(volatile uint32_t* p, uint32_t x) { std::atomic_thread_fence(std::memory_order_seq_cst); own::store_release(p, x); }
 
     // CPU metadata has exactly one owner during decode. Claim every existing reader before CLOCK
     // chooses any write destination; router rank order must not make a later hit evictable.
