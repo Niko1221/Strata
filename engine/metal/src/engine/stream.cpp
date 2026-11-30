@@ -2,7 +2,6 @@
 #include "geo.h"
 #include "stream.h"
 
-#include "ref_quant.h"
 #include "arena_budget.h"
 
 #include <sys/sysctl.h>

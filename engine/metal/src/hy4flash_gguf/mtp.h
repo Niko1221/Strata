@@ -25,7 +25,7 @@
 // profile are not touched - with F_NOCACHE preads on persistent threads.  A draft step needs 16 of them.
 //
 // QUANTIZED BY DEFAULT (for the draft only): the block's matrices and a copy of the output head run as Q8_0
-// (ggml's reference quantizer), the experts from models/derived/<model>/mtp_experts_q8_0.bin, built on the first
+// (hy4q::quantize_q8_0, FORMAT-SPEC section 7), the experts from models/derived/<model>/mtp_experts_q8_0.bin, built on the first
 // run (3.85 GB; bound to the shard's size and mtime).  HY4_FLASH_MTP_QUANT=bf16 / HY4_FLASH_MTP_HEAD=bf16 turn it off.  It
 // changes the drafts at most, never the output: the verify is the trunk's own.
 #pragma once

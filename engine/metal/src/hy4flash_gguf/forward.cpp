@@ -7,7 +7,7 @@
 
 #include "attn.h"
 
-#include "ref_quant.h"
+#include "own_quant.h"
 
 #include <algorithm>
 #include <array>
@@ -372,7 +372,7 @@ struct Forward::Impl {
         if (moe_mm_mode() == MoeMm::Off || T <= Forward::kMaxWindow || mm_tiles.ptr == nullptr) return false;
         if (nch > 4 || (size_t) o >= m->experts.size()) return false;
         const ExpertSlices& es = m->experts[(size_t) o];
-        return es.type[kGate] == ref::IQ2_XXS && es.type[kUp] == ref::IQ2_XXS && es.type[kDown] == ref::Q4_K;
+        return es.type[kGate] == hy4q::IQ2_XXS && es.type[kUp] == hy4q::IQ2_XXS && es.type[kDown] == hy4q::Q4_K;
     }
     const MoeMmF32& moe_mm(int gu_type, int d_type) {
         const std::pair<int, int> k{gu_type, d_type};
@@ -402,7 +402,7 @@ struct Forward::Impl {
         const std::array<uint64_t, 3> k{(uint64_t) type, n_in, n_out};
         auto it = gemv_.find(k);
         if (it == gemv_.end())
-            it = gemv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) ref::row_bytes(type, (int) n_in),
+            it = gemv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, (int) n_in),
                                                GemvHeads{}, /*allow_mm=*/true))
                      .first;
         return it->second;
@@ -414,7 +414,7 @@ struct Forward::Impl {
         if (it == gemvh_.end())
             it = gemvh_
                      .emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out,
-                                              (uint32_t) ref::row_bytes(type, (int) n_in), h, /*allow_mm=*/true))
+                                              (uint32_t) hy4q::row_bytes(type, (int) n_in), h, /*allow_mm=*/true))
                      .first;
         return it->second;
     }
@@ -595,7 +595,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     mm_all = moe_mm_mode() != MoeMm::Off && n_trunk_ord > 0 && (size_t) n_trunk_ord <= mm.experts.size();
     for (int32_t o = 0; mm_all && o < n_trunk_ord; ++o) {
         const ExpertSlices& es = mm.experts[(size_t) o];
-        if (es.type[kGate] != ref::IQ2_XXS || es.type[kUp] != ref::IQ2_XXS || es.type[kDown] != ref::Q4_K)
+        if (es.type[kGate] != hy4q::IQ2_XXS || es.type[kUp] != hy4q::IQ2_XXS || es.type[kDown] != hy4q::Q4_K)
             mm_all = false;
     }
     if (mm_all) msub = tcap;
@@ -1078,7 +1078,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
     // replaces - gemv.metal's note on function constants 10-12); then the rotated tail is copied in beside it
     const gguf::Tensor* kb = b.t[W_K_B];
     const uint32_t nope = (uint32_t) (qk - rope_dim);
-    const size_t kb_head = (size_t) kv_lora * ref::row_bytes(kb->type, (int) nope);
+    const size_t kb_head = (size_t) kv_lora * hy4q::row_bytes(kb->type, (int) nope);
     gvh(kb->type, nope, (uint32_t) kv_lora, GemvHeads{(uint32_t) kb_head, (uint32_t) qk, (uint32_t) kv_w})
         .append_heads(ds, m->dense, kb->offset, qb, H * (uint32_t) qk, Q, H * (uint32_t) kv_w, 0, uT, H);
     {
@@ -1295,7 +1295,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
 
     // kqv = wv_b[h] . o[h]
     const gguf::Tensor* vb = b.t[W_V_B];
-    const size_t vb_head = (size_t) v_mla * ref::row_bytes(vb->type, kv_lora);
+    const size_t vb_head = (size_t) v_mla * hy4q::row_bytes(vb->type, kv_lora);
     gvh(vb->type, (uint32_t) kv_lora, (uint32_t) v_mla,
         GemvHeads{(uint32_t) vb_head, (uint32_t) kv_lora, (uint32_t) v_mla})
         .append_heads(ds, m->dense, vb->offset, attn_o, H * (uint32_t) kv_lora, kqv, H * (uint32_t) v_mla, 0, uT, H);
@@ -1399,8 +1399,8 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         ma.down_off = m->stream.down_in_slot(b.ordinal);
         ma.gu_stride = 16384;   // the arena addresses a slot by its 16 KiB page (stream.h's smap)
         ma.d_stride = 16384;
-        ma.gu_row = (uint32_t) ref::row_bytes(es.type[kGate], latent);
-        ma.d_row = (uint32_t) ref::row_bytes(es.type[kDown], expert_ff);
+        ma.gu_row = (uint32_t) hy4q::row_bytes(es.type[kGate], latent);
+        ma.d_row = (uint32_t) hy4q::row_bytes(es.type[kDown], expert_ff);
         ma.n_latent = (uint32_t) latent;
         ma.n_ff = (uint32_t) expert_ff;
         ma.topk = (uint32_t) topk;
@@ -2144,11 +2144,11 @@ std::string Forward::Impl::engram_rows_for(int block_id, int T) {
 
 /// hc_init: ONE embedding broadcast into all hc streams (hy-v4-flash.cpp:1241-1244, head.cu's note - not a
 /// per-stream projection).  The rows are dequantized here rather than on the GPU: a window is at most 8 rows of
-/// 3072 Q8_0 values, and `ref::dequant` is ggml's own arithmetic (d * q), so the result is the reference's.
+/// 3072 Q8_0 values, and `hy4q::dequant_row` is FORMAT-SPEC section 2 (d * q in float32, exact), so the result is the spec's.
 std::string Forward::Impl::embed_window(const int32_t* all_tokens, int T) {
     const gguf::Tensor* te = m->find("token_embd.weight");
     if (te == nullptr) return "no tensor token_embd.weight";
-    const size_t rb = ref::row_bytes(te->type, n_embd);
+    const size_t rb = hy4q::row_bytes(te->type, n_embd);
     std::vector<float> row((size_t) n_embd);
     std::vector<uint8_t> raw(rb);
     float* dst = hcA.as<float>();
@@ -2158,7 +2158,7 @@ std::string Forward::Impl::embed_window(const int32_t* all_tokens, int T) {
         // the row's bytes from the dense buffer or, when token_embd is not resident (model.h on_file), the file
         if (!m->tensor_bytes("token_embd.weight", (uint64_t) tok * rb, rb, raw.data()))
             return "cannot read row " + std::to_string(tok) + " of token_embd.weight";
-        ref::dequant(te->type, raw.data(), row.data(), (size_t) n_embd);
+        hy4q::dequant_row(te->type, raw.data(), row.data(), (size_t) n_embd);
         // A picture's positions take the tower's row instead of the placeholder token's embedding, into all
         // four hyper-connection planes exactly as the token embedding goes.  Done here rather than with a
         // kernel because hcA is shared host-visible memory: upstream needs a scatter kernel only because

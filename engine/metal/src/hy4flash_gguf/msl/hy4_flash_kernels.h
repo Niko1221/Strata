@@ -47,7 +47,11 @@ inline bool prefill_moe_mm_on() { return std::string(prefill_moe_mm_name()) != "
 
 inline std::vector<std::string> hy4_flash_kernel_files() {
     const std::string d = kernel_dir() + "/";
-    std::vector<std::string> f{d + "hy4_flash_fp.metal", "quant.metal", "units.metal", "gemv.metal",
+    // The block formats come from this engine's own files (hy4_flash_iq2xxs_grid.metal, hy4_flash_quant.metal,
+    // hy4_flash_units.metal, hy4_flash_gemv.metal, written from FORMAT-SPEC.md); the shared quant.metal / units.metal /
+    // gemv.metal and the quant header they need are not compiled into this library (hy4_flash_prelude() says so).
+    std::vector<std::string> f{d + "hy4_flash_fp.metal", d + "hy4_flash_iq2xxs_grid.metal", d + "hy4_flash_quant.metal",
+                               d + "hy4_flash_units.metal", d + "hy4_flash_gemv.metal",
                                d + "hy4_flash_common.metal", d + "hy4_flash_norm.metal", d + "hy4_flash_rope.metal",
                                d + "hy4_flash_act.metal", d + "hy4_flash_hc.metal", d + "hy4_flash_moe.metal",
                                d + "hy4_flash_router.metal", d + "hy4_flash_indexer.metal", d + "hy4_flash_attn.metal",
@@ -67,9 +71,10 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
     return f;
 }
 
-// Prepended to the source.  Empty: ggml-common.h is wanted (quant.metal's grids), and nothing is configured by a
-// define - the window size is a function constant and the shapes are arguments.
-inline std::string hy4_flash_prelude() { return ""; }
+// Prepended to the source.  NO_GGML_COMMON: the runtime must not prepend the shared quant header (this library has its own
+// tables, generated from the spec's data); nothing else is configured by a define - the window size is a function constant
+// and the shapes are arguments.
+inline std::string hy4_flash_prelude() { return "#define NO_GGML_COMMON\n"; }
 
 // ---- the dense GEMV, f32 activations ------------------------------------------------------------------------------
 // gemv.metal holds acc[NR][8], so one dispatch covers at most 8 tokens; prefill therefore runs ceil(T / 8) of them,

@@ -5,7 +5,8 @@
 //     shards.  It is the only one that may touch shard 2, whose single tensor is the 59 GiB Engram table in
 //     F8_E4M3 (ggml type 43).
 //   * `gguf::File` (metal/src/gguf_lite.h) gives the TENSOR OFFSETS, and only for SHARD 1: its
-//     `ref::block_bytes` calls `std::exit(2)` on a type it does not know, and 43 is one of those.
+//     block geometry is own_quant.h's (hy4q::block_bytes), which knows 43 for the size only; the Engram table is read by
+//     strata::GgufModel and never by this reader.
 //
 // WHAT IS RESIDENT AND WHAT IS NOT.  `load_dense` reads everything but the routed experts into one anonymous
 // Metal buffer with F_NOCACHE preads (no file cache, so the pages are the engine's and nothing else's), and
