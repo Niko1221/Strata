@@ -49,3 +49,12 @@ User request: build, overwrite-install, rewrite README, release. Scope decisions
 
 1. Commit the release-prepared tree, adapt the 0.8.13 build scripts to 0.8.14, and after the restart re-check admission gates.
 2. Build native + app, package, bundle, checksum, overwrite-install, verify installed app and profiles, then publish tag/assets.
+
+## Build and overwrite-install results (2026-11-30 22:25)
+
+- `build-0814.ps1` finished with `BUILD_EXIT=0`. Native engine rebuilt with five jobs; component packaged for sm_86/sm_120/sm_120a; Tauri `verify-release.mjs` accepted `Hakua 0.8.14, engine 0.8.5, Control 0.6.4`; NSIS installer and offline bundle created.
+- A stale `INSTALL-v0813.txt` name in the generated bundle script was corrected; the bundle was rebuilt and now contains `INSTALL-v0814.txt`. Public `SHA256SUMS.txt`: installer `73c049707be3ad0084f8f10e47ed4d4c15add8109918ab0c7207345ac8158e64`, tar.7z `ac1619c5969e0ec23dec5790255bf97925da530f3571195cf2c6aa8a8911a9ef`, Inkling component `7488267aac1a7ba8dacff60f03972071c78c900e970f64c921fc825fdc219ab4`.
+- The running `strata-desktop` was closed gracefully, then `install-0814.ps1` finished with `INSTALL_EXIT=0`. Receipt `overwrite-installed.json`: version 0.8.14, installerExit 0, app SHA-256 `E5CFC151E8E036F977AF5CD59DF1BBB18D77280C44F6DC4C0C3C553E43A73349`, engine SHA-256 `BBCEC28E1E86D6BC0DA5E1B951617E8B8B392DD93F41227855536948B2A29124`; three profile files preserved byte-for-byte.
+- `verify-0814.ps1` printed `INSTALLED_VERIFICATION_OK`. Installed version is 0.8.14; the new `0.8.14-windows-x86_64-cuda-cuda13` component sits beside the older 0.8.8/0.8.12/0.8.13 components.
+- Publishing has not been performed. `releaseQualified=false` remains; no new inference measurement was taken for 0.8.14.
+
