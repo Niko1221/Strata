@@ -13,8 +13,15 @@
 //       prompt + the first `tf` of cont_ids (decode steps one token at a time) and the greedy continuation, written to DIR/<id>.tf.bin / <id>.gen.json.
 #include "strata/ling32/ling32_file.hpp"
 #include "strata/ling32/ling32_selfcheck.hpp"
+#include "strata/ling32/ling32_tier_planner.hpp"
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
+#include "ling32_tier_store.hpp"
+#endif
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 #endif
 
 #include <algorithm>
@@ -119,6 +126,12 @@ struct RunOpts {
     int tc_moe_min_n = 0;               // --tc-moe N (0 = off)
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
+    // memory tiers (P2): --tier auto|vram|hybrid|nvme, --vram-budget-gib, --ram-budget-gib, --turbo-ssd, --prefetch on|off, --prefetch-width, --io-qd, --miss zc|stage
+    std::string tier = "auto";
+    double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
+    bool turbo_ssd = false, prefetch = true, miss_stage = false, plan_table = false, plan_only = false;
+    int prefetch_width = 16, io_qd = 16, prefill_budget = 192;
+    int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     int mla_kernel = 0;                 // --mla-kernel old|simt|tc|tcfast
     bool latent_f16 = false;           // --latent f16 (default f32)
@@ -135,6 +148,117 @@ std::vector<int> parse_ids(const std::string& s) {
         else if (!t.empty()) { v.push_back(std::atoi(t.c_str())); t.clear(); }
     }
     return v;
+}
+
+// ------------------------------------------------------------------------------------------------ the memory-tier plan
+uint64_t host_ram_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPhys) : 0;
+#else
+    if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, mi))
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+        std::fclose(mi);
+        return static_cast<uint64_t>(kb) * 1024ull;
+    }
+    return 0;
+#endif
+}
+
+constexpr double kGiB = 1073741824.0;
+
+TierRequestOpts make_request(const RunOpts& o) {
+    TierRequestOpts rq;
+    rq.tier = o.tier == "vram" ? TierRequest::Vram : o.tier == "hybrid" ? TierRequest::Hybrid : o.tier == "nvme" ? TierRequest::Nvme : TierRequest::Auto;
+    rq.vram_budget = static_cast<uint64_t>(o.vram_budget_gib * kGiB);
+    rq.ram_budget = static_cast<uint64_t>(o.ram_budget_gib * kGiB);
+    rq.turbo_ssd = o.turbo_ssd;
+    rq.prefetch = o.prefetch;
+    rq.prefetch_width = o.prefetch_width;
+    rq.io_qd = o.io_qd;
+    return rq;
+}
+
+// What the engine needs on the card besides the slabs: the trunk (Section 1 without the drafter and the sq.* tables, plus the MLA split), the latent cache, the chunk.
+TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
+    TierSizes sz;
+    uint64_t trunk = 0;
+    for (const auto& kv : f.man().trunk) {
+        if (kv.first.rfind("model.dfly.", 0) == 0 || kv.first.rfind("sq.", 0) == 0) continue;
+        trunk += kv.second.bytes;
+    }
+    sz.trunk_bytes = trunk + 56ull * 1048576ull;
+    sz.lookahead_bytes = static_cast<uint64_t>(51.25 * 1048576.0);
+    sz.latent_bytes = static_cast<uint64_t>(o.ctx) * 7 * 576 * 4;
+    sz.chunk = o.chunk;
+    sz.vocab = f.cfg().V;
+    sz.hidden = f.cfg().D;
+    return sz;
+}
+
+bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64_t ram_avail, TierPlan& plan, RankTable& rt, std::string& err) {
+    const auto& dir = f.reader().expert_directory();
+    if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) return false;
+    TierHardware hw;
+    hw.vram_bytes = vram_free;
+    hw.ram_bytes = ram_avail;
+    plan = plan_tier(hw, make_request(o), rt, make_sizes(f, o));
+    if (!plan.ok) { err = plan.error; return false; }
+    if (o.force_vram_ranks >= 0 || o.force_ram_ranks >= 0 || o.force_dyn >= 0 || o.force_ring >= 0) {   // tests and experiments: choose the split by hand
+        const int vr = o.force_vram_ranks >= 0 ? std::min(o.force_vram_ranks, rt.n_exp) : plan.vram_ranks;
+        const int rr = o.force_ram_ranks >= 0 ? std::min(o.force_ram_ranks, rt.n_exp - vr) : (plan.mode == TierMode::C ? plan.ram_ranks : rt.n_exp - vr);
+        plan.vram_ranks = vr;
+        plan.ram_ranks = rr;
+        plan.vram_prefix_bytes = rt.bytes_of_ranks(vr);
+        plan.ram_prefix_bytes = rt.bytes_of_ranks(vr + rr) - plan.vram_prefix_bytes;
+        plan.ssd_bytes = rt.total - plan.vram_prefix_bytes - plan.ram_prefix_bytes;
+        plan.mode = vr >= rt.n_exp ? TierMode::A : plan.ssd_bytes == 0 ? TierMode::B : TierMode::C;
+        plan.lookahead_k = plan.mode == TierMode::A ? 0 : plan.mode == TierMode::B ? 2 : 4;
+        plan.prefetch = plan.mode != TierMode::A && o.prefetch;
+        if (o.force_dyn >= 0) plan.dyn_slots = o.force_dyn;
+        else if (plan.dyn_slots < 24) plan.dyn_slots = 24;
+        plan.slot_bytes = rt.max_slab;
+        plan.dyn_bytes = static_cast<uint64_t>(plan.dyn_slots) * rt.max_slab;
+        plan.ring_slots = plan.mode == TierMode::C ? (o.force_ring >= 0 ? o.force_ring : std::max(plan.ring_slots, 40)) : 0;
+        plan.ring_bytes = static_cast<uint64_t>(plan.ring_slots) * rt.max_slab;
+        plan.notes.push_back("the split was forced by --force-* options");
+    }
+    return true;
+}
+
+// strata-ling32 --plan FILE [--tier ..] [--vram-budget-gib N] [--ram-budget-gib N] [--hw-vram-gib N --hw-ram-gib N | --plan-table]: what the planner would do
+int cmd_plan(const RunOpts& o) {
+    std::string err;
+    Ling32File f;
+    if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    const auto& dir = f.reader().expert_directory();
+    RankTable rt;
+    if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("Section 4: %.2f GiB, %d ranks x %d layers, slab %.2f..%.2f MiB; ranks are %.1f..%.1f MiB per layer-set (rank 0 %.1f, rank 511 %.1f)\n", rt.total / kGiB, rt.n_exp, rt.n_moe,
+                rt.min_slab / 1048576.0, rt.max_slab / 1048576.0, (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0,
+                (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0);
+    for (int r : {1, 23, 50, 71, 125, 178, 256, 512}) std::printf("  prefix of %3d ranks: %7.3f GiB\n", r, rt.bytes_of_ranks(r) / kGiB);
+    const TierSizes sz = make_sizes(f, o);
+    std::printf("engine sizes: trunk %.2f GiB, latent cache %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
+    auto show = [&](double vg, double rg, const RunOpts& oo) {
+        TierHardware hw;
+        hw.vram_bytes = static_cast<uint64_t>(vg * kGiB);
+        hw.ram_bytes = static_cast<uint64_t>(rg * kGiB);
+        const TierPlan p = plan_tier(hw, make_request(oo), rt, make_sizes(f, oo));
+        std::printf("  card %5.1f GiB + RAM %6.1f GiB: %s\n", vg, rg, p.describe().c_str());
+        for (const auto& n : p.notes) std::printf("      note: %s\n", n.c_str());
+    };
+    if (o.plan_table) {
+        for (double vg : {8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 96.0})
+            for (double rg : {16.0, 32.0, 64.0, 128.0}) show(vg, rg, o);
+    } else {
+        show(o.hw_vram_gib > 0 ? o.hw_vram_gib : 24.0, o.hw_ram_gib > 0 ? o.hw_ram_gib : static_cast<double>(host_ram_available()) / kGiB, o);
+    }
+    return 0;
 }
 
 struct Sampler {
@@ -262,9 +386,30 @@ int cmd_run(const RunOpts& o) {
         std::printf("Section 5 self-check: %s (max relative error %.2e)\n", r.ok ? "PASS" : "FAIL", r.max_rel_err);
         if (!r.ok) { std::fprintf(stderr, "strata-ling32: %s\n", r.error.c_str()); return 1; }
     }
+    // ---- the memory tiers (P2): plan from what the card and the RAM have and from the overrides
+    TierPlan plan;
+    RankTable rt;
+    bool tiered = false;
+    {
+        cudaSetDevice(o.device);
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        cudaDeviceProp prop;
+        const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
+        const bool asked = o.tier == "hybrid" || o.tier == "nvme";
+        if (!o.map_experts && (!integrated || asked)) {
+            std::string perr;
+            if (!make_plan(f, o, fr, host_ram_available(), plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
+            std::printf("%s\n", plan.describe().c_str());
+            for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
+            tiered = plan.mode != TierMode::A;
+        }
+    }
     GpuModel M;
     LoadOptions lo;
-    lo.load_lookahead = o.lookahead;
+    lo.load_lookahead = o.lookahead || (tiered && plan.prefetch);
+    if (tiered) lo.lookahead_ks = plan.lookahead_k == 4 ? 2 : 1;
+    lo.load_experts = !tiered;
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
     lo.lock_mapped = o.lock_mapped;
@@ -273,13 +418,25 @@ int cmd_run(const RunOpts& o) {
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
+    std::unique_ptr<ExpertStore> store;
+    if (tiered) {
+        StoreOptions so;
+        so.device = o.device;
+        so.max_tokens = o.chunk;
+        so.zero_copy = !o.miss_stage;
+        so.prefill_budget = o.prefill_budget;
+        store = ExpertStore::create(f, M, plan, rt, so, err);
+        if (!store) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("tier store ready: %.2f GiB on the card, %.2f GiB pinned, start-up fill %.1f s\n", store->gpu_bytes() / kGiB, store->pinned_bytes() / kGiB, store->stats().load_s);
+    }
     Ling32Engine E;
     EngineOptions eo;
     eo.act_q8 = o.act_q8;
     eo.clamp_after_silu = o.clamp_after;
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
-    eo.lookahead = o.lookahead;
+    eo.lookahead = o.lookahead || (tiered && plan.prefetch);
+    if (tiered) { eo.lookahead_ks = plan.lookahead_k == 4 ? 2 : 1; eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
     eo.kda_chunked = !o.kda_seq;
     eo.profile = o.profile;
@@ -294,6 +451,10 @@ int cmd_run(const RunOpts& o) {
     eo.mla_kernel = o.mla_kernel;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (store) {
+        E.set_expert_provider(store.get());
+        E.set_demand_sink(plan.prefetch ? static_cast<DemandSink*>(store.get()) : nullptr);
+    }
     size_t fr = 0, tot = 0;
     cudaMemGetInfo(&fr, &tot);
     std::printf("ready in %.1f s; GPU memory %.2f / %.2f GiB used; activations %s, SwiGLU clamp %s silu\n", now_s() - t0, (tot - fr) / 1073741824.0, tot / 1073741824.0, o.act_q8 ? "Q8_1" : "float32",
@@ -317,6 +478,7 @@ int cmd_run(const RunOpts& o) {
             const int tf = j.get("tf") ? static_cast<int>(j.at("tf").i()) : 64;
             // teacher-forced: the prompt (all positions), then the first `tf` continuation tokens one decode step at a time
             E.reset();
+            if (store) store->reset_stats();
             const double ta = now_s();
             const int K = o.topk;
             std::vector<int32_t> tid;
@@ -398,6 +560,7 @@ int cmd_run(const RunOpts& o) {
             std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.0f tok/s), %d fed back %.1f tok/s, generated %zu tokens at %.1f tok/s%s\n", id.c_str(), prompt.size(), t_pre,
                         prompt.size() / std::max(1e-9, t_pre), nfed, nfed / std::max(1e-9, t_dec), gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen), nan ? "  NaN/Inf IN LOGITS" : "");
             if (o.profile) std::printf("[%s: greedy decode of %zu tokens]\n%s", id.c_str(), gen_ids.size(), E.profile_report().c_str());
+            if (store) std::printf("%s\n", store->report().c_str());
             ++n_jobs;
         }
         std::printf("%d jobs done\n", n_jobs);
@@ -411,6 +574,7 @@ int cmd_run(const RunOpts& o) {
         for (const std::string& cn : cfgs) {
             EngineOptions e2 = eo;
             RunOpts o2 = o;
+            bool pf_on = plan.prefetch;
             std::stringstream ps(cn);
             std::string part;
             while (std::getline(ps, part, '+')) {
@@ -421,6 +585,12 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "q8") e2.act_q8 = true;
+                else if (part == "pfon" || part == "pfoff") {   // tiers: lookahead prefetch on / off (the A/B switch, in one process, same caches)
+                    if (!store) { std::fprintf(stderr, "strata-ling32: config '%s' needs a tiered run\n", part.c_str()); return 2; }
+                    pf_on = part == "pfon";
+                    if (pf_on && !plan.prefetch) { std::fprintf(stderr, "strata-ling32: pfon needs --prefetch on\n"); return 2; }
+                    e2.lookahead = pf_on || o.lookahead;
+                }
                 else if (part.rfind("chunk", 0) == 0) { o2.chunk = std::max(1, std::atoi(part.c_str() + 5)); e2.max_tokens = o2.chunk; }
                 else if (part != "base") { std::fprintf(stderr, "strata-ling32: unknown config part '%s'\n", part.c_str()); return 2; }
             }
@@ -428,6 +598,10 @@ int cmd_run(const RunOpts& o) {
             Ling32Engine Ek;
             if (!Ek.init(M, e2, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
             Ek.opt.capture = false;
+            if (store) {
+                Ek.set_expert_provider(store.get());
+                Ek.set_demand_sink(pf_on ? static_cast<DemandSink*>(store.get()) : nullptr);
+            }
             std::printf("=== config %s\n", cn.c_str());
             const std::string outdir = (cfgs.size() == 1 && cn == "base") ? o.out : o.out + "/" + cn;
             const int rc = run_jobs(Ek, o2, outdir);
@@ -502,6 +676,12 @@ int cmd_run(const RunOpts& o) {
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
     if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+    if (store) {
+        std::printf("%s\n", store->report().c_str());
+        size_t fr2 = 0, tot2 = 0;
+        cudaMemGetInfo(&fr2, &tot2);
+        std::printf("GPU memory in use at the end: %.2f GiB\n", (tot2 - fr2) / kGiB);
+    }
     return 0;
 }
 
@@ -547,6 +727,23 @@ int main(int argc, char** argv) {
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
+        else if (a == "--tier") o.tier = nx();
+        else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());
+        else if (a == "--ram-budget-gib") o.ram_budget_gib = std::atof(nx().c_str());
+        else if (a == "--turbo-ssd") o.turbo_ssd = true;
+        else if (a == "--prefetch") o.prefetch = nx() != "off";
+        else if (a == "--prefetch-width") o.prefetch_width = std::atoi(nx().c_str());
+        else if (a == "--prefill-prefetch") o.prefill_budget = std::atoi(nx().c_str());
+        else if (a == "--io-qd") o.io_qd = std::atoi(nx().c_str());
+        else if (a == "--miss") o.miss_stage = nx() == "stage";
+        else if (a == "--plan") { o.model = nx(); o.plan_only = true; }
+        else if (a == "--plan-table") o.plan_table = true;
+        else if (a == "--force-vram-ranks") o.force_vram_ranks = std::atoi(nx().c_str());
+        else if (a == "--force-ram-ranks") o.force_ram_ranks = std::atoi(nx().c_str());
+        else if (a == "--force-dyn-slots") o.force_dyn = std::atoi(nx().c_str());
+        else if (a == "--force-ring-slots") o.force_ring = std::atoi(nx().c_str());
+        else if (a == "--hw-vram-gib") o.hw_vram_gib = std::atof(nx().c_str());
+        else if (a == "--hw-ram-gib") o.hw_ram_gib = std::atof(nx().c_str());
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
         else if (a == "--layer-out") o.layer_out = nx();
@@ -561,6 +758,9 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
+    if (o.plan_only) return cmd_plan(o);
+    if (o.turbo_ssd) { std::fprintf(stderr, "strata-ling32: --turbo-ssd (the covered-mass renormalisation) is not implemented in this build; the exact path is the only one\n"); return 2; }
+    if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"

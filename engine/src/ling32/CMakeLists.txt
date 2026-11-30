@@ -39,6 +39,7 @@ endif()
 add_library(ling32_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/quant/sk_codecs.cpp
+  ${engine_root}/src/platform/direct_file.cpp
   ling32_file.cpp
   ling32_selfcheck.cpp)
 target_include_directories(ling32_core PUBLIC ${engine_root}/include ${_zstd_inc})
@@ -70,8 +71,9 @@ endfunction()
 
 ling32_cpu_test(ling32_reader_test ${_fixture})
 ling32_cpu_test(ling32_codec_test ${_tests_dir}/data ${_fixture} ${CMAKE_BINARY_DIR}/codec_vectors)
+ling32_cpu_test(ling32_tier_planner_test ${_fixture})
 if(Python3_FOUND)
-  set_tests_properties(ling32_reader_test PROPERTIES FIXTURES_REQUIRED ling32_fixture)
+  set_tests_properties(ling32_reader_test ling32_tier_planner_test PROPERTIES FIXTURES_REQUIRED ling32_fixture)
   set_tests_properties(ling32_codec_test PROPERTIES FIXTURES_REQUIRED "ling32_fixture;ling32_codec_vectors")
 endif()
 
@@ -80,7 +82,7 @@ if(LING32_CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  add_library(ling32_gpu STATIC ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_model.cu ling32_engine.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
+  add_library(ling32_gpu STATIC ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_model.cu ling32_engine.cu ling32_tier_store.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
   target_include_directories(ling32_gpu PUBLIC ${engine_root}/include ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(ling32_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>)
   target_link_libraries(ling32_gpu PUBLIC ling32_core CUDA::cudart)

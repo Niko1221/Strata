@@ -1,0 +1,865 @@
+// src/ling32/ling32_tier_store.cu - see ling32_tier_store.hpp
+#include "ling32_tier_store.hpp"
+
+#include "strata/core/dma_batch.hpp"
+#include "strata/platform/direct_file.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace strata::ling32 {
+
+namespace {
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+bool cu(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string(what) + ": " + cudaGetErrorString(e);
+    return false;
+}
+constexpr uint64_t kPiece = 32ull << 20;   // start-up read size
+[[noreturn]] void fatal(const std::string& m) {
+    std::fprintf(stderr, "strata-ling32 tier store: FATAL: %s\n", m.c_str());
+    std::fflush(stderr);
+    std::abort();
+}
+}  // namespace
+
+struct ExpertStore::Impl {
+    const Ling32File& f;
+    const GpuModel& m;
+    TierPlan plan;
+    StoreOptions so;
+    int E = 0, first_k = 0, top_k = 8, n_gi = 0;
+    uint64_t sec4_off = 0, vp = 0, rp = 0, slot_bytes = 0;
+    const std::vector<ExpertDesc>& ed;
+
+    // memory
+    uint8_t* vram = nullptr;
+    uint8_t* host = nullptr;         // warm prefix, pinned
+    uint8_t* dynb = nullptr;
+    uint8_t* ringb = nullptr;        // pinned
+    const uint8_t** d_tab = nullptr; // device table [n_gi]
+    std::vector<const uint8_t**> h_tab;   // pinned, one [E] window per pass
+    int* h_ridx = nullptr;           // pinned
+    cudaStream_t pf = nullptr;
+    uint64_t gpu_alloc = 0, pinned_alloc = 0;
+    platform::DirectFile df;
+
+    // state (mu)
+    std::mutex mu;
+    std::condition_variable cv;
+    struct Dyn {
+        int gi = -1;
+        uint8_t state = 0;           // 0 empty, 1 loading (copy not enqueued yet), 2 loaded (copy enqueued; ev recorded when pf)
+        bool pf = false, used = false, ev_valid = false;
+        uint64_t tag = 0;
+        int pass_used = 0, fwd = -1, layer = -1;
+        cudaEvent_t ev = nullptr;
+    };
+    struct Ring {
+        int gi = -1;
+        uint8_t state = 0;           // 0 free, 1 reading, 2 filled, 3 copying out (ev)
+        bool promote = false, ev_valid = false;
+        uint64_t tag = 0;
+        int pass_used = 0, fwd = -1, layer = -1;
+        cudaEvent_t ev = nullptr;
+    };
+    std::vector<Dyn> dyn;
+    std::vector<Ring> ring;
+    std::vector<int> dyn_of, ring_of;
+    uint64_t step = 0;
+    int cur_layer = -1, fwd_id = 0, cur_tokens = 0;
+    TierStats S;
+
+    // the current layer
+    struct Item {
+        int eid = 0, gi = 0, count = 0, kind = 0;  // kind: 0 vram, 1 dyn hit, 2 zc host, 3 zc ring, 4 stage
+        uint64_t off = 0, bytes = 0;
+        const uint8_t* ptr = nullptr;
+        int dslot = -1, rslot = -1, group = 0;
+        bool src_host = false;
+        cudaEvent_t wait_ev = nullptr;
+    };
+    std::vector<Item> items;
+    std::vector<std::vector<int>> groups;   // stage items per group (item indices)
+    int n_pass = 1, cur_il = 0, cur_np = 0;
+    std::vector<int> cnt;                   // per expert id
+    std::vector<int> item_of_eid;
+
+    // prefetch
+    struct Req { int fwd, il, k, n; std::vector<int> ranked; };
+    std::mutex qmu;
+    std::deque<Req> queue;
+    std::thread worker;
+    std::atomic<bool> stop{false};
+
+    Impl(const Ling32File& ff, const GpuModel& mm) : f(ff), m(mm), ed(mm.experts) {}
+
+    // ------------------------------------------------------------------ setup
+    bool init(const TierPlan& pl, const StoreOptions& o, std::string& err) {
+        plan = pl;
+        so = o;
+        const Cfg& c = f.cfg();
+        E = c.n_exp;
+        first_k = c.first_k_dense;
+        top_k = c.top_k;
+        n_gi = c.n_moe() * E;
+        sec4_off = f.section_offset(4);
+        vp = plan.vram_prefix_bytes;
+        rp = plan.ram_prefix_bytes;
+        slot_bytes = plan.slot_bytes;
+        if (static_cast<int>(ed.size()) != n_gi) { err = "tier store: the model's expert table has the wrong size"; return false; }
+        if (!cu(cudaSetDevice(so.device), "cudaSetDevice", err)) return false;
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, so.device) == cudaSuccess && !prop.unifiedAddressing) { err = "tier store: the device has no unified addressing (zero-copy reads need it)"; return false; }
+        const double t0 = now_s();
+        if (!df.open(f.path(), err)) return false;
+        if (!cu(cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking), "stream", err)) return false;
+        // memory
+        if (vp && !cu(cudaMalloc(reinterpret_cast<void**>(&vram), vp), "cudaMalloc (hot prefix)", err)) return false;
+        gpu_alloc += vp;
+        if (plan.dyn_slots > 0) {
+            if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb), static_cast<size_t>(plan.dyn_slots) * slot_bytes), "cudaMalloc (dynamic slots)", err)) return false;
+            gpu_alloc += static_cast<uint64_t>(plan.dyn_slots) * slot_bytes;
+            dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
+            for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
+        }
+        if (!cu(cudaMalloc(reinterpret_cast<void**>(&d_tab), static_cast<size_t>(n_gi) * sizeof(void*)), "cudaMalloc (slab table)", err)) return false;
+        cudaMemset(d_tab, 0, static_cast<size_t>(n_gi) * sizeof(void*));
+        gpu_alloc += static_cast<uint64_t>(n_gi) * sizeof(void*);
+        if (rp && !cu(cudaHostAlloc(reinterpret_cast<void**>(&host), rp, cudaHostAllocPortable), "cudaHostAlloc (warm prefix in RAM)", err)) return false;
+        pinned_alloc += rp;
+        if (plan.ring_slots > 0) {
+            if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&ringb), static_cast<size_t>(plan.ring_slots) * slot_bytes, cudaHostAllocPortable), "cudaHostAlloc (ring)", err)) return false;
+            pinned_alloc += static_cast<uint64_t>(plan.ring_slots) * slot_bytes;
+            ring.assign(static_cast<size_t>(plan.ring_slots), Ring{});
+            for (auto& r : ring) if (!cu(cudaEventCreateWithFlags(&r.ev, cudaEventDisableTiming), "event", err)) return false;
+        }
+        dyn_of.assign(static_cast<size_t>(n_gi), -1);
+        ring_of.assign(static_cast<size_t>(n_gi), -1);
+        cnt.assign(static_cast<size_t>(E), 0);
+        item_of_eid.assign(static_cast<size_t>(E), -1);
+        const size_t max_pairs = static_cast<size_t>(so.max_tokens) * top_k;
+        if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&h_ridx), max_pairs * sizeof(int), cudaHostAllocPortable), "cudaHostAlloc", err)) return false;
+        // window tables per pass: grown on demand
+        if (vp && !fill_vram(err)) return false;
+        if (rp && !fill_host(err)) return false;
+        S.load_s = now_s() - t0;
+        if (so.verify && !verify(err)) return false;
+        if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
+        worker = std::thread([this] { worker_main(); });
+        return true;
+    }
+
+    // the O_DIRECT pump of the start-up reads: handle completions (tag = piece index)
+    struct Pump {
+        std::vector<char> done;
+        size_t finished = 0;
+    };
+
+    bool fill_vram(std::string& err) {
+        const uint64_t P = (vp + kPiece - 1) / kPiece;
+        const int nbuf = 4;
+        uint8_t* buf[nbuf] = {};
+        cudaEvent_t ev[nbuf] = {};
+        cudaStream_t ls = nullptr;
+        bool ok = cu(cudaStreamCreateWithFlags(&ls, cudaStreamNonBlocking), "stream", err);
+        for (int b = 0; ok && b < nbuf; ++b)
+            ok = cu(cudaHostAlloc(reinterpret_cast<void**>(&buf[b]), kPiece, cudaHostAllocPortable), "cudaHostAlloc (staging)", err) && cu(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming), "event", err);
+        std::vector<char> done(P, 0);
+        uint64_t finished = 0;
+        platform::Completion cs[16];
+        auto pump = [&](int timeout) -> bool {
+            const int n = df.wait(cs, 16, timeout);
+            for (int i = 0; i < n; ++i) {
+                if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                const uint64_t p = cs[i].tag;
+                const uint64_t len = std::min<uint64_t>(kPiece, vp - p * kPiece);
+                if (!cs[i].ok || cs[i].bytes != len) { err = "tier store: a read of the hot prefix failed"; return false; }
+                const int b = static_cast<int>(p % nbuf);
+                if (!cu(cudaMemcpyAsync(vram + p * kPiece, buf[b], len, cudaMemcpyHostToDevice, ls), "H2D (hot prefix)", err)) return false;
+                cudaEventRecord(ev[b], ls);
+                done[p] = 1;
+                ++finished;
+            }
+            return true;
+        };
+        for (uint64_t p = 0; ok && p < P; ++p) {
+            const int b = static_cast<int>(p % nbuf);
+            if (p >= static_cast<uint64_t>(nbuf)) {
+                while (ok && !done[p - nbuf]) ok = pump(1000);
+                if (ok) cudaEventSynchronize(ev[b]);
+            }
+            if (!ok) break;
+            const uint64_t len = std::min<uint64_t>(kPiece, vp - p * kPiece);
+            ok = df.submit(sec4_off + p * kPiece, buf[b], static_cast<uint32_t>(len), p, err);
+        }
+        while (ok && finished < P) ok = pump(1000);
+        if (ok) ok = cu(cudaStreamSynchronize(ls), "sync (hot prefix)", err);
+        for (int b = 0; b < nbuf; ++b) { if (buf[b]) cudaFreeHost(buf[b]); if (ev[b]) cudaEventDestroy(ev[b]); }
+        if (ls) cudaStreamDestroy(ls);
+        return ok;
+    }
+
+    bool fill_host(std::string& err) {
+        const uint64_t P = (rp + kPiece - 1) / kPiece;
+        std::vector<char> done(P, 0);
+        uint64_t finished = 0, next = 0;
+        const uint64_t qd = 32;
+        platform::Completion cs[32];
+        double last_progress = now_s();
+        while (finished < P) {
+            while (next < P && next - finished < qd) {
+                const uint64_t len = std::min<uint64_t>(kPiece, rp - next * kPiece);
+                if (!df.submit(sec4_off + vp + next * kPiece, host + next * kPiece, static_cast<uint32_t>(len), next, err)) return false;
+                ++next;
+            }
+            const int n = df.wait(cs, 32, 1000);
+            for (int i = 0; i < n; ++i) {
+                if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                const uint64_t p = cs[i].tag, len = std::min<uint64_t>(kPiece, rp - p * kPiece);
+                if (!cs[i].ok || cs[i].bytes != len) { err = "tier store: a read of the warm prefix failed"; return false; }
+                ++finished;
+                last_progress = now_s();
+            }
+            if (now_s() - last_progress > 300) { err = "tier store: the warm-prefix read stalled"; return false; }
+        }
+        return true;
+    }
+
+    // a few slabs of the card / RAM tiers against the file
+    bool verify(std::string& err) {
+        uint8_t* tmp = static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(slot_bytes));
+        std::vector<uint8_t> dev(slot_bytes);
+        bool ok = true;
+        int checked = 0;
+        platform::Completion cs[2];
+        for (int k = 0; ok && k < 24; ++k) {
+            const int gi = static_cast<int>((static_cast<int64_t>(n_gi) * k) / 24 + (k * 7) % 11);
+            const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
+            const bool in_v = off + bytes <= vp, in_h = !in_v && off >= vp && off + bytes <= vp + rp;
+            if (!in_v && !in_h) continue;
+            if (!df.submit(sec4_off + off, tmp, static_cast<uint32_t>(bytes), 7, err)) { ok = false; break; }
+            int n = 0;
+            while (n == 0) { n = df.wait(cs, 1, 10000); if (n == 1 && cs[0].tag == platform::DirectFile::WAKE_TAG) n = 0; }
+            if (!cs[0].ok) { err = "tier store: verify read failed"; ok = false; break; }
+            if (in_v) cudaMemcpy(dev.data(), vram + off, bytes, cudaMemcpyDeviceToHost);
+            const uint8_t* got = in_v ? dev.data() : host + (off - vp);
+            if (std::memcmp(got, tmp, bytes) != 0) { err = "tier store: slab " + std::to_string(gi) + " differs from the file after the fill (" + (in_v ? "card" : "RAM") + ")"; ok = false; }
+            ++checked;
+        }
+        platform::DirectFile::free_aligned(tmp);
+        if (ok && !so.quiet) std::printf("tier store: verified %d slabs of the card / RAM tiers against the file\n", checked);
+        return ok;
+    }
+
+    ~Impl() {
+        if (!mirror.empty()) std::printf("tier store: STRATA_L32_TIER_CHECK compared %llu slab reads, %llu wrong\n", static_cast<unsigned long long>(check_n), static_cast<unsigned long long>(check_fail));
+        stop = true;
+        df.wake();
+        if (worker.joinable()) worker.join();
+        cudaDeviceSynchronize();
+        if (pf) cudaStreamDestroy(pf);
+        for (auto& d : dyn) if (d.ev) cudaEventDestroy(d.ev);
+        for (auto& r : ring) if (r.ev) cudaEventDestroy(r.ev);
+        if (vram) cudaFree(vram);
+        if (dynb) cudaFree(dynb);
+        if (d_tab) cudaFree(d_tab);
+        if (host) cudaFreeHost(host);
+        if (ringb) cudaFreeHost(ringb);
+        if (h_ridx) cudaFreeHost(h_ridx);
+        for (auto* t : h_tab) cudaFreeHost(t);
+        df.close();
+    }
+
+    // ------------------------------------------------------------------ slots (mu held)
+    uint8_t* dyn_ptr(int s) const { return dynb + static_cast<size_t>(s) * slot_bytes; }
+    uint8_t* ring_ptr(int s) const { return ringb + static_cast<size_t>(s) * slot_bytes; }
+
+    // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
+    int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr) {
+        int best = -1;
+        double best_score = 1e300;
+        for (int s = 0; s < static_cast<int>(dyn.size()); ++s) {
+            const Dyn& d = dyn[static_cast<size_t>(s)];
+            if (d.state == 1) continue;
+            double score;
+            if (d.state == 0) score = -1;
+            else {
+                const bool future = d.pf && !d.used && d.fwd == fwd_id && d.layer > cur_layer;
+                const bool free_now = d.tag < step || (demand && d.tag == step && d.pass_used < pass);
+                if (!free_now) continue;
+                if (future && !demand) continue;
+                score = future ? 1e12 + static_cast<double>(d.tag) : static_cast<double>(d.tag);
+            }
+            if (score < best_score) { best_score = score; best = s; }
+        }
+        if (best < 0) return -1;
+        Dyn& d = dyn[static_cast<size_t>(best)];
+        if (d.state == 2) {
+            dyn_of[static_cast<size_t>(d.gi)] = -1;
+            if (d.pf && !d.used) ++S.pf_evicted_unused;
+            // a prefetch copy into this slot may still be in flight on the prefetch stream: the caller's stream must wait for it before it writes
+            if (old_ev && d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) *old_ev = d.ev;
+        }
+        cudaEvent_t keep = d.ev;
+        d = Dyn{};
+        d.ev = keep;
+        return best;
+    }
+
+    int alloc_ring(bool demand, int pass) {
+        int best = -1;
+        double best_score = 1e300;
+        for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
+            Ring& r = ring[static_cast<size_t>(s)];
+            if (r.state == 1) continue;
+            if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) == cudaSuccess) r.state = 2;   // the copy out finished: a plain filled slot
+            double score;
+            if (r.state == 0) score = -1;
+            else if (r.state == 3) continue;
+            else {
+                const bool future = r.promote && r.fwd == fwd_id && r.layer > cur_layer && r.tag < step;   // read in for a later layer, not used yet
+                const bool free_now = r.tag < step || (demand && r.tag == step && r.pass_used < pass);
+                if (!free_now) continue;
+                if (future && !demand) continue;
+                score = future ? 1e12 + static_cast<double>(r.tag) : static_cast<double>(r.tag);
+            }
+            if (score < best_score) { best_score = score; best = s; }
+        }
+        if (best < 0) return -1;
+        Ring& r = ring[static_cast<size_t>(best)];
+        if (r.gi >= 0 && ring_of[static_cast<size_t>(r.gi)] == best) ring_of[static_cast<size_t>(r.gi)] = -1;
+        cudaEvent_t keep = r.ev;
+        r = Ring{};
+        r.ev = keep;
+        return best;
+    }
+
+    bool submit_read(int rs, int gi, bool prefetch, std::string& err) {
+        const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
+        ++S.ssd_reads;
+        (prefetch ? S.b_ssd_prefetch : S.b_ssd_demand) += bytes;
+        return df.submit(sec4_off + off, ring_ptr(rs), static_cast<uint32_t>(bytes), static_cast<uint64_t>(rs), err);
+    }
+
+    // ------------------------------------------------------------------ the compute thread
+    const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k_, void* stream_v) {
+        cudaStream_t st = static_cast<cudaStream_t>(stream_v);
+        const int np = n_tokens * top_k_;
+        const double t0 = now_s();
+        cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        const double t1 = now_s();
+        S.sync_s += t1 - t0;
+        std::unique_lock<std::mutex> lk(mu);
+        ++step;
+        cur_layer = il;
+        cur_il = il;
+        cur_np = np;
+        ++S.layers;
+        S.pairs += static_cast<uint64_t>(np);
+        // distinct experts
+        items.clear();
+        for (int p = 0; p < np; ++p) {
+            const int e = h_ridx[p];
+            if (cnt[static_cast<size_t>(e)]++ == 0) { items.emplace_back(); items.back().eid = e; }
+        }
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.eid < b.eid; });
+        for (size_t i = 0; i < items.size(); ++i) {
+            item_of_eid[static_cast<size_t>(items[i].eid)] = static_cast<int>(i);
+            items[i].count = cnt[static_cast<size_t>(items[i].eid)];
+            cnt[static_cast<size_t>(items[i].eid)] = 0;
+        }
+        S.uniq += items.size();
+        std::vector<int> stage;
+        const int base = (il - first_k) * E;
+        for (size_t i = 0; i < items.size(); ++i) {
+            Item& it = items[i];
+            it.gi = base + it.eid;
+            it.off = ed[static_cast<size_t>(it.gi)].off;
+            it.bytes = ed[static_cast<size_t>(it.gi)].body_bytes;
+            if (it.off + it.bytes <= vp) { it.kind = 0; it.ptr = vram + it.off; ++S.hit_vram; S.b_vram_prefix += it.bytes; continue; }
+            int ds = dyn_of[static_cast<size_t>(it.gi)];
+            // the prefetch copy is being enqueued (a few microseconds).  The wait drops the lock, and the prefetcher may then evict the slot before we mark it used:
+            // look the mapping up again after every wake-up.
+            while (ds >= 0 && dyn[static_cast<size_t>(ds)].state == 1) {
+                cv.wait(lk);
+                ds = dyn_of[static_cast<size_t>(it.gi)];
+            }
+            if (ds >= 0) {
+                Dyn& d = dyn[static_cast<size_t>(ds)];
+                it.kind = 1;
+                it.ptr = dyn_ptr(ds);
+                it.dslot = ds;
+                if (d.pf && !d.used) {
+                    ++S.hit_dyn_pf;
+                    if (d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) { ++S.hit_dyn_late; it.wait_ev = d.ev; }
+                    else if (d.ev_valid) it.wait_ev = nullptr;
+                } else {
+                    ++S.hit_dyn_reuse;
+                    if (d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) it.wait_ev = d.ev;
+                }
+                d.used = true;
+                d.tag = step;
+                d.pass_used = 0;
+                continue;
+            }
+            const bool in_host = it.off >= vp && it.off + it.bytes <= vp + rp;
+            const bool stage_it = it.count >= 2 || !so.zero_copy;
+            if (in_host) {
+                it.src_host = true;
+                if (!stage_it) { it.kind = 2; it.ptr = host + (it.off - vp); ++S.miss_zc_host; S.b_zc += it.bytes; }
+                else { it.kind = 4; stage.push_back(static_cast<int>(i)); }
+                continue;
+            }
+            // SSD: through the ring
+            int rs = ring_of[static_cast<size_t>(it.gi)];
+            if (rs >= 0) {
+                ++S.ring_hit;
+                Ring& r = ring[static_cast<size_t>(rs)];
+                r.tag = step;
+                r.pass_used = 0;
+                it.rslot = rs;
+            }
+            if (!stage_it) {
+                if (rs < 0) {
+                    rs = alloc_ring(true, 0);
+                    if (rs >= 0) {
+                        Ring& r = ring[static_cast<size_t>(rs)];
+                        r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = 0; r.fwd = fwd_id; r.layer = il;
+                        ring_of[static_cast<size_t>(it.gi)] = rs;
+                        it.rslot = rs;
+                        std::string e2;
+                        if (!submit_read(rs, it.gi, false, e2)) fatal(e2);
+                    }
+                }
+                if (rs >= 0) { it.kind = 3; it.ptr = ring_ptr(rs); it.rslot = rs; ++S.miss_zc_ssd; S.b_zc += it.bytes; continue; }
+            }
+            it.kind = 4;
+            stage.push_back(static_cast<int>(i));
+        }
+        // stage groups: group 0 runs in pass 0 with the hits; the slots it may use are the free ones now
+        groups.clear();
+        int free0 = 0, ringfree0 = 0;
+        for (int s = 0; s < static_cast<int>(dyn.size()); ++s) {
+            const Dyn& d = dyn[static_cast<size_t>(s)];
+            if (d.state == 0 || (d.state == 2 && d.tag < step)) ++free0;
+        }
+        for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
+            const Ring& r = ring[static_cast<size_t>(s)];
+            if (r.state == 0 || (r.state == 2 && r.tag < step) || r.state == 3) ++ringfree0;
+        }
+        const int cap_dyn_later = static_cast<int>(dyn.size());
+        int cap_ring_later = static_cast<int>(ring.size());
+        size_t at = 0;
+        int cap_d = free0, cap_r = ringfree0;
+        for (int gidx = 0; at < stage.size(); ++gidx) {
+            groups.emplace_back();
+            while (at < stage.size()) {
+                Item& it = items[static_cast<size_t>(stage[at])];
+                const bool ssd = !it.src_host && it.rslot < 0;
+                if (cap_d <= 0 || (ssd && cap_r <= 0)) break;
+                --cap_d;
+                if (ssd) --cap_r;
+                it.group = gidx;
+                groups.back().push_back(stage[at]);
+                ++at;
+            }
+            if (groups.back().empty()) {
+                if (gidx == 0) { groups.pop_back(); cap_d = cap_dyn_later; cap_r = cap_ring_later; groups.emplace_back(); continue; }   // pass 0 has no free slot: its group is empty, later passes get them all
+                fatal("the dynamic slots / ring are too small for one expert");
+            }
+            cap_d = cap_dyn_later;
+            cap_r = cap_ring_later;
+        }
+        n_pass = std::max<int>(1, static_cast<int>(groups.size()));
+        if (groups.empty()) groups.emplace_back();
+        if (n_pass > 1) ++S.passes_extra;
+        S.plan_s += now_s() - t1;
+        lk.unlock();
+        return build_pass(0, st);
+    }
+
+    int passes() { return n_pass; }
+
+    const uint8_t* const* next_pass(int j, void* stream_v) { return build_pass(j, static_cast<cudaStream_t>(stream_v)); }
+
+    // the table of pass j: allocates slots for its staged experts, waits for their reads, enqueues the copies on `st`
+    const uint8_t* const* build_pass(int j, cudaStream_t st) {
+        std::vector<int> mem;                // item indices of this pass
+        std::vector<void*> dsts;
+        std::vector<const void*> srcs;
+        std::vector<size_t> sizes;
+        std::vector<int> wait_rings;
+        std::vector<cudaEvent_t> waits;
+        // A later pass may reuse the ring slots of an earlier one.  An SSD read into a slot is NOT ordered with the compute stream (it is a host-side DMA), so the kernels
+        // and copies of the earlier passes must have finished before it starts.  (The dynamic slots are overwritten by stream-ordered copies and need no sync.)
+        if (j > 0 && !ring.empty()) cudaStreamSynchronize(st);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            if (j == 0)
+                for (size_t i = 0; i < items.size(); ++i)
+                    if (items[i].kind != 4) mem.push_back(static_cast<int>(i));
+            // the ring slots this pass's staged experts already have (found there at classification) are claimed first, so this pass's own allocations cannot take them
+            for (int ii : groups[static_cast<size_t>(j)]) {
+                Item& it = items[static_cast<size_t>(ii)];
+                if (it.rslot < 0) continue;
+                Ring& r = ring[static_cast<size_t>(it.rslot)];
+                if (r.gi != it.gi || r.state == 0) { it.rslot = -1; continue; }   // evicted by an earlier pass of this layer since: read it again
+                r.tag = step;
+                r.pass_used = j;
+            }
+            for (int ii : groups[static_cast<size_t>(j)]) {
+                Item& it = items[static_cast<size_t>(ii)];
+                cudaEvent_t old_ev = nullptr;
+                int ds = alloc_dyn(true, j, &old_ev);
+                for (int tries = 0; ds < 0 && tries < 10000; ++tries) {   // a slot is still being filled by a prefetch: it frees within microseconds
+                    cv.wait_for(lk, std::chrono::milliseconds(1));
+                    ds = alloc_dyn(true, j, &old_ev);
+                }
+                if (ds < 0) fatal("no dynamic slot for a staged expert");
+                if (old_ev) waits.push_back(old_ev);
+                Dyn& d = dyn[static_cast<size_t>(ds)];
+                d.gi = it.gi; d.state = 2; d.pf = false; d.used = true; d.ev_valid = false; d.tag = step; d.pass_used = j; d.fwd = fwd_id; d.layer = cur_il;
+                dyn_of[static_cast<size_t>(it.gi)] = ds;
+                it.dslot = ds;
+                it.ptr = dyn_ptr(ds);
+                if (it.src_host) {
+                    ++S.miss_stage_host;
+                    srcs.push_back(host + (it.off - vp));
+                } else {
+                    int rs = it.rslot;
+                    if (rs < 0) {
+                        rs = alloc_ring(true, j);
+                        for (int tries = 0; rs < 0 && tries < 10000; ++tries) {
+                            cv.wait_for(lk, std::chrono::milliseconds(1));
+                            rs = alloc_ring(true, j);
+                        }
+                        if (rs < 0) fatal("no ring slot for a staged expert");
+                        Ring& r = ring[static_cast<size_t>(rs)];
+                        r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = j; r.fwd = fwd_id; r.layer = cur_il;
+                        ring_of[static_cast<size_t>(it.gi)] = rs;
+                        std::string e2;
+                        if (!submit_read(rs, it.gi, false, e2)) fatal(e2);
+                        it.rslot = rs;
+                    } else {
+                        ring[static_cast<size_t>(rs)].tag = step;
+                        ring[static_cast<size_t>(rs)].pass_used = j;
+                    }
+                    ++S.miss_stage_ssd;
+                    wait_rings.push_back(it.rslot);
+                    srcs.push_back(ring_ptr(it.rslot));
+                }
+                dsts.push_back(dyn_ptr(ds));
+                sizes.push_back(it.bytes);
+                S.b_h2d_demand += it.bytes;
+                mem.push_back(ii);
+            }
+            for (int ii : mem) {
+                Item& it = items[static_cast<size_t>(ii)];
+                if (it.kind == 3 && it.rslot >= 0) wait_rings.push_back(it.rslot);
+                if (it.kind == 1 && it.wait_ev) waits.push_back(it.wait_ev);
+            }
+            // wait for the reads this pass needs
+            const double w0 = now_s();
+            for (int rs : wait_rings) {
+                while (ring[static_cast<size_t>(rs)].state == 1) cv.wait(lk);
+            }
+            if (!wait_rings.empty()) S.wait_ssd_s += now_s() - w0;
+        }
+        const double w1 = now_s();
+        for (cudaEvent_t ev : waits) cudaStreamWaitEvent(st, ev, 0);
+        S.wait_event_s += now_s() - w1;
+        if (!dsts.empty()) {
+            const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), st, core::dma_batch_mode());
+            if (e != cudaSuccess) fatal(std::string("staging copy: ") + cudaGetErrorString(e));
+        }
+        // the window table of this pass
+        while (static_cast<int>(h_tab.size()) <= j) {
+            const uint8_t** t = nullptr;
+            if (cudaHostAlloc(reinterpret_cast<void**>(&t), static_cast<size_t>(E) * sizeof(void*), cudaHostAllocPortable) != cudaSuccess) fatal("cudaHostAlloc (pass table)");
+            h_tab.push_back(t);
+        }
+        const uint8_t** t = h_tab[static_cast<size_t>(j)];
+        std::memset(t, 0, static_cast<size_t>(E) * sizeof(void*));
+        for (int ii : mem) {
+            const Item& it = items[static_cast<size_t>(ii)];
+            t[it.eid] = it.ptr;
+        }
+        const int base = (cur_il - first_k) * E;
+        cudaMemcpyAsync(d_tab + base, t, static_cast<size_t>(E) * sizeof(void*), cudaMemcpyHostToDevice, st);
+        if (!mirror.empty()) check_pass(j, mem, st);
+        return d_tab;
+    }
+
+    // STRATA_L32_TIER_CHECK=1 (small files only): after the pass's copies, every slab it will read is compared with the file's bytes
+    std::vector<uint8_t> mirror;
+    uint64_t check_fail = 0, check_n = 0;
+    void check_pass(int j, const std::vector<int>& mem, cudaStream_t st) {
+        cudaStreamSynchronize(st);
+        std::vector<uint8_t> dev;
+        for (int ii : mem) {
+            const Item& it = items[static_cast<size_t>(ii)];
+            dev.resize(it.bytes);
+            cudaMemcpy(dev.data(), it.ptr, it.bytes, cudaMemcpyDefault);
+            ++check_n;
+            if (std::memcmp(dev.data(), mirror.data() + it.off, it.bytes) != 0) {
+                ++check_fail;
+                int dslot = dyn_of[static_cast<size_t>(it.gi)];
+                const Dyn* sd = it.dslot >= 0 ? &dyn[static_cast<size_t>(it.dslot)] : nullptr;
+                std::fprintf(stderr, "TIER CHECK FAIL: layer %d pass %d expert %d gi %d kind %d bytes %llu step %llu | item slot %d now: gi %d state %d pf %d used %d ev_valid %d tag %llu | dyn_of %d\n", cur_il, j, it.eid,
+                             it.gi, it.kind, static_cast<unsigned long long>(it.bytes), static_cast<unsigned long long>(step), it.dslot, sd ? sd->gi : -9, sd ? sd->state : -9, sd ? sd->pf : -9,
+                             sd ? sd->used : -9, sd ? sd->ev_valid : -9, sd ? static_cast<unsigned long long>(sd->tag) : 0ull, dslot);
+            }
+        }
+    }
+    void load_mirror() {
+        const uint64_t n = f.section_bytes(4);
+        if (n > (256ull << 20)) return;
+        mirror.resize(n);
+        std::string e2;
+        if (!f.reader().read_at(sec4_off, mirror.data(), n, e2)) mirror.clear();
+        else std::printf("tier store: STRATA_L32_TIER_CHECK on (%llu B mirror)\n", static_cast<unsigned long long>(n));
+    }
+
+    void begin_forward(int n) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++fwd_id;
+        cur_layer = -1;
+        cur_tokens = n;
+        ++S.forwards;
+        S.tokens += static_cast<uint64_t>(n);
+    }
+    void end_forward() {
+        std::lock_guard<std::mutex> lk(mu);
+        cur_layer = 1 << 20;   // nothing is left to prefetch for this forward
+    }
+
+    // ------------------------------------------------------------------ the prefetcher
+    void on_prediction(int il, int k, const int* ranked, int n, int top_n) {
+        (void)k;
+        Req r;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            r.fwd = fwd_id;
+            ++S.pf_requests;
+        }
+        r.il = il;
+        r.k = k;
+        r.n = n;
+        if (n == 1) r.ranked.assign(ranked, ranked + top_n);   // the worker issues the first `prefetch_width` that are not already on the card
+        else {
+            const std::vector<int> u = rank_union(ranked, n, top_n, UnionRank::ByCount, E);
+            r.ranked.assign(u.begin(), u.begin() + std::min<size_t>(u.size(), static_cast<size_t>(so.prefill_budget)));
+        }
+        {
+            std::lock_guard<std::mutex> ql(qmu);
+            queue.push_back(std::move(r));
+            while (queue.size() > 24) queue.pop_front();
+        }
+        df.wake();
+    }
+
+    void worker_main() {
+        cudaSetDevice(so.device);
+        platform::Completion cs[16];
+        while (!stop) {
+            bool had = false;
+            // completions of the SSD reads
+            const int n = df.wait(cs, 16, 0);
+            for (int i = 0; i < n; ++i) {
+                if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                on_read_done(static_cast<int>(cs[i].tag), cs[i].ok);
+                had = true;
+            }
+            Req r;
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> ql(qmu);
+                if (!queue.empty()) {
+                    // nearest layer of the newest forward first
+                    size_t bi = 0;
+                    for (size_t q = 1; q < queue.size(); ++q)
+                        if (queue[q].fwd > queue[bi].fwd || (queue[q].fwd == queue[bi].fwd && queue[q].il < queue[bi].il)) bi = q;
+                    r = std::move(queue[bi]);
+                    queue.erase(queue.begin() + static_cast<long>(bi));
+                    have = true;
+                }
+            }
+            if (have) { handle(r); had = true; }
+            if (!had) {
+                const int n2 = df.wait(cs, 16, 20);
+                for (int i = 0; i < n2; ++i) {
+                    if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                    on_read_done(static_cast<int>(cs[i].tag), cs[i].ok);
+                }
+            }
+        }
+    }
+
+    void handle(const Req& r) {
+        std::vector<void*> dsts;
+        std::vector<const void*> srcs;
+        std::vector<size_t> sizes;
+        std::vector<int> slots;
+        std::vector<std::pair<int, int>> reads;   // ring slot, gi
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (r.fwd != fwd_id || r.il <= cur_layer) { ++S.pf_stale; return; }
+            const int base = (r.il - first_k) * E;
+            const int limit = r.n == 1 ? std::max(plan.prefetch_width, 1) : so.prefill_budget;
+            int issued = 0;
+            for (int e : r.ranked) {
+                if (e < 0 || e >= E) continue;
+                if (issued >= limit) break;
+                const int gi = base + e;
+                const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
+                if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
+                if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
+                const bool in_host = off >= vp && off + bytes <= vp + rp;
+                if (in_host) {
+                    const int ds = alloc_dyn(false, 0);
+                    if (ds < 0) { ++S.pf_no_slot; break; }
+                    Dyn& d = dyn[static_cast<size_t>(ds)];
+                    d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
+                    dyn_of[static_cast<size_t>(gi)] = ds;
+                    dsts.push_back(dyn_ptr(ds));
+                    srcs.push_back(host + (off - vp));
+                    sizes.push_back(bytes);
+                    slots.push_back(ds);
+                    S.b_h2d_prefetch += bytes;
+                    ++S.pf_issued_h2d;
+                    ++issued;
+                } else {
+                    if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
+                    if (ring.empty()) continue;
+                    const int rs = alloc_ring(false, 0);
+                    if (rs < 0) { ++S.pf_no_slot; break; }
+                    Ring& rg = ring[static_cast<size_t>(rs)];
+                    rg.gi = gi; rg.state = 1; rg.promote = true; rg.tag = 0; rg.pass_used = 0; rg.fwd = r.fwd; rg.layer = r.il; rg.ev_valid = false;
+                    ring_of[static_cast<size_t>(gi)] = rs;
+                    reads.emplace_back(rs, gi);
+                    ++S.pf_issued_ssd;
+                    ++issued;
+                }
+            }
+        }
+        if (!dsts.empty()) {
+            const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), pf, core::dma_batch_mode());
+            if (e != cudaSuccess) fatal(std::string("prefetch copy: ") + cudaGetErrorString(e));
+            for (int s : slots) cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int s : slots) { dyn[static_cast<size_t>(s)].ev_valid = true; dyn[static_cast<size_t>(s)].state = 2; }
+            }
+            cv.notify_all();
+        }
+        for (const auto& rd : reads) {
+            std::string e2;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!submit_read(rd.first, rd.second, true, e2)) fatal(e2);
+            }
+        }
+    }
+
+    void on_read_done(int rs, bool ok) {
+        if (!ok) fatal("an O_DIRECT read of a slab failed");
+        int ds = -1;
+        const uint8_t* src = nullptr;
+        uint64_t bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            Ring& r = ring[static_cast<size_t>(rs)];
+            r.state = 2;
+            if (r.promote && r.fwd == fwd_id && r.layer > cur_layer && dyn_of[static_cast<size_t>(r.gi)] < 0) {
+                ds = alloc_dyn(false, 0);
+                if (ds >= 0) {
+                    Dyn& d = dyn[static_cast<size_t>(ds)];
+                    d.gi = r.gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.layer;
+                    dyn_of[static_cast<size_t>(r.gi)] = ds;
+                    r.state = 3;
+                    src = ring_ptr(rs);
+                    bytes = ed[static_cast<size_t>(r.gi)].body_bytes;
+                    S.b_h2d_prefetch += bytes;
+                    ++S.pf_promoted;
+                }
+            }
+        }
+        if (ds >= 0) {
+            cudaMemcpyAsync(dyn_ptr(ds), src, bytes, cudaMemcpyHostToDevice, pf);
+            cudaEventRecord(dyn[static_cast<size_t>(ds)].ev, pf);
+            cudaEventRecord(ring[static_cast<size_t>(rs)].ev, pf);
+            std::lock_guard<std::mutex> lk(mu);
+            dyn[static_cast<size_t>(ds)].ev_valid = true;
+            dyn[static_cast<size_t>(ds)].state = 2;
+            ring[static_cast<size_t>(rs)].ev_valid = true;
+        }
+        cv.notify_all();
+    }
+
+    TierStats snapshot() {
+        std::lock_guard<std::mutex> lk(mu);
+        return S;
+    }
+    void reset_stats() {
+        std::lock_guard<std::mutex> lk(mu);
+        const double ls = S.load_s;
+        S = TierStats{};
+        S.load_s = ls;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ public wrappers
+std::unique_ptr<ExpertStore> ExpertStore::create(const Ling32File& file, const GpuModel& model, const TierPlan& plan, const RankTable& ranks, const StoreOptions& opt, std::string& err) {
+    (void)ranks;
+    std::unique_ptr<ExpertStore> s(new ExpertStore());
+    s->p_ = new Impl(file, model);
+    if (!s->p_->init(plan, opt, err)) return nullptr;
+    return s;
+}
+ExpertStore::~ExpertStore() { delete p_; }
+const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { return p_->prepare(il, n_tokens, d_ridx, top_k, stream); }
+int ExpertStore::passes() { return p_->passes(); }
+const uint8_t* const* ExpertStore::next_pass(int j, void* stream) { return p_->next_pass(j, stream); }
+void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
+void ExpertStore::end_forward() { p_->end_forward(); }
+void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }
+TierStats ExpertStore::stats() const { return p_->snapshot(); }
+void ExpertStore::reset_stats() { p_->reset_stats(); }
+uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }
+uint64_t ExpertStore::pinned_bytes() const { return p_->pinned_alloc; }
+
+std::string ExpertStore::report() const {
+    const TierStats s = p_->snapshot();
+    char b[2600];
+    const double u = std::max<double>(1.0, static_cast<double>(s.uniq));
+    const double tk = std::max<double>(1.0, static_cast<double>(s.tokens));
+    const double MB = 1048576.0;
+    std::snprintf(b, sizeof b,
+                  "tier store: %llu forwards, %llu tokens, %llu layers, %.2f distinct experts per layer\n"
+                  "  found at use: card prefix %.1f%%, prefetched slot %.1f%% (late %.1f%%), reused slot %.1f%%, misses: read in place %.1f%% (RAM) + %.1f%% (SSD), staged %.1f%% (RAM) + %.1f%% (SSD); ring hits %llu; extra passes %llu\n"
+                  "  per token: H2D prefetch %.1f MB, H2D demand %.1f MB, read in place %.1f MB, SSD prefetch %.1f MB, SSD demand %.1f MB (%.1f MB/token of slab bytes touched on the card prefix)\n"
+                  "  prefetch: %llu requests (%llu stale), %llu H2D + %llu SSD reads issued, %llu skipped (resident), %llu no slot, %llu evicted unused, %llu promoted ring->slot\n"
+                  "  compute thread: sync %.2f s, plan %.2f s, waited on SSD %.2f s, on events %.2f s; start-up fill %.1f s",
+                  static_cast<unsigned long long>(s.forwards), static_cast<unsigned long long>(s.tokens), static_cast<unsigned long long>(s.layers), s.uniq / std::max<double>(1.0, static_cast<double>(s.layers)),
+                  100.0 * s.hit_vram / u, 100.0 * s.hit_dyn_pf / u, 100.0 * s.hit_dyn_late / u, 100.0 * s.hit_dyn_reuse / u, 100.0 * s.miss_zc_host / u, 100.0 * s.miss_zc_ssd / u,
+                  100.0 * s.miss_stage_host / u, 100.0 * s.miss_stage_ssd / u, static_cast<unsigned long long>(s.ring_hit), static_cast<unsigned long long>(s.passes_extra),
+                  s.b_h2d_prefetch / MB / tk, s.b_h2d_demand / MB / tk, s.b_zc / MB / tk, s.b_ssd_prefetch / MB / tk, s.b_ssd_demand / MB / tk, s.b_vram_prefix / MB / tk,
+                  static_cast<unsigned long long>(s.pf_requests), static_cast<unsigned long long>(s.pf_stale), static_cast<unsigned long long>(s.pf_issued_h2d), static_cast<unsigned long long>(s.pf_issued_ssd),
+                  static_cast<unsigned long long>(s.pf_skipped_resident), static_cast<unsigned long long>(s.pf_no_slot), static_cast<unsigned long long>(s.pf_evicted_unused), static_cast<unsigned long long>(s.pf_promoted),
+                  s.sync_s, s.plan_s, s.wait_ssd_s, s.wait_event_s, s.load_s);
+    return b;
+}
+
+}  // namespace strata::ling32
