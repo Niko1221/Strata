@@ -722,67 +722,6 @@ bool mma_allowed(const MlaLatentArgs& a) {
 // caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
-// Blocks of the chosen kernel that fit one SM (registers and shared memory), from cudaFuncGetAttributes; cached per device / variant / cache type.
-int est_blocks_per_sm(int variant, MlaCacheType type, bool half_tile) {
-    static int cache[32][8][3][2];
-    static std::mutex mu;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 32) dev = 0;
-    const int ct = static_cast<int>(type);
-    std::lock_guard<std::mutex> lk(mu);
-    int& slot = cache[dev][variant][ct][half_tile ? 1 : 0];
-    if (slot != 0) return slot;
-    const void* fn = nullptr;
-    size_t dyn = 0;
-    switch (variant) {
-        case kVarFast16:
-            fn = ct == 0 ? (const void*) mla_fast_kernel<16, 8, 0> : ct == 1 ? (const void*) mla_fast_kernel<16, 8, 1> : (const void*) mla_fast_kernel<16, 8, 2>;
-            dyn = fast_smem_bytes(16);
-            break;
-        case kVarFast8:
-            fn = ct == 0 ? (const void*) mla_fast_kernel<8, 4, 0> : ct == 1 ? (const void*) mla_fast_kernel<8, 4, 1> : (const void*) mla_fast_kernel<8, 4, 2>;
-            dyn = fast_smem_bytes(8);
-            break;
-        case kVarTcFast:
-            fn = ct == 0 ? (const void*) mla_tc_kernel<0, false> : ct == 1 ? (const void*) mla_tc_kernel<1, false> : (const void*) mla_tc_kernel<2, false>;
-            dyn = tc_smem_bytes(ct == 1 || ct == 2);
-            break;
-        case kVarTcSplit:
-            fn = ct == 0 ? (const void*) mla_tc_kernel<0, true> : ct == 1 ? (const void*) mla_tc_kernel<1, true> : (const void*) mla_tc_kernel<2, true>;
-            dyn = tc_smem_bytes(ct == 1);
-            break;
-        default: return slot = 2;
-    }
-    cudaFuncAttributes at;
-    int per_sm_smem = 0, regs_sm = 65536;
-    cudaDeviceGetAttribute(&per_sm_smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
-    cudaDeviceGetAttribute(&regs_sm, cudaDevAttrMaxRegistersPerMultiprocessor, dev);
-    if (cudaFuncGetAttributes(&at, fn) != cudaSuccess) { cudaGetLastError(); return slot = 1; }
-    const int regs_block = ((at.numRegs * 32 + 255) / 256 * 256) * (kThreads / 32);
-    const int by_regs = regs_block > 0 ? regs_sm / regs_block : 8;
-    const size_t smem_block = dyn + at.sharedSizeBytes + 1024;
-    const int by_smem = smem_block > 0 ? static_cast<int>(static_cast<size_t>(per_sm_smem) / smem_block) : 8;
-    int n = by_regs < by_smem ? by_regs : by_smem;
-    if (n > 8) n = 8;
-    return slot = n < 1 ? 1 : n;
-}
-
-// Chunk count for `tiles` row tiles: enough blocks to fill the resident slots in whole waves, as few chunks (merge work) as the wave efficiency allows.
-int pick_splits(long tiles, long resident, int units) {
-    int best = 1;
-    double best_score = -1.0;
-    const int hi = units < kMaxSplit ? units : kMaxSplit;
-    for (int ns = 1; ns <= hi; ++ns) {
-        const long blocks = tiles * ns;
-        const long waves = (blocks + resident - 1) / resident;
-        const double eff = static_cast<double>(blocks) / static_cast<double>(waves * resident);
-        const double score = eff * (1.0 - 1.0 / (2.0 * static_cast<double>(waves))) - 0.002 * ns;
-        if (score > best_score + 1e-12) { best_score = score; best = ns; }
-    }
-    return best;
-}
-
 Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
     const Resolved rs = resolve_strides(a);
@@ -809,9 +748,10 @@ Chosen choose(const MlaLatentArgs& a) {
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else {
-        const bool half_tile = c.variant == kVarTcFast && (a.type == MlaCacheType::kF16 || a.type == MlaCacheType::kQ8_0);
-        const long resident = static_cast<long>(d.sm) * est_blocks_per_sm(c.variant, a.type, half_tile);
-        ns = pick_splits(tiles, resident, units);
+        const long target = 2L * d.sm;   // two waves at one block per SM: more chunks cost more merge traffic than they gain (measured against the wave-aware variant)
+        ns = static_cast<int>((target + tiles - 1) / tiles);
+        if (ns > kMaxSplit) ns = kMaxSplit;
+        if (ns > units) ns = units;
     }
     if (ns < 1) ns = 1;
     c.n_split = ns;
