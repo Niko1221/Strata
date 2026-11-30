@@ -110,6 +110,8 @@ struct RunOpts {
     std::string lookahead_json;
     bool kda_seq = false;               // --kda seq: the sequential recurrence for prompts too
     bool profile = false;               // --profile: GPU time per section
+    bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
+    bool lock_mapped = false;           // --lock-mapped
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     bool latent_f16 = false;            // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -256,6 +258,8 @@ int cmd_run(const RunOpts& o) {
     LoadOptions lo;
     lo.load_lookahead = o.lookahead;
     lo.verify_upload = false;
+    lo.map_experts = o.map_experts;
+    lo.lock_mapped = o.lock_mapped;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
     const double t0 = now_s();
@@ -490,6 +494,8 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
+        else if (a == "--map-experts") o.map_experts = true;
+        else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
         else if (a == "--layer-out") o.layer_out = nx();

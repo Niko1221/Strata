@@ -277,7 +277,7 @@ struct Ling32Engine::Impl {
         mark(L_SHARED);
         // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         Act ah = make_act(cur, N, D, true, 1);
-        const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : nullptr;
+        const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
         gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
         mark(L_MOE_GU);

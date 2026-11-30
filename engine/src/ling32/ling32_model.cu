@@ -9,9 +9,11 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <atomic>
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -263,7 +265,68 @@ struct LoaderImpl {
     }
 
     // Section 4 -> one device block, double-buffered reads
+    bool map_experts() {
+#if defined(__linux__)
+        const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, opt.device) != cudaSuccess || !prop.pageableMemoryAccess) {
+            err = "map_experts needs a GPU that reads pageable host memory (pageableMemoryAccess = 1, the GB10 does); this one does not";
+            return false;
+        }
+        const long page = ::sysconf(_SC_PAGESIZE);
+        const uint64_t a0 = base / page * page, lead = base - a0;
+        const int fd = ::open(f.path().c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open the model file to map it"; return false; }
+        void* p = ::mmap(nullptr, static_cast<size_t>(lead + total), PROT_READ, MAP_SHARED, fd, static_cast<off_t>(a0));
+        ::close(fd);
+        if (p == MAP_FAILED) { err = "mmap of Section 4 failed"; return false; }
+        m.map_base_ = p;
+        m.map_len_ = static_cast<size_t>(lead + total);
+        ::madvise(p, m.map_len_, MADV_WILLNEED);
+        if (opt.lock_mapped && ::mlock(p, m.map_len_) != 0) std::fprintf(stderr, "note: mlock of the mapped experts failed (RLIMIT_MEMLOCK); continuing unlocked\n");
+        // read every page once so the cache is warm before the first token (parallel: the disk is the limit on a cold start)
+        {
+            const int nt = std::max(1, opt.map_threads);
+            std::vector<std::thread> th;
+            std::vector<unsigned long long> sums(nt, 0);
+            const size_t chunk = 16ull << 20;
+            std::atomic<size_t> next{0};
+            for (int t = 0; t < nt; ++t)
+                th.emplace_back([&, t] {
+                    const volatile uint8_t* b = static_cast<const volatile uint8_t*>(p);
+                    unsigned long long s = 0;
+                    for (;;) {
+                        const size_t at = next.fetch_add(chunk);
+                        if (at >= m.map_len_) break;
+                        const size_t end = std::min<size_t>(m.map_len_, at + chunk);
+                        for (size_t o = at; o < end; o += static_cast<size_t>(page)) s += b[o];
+                    }
+                    sums[t] = s;
+                });
+            for (auto& x : th) x.join();
+        }
+        const uint8_t* b4 = static_cast<const uint8_t*>(p) + lead;
+        m.sec4_mapped_ = b4;
+        m.expert_bytes = total;
+        m.experts_mapped = true;
+        if (opt.verify_upload) {  // the bytes the GPU will read against a plain read of the file
+            std::vector<uint8_t> a;
+            for (size_t k = 0; k < m.experts.size(); k += std::max<size_t>(1, m.experts.size() / 7)) {
+                const ExpertDesc& d = m.experts[k];
+                a.resize(d.body_bytes);
+                if (!f.reader().read_at(base + d.off, a.data(), a.size(), err)) return false;
+                if (std::memcmp(a.data(), b4 + d.off, a.size()) != 0) ++verify_fail;
+            }
+        }
+        return true;
+#else
+        err = "map_experts is Linux only";
+        return false;
+#endif
+    }
+
     bool experts() {
+        if (opt.map_experts) return map_experts();
         const uint64_t total = f.section_bytes(4);
         cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc for the routed experts"); m.sec4_ = nullptr; return false; }
@@ -379,7 +442,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
         }
     }
 #endif
-    const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
+    const uint64_t need = arena_size_ + (opt.load_experts && !opt.map_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     bool integrated = false;
     {
         cudaDeviceProp prop;
@@ -411,7 +474,15 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), experts.size() * sizeof(ExpertDesc));
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); d_experts = nullptr; return false; }
     cudaMemcpy(d_experts, experts.data(), experts.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
-    d_sec4 = sec4_;
+    d_sec4 = experts_mapped ? sec4_mapped_ : sec4_;
+    if (opt.load_experts) {  // the slab table the MoE kernels read (a tiered store replaces it per layer)
+        std::vector<const uint8_t*> tab(experts.size());
+        for (size_t k = 0; k < experts.size(); ++k) tab[k] = d_sec4 + experts[k].off;
+        e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), tab.size() * sizeof(const uint8_t*));
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); slab_tab_ = nullptr; return false; }
+        cudaMemcpy(slab_tab_, tab.data(), tab.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
+        d_slab_ptrs = slab_tab_;
+    }
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensors differ between the file and the device after the upload"; return false; }
     (void)c;
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -422,6 +493,11 @@ void GpuModel::release() {
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
+    if (slab_tab_) cudaFree(slab_tab_);
+#if defined(__linux__)
+    if (map_base_) { ::munmap(map_base_, map_len_); }
+#endif
+    map_base_ = nullptr; map_len_ = 0; sec4_mapped_ = nullptr; slab_tab_ = nullptr; d_slab_ptrs = nullptr; experts_mapped = false;
     arena_ = nullptr; sec4_ = nullptr; d_experts = nullptr; d_sec4 = nullptr;
     arena_used_ = arena_size_ = 0;
     layers.clear();

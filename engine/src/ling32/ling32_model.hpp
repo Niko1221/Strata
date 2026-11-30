@@ -67,6 +67,9 @@ struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
     bool load_dfly = false;            // the 80 model.dfly.* tensors of the drafter (P3)
     bool load_experts = true;          // false: the trunk only (tests of the trunk on a card too small for Mode A)
+    bool map_experts = false;          // Linux, unified memory (GPU reads pageable host memory): map Section 4 of the file in place and let the kernels read the page cache; no copy, no 77 GiB of VRAM
+    bool lock_mapped = false;          // mlock the mapping (needs RLIMIT_MEMLOCK); keeps the kernel from evicting slabs the GPU is reading
+    int  map_threads = 8;              // threads that read the mapping once at load so that the page cache is warm
     bool verify_upload = true;         // compare a checksum of every uploaded tensor with the file's bytes
     int device = 0;
     uint64_t reserve_bytes = 0;        // VRAM to leave free (activations, KV, state)
@@ -89,6 +92,8 @@ public:
     const uint8_t* d_sec4 = nullptr;   // all routed-expert slabs
     std::vector<ExpertDesc> experts;   // host copy, [(il - first_k) * E + eid]
     ExpertDesc* d_experts = nullptr;   // device copy
+    const uint8_t* const* d_slab_ptrs = nullptr;  // device table [(il - first_k) * E + eid] -> slab address (always filled after load when the experts are loaded)
+    bool experts_mapped = false;       // the slabs are the file's pages (LoadOptions::map_experts)
     std::vector<uint16_t> rank_to_eid, eid_to_rank;  // Section 2 rank map [n_moe, E]
     std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // model.dfly.* raw (LoadOptions::load_dfly)
 
@@ -101,6 +106,10 @@ private:
     uint8_t* arena_ = nullptr;
     size_t arena_used_ = 0, arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
+    void* map_base_ = nullptr;
+    const uint8_t* sec4_mapped_ = nullptr;
+    size_t map_len_ = 0;
+    const uint8_t** slab_tab_ = nullptr;
     friend struct LoaderImpl;
 };
 
