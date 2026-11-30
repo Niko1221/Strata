@@ -1,0 +1,2224 @@
+{
+  "format": "strata-standard-benchmark",
+  "schema_version": 1,
+  "protocol": {
+    "id": "strata-qwen38-thinking-v1-draft.1",
+    "git_commit": null,
+    "profile": "qwen3.8-flash-next-thinking",
+    "corpus_sha256": "e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407",
+    "model_card_revision": null
+  },
+  "run": {
+    "id": "20261130T211413Z-d7f6ff55",
+    "started_at": "2026-11-30T21:14:13Z",
+    "status": "nonconforming",
+    "required_duration_s": 67.453,
+    "optional_duration_s": null,
+    "optional_concurrency": false,
+    "command": "strata bench run --url http://127.0.0.1:18500 --track custom --track-notes Active Strata desktop local build IQ3_S 128K --background Desktop and speech services running"
+  },
+  "hardware": {
+    "gpus": [
+      {
+        "device_index": 0,
+        "name": "NVIDIA GeForce RTX 4070 Laptop GPU",
+        "memory_bytes": 8585740288,
+        "memory_kind": "dedicated",
+        "power_limit_w": null
+      }
+    ],
+    "cpu": "Intel(R) Core(TM) Ultra 9 185H",
+    "ram_bytes": 102395215872,
+    "storage": [
+      {
+        "kind": "ssd",
+        "model": "WD_BLACK SN7100 2TB",
+        "bus": "nvme"
+      }
+    ],
+    "background_workloads": [
+      "Desktop and speech services running"
+    ]
+  },
+  "software": {
+    "os": {
+      "name": "Windows",
+      "version": "10.0.26300"
+    },
+    "drivers": [
+      {
+        "name": "gpu-driver",
+        "version": "617.42"
+      }
+    ],
+    "runtime": [
+      {
+        "name": "cuda",
+        "version": "13.4"
+      }
+    ],
+    "strata_commit": null,
+    "engine_version": "0.1.70",
+    "build_kind": "release",
+    "runner_commit": null,
+    "build_options": null
+  },
+  "model": {
+    "id": "qwen3.8-flash-next-iq3_s",
+    "revision": null,
+    "source_revision": null,
+    "quantization": "IQ3_S",
+    "files": [
+      {
+        "path": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "sha256": "4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3"
+      },
+      {
+        "path": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+        "sha256": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113"
+      }
+    ],
+    "tokenizer_revision": null,
+    "custom_pack": null
+  },
+  "configuration": {
+    "track": "custom",
+    "track_notes": "Active Strata desktop local build IQ3_S 128K",
+    "context_tokens": 131072,
+    "server_capacity": 1,
+    "kv_cache": null,
+    "expert_cache": null,
+    "offloading": null,
+    "prefill": null,
+    "mtp": null,
+    "calibration": null,
+    "experimental_options": null,
+    "template": {
+      "path": "provenance/chat_template.jinja",
+      "sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
+    },
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "reasoning_effort": "xhigh"
+    },
+    "chat_template_kwargs": {
+      "enable_thinking": true,
+      "preserve_thinking": true
+    }
+  },
+  "request_counts": {
+    "warmup": {
+      "planned": 1,
+      "attempted": 1,
+      "completed": 0,
+      "truncated": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "performance": {
+      "planned": 9,
+      "attempted": 3,
+      "completed": 1,
+      "truncated": 1,
+      "failed": 1,
+      "skipped": 6
+    },
+    "sanity": {
+      "planned": 12,
+      "attempted": 0,
+      "completed": 0,
+      "truncated": 0,
+      "failed": 0,
+      "skipped": 12
+    },
+    "concurrency": {
+      "planned": 0,
+      "attempted": 0,
+      "completed": 0,
+      "truncated": 0,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "requests": [
+    {
+      "id": "warmup",
+      "phase": "warmup",
+      "case_id": "warmup",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 128,
+      "concurrency": 1,
+      "round": null,
+      "status": "truncated",
+      "finish_reason": "length",
+      "error": null,
+      "tokens": {
+        "input_tokens": 75,
+        "cached_tokens": 0,
+        "read_tokens": 75,
+        "output_tokens": 128,
+        "decode_tokens": 128
+      },
+      "timings": {
+        "prompt_s": 1.2809,
+        "decode_s": 6.0167,
+        "ttft_s": 1.406,
+        "first_answer_s": 4.281,
+        "total_s": 7.328
+      },
+      "metrics": {
+        "prompt_tps": 58.55258,
+        "decode_tps": 21.27412
+      },
+      "sources": {
+        "input_tokens": "usage.prompt_tokens of the final stream chunk",
+        "cached_tokens": "usage.prompt_tokens_details.cached_tokens",
+        "read_tokens": "timings.prompt_n",
+        "output_tokens": "usage.completion_tokens of the final stream chunk",
+        "decode_tokens": "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)",
+        "engine_timings": "timings.prompt_ms, timings.predicted_ms, timings.predicted_per_second of the final stream chunk (raw values in outputs.jsonl)",
+        "client_timings": "client monotonic clock from dispatch; event offsets in outputs.jsonl"
+      },
+      "first_delta_kind": "reasoning",
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-short-r1",
+      "phase": "performance",
+      "case_id": "short",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "completed",
+      "finish_reason": "stop",
+      "error": null,
+      "tokens": {
+        "input_tokens": 77,
+        "cached_tokens": 0,
+        "read_tokens": 77,
+        "output_tokens": 456,
+        "decode_tokens": 456
+      },
+      "timings": {
+        "prompt_s": 1.0913,
+        "decode_s": 21.7286,
+        "ttft_s": 1.14,
+        "first_answer_s": 6.531,
+        "total_s": 22.828
+      },
+      "metrics": {
+        "prompt_tps": 70.55805,
+        "decode_tps": 20.986166
+      },
+      "sources": {
+        "input_tokens": "usage.prompt_tokens of the final stream chunk",
+        "cached_tokens": "usage.prompt_tokens_details.cached_tokens",
+        "read_tokens": "timings.prompt_n",
+        "output_tokens": "usage.completion_tokens of the final stream chunk",
+        "decode_tokens": "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)",
+        "engine_timings": "timings.prompt_ms, timings.predicted_ms, timings.predicted_per_second of the final stream chunk (raw values in outputs.jsonl)",
+        "client_timings": "client monotonic clock from dispatch; event offsets in outputs.jsonl"
+      },
+      "first_delta_kind": "reasoning",
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-4k-r1",
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "truncated",
+      "finish_reason": "length",
+      "error": null,
+      "tokens": {
+        "input_tokens": 4093,
+        "cached_tokens": 0,
+        "read_tokens": 4093,
+        "output_tokens": 512,
+        "decode_tokens": 512
+      },
+      "timings": {
+        "prompt_s": 5.8143,
+        "decode_s": 23.6846,
+        "ttft_s": 5.875,
+        "first_answer_s": null,
+        "total_s": 29.515
+      },
+      "metrics": {
+        "prompt_tps": 703.954044,
+        "decode_tps": 21.617422
+      },
+      "sources": {
+        "input_tokens": "usage.prompt_tokens of the final stream chunk",
+        "cached_tokens": "usage.prompt_tokens_details.cached_tokens",
+        "read_tokens": "timings.prompt_n",
+        "output_tokens": "usage.completion_tokens of the final stream chunk",
+        "decode_tokens": "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)",
+        "engine_timings": "timings.prompt_ms, timings.predicted_ms, timings.predicted_per_second of the final stream chunk (raw values in outputs.jsonl)",
+        "client_timings": "client monotonic clock from dispatch; event offsets in outputs.jsonl"
+      },
+      "first_delta_kind": "reasoning",
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-16k-r1",
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "failed",
+      "finish_reason": null,
+      "error": {
+        "kind": "connection_ConnectionResetError",
+        "message": "[WinError 10054] An existing connection was forcibly closed by the remote host"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": 5.735
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": "client monotonic clock from dispatch; event offsets in outputs.jsonl"
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-short-r2",
+      "phase": "performance",
+      "case_id": "short",
+      "repetition": 2,
+      "seed": 2,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-4k-r2",
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "repetition": 2,
+      "seed": 2,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-16k-r2",
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "repetition": 2,
+      "seed": 2,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-short-r3",
+      "phase": "performance",
+      "case_id": "short",
+      "repetition": 3,
+      "seed": 3,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-4k-r3",
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "repetition": 3,
+      "seed": 3,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "performance-prompt-16k-r3",
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "repetition": 3,
+      "seed": 3,
+      "max_output_tokens": 512,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": null
+    },
+    {
+      "id": "sanity-I1",
+      "phase": "sanity",
+      "case_id": "I1",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "instruction",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-I2",
+      "phase": "sanity",
+      "case_id": "I2",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "instruction",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-I3",
+      "phase": "sanity",
+      "case_id": "I3",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "instruction",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-I4",
+      "phase": "sanity",
+      "case_id": "I4",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "instruction",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-R1",
+      "phase": "sanity",
+      "case_id": "R1",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "retrieval",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-R2",
+      "phase": "sanity",
+      "case_id": "R2",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "retrieval",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-R3",
+      "phase": "sanity",
+      "case_id": "R3",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "retrieval",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-R4",
+      "phase": "sanity",
+      "case_id": "R4",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "retrieval",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-T1",
+      "phase": "sanity",
+      "case_id": "T1",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "tool_call",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-T2",
+      "phase": "sanity",
+      "case_id": "T2",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "tool_call",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-T3",
+      "phase": "sanity",
+      "case_id": "T3",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "tool_call",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    },
+    {
+      "id": "sanity-T4",
+      "phase": "sanity",
+      "case_id": "T4",
+      "repetition": 1,
+      "seed": 1,
+      "max_output_tokens": 2048,
+      "concurrency": 1,
+      "round": null,
+      "status": "skipped",
+      "finish_reason": null,
+      "error": {
+        "kind": "skipped",
+        "message": "the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      },
+      "tokens": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null
+      },
+      "timings": {
+        "prompt_s": null,
+        "decode_s": null,
+        "ttft_s": null,
+        "first_answer_s": null,
+        "total_s": null
+      },
+      "metrics": {
+        "prompt_tps": null,
+        "decode_tps": null
+      },
+      "sources": {
+        "input_tokens": null,
+        "cached_tokens": null,
+        "read_tokens": null,
+        "output_tokens": null,
+        "decode_tokens": null,
+        "engine_timings": null,
+        "client_timings": null
+      },
+      "first_delta_kind": null,
+      "token_accounting_note": null,
+      "evaluation": {
+        "category": "tool_call",
+        "passed": false,
+        "reason": "the request was skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+      }
+    }
+  ],
+  "summaries": [
+    {
+      "phase": "performance",
+      "case_id": "short",
+      "concurrency": 1,
+      "metric": "prompt_tps",
+      "unit": "tokens/s",
+      "median": 70.55805,
+      "min": 70.55805,
+      "max": 70.55805,
+      "n": 1,
+      "included_request_ids": [
+        "performance-short-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-short-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-short-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "short",
+      "concurrency": 1,
+      "metric": "decode_tps",
+      "unit": "tokens/s",
+      "median": 20.986166,
+      "min": 20.986166,
+      "max": 20.986166,
+      "n": 1,
+      "included_request_ids": [
+        "performance-short-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-short-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-short-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "short",
+      "concurrency": 1,
+      "metric": "ttft_s",
+      "unit": "s",
+      "median": 1.14,
+      "min": 1.14,
+      "max": 1.14,
+      "n": 1,
+      "included_request_ids": [
+        "performance-short-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-short-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-short-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "short",
+      "concurrency": 1,
+      "metric": "first_answer_s",
+      "unit": "s",
+      "median": 6.531,
+      "min": 6.531,
+      "max": 6.531,
+      "n": 1,
+      "included_request_ids": [
+        "performance-short-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-short-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-short-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "short",
+      "concurrency": 1,
+      "metric": "total_s",
+      "unit": "s",
+      "median": 22.828,
+      "min": 22.828,
+      "max": 22.828,
+      "n": 1,
+      "included_request_ids": [
+        "performance-short-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-short-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-short-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "concurrency": 1,
+      "metric": "prompt_tps",
+      "unit": "tokens/s",
+      "median": 703.954044,
+      "min": 703.954044,
+      "max": 703.954044,
+      "n": 1,
+      "included_request_ids": [
+        "performance-prompt-4k-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-4k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-4k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "concurrency": 1,
+      "metric": "decode_tps",
+      "unit": "tokens/s",
+      "median": 21.617422,
+      "min": 21.617422,
+      "max": 21.617422,
+      "n": 1,
+      "included_request_ids": [
+        "performance-prompt-4k-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-4k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-4k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "concurrency": 1,
+      "metric": "ttft_s",
+      "unit": "s",
+      "median": 5.875,
+      "min": 5.875,
+      "max": 5.875,
+      "n": 1,
+      "included_request_ids": [
+        "performance-prompt-4k-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-4k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-4k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "concurrency": 1,
+      "metric": "first_answer_s",
+      "unit": "s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-4k-r1",
+          "reason": "first_answer_s is not available for this request"
+        },
+        {
+          "request_id": "performance-prompt-4k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-4k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-4k",
+      "concurrency": 1,
+      "metric": "total_s",
+      "unit": "s",
+      "median": 29.515,
+      "min": 29.515,
+      "max": 29.515,
+      "n": 1,
+      "included_request_ids": [
+        "performance-prompt-4k-r1"
+      ],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-4k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-4k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "concurrency": 1,
+      "metric": "prompt_tps",
+      "unit": "tokens/s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-16k-r1",
+          "reason": "failed: connection_ConnectionResetError"
+        },
+        {
+          "request_id": "performance-prompt-16k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-16k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "concurrency": 1,
+      "metric": "decode_tps",
+      "unit": "tokens/s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-16k-r1",
+          "reason": "failed: connection_ConnectionResetError"
+        },
+        {
+          "request_id": "performance-prompt-16k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-16k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "concurrency": 1,
+      "metric": "ttft_s",
+      "unit": "s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-16k-r1",
+          "reason": "failed: connection_ConnectionResetError"
+        },
+        {
+          "request_id": "performance-prompt-16k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-16k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "concurrency": 1,
+      "metric": "first_answer_s",
+      "unit": "s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-16k-r1",
+          "reason": "failed: connection_ConnectionResetError"
+        },
+        {
+          "request_id": "performance-prompt-16k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-16k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    },
+    {
+      "phase": "performance",
+      "case_id": "prompt-16k",
+      "concurrency": 1,
+      "metric": "total_s",
+      "unit": "s",
+      "median": null,
+      "min": null,
+      "max": null,
+      "n": 0,
+      "included_request_ids": [],
+      "excluded": [
+        {
+          "request_id": "performance-prompt-16k-r1",
+          "reason": "failed: connection_ConnectionResetError"
+        },
+        {
+          "request_id": "performance-prompt-16k-r2",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        },
+        {
+          "request_id": "performance-prompt-16k-r3",
+          "reason": "skipped: the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError)"
+        }
+      ]
+    }
+  ],
+  "concurrency_rounds": [],
+  "quality": {
+    "passed": 0,
+    "total": 12,
+    "categories": {
+      "instruction": {
+        "passed": 0,
+        "total": 4
+      },
+      "retrieval": {
+        "passed": 0,
+        "total": 4
+      },
+      "tool_call": {
+        "passed": 0,
+        "total": 4
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "kind": "outputs",
+      "path": "outputs.jsonl",
+      "sha256": "3971989f00a010298ffad67deffc32b7cbee8c960d07e577168b9337b1617885"
+    },
+    {
+      "kind": "config",
+      "path": "config.json",
+      "sha256": "c04e49e3e279b102073f14b16842effb0afa63556469259b0ca6b2b32632c410"
+    },
+    {
+      "kind": "provenance",
+      "path": "provenance/chat_template.jinja",
+      "sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
+    },
+    {
+      "kind": "provenance",
+      "path": "provenance/corpus-manifest.sha256",
+      "sha256": "e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407"
+    },
+    {
+      "kind": "provenance",
+      "path": "provenance/corpus-build.json",
+      "sha256": "bc6c1f81d86863c3dc36a31f58010701d8ab05180f69f86c6978214409e43af2"
+    }
+  ],
+  "missing": {
+    "/protocol/git_commit": "not available",
+    "/protocol/model_card_revision": "the profile's model-card revision is not pinned yet (protocol draft)",
+    "/run/optional_duration_s": "the optional concurrency stage was not selected",
+    "/hardware/gpus/0/power_limit_w": "no power limit available for this card from the local tools",
+    "/software/strata_commit": "not a git checkout and no COMMIT file in this install; a release must carry its commit",
+    "/software/runner_commit": "not a git checkout and no COMMIT file in this install; a release must carry its commit",
+    "/software/build_options": "the server does not report build options; pass --build-options for a source build",
+    "/model/revision": "not given: the quantization repository's immutable revision cannot be read from the engine; pass --model-revision",
+    "/model/source_revision": "not given: pass --source-revision",
+    "/model/tokenizer_revision": "not given: pass --tokenizer-revision",
+    "/model/custom_pack": "no custom pack or expert profile was declared by the operator (--custom-pack)",
+    "/configuration/kv_cache": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/expert_cache": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/offloading": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/prefill": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/mtp": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/calibration": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/configuration/experimental_options": "engine options are not exposed by a running server; start it from a profile or pass --config",
+    "/requests/0/round": "not applicable outside the concurrency stage",
+    "/requests/0/error": "none: the request ended normally",
+    "/requests/0/token_accounting_note": "none: the API and engine counts agree or only one exists",
+    "/requests/0/evaluation": "not applicable outside the sanity stage",
+    "/requests/1/round": "not applicable outside the concurrency stage",
+    "/requests/1/error": "none: the request ended normally",
+    "/requests/1/token_accounting_note": "none: the API and engine counts agree or only one exists",
+    "/requests/1/evaluation": "not applicable outside the sanity stage",
+    "/requests/2/round": "not applicable outside the concurrency stage",
+    "/requests/2/error": "none: the request ended normally",
+    "/requests/2/timings/first_answer_s": "no answer text or tool call arrived (reasoning alone does not count)",
+    "/requests/2/token_accounting_note": "none: the API and engine counts agree or only one exists",
+    "/requests/2/evaluation": "not applicable outside the sanity stage",
+    "/requests/3/round": "not applicable outside the concurrency stage",
+    "/requests/3/finish_reason": "the server sent no finish_reason",
+    "/requests/3/tokens/input_tokens": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/tokens/cached_tokens": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/tokens/read_tokens": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/tokens/output_tokens": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/tokens/decode_tokens": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/timings/prompt_s": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/timings/decode_s": "the request failed (connection_ConnectionResetError) before this value was reported",
+    "/requests/3/timings/ttft_s": "no nonempty delta arrived",
+    "/requests/3/timings/first_answer_s": "no answer text or tool call arrived (reasoning alone does not count)",
+    "/requests/3/metrics/prompt_tps": "the rate needs a nonzero freshly read count (or generated count) and an engine duration, and one is missing or zero",
+    "/requests/3/metrics/decode_tps": "the rate needs a nonzero freshly read count (or generated count) and an engine duration, and one is missing or zero",
+    "/requests/3/sources/input_tokens": "no source: the value was not reported",
+    "/requests/3/sources/cached_tokens": "no source: the value was not reported",
+    "/requests/3/sources/read_tokens": "no source: the value was not reported",
+    "/requests/3/sources/output_tokens": "no source: the value was not reported",
+    "/requests/3/sources/decode_tokens": "no source: the value was not reported",
+    "/requests/3/sources/engine_timings": "no source: the value was not reported",
+    "/requests/3/first_delta_kind": "no nonempty reasoning, answer or tool-call delta arrived",
+    "/requests/3/token_accounting_note": "none: the API and engine counts agree or only one exists",
+    "/requests/3/evaluation": "not applicable outside the sanity stage",
+    "/requests/4/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/4/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/5/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/6/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/7/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/8/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/9/evaluation": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/10/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/11/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/12/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/13/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/14/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/15/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/16/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/17/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/18/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/19/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/20/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/round": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/finish_reason": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/tokens/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/tokens/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/tokens/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/tokens/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/tokens/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/timings/prompt_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/timings/decode_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/timings/ttft_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/timings/first_answer_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/timings/total_s": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/metrics/prompt_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/metrics/decode_tps": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/input_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/cached_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/read_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/output_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/decode_tokens": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/engine_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/sources/client_timings": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/first_delta_kind": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/requests/21/token_accounting_note": "not measured: the request was skipped (the server stopped answering after performance-prompt-16k-r1 (connection_ConnectionResetError))",
+    "/summaries/8/median": "no valid samples of first_answer_s for prompt-4k (3 excluded)",
+    "/summaries/8/min": "no valid samples of first_answer_s for prompt-4k (3 excluded)",
+    "/summaries/8/max": "no valid samples of first_answer_s for prompt-4k (3 excluded)",
+    "/summaries/10/median": "no valid samples of prompt_tps for prompt-16k (3 excluded)",
+    "/summaries/10/min": "no valid samples of prompt_tps for prompt-16k (3 excluded)",
+    "/summaries/10/max": "no valid samples of prompt_tps for prompt-16k (3 excluded)",
+    "/summaries/11/median": "no valid samples of decode_tps for prompt-16k (3 excluded)",
+    "/summaries/11/min": "no valid samples of decode_tps for prompt-16k (3 excluded)",
+    "/summaries/11/max": "no valid samples of decode_tps for prompt-16k (3 excluded)",
+    "/summaries/12/median": "no valid samples of ttft_s for prompt-16k (3 excluded)",
+    "/summaries/12/min": "no valid samples of ttft_s for prompt-16k (3 excluded)",
+    "/summaries/12/max": "no valid samples of ttft_s for prompt-16k (3 excluded)",
+    "/summaries/13/median": "no valid samples of first_answer_s for prompt-16k (3 excluded)",
+    "/summaries/13/min": "no valid samples of first_answer_s for prompt-16k (3 excluded)",
+    "/summaries/13/max": "no valid samples of first_answer_s for prompt-16k (3 excluded)",
+    "/summaries/14/median": "no valid samples of total_s for prompt-16k (3 excluded)",
+    "/summaries/14/min": "no valid samples of total_s for prompt-16k (3 excluded)",
+    "/summaries/14/max": "no valid samples of total_s for prompt-16k (3 excluded)"
+  },
+  "extensions": {
+    "suite": "standard-v1",
+    "runner": "strata_cli.bench_standard",
+    "status_reasons": [
+      "the Strata commit is unknown (not a git checkout and no COMMIT file)"
+    ],
+    "started_engine": false,
+    "server_requests_before_run": 0,
+    "other_engine_options": {},
+    "request_checks": {
+      "warmup": {
+        "max_shared_prefix_tokens": 47,
+        "frozen_input_tokens": 75,
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-short-r1": {
+        "max_shared_prefix_tokens": 50,
+        "frozen_input_tokens": 77,
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-4k-r1": {
+        "max_shared_prefix_tokens": 54,
+        "frozen_input_tokens": 4093,
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-16k-r1": {
+        "max_shared_prefix_tokens": 55,
+        "frozen_input_tokens": 16387,
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-short-r2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-4k-r2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-16k-r2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-short-r3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-4k-r3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "performance-prompt-16k-r3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-I1": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-I2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-I3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-I4": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-R1": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-R2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-R3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-R4": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-T1": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-T2": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-T3": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      },
+      "sanity-T4": {
+        "unexpected_payload_reuse": false,
+        "length_outside_tolerance": false
+      }
+    },
+    "optional_stage_skipped": false,
+    "api_key_sent": true
+  }
+}
