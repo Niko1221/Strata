@@ -23,12 +23,14 @@ if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
   set(_zstd_inc "${ZSTD_INCLUDE_DIR}")
 else()
   set(_zd "${engine_root}/third_party/zstd-dec")
+  if(NOT TARGET strata_zstd_dec)
   add_library(strata_zstd_dec STATIC
     ${_zd}/common/debug.c ${_zd}/common/entropy_common.c ${_zd}/common/error_private.c ${_zd}/common/fse_decompress.c
     ${_zd}/common/xxhash.c ${_zd}/common/zstd_common.c ${_zd}/decompress/huf_decompress.c ${_zd}/decompress/zstd_ddict.c
     ${_zd}/decompress/zstd_decompress.c ${_zd}/decompress/zstd_decompress_block.c)
   target_include_directories(strata_zstd_dec PUBLIC ${_zd} ${_zd}/common ${_zd}/decompress)
   target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  endif()
   set(_zstd_link strata_zstd_dec)
   set(_zstd_inc "")
 endif()
