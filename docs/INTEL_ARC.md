@@ -743,6 +743,15 @@ has only `--conversation-cache-mib` (default 0 = off), `--conversation-cache-slo
 `--conversation-cache-min-free-mib` (default 2560). Passing either missing flag makes the engine print usage and exit.
 Porting them is a small follow-up.
 
+**A degraded engine can be recycled between requests.** The server's `POST /unload?wait=1` stops the engine only when no
+request is running or queued (it answers "busy" otherwise) and the next request loads it again, and `/metrics` carries
+the numbers to decide with: `history.tok_s`, `history.prefill_tok_s_mean`, `live.state`. On this PC fresh is
+90-105 tok/s decode, ~40 GiB engine private, 55 of 78 GiB commit; degraded is 12-19 tok/s, 59 GiB, 75.6 of 78.3. A small
+watchdog (decode < 40 tok/s, or private > 45 GiB, or commit > 88 %, acting only at idle with a 30-minute cooldown,
+then optionally a 1-token prewarm) recycles automatically instead of letting turns run 10-19 minutes; it refuses to act
+while a turn is running, which was checked with a forced threshold.
+
+
 
 
 Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
