@@ -33,6 +33,13 @@ struct TierStats {
     double wait_ssd_s = 0, wait_event_s = 0, plan_s = 0, sync_s = 0;
     double load_s = 0;              // the start-up fill of the card and the pinned RAM
     uint64_t ssd_reads = 0;
+    // coverage of the true top-8 of a DECODE layer by the predicted list that had arrived before the layer's routing (index 0: k = 2, 1: k = 4, 2: k = 1), at the top 4 / 8 / 10 / 16 / 24
+    static constexpr int kCovW[5] = {4, 8, 10, 16, 24};
+    double cov_hit[3][5] = {}, cov_nr_hit[3][5] = {};   // experts found, of all true experts / of the true experts NOT in the card prefix
+    uint64_t cov_true[3] = {}, cov_nr_true[3] = {}, cov_n[3] = {};   // true experts counted, of which not in the prefix; layers counted
+    double lead_ms[3] = {};         // summed time between a prediction's arrival and the routing of its layer
+    uint64_t lead_n[3] = {};
+    uint64_t hint_marked = 0, pf_inflight_skips = 0;
 };
 
 }  // namespace strata::ling32

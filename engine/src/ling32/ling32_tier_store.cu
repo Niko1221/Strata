@@ -63,6 +63,7 @@ struct ExpertStore::Impl {
         bool pf = false, used = false, ev_valid = false;
         uint64_t tag = 0;
         int pass_used = 0, fwd = -1, layer = -1;
+        int hint_fwd = -1, hint_layer = -1;   // a lookahead prediction says this resident expert is wanted by layer hint_layer of forward hint_fwd: keep it
         cudaEvent_t ev = nullptr;
     };
     struct Ring {
@@ -99,6 +100,10 @@ struct ExpertStore::Impl {
 
     // prefetch
     struct Req { int fwd, il, k, n; std::vector<int> ranked; };
+    int n_moe = 0, pf_scan = 32, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
+    uint64_t inflight_cap = 0;                     // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
+    std::vector<int> pred_buf, pred_fwd;           // the last decode prediction per (predictor, layer): ranked ids, forward id
+    std::vector<double> pred_t;
     std::mutex qmu;
     std::deque<Req> queue;
     std::thread worker;
@@ -115,6 +120,10 @@ struct ExpertStore::Impl {
         first_k = c.first_k_dense;
         top_k = c.top_k;
         n_gi = c.n_moe() * E;
+        n_moe = c.n_moe();
+        pred_buf.assign(static_cast<size_t>(3) * n_moe * 32, -1);
+        pred_fwd.assign(static_cast<size_t>(3) * n_moe, -1);
+        pred_t.assign(static_cast<size_t>(3) * n_moe, 0.0);
         sec4_off = f.section_offset(4);
         vp = plan.vram_prefix_bytes;
         rp = plan.ram_prefix_bytes;
@@ -305,7 +314,7 @@ struct ExpertStore::Impl {
             double score;
             if (d.state == 0) score = -1;
             else {
-                const bool future = d.pf && !d.used && d.fwd == fwd_id && d.layer > cur_layer;
+                const bool future = (d.pf && !d.used && d.fwd == fwd_id && d.layer > cur_layer) || (d.hint_fwd == fwd_id && d.hint_layer > cur_layer);
                 const bool free_now = d.tag < step || (demand && d.tag == step && d.pass_used < pass);
                 if (!free_now) continue;
                 if (future && !demand) continue;
@@ -391,6 +400,32 @@ struct ExpertStore::Impl {
             cnt[static_cast<size_t>(items[i].eid)] = 0;
         }
         S.uniq += items.size();
+        if (n_tokens == 1) {   // how well the predictions that had arrived in time covered the true top-8 (all experts, and the ones not on the card)
+            const double tnow = now_s();
+            const int cbase = (il - first_k) * E;
+            int nr = 0;
+            for (const Item& it : items) if (!(ed[static_cast<size_t>(cbase + it.eid)].off + ed[static_cast<size_t>(cbase + it.eid)].body_bytes <= vp)) ++nr;
+            for (int ki = 0; ki < 3; ++ki) {
+                const size_t pi = static_cast<size_t>(ki) * n_moe + static_cast<size_t>(il - first_k);
+                if (pred_fwd[pi] != fwd_id) continue;
+                const int* pl = &pred_buf[pi * 32];
+                ++S.cov_n[ki];
+                S.cov_true[ki] += items.size();
+                S.cov_nr_true[ki] += static_cast<uint64_t>(nr);
+                S.lead_ms[ki] += (tnow - pred_t[pi]) * 1000.0;
+                ++S.lead_n[ki];
+                for (int wi = 0; wi < 5; ++wi) {
+                    const int w = TierStats::kCovW[wi];
+                    for (const Item& it : items) {
+                        bool found = false;
+                        for (int r = 0; r < w && !found; ++r) found = pl[r] == it.eid;
+                        if (!found) continue;
+                        S.cov_hit[ki][wi] += 1.0;
+                        if (!(ed[static_cast<size_t>(cbase + it.eid)].off + ed[static_cast<size_t>(cbase + it.eid)].body_bytes <= vp)) S.cov_nr_hit[ki][wi] += 1.0;
+                    }
+                }
+            }
+        }
         std::vector<int> stage;
         const int base = (il - first_k) * E;
         for (size_t i = 0; i < items.size(); ++i) {
@@ -475,12 +510,14 @@ struct ExpertStore::Impl {
         const int cap_dyn_later = static_cast<int>(dyn.size());
         int cap_ring_later = static_cast<int>(ring.size());
         size_t at = 0;
-        int cap_d = free0, cap_r = ringfree0;
+        int held_ring = 0;
+        for (int si : stage) if (!items[static_cast<size_t>(si)].src_host && items[static_cast<size_t>(si)].rslot >= 0) ++held_ring;
+        int cap_d = free0, cap_r = ringfree0 + held_ring;
         for (int gidx = 0; at < stage.size(); ++gidx) {
             groups.emplace_back();
             while (at < stage.size()) {
                 Item& it = items[static_cast<size_t>(stage[at])];
-                const bool ssd = !it.src_host && it.rslot < 0;
+                const bool ssd = !it.src_host;   // an SSD-sourced expert needs a ring slot, one it already holds or a new one
                 if (cap_d <= 0 || (ssd && cap_r <= 0)) break;
                 --cap_d;
                 if (ssd) --cap_r;
@@ -660,12 +697,28 @@ struct ExpertStore::Impl {
 
     // ------------------------------------------------------------------ the prefetcher
     void on_prediction(int il, int k, const int* ranked, int n, int top_n) {
-        (void)k;
         Req r;
         {
             std::lock_guard<std::mutex> lk(mu);
             r.fwd = fwd_id;
             ++S.pf_requests;
+            if (n == 1) {   // remembered for the coverage counters (k = 2, 4, 1)
+                const int ki = k == 2 ? 0 : k == 4 ? 1 : 2;
+                const size_t pi = static_cast<size_t>(ki) * n_moe + static_cast<size_t>(il - first_k);
+                for (int q = 0; q < std::min(top_n, 32); ++q) pred_buf[pi * 32 + static_cast<size_t>(q)] = ranked[q];
+                pred_fwd[pi] = fwd_id;
+                pred_t[pi] = now_s();
+            }
+            if (k != plan.lookahead_k && k != 1) return;     // the other predictor is only measured
+            if (n == 1 && hint_rank > 0) {   // residency-only lookahead: the predicted experts that are in a slot are kept there until their layer has run
+                const int base = (il - first_k) * E;
+                for (int q = 0; q < std::min(hint_rank, top_n); ++q) {
+                    const int e = ranked[q];
+                    if (e < 0 || e >= E) continue;
+                    const int ds = dyn_of[static_cast<size_t>(base + e)];
+                    if (ds >= 0) { dyn[static_cast<size_t>(ds)].hint_fwd = fwd_id; dyn[static_cast<size_t>(ds)].hint_layer = il; ++S.hint_marked; }
+                }
+            }
             if (n == 1 && plan.prefetch_width <= 0) return;   // decode prefetch off (the Mode B default)
         }
         r.il = il;
@@ -733,9 +786,16 @@ struct ExpertStore::Impl {
             const int base = (r.il - first_k) * E;
             const int limit = r.n == 1 ? plan.prefetch_width : so.prefill_budget;
             int issued = 0;
-            for (int e : r.ranked) {
+            uint64_t inflight = 0;   // bytes of prefetch copies that have not finished: demand copies must not queue behind a long prefetch queue
+            if (inflight_cap)
+                for (const Dyn& d : dyn)
+                    if (d.state == 2 && d.pf && !d.used && d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) inflight += ed[static_cast<size_t>(d.gi)].body_bytes;
+            const size_t scan_n = r.n == 1 ? std::min<size_t>(r.ranked.size(), static_cast<size_t>(std::max(1, pf_scan))) : r.ranked.size();   // the rank cut-off is the confidence gate
+            for (size_t qi = 0; qi < scan_n; ++qi) {
+                const int e = r.ranked[qi];
                 if (e < 0 || e >= E) continue;
                 if (issued >= limit) break;
+                if (inflight_cap && inflight + ed[static_cast<size_t>(base + e)].body_bytes > inflight_cap && r.n == 1) { ++S.pf_inflight_skips; break; }
                 const int gi = base + e;
                 const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
                 if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
@@ -754,6 +814,7 @@ struct ExpertStore::Impl {
                     S.b_h2d_prefetch += bytes;
                     ++S.pf_issued_h2d;
                     ++issued;
+                    inflight += bytes;
                 } else {
                     if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                     if (ring.empty()) continue;
@@ -852,6 +913,7 @@ void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top
 TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
 void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(0, w); }
+void ExpertStore::set_policy(int scan, int hint_rank, int inflight_mb) { std::lock_guard<std::mutex> lk(p_->mu); if (scan >= 0) p_->pf_scan = std::max(1, std::min(scan, 32)); if (hint_rank >= 0) p_->hint_rank = std::min(hint_rank, 32); if (inflight_mb >= 0) p_->inflight_cap = static_cast<uint64_t>(inflight_mb) << 20; }
 void ExpertStore::set_miss_stage(bool stage) { std::lock_guard<std::mutex> lk(p_->mu); p_->so.zero_copy = !stage; }
 uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }
 uint64_t ExpertStore::pinned_bytes() const { return p_->pinned_alloc; }
@@ -875,7 +937,26 @@ std::string ExpertStore::report() const {
                   static_cast<unsigned long long>(s.pf_requests), static_cast<unsigned long long>(s.pf_stale), static_cast<unsigned long long>(s.pf_issued_h2d), static_cast<unsigned long long>(s.pf_issued_ssd),
                   static_cast<unsigned long long>(s.pf_skipped_resident), static_cast<unsigned long long>(s.pf_no_slot), static_cast<unsigned long long>(s.pf_evicted_unused), static_cast<unsigned long long>(s.pf_promoted),
                   s.sync_s, s.plan_s, s.wait_ssd_s, s.wait_event_s, s.load_s);
-    return b;
+    std::string out(b);
+    static const char* kn[3] = {"k=2", "k=4", "k=1"};
+    for (int ki = 0; ki < 3; ++ki) {
+        if (!s.cov_n[ki] || !s.cov_true[ki]) continue;
+        char c2[700];
+        int len = std::snprintf(c2, sizeof c2, "\n  decode coverage of the true top-8 by the %s list (%llu layers, lead %.2f ms): recall of all true experts at top 4/8/10/16/24 =", kn[ki], static_cast<unsigned long long>(s.cov_n[ki]),
+                                s.lead_ms[ki] / std::max<uint64_t>(1, s.lead_n[ki]));
+        for (int wi = 0; wi < 5; ++wi) len += std::snprintf(c2 + len, sizeof c2 - static_cast<size_t>(len), " %.1f%%", 100.0 * s.cov_hit[ki][wi] / static_cast<double>(s.cov_true[ki]));
+        if (s.cov_nr_true[ki]) {
+            len += std::snprintf(c2 + len, sizeof c2 - static_cast<size_t>(len), "; of the %.1f%% of true experts not in the card prefix =", 100.0 * s.cov_nr_true[ki] / static_cast<double>(s.cov_true[ki]));
+            for (int wi = 0; wi < 5; ++wi) len += std::snprintf(c2 + len, sizeof c2 - static_cast<size_t>(len), " %.1f%%", 100.0 * s.cov_nr_hit[ki][wi] / static_cast<double>(s.cov_nr_true[ki]));
+        }
+        out += c2;
+    }
+    if (s.hint_marked || s.pf_inflight_skips) {
+        char c3[200];
+        std::snprintf(c3, sizeof c3, "\n  residency hints placed %llu, prefetches skipped by the in-flight cap %llu", static_cast<unsigned long long>(s.hint_marked), static_cast<unsigned long long>(s.pf_inflight_skips));
+        out += c3;
+    }
+    return out;
 }
 
 }  // namespace strata::ling32

@@ -128,6 +128,7 @@ struct RunOpts {
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
     // memory tiers (P2): --tier auto|vram|hybrid|nvme, --vram-budget-gib, --ram-budget-gib, --turbo-ssd, --prefetch on|off, --prefetch-width, --io-qd, --miss zc|stage
+    bool coverage = false;              // --coverage: tier runs measure how well BOTH lookahead predictors (k = 2, 4) cover the true top-8 (counters of the store), without prefetching from the second one
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
@@ -437,8 +438,8 @@ int cmd_run(const RunOpts& o) {
     }
     GpuModel M;
     LoadOptions lo;
-    lo.load_lookahead = o.lookahead || (tiered && plan.prefetch);
-    if (tiered) lo.lookahead_ks = plan.lookahead_k == 4 ? 2 : 1;
+    lo.load_lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
+    if (tiered) lo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1);
     lo.load_experts = !tiered;
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
@@ -466,8 +467,8 @@ int cmd_run(const RunOpts& o) {
     eo.clamp_after_silu = o.clamp_after;
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
-    eo.lookahead = o.lookahead || (tiered && plan.prefetch);
-    if (tiered) { eo.lookahead_ks = plan.lookahead_k == 4 ? 2 : 1; eo.lookahead_stats = o.lookahead; }
+    eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
+    if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
     eo.kda_chunked = !o.kda_seq;
     eo.profile = o.profile;
@@ -655,6 +656,9 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
+                else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
+                    if (store) store->set_policy(part[0] == 's' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'h' ? std::atoi(part.c_str() + 1) : -1, part[0] == 'i' ? std::atoi(part.c_str() + 1) : -1);
+                }
                 else if (part == "mstage" || part == "mzc") { if (store) store->set_miss_stage(part == "mstage"); }
                 else if (part == "pfnull") {   // the lookahead predictors run, nothing is prefetched: the engine's own cost of the feature
                     if (!store) { std::fprintf(stderr, "strata-ling32: config 'pfnull' needs a tiered run\n"); return 2; }
@@ -804,6 +808,7 @@ int main(int argc, char** argv) {
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--fast-jobs") o.fast_jobs = true;
+        else if (a == "--coverage") o.coverage = true;
         else if (a == "--tier") o.tier = nx();
         else if (a == "--vram-budget-gib") o.vram_budget_gib = std::atof(nx().c_str());
         else if (a == "--ram-budget-gib") o.ram_budget_gib = std::atof(nx().c_str());
