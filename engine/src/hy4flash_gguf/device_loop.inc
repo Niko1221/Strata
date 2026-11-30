@@ -23,7 +23,7 @@ __global__ void loop_target_setup_k(DeviceLoopState* s,const int* tokens,const i
     }
 }
 __global__ void loop_engram_wait_k(LoopEngram* service) {
-    if(!threadIdx.x)while(service->ready<service->request&&!service->error)__nanosleep(128);
+    if(!threadIdx.x)while(service->ready<service->request&&!service->error)STRATA_HY4_NAP(128);
     __threadfence_system();
 }
 __global__ void loop_hidden_k(const DeviceLoopState* s,const float* source,float* target,int dim,int T){

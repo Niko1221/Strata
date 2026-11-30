@@ -2029,7 +2029,7 @@ __global__ void expert_publish_plan_warp_k(ExpertAsyncMailbox* m, const int32_t*
 __global__ void expert_wait_plan_k(ExpertAsyncMailbox* m, int32_t* hit, int32_t* miss) {
     if (threadIdx.x == 0) {
         const uint32_t e=m->request;
-        while (m->plan_ready < e && !m->error) __nanosleep(128);
+        while (m->plan_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2041,7 +2041,7 @@ __global__ void expert_wait_plan_k(ExpertAsyncMailbox* m, int32_t* hit, int32_t*
 __global__ void expert_wait_miss_k(ExpertAsyncMailbox* m, int32_t* miss) {
     if(threadIdx.x==0) {
         const uint32_t e=m->request;
-        while(m->miss_ready < e && !m->error) __nanosleep(128);
+        while(m->miss_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2053,7 +2053,7 @@ __global__ void expert_wait_plan_device_k(ExpertAsyncMailbox* m, int32_t* hit, i
     if (fast) return; // warp-uniform; indices were already published by the GPU.
     if (threadIdx.x == 0) {
         const uint32_t e=m->request;
-        while (m->plan_ready < e && !m->error) __nanosleep(128);
+        while (m->plan_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2068,7 +2068,7 @@ __global__ void expert_wait_miss_device_k(ExpertAsyncMailbox* m, int32_t* miss) 
     if (fast) return; // no DMA or CPU ready flag exists on this exact all-hit path.
     if(threadIdx.x==0) {
         const uint32_t e=m->request;
-        while(m->miss_ready < e && !m->error) __nanosleep(128);
+        while(m->miss_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2082,7 +2082,7 @@ __global__ void expert_wait_all_device_k(ExpertAsyncMailbox* m, int32_t* complet
     if(fast)return;
     if(threadIdx.x==0) {
         const uint32_t epoch=m->request;
-        while(m->miss_ready<epoch && !m->error)__nanosleep(128);
+        while(m->miss_ready<epoch && !m->error)STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2116,7 +2116,7 @@ __global__ void expert_cpu_merge_k(ExpertAsyncMailbox* m, const float* cpu_parts
         // A fast epoch bypasses CPU planning. Its previous mask may be stale.
         mask = m->fast_epoch == epoch ? 0u : m->cpu_mask;
         if (mask) {
-            while (m->cpu_ready < epoch && !m->error) __nanosleep(128);
+            while (m->cpu_ready < epoch && !m->error) STRATA_HY4_NAP(128);
             __threadfence_system();
         }
         if (m->error) mask = 0;
@@ -2135,7 +2135,7 @@ __global__ void expert_cpu_wait_results_k(ExpertAsyncMailbox* m) {
         const uint32_t epoch = m->request;
         mask = m->fast_epoch == epoch ? 0u : m->cpu_mask;
         if (mask) {
-            while (m->cpu_ready < epoch && !m->error) __nanosleep(128);
+            while (m->cpu_ready < epoch && !m->error) STRATA_HY4_NAP(128);
             __threadfence_system();
         }
         if (m->error) mask = 0;
@@ -2195,7 +2195,7 @@ __global__ void expert_wait_plan_device_epoch_k(ExpertAsyncMailbox* m, int32_t* 
     if (fast) return; // warp-uniform; indices were already published by the GPU.
     if (threadIdx.x == 0) {
         const uint32_t e=shadow[0];
-        while (m->plan_ready < e && !m->error) __nanosleep(128);
+        while (m->plan_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2210,7 +2210,7 @@ __global__ void expert_wait_miss_device_epoch_k(ExpertAsyncMailbox* m, int32_t* 
     if (fast) return; // no DMA or CPU ready flag exists on this exact all-hit path.
     if(threadIdx.x==0) {
         const uint32_t e=shadow[0];
-        while(m->miss_ready < e && !m->error) __nanosleep(128);
+        while(m->miss_ready < e && !m->error) STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2222,7 +2222,7 @@ __global__ void expert_wait_all_device_epoch_k(ExpertAsyncMailbox* m, int32_t* c
     if(fast)return;
     if(threadIdx.x==0) {
         const uint32_t epoch=shadow[0];
-        while(m->miss_ready<epoch && !m->error)__nanosleep(128);
+        while(m->miss_ready<epoch && !m->error)STRATA_HY4_NAP(128);
         __threadfence_system();
     }
     __syncthreads();
@@ -2253,7 +2253,7 @@ __global__ void expert_cpu_merge_epoch_k(ExpertAsyncMailbox* m, const float* cpu
         // A fast epoch bypasses CPU planning. Its previous mask may be stale.
         mask = shadow[1] == epoch ? 0u : m->cpu_mask;
         if (mask) {
-            while (m->cpu_ready < epoch && !m->error) __nanosleep(128);
+            while (m->cpu_ready < epoch && !m->error) STRATA_HY4_NAP(128);
             __threadfence_system();
         }
         if (m->error) mask = 0;
@@ -2269,7 +2269,7 @@ __global__ void expert_cpu_wait_results_epoch_k(ExpertAsyncMailbox* m, volatile 
         const uint32_t epoch = shadow[0];
         mask = shadow[1] == epoch ? 0u : m->cpu_mask;
         if (mask) {
-            while (m->cpu_ready < epoch && !m->error) __nanosleep(128);
+            while (m->cpu_ready < epoch && !m->error) STRATA_HY4_NAP(128);
             __threadfence_system();
         }
         if (m->error) mask = 0;
