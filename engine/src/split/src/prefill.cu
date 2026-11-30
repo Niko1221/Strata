@@ -729,6 +729,13 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
     if (p.rccl) {
         const RcclApi& api = *(const RcclApi*) p.rc_api;
         const size_t n = (size_t) C * N;
+#if FNX_CUDA_PEER && !FNX_HIP
+        cuda_nccl_host_round(x, C, N, g, false, err, s);
+        const int r = api.AllReduce(x, x, n, RCCL_FLOAT32, RCCL_SUM, p.rc_comm, (void*) s);
+        if (r != RCCL_SUCCESS && r != NCCL_IN_PROGRESS) throw std::runtime_error(std::string("prefill: ncclAllReduce: ") + api.ErrorString(r));
+        p.post.push_back([x, C, g, err, s] { cuda_nccl_host_round(x, C, N, g, true, err, s); });
+        return;
+#else
         if (p.rc_f32) {   // FNX_PF_RCCL_F32=1: the f32 rows summed in place (twice the bytes of the f16 sum, no rounding of the cards' parts)
             const int r = api.AllReduce(x, x, n, RCCL_FLOAT32, RCCL_SUM, p.rc_comm, (void*) s);
 
@@ -751,6 +758,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
         p.post.push_back([&p, buf, x, n, err, s] { k_pfr_out_chk<<<grid_for(n / 2), 256, 0, s>>>((const __half2*) buf, (float2*) x, (int) (n / 2), err); });
         ckc(cudaGetLastError(), "ring");
         return;
+#endif
     }
 #endif
 #if FNX_HIP || FNX_CUDA_PEER

@@ -28,7 +28,9 @@ that fails the existing memory/type checks retains the existing refusal/fallback
 `FNX_PEER=1` requests peer exchange. Startup checks every directed pair: full kernel-store comparisons on both cards,
 remote reads and bounded flag round trips. Any failed probe selects host exchange for the whole run. `FNX_PEER=0`
 forces host exchange without probing; leaving it unset also keeps host exchange on CUDA. The selected route is logged.
-Only kernel stores/reads are used; no peer-copy API is called. The FP32 decode ring retains its existing host path.
+Only kernel stores/reads are used; no peer-copy API is called. Decode keeps the existing reduce/gather kernels and
+FP16/FP32 rounding, with their mailboxes in device memory. Peer access does not select a different sum algorithm.
+The explicit `FNX_ONEHOP=2` experiment still changes FP16 rounding and can change model results.
 The CUDA prompt peer ring always uses kernel sends and reads, including the ring gather. While that route is active,
 `FNX_PF_DMA` and `FNX_PF_SEND` do not select copy-engine transfers between the cards.
 
@@ -36,7 +38,9 @@ The CUDA prompt peer ring always uses kernel sends and reads, including the ring
 
 `FNX_PF_RCCL=1` requests NCCL after the peer probe succeeds. It is off by default on CUDA, even though the shared
 configuration name follows the AMD path. `libnccl.so.2` is loaded at runtime; `FNX_RCCL_LIB` can name another library.
-There is no link dependency. Startup creates the communicators and checks an exact FP16 sum on both cards. A missing
+There is no link dependency. Startup creates the communicators and checks the actual two-card sum with fractional
+inputs and the host ring's FP16 rounding on both cards. NCCL carries FP32 values between those rounding steps; this
+keeps the original arithmetic instead of rounding both inputs or changing activation precision. A missing
 library or failed self-test selects host exchange for prompts. With NCCL unrequested, `FNX_PF_PEER` controls the
 existing kernel-based prompt peer route. The sampler and weight precision are unchanged.
 
@@ -45,6 +49,8 @@ submission and self-test completion with a 30-second deadline, and cancels the c
 self-test buffers on failure. `FNX_PF_RING_SM=1` selects the host SM prompt ring, including short chunks; it takes
 precedence over prompt peer and NCCL requests. Decode can still use the peer path.
 An `NCCL_COMM_BLOCKING=1` override selects host exchange because it defeats the nonblocking deadline.
+`FNX_PF_RCCL_F32=1` also selects host exchange on CUDA: changing the prompt arithmetic is outside this transport
+option. The AMD setting is unchanged.
 
 ## Checks
 

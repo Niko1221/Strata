@@ -157,6 +157,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                     why = "FNX_PF_RING_SM selects the host prompt ring";
                     return false;
                 }
+                if (env_int("FNX_PF_RCCL_F32", 0)) {
+                    why = "CUDA prompt NCCL keeps host rounding; FNX_PF_RCCL_F32 selects the host exchange";
+                    return false;
+                }
 #endif
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
@@ -323,13 +327,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
+#if FNX_CUDA_PEER && !FNX_HIP
+        // Changing the transport must not also change the two-card sum's
+        // rounding. Keep the existing reduce/gather kernels in device memory;
+        // only an explicit FNX_ONEHOP=2 selects the different one-hop sum.
+        const bool peer_ring = peer_on && (peer_parts & 1) && (env_int("FNX_ONEHOP", 1) != 2 || ring_f32());
+        b->ring.in = peer_ring ? pxalloc(ring_in_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_in_words(MAXT));
+        b->ring.ag = peer_ring ? pxalloc(ring_ag_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_ag_words(MAXT));
+#else
         b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
         b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
+#endif
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
 #if FNX_HIP || FNX_CUDA_PEER
+#if FNX_CUDA_PEER && !FNX_HIP
+        if (peer_on && (peer_parts & 1) && !peer_ring) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+#else
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+#endif
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
 #else
@@ -354,7 +371,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
         // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
+#if FNX_CUDA_PEER && !FNX_HIP
+        const bool onehop = (NCARD > 2 || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+#else
         const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+#endif
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;

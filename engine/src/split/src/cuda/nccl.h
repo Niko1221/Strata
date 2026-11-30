@@ -1,5 +1,5 @@
 // CUDA/NCCL port of ../hip/rccl.h. Load NCCL dynamically, create one
-// communicator per participating device, and check an exact FP16 all-reduce
+// communicator per participating device, and check the two-card prompt sum
 // before use. Shared RCCL/NCCL ABI types and policy stay in ../hip/rccl_dl.hpp.
 #pragma once
 
@@ -17,6 +17,30 @@
 #include "../hip/rccl_dl.hpp"
 
 namespace fnx {
+
+namespace rccl_detail {
+// The host prompt ring rounds the first sender's part, adds the other
+// unrounded part, then rounds the result. Rounding both inputs for an FP16
+// AllReduce, or neither for FP32, changes that arithmetic. Carry FP32 over
+// NCCL while keeping precisely the host ring's FP16 rounding boundaries.
+static __global__ void k_host_round(float *x, int rows, int cols, int card, bool finish, unsigned *bad) {
+    const size_t n = (size_t) rows * cols;
+    for (size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
+        const float v = x[e];
+        if (!(fabsf(v) <= 65504.f)) atomicOr(bad, 2u);
+        const int first = e / cols < (size_t) (rows / 2) ? 0 : 1;
+        if (finish || first == card) x[e] = __half2float(__float2half_rn(v));
+    }
+}
+} // namespace rccl_detail
+
+inline void cuda_nccl_host_round(float *x, int rows, int cols, int card, bool finish, unsigned *bad, cudaStream_t stream) {
+    const size_t n = (size_t) rows * cols;
+    const int blocks = n < 256 * 256 ? (int) ((n + 255) / 256) : 256;
+    rccl_detail::k_host_round<<<blocks, 256, 0, stream>>>(x, rows, cols, card, finish, bad);
+    const auto r = cudaGetLastError();
+    if (r != cudaSuccess) throw std::runtime_error(std::string("NCCL host rounding: ") + cudaGetErrorString(r));
+}
 
 // The versioned 2.14 configuration ABI contains only `blocking`. Newer NCCL
 // libraries accept this size/version prefix; no NCCL SDK is needed at build
@@ -102,14 +126,19 @@ struct NcclGroup {
 };
 
 namespace rccl_detail {
-static __global__ void k_fill16(__half *p, int n, float scale) {
+static __global__ void k_fill32(float *p, int n, int card) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x)
-        p[e] = __float2half((float)(e % 16) * scale);
+        p[e] = (float) ((e % 128) - 64) * .125f + (card + 1) * .0003f;
 }
-static __global__ void k_check16(const __half *p, int n, float scale, unsigned *bad) {
+static __global__ void k_check32(const float *p, int n, unsigned *bad) {
     unsigned b = 0;
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x)
-        b += __half2float(p[e]) != (float)(e % 16) * scale;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) {
+        const float base = (float) ((e % 128) - 64) * .125f;
+        const float a = base + .0003f, c = base + .0006f;
+        const float first = e < n / 2 ? a : c, second = e < n / 2 ? c : a;
+        const float expected = __half2float(__float2half_rn(__half2float(__float2half_rn(first)) + second));
+        b += p[e] != expected;
+    }
     if (b)
         atomicAdd(bad, b);
 }
@@ -119,6 +148,10 @@ static __global__ void k_check16(const __half *p, int n, float scale, unsigned *
 // is the library path (or the reason for the failure).
 inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &st, std::string &why,
                       std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+    if (devs.size() != 2) {
+        why = "CUDA prompt NCCL requires exactly two cards";
+        return false;
+    }
     auto s = std::make_shared<RcclState>();
     if (!rccl_load(s->api, "libnccl.so.2", why))
         return false;
@@ -137,8 +170,7 @@ inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &
     s->comm.assign((size_t)n, nullptr);
     const auto deadline = RcclState::Clock::now() + timeout;
     const int cnt = 1 << 18;
-    const float scale_sum = (float)(n * (n + 1) / 2);
-    std::vector<__half *> buf((size_t)n, nullptr);
+    std::vector<float *> buf((size_t)n, nullptr);
     std::vector<unsigned *> bad((size_t)n, nullptr);
     std::vector<cudaStream_t> str((size_t)n, nullptr);
     auto cleanup = [&] {
@@ -179,25 +211,27 @@ inline bool rccl_open(const std::vector<int> &devs, std::shared_ptr<RcclState> &
         }
         for (int i = 0; i < n; ++i) {
             cu(cudaSetDevice(devs[(size_t)i]));
-            cu(cudaMalloc((void **)&buf[(size_t)i], (size_t)cnt * 2));
+            cu(cudaMalloc((void **)&buf[(size_t)i], (size_t)cnt * 4));
             cu(cudaMalloc((void **)&bad[(size_t)i], 4));
             cu(cudaStreamCreateWithFlags(&str[(size_t)i], cudaStreamNonBlocking));
             cu(cudaMemsetAsync(bad[(size_t)i], 0, 4, str[(size_t)i]));
-            rccl_detail::k_fill16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, (float)(i + 1));
+            rccl_detail::k_fill32<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, i);
             cu(cudaGetLastError());
+            cuda_nccl_host_round(buf[(size_t)i], 2, cnt / 2, i, false, bad[(size_t)i], str[(size_t)i]);
         }
         {
             NcclGroup group(*s);
             for (int i = 0; i < n; ++i) {
                 cu(cudaSetDevice(devs[(size_t)i]));
-                nc(s->api.AllReduce(buf[(size_t)i], buf[(size_t)i], (size_t)cnt, RCCL_FLOAT16, RCCL_SUM,
+                nc(s->api.AllReduce(buf[(size_t)i], buf[(size_t)i], (size_t)cnt, RCCL_FLOAT32, RCCL_SUM,
                                     s->comm[(size_t)i], (void *)str[(size_t)i]));
             }
             group.finish(deadline);
         }
         for (int i = 0; i < n; ++i) {
             cu(cudaSetDevice(devs[(size_t)i]));
-            rccl_detail::k_check16<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, scale_sum, bad[(size_t)i]);
+            cuda_nccl_host_round(buf[(size_t)i], 2, cnt / 2, i, true, bad[(size_t)i], str[(size_t)i]);
+            rccl_detail::k_check32<<<256, 256, 0, str[(size_t)i]>>>(buf[(size_t)i], cnt, bad[(size_t)i]);
             cu(cudaGetLastError());
         }
         for (;;) {

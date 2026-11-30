@@ -30,7 +30,8 @@ struct Card {
     void *host_in = nullptr;
     void *host_ag = nullptr;
     void *peer_box = nullptr;
-    explicit Card(int device) : dev(device) {
+    void *device_in = nullptr, *device_ag = nullptr;
+    explicit Card(int device, bool device_ring = false) : dev(device) {
         check(cudaSetDevice(dev));
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cudaHostAlloc(&host_in, fnx::ring_in_words(fnx::MAXT) * 8, cudaHostAllocMapped | cudaHostAllocPortable));
@@ -38,6 +39,12 @@ struct Card {
         ring.card = dev;
         ring.in = host_in;
         ring.ag = host_ag;
+        if (device_ring) {
+            check(cudaMalloc(&device_in, fnx::ring_in_words(fnx::MAXT) * 8));
+            check(cudaMalloc(&device_ag, fnx::ring_ag_words(fnx::MAXT) * 8));
+            ring.in = device_in;
+            ring.ag = device_ag;
+        }
         check(cudaMalloc(&peer_box, (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2) * 8));
         ring.pk = peer_box;
         check(cudaMalloc(&values, (size_t)fnx::MAXT * fnx::N * sizeof(float)));
@@ -56,6 +63,8 @@ struct Card {
         cudaFree(tag);
         cudaFree(values);
         cudaFree(peer_box);
+        cudaFree(device_ag);
+        cudaFree(device_in);
         cudaFreeHost(host_ag);
         cudaFreeHost(host_in);
         if (stream)
@@ -71,19 +80,21 @@ struct Card {
         exec = nullptr;
         std::memset(host_in, 0, fnx::ring_in_words(fnx::MAXT) * 8);
         std::memset(host_ag, 0, fnx::ring_ag_words(fnx::MAXT) * 8);
+        if (device_in) check(cudaMemsetAsync(device_in, 0, fnx::ring_in_words(fnx::MAXT) * 8, stream));
+        if (device_ag) check(cudaMemsetAsync(device_ag, 0, fnx::ring_ag_words(fnx::MAXT) * 8, stream));
         check(cudaMemsetAsync(ring.pk, 0, (size_t)2 * fnx::NCARD * fnx::MAXT * (fnx::N / 2) * 8, stream));
         check(cudaMemsetAsync(ring.err, 0, sizeof(unsigned), stream));
         check(cudaStreamSynchronize(stream));
     }
 };
 
-void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false) {
+void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false, bool classic_peer = false) {
     const int call = rows % 2 ? 7 : 8; // exercise both tagged mailbox sets
-    std::array<Card, 2> cards{Card(0), Card(1)};
+    std::array<Card, 2> cards{Card(0, classic_peer), Card(1, classic_peer)};
     for (auto &c : cards) {
         c.reset();
         c.ring.f32 = f32;
-        c.ring.onehop = peer && !f32;
+        c.ring.onehop = peer && !f32 && !classic_peer;
         c.ring.peer = c.ring.onehop;
         c.ring.next_in = cards[1 - c.dev].ring.in;
         c.ring.next_ag = cards[1 - c.dev].ring.ag;
@@ -107,7 +118,7 @@ void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false)
         for (auto &c : cards) {
             check(cudaSetDevice(c.dev));
             for (size_t i = 0; i < count; ++i)
-                input[c.dev][i] = ((int)((i + c.dev * 7 + replay * 3) % 64) - 32) * .125f;
+                input[c.dev][i] = ((int)((i + c.dev * 7 + replay * 3) % 64) - 32) * .125f + .0003f;
             check(cudaMemcpyAsync(c.values, input[c.dev].data(), count * 4, cudaMemcpyHostToDevice, c.stream));
             check(cudaMemcpyAsync(c.tag, &replay, sizeof(replay), cudaMemcpyHostToDevice, c.stream));
         }
@@ -137,11 +148,64 @@ void sums(bool peer, bool f32, int rows, bool capture, bool prompt_host = false)
                     throw std::runtime_error("SM prompt host ring wrote a decode peer mailbox");
             }
             check(cudaMemcpy(output.data(), c.values, count * 4, cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < count; ++i)
-                if (output[i] != input[0][i] + input[1][i])
-                    throw std::runtime_error("exchange differs from the exact CPU sum");
+            for (size_t i = 0; i < count; ++i) {
+                auto half = [](float x) { return __half2float(__float2half_rn(x)); };
+                const int first = i % fnx::N < fnx::N / 2 ? 0 : 1;
+                const float expected = f32 ? input[0][i] + input[1][i]
+                    : c.ring.onehop ? half(input[0][i]) + half(input[1][i])
+                    : half(half(input[first][i]) + input[1 - first][i]);
+                if (output[i] != expected)
+                    throw std::runtime_error("exchange differs from the CPU rounding reference");
+            }
         }
     }
+}
+
+void nccl_prompt_rounding(const std::shared_ptr<fnx::RcclState> &state) {
+    std::array<Card, 2> cards{Card(0), Card(1)};
+    for (auto &c : cards) c.reset();
+    for (int rows : {1, 3, 16}) {
+        const size_t n = (size_t) rows * fnx::N;
+        std::array<std::vector<float>, 2> input{std::vector<float>(n), std::vector<float>(n)};
+        for (int replay = 0; replay < 3; ++replay) {
+            {
+                fnx::NcclGroup group(*state);
+                for (auto &c : cards) {
+                    check(cudaSetDevice(c.dev));
+                    for (size_t i = 0; i < n; ++i)
+                        input[c.dev][i] = ((int) ((i + replay * 11) % 127) - 63) * (c.dev ? .03125f : -.0625f)
+                            + (c.dev ? .00061f : .00037f);
+                    check(cudaMemcpyAsync(c.values, input[c.dev].data(), n * 4, cudaMemcpyHostToDevice, c.stream));
+                    fnx::cuda_nccl_host_round(c.values, rows, fnx::N, c.dev, false, c.ring.err, c.stream);
+                    const int r = state->api.AllReduce(c.values, c.values, n, fnx::RCCL_FLOAT32, fnx::RCCL_SUM,
+                                                     state->comm[c.dev], c.stream);
+                    if (r != fnx::RCCL_SUCCESS && r != fnx::NCCL_IN_PROGRESS)
+                        throw std::runtime_error(state->api.ErrorString(r));
+                }
+                group.finish(fnx::RcclState::Clock::now() + std::chrono::seconds(30));
+            }
+            for (auto &c : cards) {
+                check(cudaSetDevice(c.dev));
+                fnx::cuda_nccl_host_round(c.values, rows, fnx::N, c.dev, true, c.ring.err, c.stream);
+            }
+            for (auto &c : cards) {
+                check(cudaSetDevice(c.dev));
+                check(cudaStreamSynchronize(c.stream));
+                unsigned error = 0;
+                check(cudaMemcpy(&error, c.ring.err, 4, cudaMemcpyDeviceToHost));
+                std::vector<float> output(n);
+                check(cudaMemcpy(output.data(), c.values, n * 4, cudaMemcpyDeviceToHost));
+                if (error) throw std::runtime_error("NCCL prompt raised an error flag");
+                for (size_t i = 0; i < n; ++i) {
+                    auto half = [](float x) { return __half2float(__float2half_rn(x)); };
+                    const int first = i / fnx::N < (size_t) (rows / 2) ? 0 : 1;
+                    const float expected = half(half(input[first][i]) + input[1 - first][i]);
+                    if (output[i] != expected) throw std::runtime_error("NCCL prompt differs from the CPU host-ring reference");
+                }
+            }
+        }
+    }
+    std::puts("PASS NCCL prompt host rounding, 1/3/16 rows, three fractional-input replays");
 }
 
 // The same tag can occur again after Engine::clear_rings. Leave the second
@@ -525,7 +589,10 @@ int main(int argc, char **argv) {
                 sums(false, false, 3, false);
                 sums(false, false, 16, false);
                 std::puts("PASS host exchanges after NCCL failure");
-            } else std::puts("PASS runtime-loaded NCCL exact self-test");
+            } else {
+                std::puts("PASS runtime-loaded NCCL exact self-test");
+                nccl_prompt_rounding(state);
+            }
         } else {
             for (bool peer : {false, true})
                 for (bool f32 : {false, true})
@@ -533,6 +600,11 @@ int main(int argc, char **argv) {
                         for (bool graph : {false, true})
                             sums(peer, f32, rows, graph);
             std::puts("PASS 40 exchange cases, both cards, three changed-input/tag replays per case");
+            for (bool f32 : {false, true})
+                for (int rows : {1, 3, 4, 7, 16})
+                    for (bool graph : {false, true})
+                        sums(true, f32, rows, graph, false, true);
+            std::puts("PASS 20 device reduce/gather cases with host rounding, FP16/FP32, direct and graph");
             for (int rows : {1, 3, 16})
                 for (bool graph : {false, true})
                     for (int call : {0, 1}) reused_tags(rows, graph, call);
