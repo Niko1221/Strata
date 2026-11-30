@@ -30,11 +30,16 @@ struct SpecParams {
     int top_k = 0;                 // 1..64 when temp > 0
     uint64_t seed = 1;
     // drafting
-    int block = 8;                 // slots drafted per cycle (<= the file's block size)
+    int block = 8;                 // K_max: slots rolled out per cycle (<= the file's block size); the backbone always runs all of them
     float cut = 0.0f;              // D-cut: slot k is verified while confidence product c_0 * ... * c_k >= cut (0: always verify the whole block)
-    int ctx_window = 512;          // conditioning rows the drafter attends to (0 = all rows kept)
+    int ctx_window = 96;           // conditioning rows the drafter attends to: the 96-row ring it was trained on (0 = all rows kept)
     bool rerank = true;            // rescore the 64 screen candidates with the exact lm_head rows
     int tap_after = 1;             // 1: the residual after the tap layer (default), 0: the residual entering it
+    // the maker's online controller (guide 4.4): K_max per cycle from the EMA of the first-token acceptance and the memory tier
+    bool adaptive = false;
+    int tier = 0;                  // 0 = Mode A (all experts resident), 1 = Mode B (card + pinned RAM), 2 = Mode C (NVMe)
+    int experts_per_layer = 512;   // routed experts per layer that stay on the card (the tier-aware bypass reads it)
+    bool turbo_ssd = false;
     int tap_norm = 0;              // bit j: tap j goes through the target's final RMSNorm first (HF output_hidden_states applies it to the last layer's output)
     int snap_slots = 0;            // set by the engine
 };
@@ -46,7 +51,10 @@ struct SpecStats {
     long accepted = 0;             // of them accepted
     long pos_hit[17] = {};         // accepted-length histogram
     long first_tokens = 0;
+    long a0_n = 0, a0_hit = 0;     // cycles that drafted, and those whose first draft was accepted (alpha_0)
+    long k_used[17] = {};          // verify lengths (drafts verified) per cycle
     double draft_ms = 0, verify_ms = 0;
+    double alpha0() const { return a0_n ? static_cast<double>(a0_hit) / a0_n : 0.0; }
     double acceptance() const { return drafted ? static_cast<double>(accepted) / drafted : 0.0; }
     double tokens_per_verify() const { return cycles ? static_cast<double>(committed) / cycles : 0.0; }
 };
@@ -98,7 +106,7 @@ public:
     void set_nacc(int nacc, int hrow, int grow);      // enqueue: the kept rows and the anchor rows (prefill chunks: nacc = rows, hrow 0, grow rows - 1)
     // enqueue: draft a block.  hfin: the final-normed hidden rows of the target (row *hrow is the anchor position's); ids[0] is the anchor token x_c.
     // Writes ids[1..block], conf, the q records and dnext.
-    void draft(const float* hfin, int* ids);
+    void draft(const float* hfin, int* ids, int K = -1);   // K: slots rolled out (0..params.block; -1 = params.block); the backbone always runs the whole block
 
     SpecDevState* state() const { return d_st_; }
     const SpecCfgDev* cfg_dev() const { return d_cfg_; }
@@ -142,6 +150,8 @@ void spec_first(const SpecCfgDev* cfg, SpecDevState* st, const float* tv, const 
 void kda_rollback(float* S_pool, const float* snap, float* hist_pool, const float* hist_ext, int n_kda, size_t S_sz, int C, int N, int slots, int ext_len, const SpecDevState* st, cudaStream_t s);
 // *d_pos += nacc
 void pos_advance(int* d_pos, const SpecDevState* st, cudaStream_t s);
+// diagnostics: *out += the number of distinct experts among the P routed (token, slot) pairs of a layer
+void count_unique(const int* ridx, int P, int n_exp, int* out, cudaStream_t s);
 // the one-block helpers of the host tests
 void spec_unit_probs(const float* vals, int n, float temp, float top_p, float* pn, int* cut, cudaStream_t s);
 

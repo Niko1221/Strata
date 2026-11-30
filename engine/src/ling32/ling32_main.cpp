@@ -129,9 +129,11 @@ struct RunOpts {
     bool spec = false;                  // --spec dfly
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
     float spec_cut = 0.0f;              // --spec-cut F: D-cut threshold on the confidence product (0 = verify the whole block)
-    int spec_ctx = 512;                 // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
+    int spec_ctx = 96;                  // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
+    bool spec_diag = false;             // --spec-diag (with --spec dfly --ids ...): the checklist of the maker's guide
+    bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
     std::string dump_cache;             // --dump-cache DIR (spec generation from --ids / --tokens): the drafter's cache rows of layers 0 and 4 after the run + the full token sequence
     std::string dump_taps;            // --dump-taps DIR (with --spec dfly and --ids / --tokens): taps.f32 [n][5][D], hfin.f32 [n][D], ids.i32
     std::string spec_sweep;            // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
@@ -364,7 +366,7 @@ int cmd_run(const RunOpts& o) {
     auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
         sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap;
+        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive;
         std::stringstream es(entry);
         std::string kv;
         label.clear();
@@ -377,6 +379,7 @@ int cmd_run(const RunOpts& o) {
             else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
             else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
             else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
             else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
             else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
             else if (k == "label") label = v;
@@ -637,6 +640,35 @@ int cmd_run(const RunOpts& o) {
         std::printf("invariance: %d of %d rows bit-identical (N=1 steps vs one N=%d batch), worst |dlogit| %.3e\n", same, K, K, worst);
         return 0;
     }
+    if (E.spec_active() && o.spec_diag) {   // the maker's 60-second checklist (guide section 5): alpha_0, draft time, unique experts per layer, verify / single-token time
+        std::string e2;
+        std::vector<int> tok(ids.begin(), ids.end());
+        E.reset();
+        { int dummy = 0; (void)dummy; }
+        // target-only timings: one token and N tokens from the state after the prompt (no drafter involved)
+        std::vector<float> lg;
+        for (size_t t0 = 0; t0 < tok.size(); t0 += o.chunk) { const int n = static_cast<int>(std::min<size_t>(o.chunk, tok.size() - t0)); if (!E.forward(tok.data() + t0, n, 0, nullptr, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; } }
+        std::vector<int> probe(9, 1000);
+        for (int i = 0; i < 9; ++i) probe[i] = 1000 + 37 * i;
+        const double t1 = E.debug_time_forward(probe.data(), 1, 12, e2);
+        std::printf("DIAG t_single_tok %.3f ms (target decode step, forward() path%s)\n", t1, o.graph ? ", CUDA graph" : "");
+        for (int n : {2, 3, 4, 5, 9}) { const double tn = E.debug_time_forward(probe.data(), n, 12, e2); std::printf("DIAG t_verify(T=%d) %.3f ms = %.2fx t_single\n", n, tn, tn / t1); }
+        for (int K : {1, 2, 3, 8}) {
+            SpecParams sp;
+            sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
+            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap;
+            if (!E.spec_init(sp, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
+            E.spec_diag(true);
+            std::vector<int> out;
+            double tp = 0, tg = 0;
+            if (!spec_generate(E, o, ids, o.gen > 0 ? o.gen : 64, out, tp, tg, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
+            const SpecStats& ss = E.spec_stats();
+            const double td = E.debug_time_draft(K, 20);
+            std::printf("DIAG K_max=%d (cut %.2f): alpha_0 %.3f over %ld verifies, %.3f tokens / verify, acceptance %.3f, unique experts / layer %.1f (%.1f for the single token), t_draft %.3f ms, %.1f tok/s over %zu tokens\n", K, sp.cut,
+                        ss.alpha0(), ss.a0_n, ss.tokens_per_verify(), ss.acceptance(), E.spec_unique_experts(), 8.0, td, out.size() / std::max(1e-9, tg), out.size());
+        }
+        return 0;
+    }
     if (E.spec_active() && !o.dump_taps.empty()) {   // the tap rows and final hidden rows of a token sequence (offline drafter experiments)
         std::vector<float> tp, hf;
         if (!E.debug_taps(ids.data(), static_cast<int>(ids.size()), tp, hf, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -794,6 +826,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-sweep") o.spec_sweep = nx();
         else if (a == "--dump-taps") o.dump_taps = nx();
         else if (a == "--dump-cache") o.dump_cache = nx();
+        else if (a == "--spec-diag") o.spec_diag = true;
+        else if (a == "--spec-adaptive") o.spec_adaptive = true;
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());

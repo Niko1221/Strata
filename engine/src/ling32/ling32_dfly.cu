@@ -407,13 +407,14 @@ __global__ void __launch_bounds__(256) k_pick(const SpecCfgDev* __restrict__ cfg
     }
 }
 
-__global__ void k_dcut(const SpecCfgDev* __restrict__ cfg, SpecDevState* st) {
+// D-cut (the maker's guide, 4.3): slot 0 is always verified; slot k >= 1 only while the cumulative confidence c_0 ... c_k stays >= cut
+__global__ void k_dcut(const SpecCfgDev* __restrict__ cfg, SpecDevState* st, int K) {
     if (threadIdx.x != 0) return;
     int D = 0;
     float P = 1.0f;
-    for (int k = 0; k < cfg->block; ++k) {
+    for (int k = 0; k < K; ++k) {
         P *= st->conf[k];
-        if (cfg->cut <= 0.0f || P >= cfg->cut) D = k + 1; else break;
+        if (k == 0 || cfg->cut <= 0.0f || P >= cfg->cut) D = k + 1; else break;
     }
     st->dnext = D;
     st->out[10] = D;
@@ -450,8 +451,8 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
     params = p;
     D_ = c.D; H_ = c.H; KL_ = c.kv_lora; rope_ = c.rope; nope_ = c.nope; vh_ = c.vhead;
     I_ = m.dfl.inter; Vs_ = m.dfl.Vs; nt_ = m.dfl.n_taps; taps_ = m.dfl.taps;
-    B_ = std::min(p.block, m.dfl.B);
-    params.block = B_;
+    B_ = m.dfl.B;                       // the backbone always runs all B slots (trained with the full block in the key set); p.block caps how many are rolled out
+    params.block = std::max(0, std::min(p.block, B_));
     rows_max_ = max_rows;
     cap_ = max_ctx + max_rows;
     if (D_ > kMaxD || B_ > kMaxB || KL_ > 512 || B_ < 1) { err = "DFly: unsupported geometry (hidden <= 4096, block <= 16, kv_lora <= 512)"; return false; }
@@ -473,7 +474,7 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
          al(q_p_, size_t(B_) * 64) && cu(cudaMalloc(reinterpret_cast<void**>(&q_n_), size_t(B_) * sizeof(int)), "cudaMalloc", err);
     if (!ok) return false;
     SpecCfgDev hc{};
-    hc.temp = p.temp; hc.top_p = p.top_p; hc.top_k = p.top_k; hc.block = B_; hc.cut = p.cut; hc.ctx_window = p.ctx_window; hc.rerank = p.rerank ? 1 : 0; hc.seed = p.seed;
+    hc.temp = p.temp; hc.top_p = p.top_p; hc.top_k = p.top_k; hc.block = params.block; hc.cut = p.cut; hc.ctx_window = p.ctx_window; hc.rerank = p.rerank ? 1 : 0; hc.seed = p.seed;
     SpecDevState hs;
     std::memset(&hs, 0, sizeof hs);
     if (!cu(cudaMemcpy(d_cfg_, &hc, sizeof hc, cudaMemcpyHostToDevice), "cudaMemcpy", err) || !cu(cudaMemcpy(d_st_, &hs, sizeof hs, cudaMemcpyHostToDevice), "cudaMemcpy", err)) return false;
@@ -516,8 +517,10 @@ void DflyDrafter::update(const float* taps, int rows) {
     }
 }
 
-void DflyDrafter::draft(const float* hfin, int* ids) {
+void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     Buf& b = *b_;
+    if (K < 0 || K > params.block) K = params.block;
+    if (K == 0) { k_dcut<<<1, 32, 0, st_>>>(d_cfg_, d_st_, 0); return; }
     const DflyWeights& W = m_->dfl;
     const Cfg& c = m_->cfg;
     const int Wd = KL_ + rope_, Hq = H_ * (nope_ + rope_), B = B_, D = D_;
@@ -554,7 +557,7 @@ void DflyDrafter::draft(const float* hfin, int* ids) {
         gemv(L.down, b.aa, B, b.z, D, true);
     }
     // left-to-right sweep: hidden correction, confidence, screen head, pick
-    for (int k = 0; k < B; ++k) {
+    for (int k = 0; k < K; ++k) {
         gpu::embed_s8k(m_->embed.p, D, ids + k, 1, b.pe, st_);
         gpu::rmsnorm(b.z + static_cast<size_t>(k) * D, W.hc_z, eps, b.cat2, 1, D, st_);
         gpu::rmsnorm(b.pe, W.hc_e, eps, b.cat2 + D, 1, D, st_);
@@ -573,7 +576,7 @@ void DflyDrafter::draft(const float* hfin, int* ids) {
             cudaMemcpyAsync(b.slog_dbg + static_cast<size_t>(k) * Vs_, b.slog, static_cast<size_t>(Vs_) * 4, cudaMemcpyDeviceToDevice, st_);
         }
     }
-    k_dcut<<<1, 32, 0, st_>>>(d_cfg_, d_st_);
+    k_dcut<<<1, 32, 0, st_>>>(d_cfg_, d_st_, K);
 }
 
 bool DflyDrafter::debug_block(std::vector<float>& z, std::vector<float>& hout, std::vector<float>& conf, std::vector<float>& screen) {
@@ -719,6 +722,15 @@ __global__ void k_pos_advance(int* d_pos, const SpecDevState* st) {
     if (threadIdx.x == 0) *d_pos += st->nacc;
 }
 
+__global__ void k_count_unique(const int* __restrict__ ridx, int P, int n_exp, int* out) {
+    __shared__ unsigned bits[32];
+    if (threadIdx.x < 32) bits[threadIdx.x] = 0u;
+    __syncthreads();
+    for (int i = threadIdx.x; i < P; i += blockDim.x) { const int e = ridx[i]; if (e >= 0 && e < n_exp) atomicOr(&bits[e >> 5], 1u << (e & 31)); }
+    __syncthreads();
+    if (threadIdx.x == 0) { int n = 0; for (int w = 0; w < (n_exp + 31) / 32; ++w) n += __popc(bits[w]); atomicAdd(out, n); }
+}
+
 __global__ void k_unit_probs(const float* v, int n, float temp, float top_p, float* pn, int* cut) {
     if (threadIdx.x == 0) { int c; trunc_probs(v, n, temp, top_p, pn, c); *cut = c; }
 }
@@ -734,6 +746,7 @@ void kda_rollback(float* S_pool, const float* snap, float* hist_pool, const floa
     k_kda_rollback<<<512, 256, 0, s>>>(S_pool, snap, hist_pool, hist_ext, n_kda, S_sz, C, N, slots, ext_len, st);
 }
 void pos_advance(int* d_pos, const SpecDevState* st, cudaStream_t s) { k_pos_advance<<<1, 32, 0, s>>>(d_pos, st); }
+void count_unique(const int* ridx, int P, int n_exp, int* out, cudaStream_t s) { k_count_unique<<<1, 256, 0, s>>>(ridx, P, n_exp, out); }
 void spec_unit_probs(const float* vals, int n, float temp, float top_p, float* pn, int* cut, cudaStream_t s) { k_unit_probs<<<1, 32, 0, s>>>(vals, n, temp, top_p, pn, cut); }
 
 }  // namespace strata::ling32::gpu
