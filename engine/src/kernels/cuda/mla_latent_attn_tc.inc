@@ -26,7 +26,7 @@ template <bool F16C> struct CsType { using type = float; };
 template <> struct CsType<true> { using type = __half; };
 
 constexpr size_t tc_smem_bytes(bool f16c) {
-    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4;
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4 + 8;
 }
 
 __device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -64,6 +64,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
     float* Corr = reinterpret_cast<float*>(Pl + 16 * kPS);                               // [16]
     float* Fin = Corr + 16;                                                              // [32]
     int* Prow = reinterpret_cast<int*>(Fin + 32);                                        // [2][16]
+    int* Pany = Prow + 2 * kBN;                                                          // [2] does the tile have a visible row
 
     pdl_wait();
     const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
@@ -101,7 +102,12 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
                 split_h2(v.x, v.y, qh[ks][part], ql[ks][part]);
             }
         }
-        if (tid < kBN) Prow[tid] = resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end);
+        if (tid < 32) {
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end) : -1;
+            if (tid < kBN) Prow[tid] = pr;
+            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+            if (tid == 0) Pany[0] = any != 0u ? 1 : 0;
+        }
         __syncthreads();
         ld.issue(a, Prow, tid);
         tc_commit(ld, Cs, tid);
@@ -111,10 +117,17 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
     for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
         const int jn = tile_start(tau + 1);
         const bool has_next = jn < end;
-        if (tid < kBN && has_next) Prow[(buf ^ 1) * kBN + tid] = resolve_row(a, t, nkv, qpos, jn + tid, end);
+        if (tid < 32 && has_next) {
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+            if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
+            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+            if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+        }
         __syncthreads();  // A
-        if (has_next) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
+        const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
+        if (nxt_valid) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
 
+        if (cur_valid) {
         // ---- scores: partial sums over this warp's K-slice for 8 keys
         {
             float c1[4] = {0.f, 0.f, 0.f, 0.f}, cx[4] = {0.f, 0.f, 0.f, 0.f};
@@ -212,8 +225,9 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
                 }
             }
         }
+        }
         __syncthreads();  // D
-        if (has_next) tc_commit(ld, Cs, tid);
+        if (nxt_valid) tc_commit(ld, Cs, tid);
     }
 
     // ---- epilogue
