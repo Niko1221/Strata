@@ -1359,6 +1359,344 @@
       "workflowNote": "#68 DIVERGENCE-TRACE — diagnostic feature. N scope требует один real AB-pair и default-off smoke; optimization metrics 32k/160k/200k и improvement speed gate не применяются. Final acceptance основан на build rc=0, CTest 6/6, default-off exact parity 2/2 с JSONL 0/0 и real AB 2200/2200 records / 440 groups с payload parity без route/layout. Optimization metrics не fabricate. Refs: N-final-runtime-review.md SHA 216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1; runtime-proof-68.json SHA a9244a10e1b2061c060c69880b51d0c91efec6211638d69f1cfb1a0eedcd9c0a; raw bundle real-ab-layout-fix-2026-11-29.",
       "createdAt": "2026-11-29T13:17:21+00:00",
       "updatedAt": "2026-11-29T20:52:36+00:00"
+    },
+    "STREAM-DEPTH-3-4": {
+      "taskId": "STREAM-DEPTH-3-4",
+      "gate": "ARCHIVED",
+      "baseSha": "5bf71e8e627bcf2cf007a89983fe521e6af7f3a0",
+      "branch": "task/STREAM-DEPTH-3-4",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "6a13cc31c672f8b560c49f167b289c2aa87a64768a27a54ccc3daeb3bfbe27d8",
+          "status": null,
+          "recordedAt": "2026-11-29T21:11:13+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/idea.json",
+          "author": "A",
+          "sha256": "72250051b3052bcad3fbd6f3d827e98eb291631af413fbbcdd699940a4b33f53",
+          "status": "generated",
+          "recordedAt": "2026-11-29T20:55:30+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/idea-flow.mmd",
+          "author": "A",
+          "sha256": "43d63ee506706b8c0f597c5330159f7ec7047c52e27bc86af43c8d4eb959c0ed",
+          "status": "generated",
+          "recordedAt": "2026-11-29T20:55:30+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "6222c0df050da7f191d44edeba696e4ed31f38efbb20029ecf4ace0a7d445968",
+          "status": null,
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/algorithm.json",
+          "author": "H",
+          "sha256": "95b31f401f64ea7c00a1ccca1ec95676fd9331d01103d95be55aeb2e169ae187",
+          "status": "generated",
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "64df7a850204a75bf2c191b69211d3241c3a189dd8e73f0b1e2777cd329b6807",
+          "status": "generated",
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/PATCH.diff",
+          "author": "H",
+          "sha256": "f0ea45637bef708e1f9fb14cf6aa3800ad8e5815ec32a5c70ed01f9de58b8592",
+          "status": null,
+          "recordedAt": "2026-11-29T21:48:04+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "b4cec5ab972541aef9c692707ab93f3a4c578a2bbec77028198c228bc5665727",
+          "status": null,
+          "recordedAt": "2026-11-29T21:20:28+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "d740ca66b36fa2cc6970fb42f794be8bcae5677f0e4dd943b49dff17954e2cad",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:24+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "0e98d06457982b3c35d7470a7939f0282ce3fed65c2523ec247108c0fd855757",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:24+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "92da60f221d077e7db6162b94493a3b3e0351ebffe146e3ff9efbaaaa4376d52",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-30T06:25:25+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "c8f44c266e9b06f126f04b7491a76141e91e9263a1861eab2d47dba65307859f",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:25+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "75cae210074950bbf534a70d199856ed53a8e0be3bbba03a2e3df8a62c12361e",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-30T06:43:19+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "KAT IQ4_XS; ctx32768; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens32",
+          "baseline": {
+            "window": "32k",
+            "profile": "KAT IQ4_XS; ctx32768; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens32"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-32k-AB-1-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 1,
+              "startedAt": "2026-11-30T04:16:32.974770+00:00",
+              "endedAt": "2026-11-30T04:18:20.472624+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1475.2,
+              "tg": 20.2,
+              "prefillMs": 19827,
+              "genMs": 1586,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "92e4dee7f073ae1530ecd98ae896977ceb37453219d5c411bd507787ae4aec8f",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            },
+            {
+              "runId": "manual-fused-32k-AB-2-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T04:18:21.955629+00:00",
+              "endedAt": "2026-11-30T04:20:05.502062+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1457.6,
+              "tg": 21.9,
+              "prefillMs": 20066,
+              "genMs": 1458,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "b28f232ce138372d120a833e782bb3a83b130266829d7646513fe7246b2fbea9",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            },
+            {
+              "runId": "manual-fused-32k-AB-3-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 3,
+              "startedAt": "2026-11-30T04:20:06.966887+00:00",
+              "endedAt": "2026-11-30T04:21:50.599294+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1460.4,
+              "tg": 22.3,
+              "prefillMs": 20027,
+              "genMs": 1437,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "71df026c8539f3f6e06518ef4ee44438be664307f113e4f3b014e9e9a11e7970",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.26,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512",
+          "baseline": {
+            "window": "160k",
+            "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-160k-AB-2-candidate",
+              "side": "candidate",
+              "window": "160k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T05:08:38.112100+00:00",
+              "endedAt": "2026-11-30T05:13:07.309766+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 908.1,
+              "tg": 15.4,
+              "prefillMs": 153408,
+              "genMs": 33307,
+              "chars": 430080,
+              "answerSha256": "5bc124cee4196d42511f402d8b7efebe6eced532447b79f7ef70cdd31ab11db3",
+              "provenanceSha256": "31e57c4fbb4787a990e9889fa41e38e34dcbe8cc4160ce4ce54dba857ad7ee9f",
+              "contentSha256": "4e55c63bac39f691b66cf7b0ae68b371cea87972afb3cd718b8a98f044007fa8",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 6899,
+              "minRamAvailableGiB": 0.04,
+              "error": null,
+              "streamDepth": 3,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=3",
+              "actualStreamDepth": 3,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "regress"
+        },
+        "200k": {
+          "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512",
+          "baseline": {
+            "window": "200k",
+            "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-200k-AB-2-candidate",
+              "side": "candidate",
+              "window": "200k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T06:16:32.222518+00:00",
+              "endedAt": "2026-11-30T06:23:18.144599+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 747.5,
+              "tg": 12.7,
+              "prefillMs": 271128,
+              "genMs": 40183,
+              "chars": 616000,
+              "answerSha256": "e0e7c19359c2e26c41c7886b65d114bde12b2127b3aace09c9fc0111bc8fbfce",
+              "provenanceSha256": "bb7b469b2ea7009cc883f09992ce98d21b3f57c720cb581cf2c3847040b28827",
+              "contentSha256": "c15596adfa8d7809db15b68514696b85919e04ad0171d59245f9b7b681808653",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 7099,
+              "minRamAvailableGiB": 0.14,
+              "error": null,
+              "streamDepth": 3,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=3",
+              "actualStreamDepth": 3,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "regress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "ARCHIVED",
+        "at": "2026-11-30T06:43:19+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T20:54:49+00:00",
+      "updatedAt": "2026-11-30T06:43:19+00:00"
     }
   }
 }

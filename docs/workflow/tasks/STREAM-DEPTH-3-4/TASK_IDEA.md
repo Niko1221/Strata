@@ -1,0 +1,25 @@
+# TASK_IDEA STREAM-DEPTH-3-4
+
+- goal: проверить, даёт ли увеличение hybrid expert staging/prefetch depth с 2 до 3 или 4 буферов измеримый end-to-end выигрыш pp на 160k/200k без потери exact parity и без нарушения lifetime/graph invariants.
+- base_sha: `5bf71e8e627bcf2cf007a89983fe521e6af7f3a0`.
+- branch: `task/STREAM-DEPTH-3-4`.
+- idea_algorithm: default остаётся depth=2; `STRATA_Q36_STREAM_DEPTH=3|4` включает кольцевой пул staging buffers, pinned host prefetch buffers, reader threads и copy/used events на глубину D. `stream_begin` запускает D первых слоёв, `stream_done` запускает следующий `pos+D`; буфер выбирается по `pos % D`. Существующий `STRATA_Q36_STREAM_DEPTH=1` остаётся диагностическим режимом одного prefetch на паре. При невозможности выделить дополнительный staging/event/host buffer эффективная глубина безопасно уменьшается до 2 с явным diagnostic сообщением.
+- idea_diagram: idea-flow.mmd.
+- constraints:
+  - менять только opt-in путь; env unset даёт прежний depth=2 побитово по алгоритму и результату;
+  - не ослаблять exact parity, quality, MTP2, cancellation, session copy и fallback;
+  - не допускать late write/use-after-free: copy завершается до `stream_take`, used event завершается до повторного kick того же буфера;
+  - graph capture/replay не должен захватывать streaming операции; при graph mode используется безопасный fallback;
+  - дополнительная VRAM и pinned host memory измеряются; при нехватке памяти — fallback, а не OOM/crash;
+  - после #67 substantive stream-depth логика по возможности размещается в новых файлах/узких адаптерах; `q36_engine.cu` получает только минимальные подключения и вызовы, чтобы PR и дальнейшая разработка оставались простыми;
+  - H не делает commits, tests, build, GPU, push или merge; только некоммиченный пакет в task-worktree;
+  - raw evidence сохраняется в `glm/2026-11-29_session/stream-depth/`.
+- expected_effect: оценка +2–6% pp, не замер; приёмка требует ≥5% end-to-end pp на 160k и 200k при exact parity и без severe regression.
+- acceptance:
+  - host-only tests для parse depth 2/3/4, ring index, prefetch schedule, fallback и диагностического depth=1;
+  - CUDA build rc=0, targeted CTest PASS;
+  - fast 32k ≥3 прогонов на depth=2/3/4 с exact parity и ресурсами;
+  - full 160k и 200k отдельно: depth=2 baseline против depth=3 и depth=4, AB/BA, сырые token/ms, H2D bytes/overlap, VRAM/pinned RAM peaks;
+  - late-write/use-after-free guards, graph safety, cancellation и session copy PASS;
+  - N `CODE_APPROVED` только если нет blockers; иначе пункт архивируется/no_change и не мержится;
+  - push/PR/merge — только по отдельному явному разрешению пользователя.
