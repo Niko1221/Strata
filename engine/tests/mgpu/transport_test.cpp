@@ -43,15 +43,15 @@ struct Side {
         return cudaSetDevice(d) == cudaSuccess && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&buf, c) == cudaSuccess;
     }
     ~Side() {
-        cudaSetDevice(dev);
-        if (stream) cudaStreamDestroy(stream);
-        if (buf) cudaFree(buf);
+        (void) cudaSetDevice(dev);
+        if (stream) (void) cudaStreamDestroy(stream);
+        if (buf) (void) cudaFree(buf);
     }
 };
 
 // upload `data` to the sender's buffer and post it
 bool send(Transport& t, Side& from, const std::vector<uint8_t>& data, uint64_t epoch) {
-    cudaSetDevice(from.dev);
+    (void) cudaSetDevice(from.dev);
     if (cudaMemcpyAsync(from.buf, data.data(), data.size(), cudaMemcpyHostToDevice, from.stream) != cudaSuccess) return false;
     if (cudaStreamSynchronize(from.stream) != cudaSuccess) return false;
     return t.post(from.dev, from.buf, data.size(), epoch, from.stream);
@@ -61,7 +61,7 @@ bool send(Transport& t, Side& from, const std::vector<uint8_t>& data, uint64_t e
 bool recv(Transport& t, Side& to, size_t n, uint64_t epoch, std::vector<uint8_t>& out) {
     out.assign(n, 0);
     if (!t.wait_device(to.dev, epoch, to.stream)) return false;
-    cudaSetDevice(to.dev);
+    (void) cudaSetDevice(to.dev);
     if (cudaMemcpyAsync(out.data(), t.recv_buffer(to.dev, epoch), n, cudaMemcpyDeviceToHost, to.stream) != cudaSuccess) return false;
     if (cudaStreamSynchronize(to.stream) != cudaSuccess) return false;
     return t.release(to.dev, epoch, to.stream);

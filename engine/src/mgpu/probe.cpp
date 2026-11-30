@@ -326,11 +326,11 @@ double doorbell_latency_us(int di, int dj, std::string& note) {
     if (a_i == nullptr || a_j == nullptr) { note = "mapped flags have no device address"; return 0.0; }
     {
         DeviceGuard g(di);
-        cudaMemset(sti.get(), 0, 16);
+        (void) cudaMemset(sti.get(), 0, 16);
     }
     {
         DeviceGuard g(dj);
-        cudaMemset(stj.get(), 0, 16);
+        (void) cudaMemset(stj.get(), 0, 16);
     }
     {
         DeviceGuard g(dj);
@@ -347,11 +347,11 @@ double doorbell_latency_us(int di, int dj, std::string& note) {
     uint32_t sa = 1, sb = 1;
     {
         DeviceGuard g(di);
-        cudaMemcpy(&sa, sti.get(), 4, cudaMemcpyDeviceToHost);
+        (void) cudaMemcpy(&sa, sti.get(), 4, cudaMemcpyDeviceToHost);
     }
     {
         DeviceGuard g(dj);
-        cudaMemcpy(&sb, stj.get(), 4, cudaMemcpyDeviceToHost);
+        (void) cudaMemcpy(&sb, stj.get(), 4, cudaMemcpyDeviceToHost);
     }
     if (!oki || !okj) { note = "ping-pong kernels failed"; (void) cudaGetLastError(); return 0.0; }
     if (sa != 0 || sb != 0) { note = "flag ping-pong timed out (the cards do not see each other's mapped writes in time)"; return 0.0; }

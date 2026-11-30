@@ -14,6 +14,9 @@
 #ifndef cudaDevP2PAttrNativeAtomicSupported
 #define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
 #endif
+#ifndef cudaMemcpyKind
+#define cudaMemcpyKind hipMemcpyKind
+#endif
 #ifndef cudaRuntimeGetVersion
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #endif
