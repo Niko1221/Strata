@@ -49,6 +49,10 @@ void swiglu_clamp_quantize_act(const float* gate, const float* up, void* out, in
 void swiglu_clamp_quantize_act_masked(const float* gate, const float* up, void* out, int n_in, int ncols, float limit,
                                       const int32_t* mask, void* stream);
 
+/// Tests and tuning only: force R rows a warp in the matvec kernels (1, 2 or 4, clamped to what a variant has; 0 = automatic).
+/// R never changes any output bit.
+void mmvq_set_rows_per_warp(int r);
+
 /// Q4_K, Q6_K, Q8_0.
 bool mmvq_supported(int type) noexcept;
 /// Bytes of an [n_out, n_in] weight matrix of `type` (quantised types and F32 / F16 / BF16). Throws on other types.

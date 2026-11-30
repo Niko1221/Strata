@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -32,6 +33,7 @@ namespace {
 constexpr int kWarpsPerBlock = 4;
 constexpr int kBlockThreads = 32 * kWarpsPerBlock;
 constexpr int kMaxGridY = 65535;
+std::atomic<int> g_rows_override{0};
 
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
@@ -349,13 +351,34 @@ void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
     mv_kernel<T, NC, PAIR, MODE, R><<<grid, kBlockThreads, 0, s>>>(a);
 }
 
+/// R rows a warp amortise the activation loads (the L1 wavefronts that bound the multi-column kernels) over R rows of
+/// weights. R never changes a bit of the result (every row has its own accumulators and the same order), so it is
+/// picked from the launch size: up to RMAX, fewer when the launch would not fill the GPU with warps.
+template <int T, int NC, bool PAIR, int MODE, int RMAX>
+void launch_r(const DArgs& a, int cap, cudaStream_t s) {
+    int r = RMAX;
+    const int forced = g_rows_override.load(std::memory_order_relaxed);
+    if (forced > 0) r = forced < RMAX ? forced : RMAX;
+    else while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items < 6144) r >>= 1;
+    if constexpr (RMAX >= 4) {
+        if (r >= 4) return launch<T, NC, PAIR, MODE, 4>(a, cap, s);
+    }
+    if constexpr (RMAX >= 2) {
+        if (r >= 2) return launch<T, NC, PAIR, MODE, 2>(a, cap, s);
+    }
+    launch<T, NC, PAIR, MODE, 1>(a, cap, s);
+}
+
 template <int T, bool PAIR, int MODE>
 void launch_nc(int nc_max, const DArgs& a, int cap, cudaStream_t s) {
-    if (MODE == 1) return launch<T, 8, PAIR, MODE, 1>(a, cap, s);
-    if (nc_max <= 1) launch<T, 1, PAIR, MODE, 2>(a, cap, s);
-    else if (nc_max <= 2) launch<T, 2, PAIR, MODE, 1>(a, cap, s);
-    else if (nc_max <= 4) launch<T, 4, PAIR, MODE, 1>(a, cap, s);
-    else launch<T, 8, PAIR, MODE, 1>(a, cap, s);
+    // Q8_0 weights cost five load requests a block, so more rows a warp than 2 stops paying there; a pair carries two
+    // matrices already and takes half the rows.
+    constexpr int kWide = (T == kTypeQ8_0) ? 2 : 4;
+    if (MODE == 1) return launch_r<T, 4, PAIR, MODE, 2>(a, cap, s);   // runs of up to 4 entries share a weight load
+    if (nc_max <= 1) launch_r<T, 1, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
+    else if (nc_max <= 2) launch_r<T, 2, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
+    else if (nc_max <= 4) launch_r<T, 4, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
+    else launch_r<T, 8, PAIR, MODE, PAIR ? 1 : 2>(a, cap, s);
 }
 
 template <bool PAIR, int MODE>
@@ -441,6 +464,8 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
 }
 
 }  // namespace
+
+void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
 
 bool mmvq_supported(int type) noexcept { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
 

@@ -160,7 +160,7 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
 
 /// Element i of a row belongs to lane (i >> 3) & 31; a lane adds its elements in increasing i with one fma chain a
 /// column; the 32 partials are added by the xor butterfly 16, 8, 4, 2, 1.
-template <int NC, bool VEC>
+template <int NC, bool VEC, bool XV>
 __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned short* w, float* y, long long n_in, long long n_out) {
     const int lane = threadIdx.x & 31;
     const long long row = (long long) blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -181,13 +181,25 @@ __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned sho
 #pragma unroll
             for (int t = 0; t < 8; ++t) wv[t] = (c * 8 + t < n_in) ? __ldg(wr + c * 8 + t) : (unsigned short) 0;
         }
+        float xr[NC][8];
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (XV) {   // 16-byte aligned activations: two vector loads a column
+                const float4* xp = reinterpret_cast<const float4*>(x + (long long) j * n_in + c * 8);
+                const float4 a = __ldg(xp), b = __ldg(xp + 1);
+                xr[j][0] = a.x; xr[j][1] = a.y; xr[j][2] = a.z; xr[j][3] = a.w;
+                xr[j][4] = b.x; xr[j][5] = b.y; xr[j][6] = b.z; xr[j][7] = b.w;
+            } else {
+#pragma unroll
+                for (int t = 0; t < 8; ++t) xr[j][t] = (VEC || c * 8 + t < n_in) ? __ldg(x + (long long) j * n_in + c * 8 + t) : 0.0f;
+            }
+        }
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             const float wf = __uint_as_float(((unsigned) wv[t]) << 16);
-            const long long i = c * 8 + t;
-            if (VEC || i < n_in) {
+            if (VEC || c * 8 + t < n_in) {
 #pragma unroll
-                for (int j = 0; j < NC; ++j) acc[j] = __fmaf_rn(__ldg(x + (long long) j * n_in + i), wf, acc[j]);
+                for (int j = 0; j < NC; ++j) acc[j] = __fmaf_rn(xr[j][t], wf, acc[j]);
             }
         }
     }
@@ -206,10 +218,14 @@ __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned sho
 template <int NC>
 void bf16_launch(const float* x, const unsigned short* w, float* y, long long n_in, long long n_out, cudaStream_t s) {
     const unsigned grid = (unsigned) ((n_out + 3) / 4);
-    if (n_in % 8 == 0 && aligned16(w))
-        bf16_k<NC, true><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
-    else
-        bf16_k<NC, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+    if (n_in % 8 == 0 && aligned16(w)) {
+        if (aligned16(x))   // the column stride n_in * 4 is then a multiple of 32 bytes too
+            bf16_k<NC, true, true><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+        else
+            bf16_k<NC, true, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+    } else {
+        bf16_k<NC, false, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+    }
 }
 
 }  // namespace

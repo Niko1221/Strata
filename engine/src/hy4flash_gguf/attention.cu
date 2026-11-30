@@ -246,7 +246,7 @@ double g_route_sync = 0.0;
 double g_route_backlog = 0.0;
 long g_route_syncs = 0;
 
-/// The quantiser's multi-column cap (MAX_NCOLS in native_mmvq.cu). A whole-head or whole-expert batch is
+/// The quantiser takes any column count (own::quantize_act). A whole-head or whole-expert batch is
 /// wider than that - 64 heads, 16 experts - so those calls are split into runs of this many.
 constexpr int kMaxNcols = 8;
 
@@ -2513,7 +2513,7 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += own::act_size(widest, n_tok);
     b += own::act_size(expert_ff, n_tok);           // the shared expert's SwiGLU, its own buffer
     b += own::act_size(expert_dim, 1);              // the token's input, read by gate and up
-    // k columns, sized one at a time: native_q8_1_bytes validates ncols against MAX_NCOLS (8) and k is 16.
+    // k columns, sized one at a time (the size function is linear in the column count).
     b += (std::size_t) k * own::act_size(expert_ff, 1);   // all k SwiGLU outputs, read by down
     b += 2 * (std::size_t) k * expert_ff * f;                    // all k experts' gate / up, in one block
     // Reserve grouped prompt scratch only above the batching threshold.
@@ -3213,7 +3213,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
         else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         // The parts are [expert_dim, k, n_tok]: token-major with the k experts contiguous, which is both
-        // what the grouped kernel writes and what native_moe_combine_multi reads.
+        // what the grouped kernel writes and what own::moe_combine_multi reads.
         (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.down_exps_type, grp.down, grp.down_stride, q8_ff, q8_col,
                                              parts + (std::size_t) t * k * expert_dim, expert_ff,
                                              expert_dim, k, stream, grp.index, w.verify_exact ? 1 : ctx_n_tok);

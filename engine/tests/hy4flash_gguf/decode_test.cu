@@ -59,6 +59,8 @@ struct Dev {
 cudaStream_t g_stream;
 std::mt19937 g_rng(12345);
 uint32_t rnd() { return g_rng(); }
+int g_ov = 0;   // rows a warp forced on the matvec kernels (0: automatic)
+void set_ov(int r) { g_ov = r; own::mmvq_set_rows_per_warp(r); }
 float urand() { return (rnd() >> 8) * (1.0f / 16777216.0f); }
 float nrand() {
     static std::normal_distribution<float> nd(0.f, 1.f);
@@ -377,6 +379,15 @@ void test_mmvq_case(int type, int K, int n_out, int ncols, uint32_t seed) {
     ck(cudaStreamSynchronize(g_stream));
     const auto y = dy.get<float>((size_t) n_out * ncols), ys = ds.get<float>((size_t) n_out * ncols);
     CHECK(bits_equal(y.data(), ys.data(), y.size()), "%s K%d n_out%d: %d-column call differs from single-column calls", type_name(type), K, n_out, ncols);
+    for (int ov : {1, 2, 4}) {   // R rows a warp must not change a bit
+        set_ov(ov);
+        Dev dz((size_t) n_out * ncols * 4);
+        own::mmvq(type, dw.p, img.p, dz.as<float>(), K, n_out, ncols, g_stream);
+        ck(cudaStreamSynchronize(g_stream));
+        set_ov(0);
+        const auto z = dz.get<float>((size_t) n_out * ncols);
+        CHECK(bits_equal(y.data(), z.data(), y.size()), "%s K%d n_out%d ncols%d: R=%d rows a warp changes bits", type_name(type), K, n_out, ncols, ov);
+    }
     std::vector<int> rows;
     for (int r = 0; r < std::min(n_out, 8); ++r) rows.push_back(r);
     for (int r = std::max(8, n_out - 8); r < n_out; ++r) rows.push_back(r);
@@ -432,10 +443,13 @@ void test_grouped(int type) {
 
     auto reference = [&](const Dev& wmat, int g, const std::vector<int32_t>& ids, bool shared_x, std::vector<float>& out_row) {
         Dev y(n_out * 4);
+        const int saved = g_ov;
+        own::mmvq_set_rows_per_warp(1);   // the reference is the one-row-a-warp launch
         const int id = ids.empty() ? g : ids[g];
         own::mmvq(type, static_cast<const char*>(wmat.p) + (size_t) id * wstride,
                   img.as<char>() + (shared_x ? 0 : (size_t) g * xrow), y.as<float>(), K, n_out, 1, g_stream);
         ck(cudaStreamSynchronize(g_stream));
+        own::mmvq_set_rows_per_warp(saved);
         out_row = y.get<float>(n_out);
     };
 
@@ -551,8 +565,10 @@ void test_grouped(int type) {
             for (int c = 0; c < ncols; ++c) {
                 if (ids[g] < 0) { uint32_t u; std::memcpy(&u, &a[((size_t) g * ncols + c) * n_out], 4); bad += u != 0x42424242u; continue; }
                 Dev y(n_out * 4);
+                own::mmvq_set_rows_per_warp(1);
                 own::mmvq(type, static_cast<const char*>(dw.p) + (size_t) ids[g] * wstride, img.as<char>() + g * xrow * ncols + c * xrow, y.as<float>(), K, n_out, 1, g_stream);
                 ck(cudaStreamSynchronize(g_stream));
+                own::mmvq_set_rows_per_warp(g_ov);
                 const auto r = y.get<float>(n_out);
                 bad += std::memcmp(r.data(), &a[((size_t) g * ncols + c) * n_out], n_out * 4) != 0;
             }
@@ -564,9 +580,11 @@ void test_grouped(int type) {
         const int Kp = 1536;
         Dev y1(n_out * ncols * 4), y2(n_out * ncols * 4), r1(n_out * ncols * 4), r2(n_out * ncols * 4);
         CHECK(own::mmvq_pair(type, dw.p, dw2.p, img.p, y1.as<float>(), y2.as<float>(), Kp, n_out, ncols, g_stream), "mmvq_pair refused");
+        own::mmvq_set_rows_per_warp(1);
         own::mmvq(type, dw.p, img.p, r1.as<float>(), Kp, n_out, ncols, g_stream);
         own::mmvq(type, dw2.p, img.p, r2.as<float>(), Kp, n_out, ncols, g_stream);
         ck(cudaStreamSynchronize(g_stream));
+        own::mmvq_set_rows_per_warp(g_ov);
         CHECK(std::memcmp(y1.get<float>(n_out * ncols).data(), r1.get<float>(n_out * ncols).data(), n_out * ncols * 4) == 0 &&
               std::memcmp(y2.get<float>(n_out * ncols).data(), r2.get<float>(n_out * ncols).data(), n_out * ncols * 4) == 0, "%s pair ncols %d differs", type_name(type), ncols);
     }
@@ -810,7 +828,12 @@ int main(int argc, char** argv) {
     test_dequant_synthetic();
     test_dequant_types();
     test_mmvq_all();
-    for (int type : {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0}) test_grouped(type);
+    for (int ov : {0, 1, 2, 4}) {
+        set_ov(ov);
+        std::printf("-- rows a warp forced to %d (0 = automatic)\n", ov);
+        for (int type : {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0}) test_grouped(type);
+    }
+    set_ov(0);
     test_swiglu();
     test_combine();
     test_bf16();
