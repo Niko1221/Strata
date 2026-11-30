@@ -41,6 +41,7 @@ struct SpecParams {
     int tier = 0;                  // 0 = Mode A (all experts resident), 1 = Mode B (card + pinned RAM), 2 = Mode C (NVMe)
     int experts_per_layer = 512;   // routed experts per layer that stay on the card (the tier-aware bypass reads it)
     bool turbo_ssd = false;
+    bool fuse = true;              // one kernel for the whole attention of a draft layer
     bool split = true;             // split-K S4_K GEMV for the drafter's few-token projections (the generic kernel is latency bound there)
     bool q8 = false;               // Q8_1 activations + dp4a for the backbone's 8-row projections (drafts only)
     bool tc = false;                // tensor-core GEMM for the backbone's 8-row projections (drafts only: the verify is exact either way)

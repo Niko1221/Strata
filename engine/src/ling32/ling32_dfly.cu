@@ -342,6 +342,169 @@ __global__ void __launch_bounds__(256) k_vproj(const float* __restrict__ ctx, co
     }
 }
 
+
+// The whole attention of a draft layer in one kernel: q_abs = wk^T q_nope, scores over the window rows + the block rows (non-causal, no rotary), softmax, the context
+// sum_k p_k c_k, the value projection with wv and the head gate -> av[b][h * vh + d].  One block = one head and QPB of the B block queries (the key rows are read once per block);
+// blockDim = KL (<= 512, a multiple of 32).  Dynamic smem: QPB * (KL + KL + rope + nmax) floats.
+template <int QPB>
+__global__ void __launch_bounds__(512) k_attn_fused(const float* __restrict__ q, int q_ld, const float* __restrict__ wk, const float* __restrict__ wv, const float* __restrict__ lat,
+                                                    const float* __restrict__ latblk, const int* __restrict__ d_len, int W, const float* __restrict__ gate, int gate_ld, int B, int H, int nope,
+                                                    int rope, int KL, int vh, int nmax, float scale, float* __restrict__ av) {
+    extern __shared__ float sm[];
+    float* qa = sm;                       // [QPB][KL]  q_abs
+    float* cx = qa + QPB * KL;            // [QPB][KL]  context
+    float* qpe = cx + QPB * KL;           // [QPB][rope]
+    float* sc = qpe + QPB * rope;         // [QPB][nmax]
+    const int h = blockIdx.x, b0 = blockIdx.y * QPB, tid = threadIdx.x, nth = blockDim.x, lane = tid & 31, warp = tid >> 5, nwarp = nth >> 5;
+    const int nw = window_rows(d_len, W), n = nw + B, start = *d_len - nw, Wd = KL + rope;
+    // q_nope in smem (reuse cx as scratch for [QPB][nope])
+    float* qn = cx;
+    for (int i = tid; i < QPB * nope; i += nth) {
+        const int bq = i / nope, d = i - bq * nope;
+        qn[i] = q[static_cast<size_t>(b0 + bq) * q_ld + h * (nope + rope) + d];
+    }
+    for (int i = tid; i < QPB * rope; i += nth) {
+        const int bq = i / rope, d = i - bq * rope;
+        qpe[i] = q[static_cast<size_t>(b0 + bq) * q_ld + h * (nope + rope) + nope + d];
+    }
+    __syncthreads();
+    // q_abs[b][k] = sum_d wk[h][d][k] * q_nope[b][d]
+    if (tid < KL) {
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        const float* w = wk + static_cast<size_t>(h) * nope * KL + tid;
+#pragma unroll 4
+        for (int d = 0; d < nope; ++d) {
+            const float x = w[static_cast<size_t>(d) * KL];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += x * qn[b * nope + d];
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) qa[b * KL + tid] = acc[b];
+    }
+    __syncthreads();
+    // scores
+    for (int k = warp; k < n; k += nwarp) {
+        const float* row = k < nw ? lat + static_cast<size_t>(start + k) * Wd : latblk + static_cast<size_t>(k - nw) * Wd;
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int i = lane; i < KL; i += 32) {
+            const float x = row[i];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += qa[b * KL + i] * x;
+        }
+        for (int i = lane; i < rope; i += 32) {
+            const float x = row[KL + i];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += qpe[b * rope + i] * x;
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) {
+            const float v = warp_sum(acc[b]);
+            if (lane == 0) sc[b * nmax + k] = v * scale;
+        }
+    }
+    __syncthreads();
+    // softmax: warp b of the block takes query b
+    if (warp < QPB) {
+        float* row = sc + warp * nmax;
+        float mx = -FLT_MAX;
+        for (int k = lane; k < n; k += 32) mx = fmaxf(mx, row[k]);
+        mx = warp_max(mx);
+        float sum = 0.0f;
+        for (int k = lane; k < n; k += 32) { const float e = expf(row[k] - mx); row[k] = e; sum += e; }
+        sum = warp_sum(sum);
+        const float inv = 1.0f / sum;
+        for (int k = lane; k < n; k += 32) row[k] *= inv;
+    }
+    __syncthreads();
+    // context: thread = latent dim
+    if (tid < KL) {
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int k = 0; k < n; ++k) {
+            const float x = k < nw ? lat[static_cast<size_t>(start + k) * Wd + tid] : latblk[static_cast<size_t>(k - nw) * Wd + tid];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += sc[b * nmax + k] * x;
+        }
+        __syncthreads();   // qn (aliased with cx) is no longer needed by anyone: blockDim == KL, every thread is here
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) cx[b * KL + tid] = acc[b];
+    }
+    __syncthreads();
+    // value projection + head gate: warp per output dim
+    float gt[QPB];
+#pragma unroll
+    for (int b = 0; b < QPB; ++b) gt[b] = sigmoidf_(gate[static_cast<size_t>(b0 + b) * gate_ld + h]);
+    for (int d = warp; d < vh; d += nwarp) {
+        const float* wr = wv + (static_cast<size_t>(h) * vh + d) * KL;
+        float acc[QPB];
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) acc[b] = 0.0f;
+        for (int k = lane; k < KL; k += 32) {
+            const float w = wr[k];
+#pragma unroll
+            for (int b = 0; b < QPB; ++b) acc[b] += w * cx[b * KL + k];
+        }
+#pragma unroll
+        for (int b = 0; b < QPB; ++b) {
+            const float v = warp_sum(acc[b]);
+            if (lane == 0) av[static_cast<size_t>(b0 + b) * H * vh + h * vh + d] = v * gt[b];
+        }
+    }
+}
+
+// zc[b] = RMSNorm(z[b]; ln) + cp   (the draft layer's input norm and the broadcast add of cond_proj(g_anchor)); grid B, block 256
+__global__ void __launch_bounds__(256) k_rms_add(const float* __restrict__ z, const float* __restrict__ ln, const float* __restrict__ cp, float* __restrict__ zc, int D, float eps) {
+    __shared__ float sm[32];
+    const float* zr = z + static_cast<size_t>(blockIdx.x) * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) ss += zr[d] * zr[d];
+    const float tot = block_sum(ss, sm);
+    const float rr = rsqrtf(tot / static_cast<float>(D) + eps);
+    float* o = zc + static_cast<size_t>(blockIdx.x) * D;
+    for (int d = threadIdx.x; d < D; d += 256) o[d] = zr[d] * rr * ln[d] + cp[d];
+}
+
+// hidden-correction input of slot k in one kernel: cat = [RMSNorm(z_k; hc_z) | RMSNorm(embed(token); hc_e)]; the embedding row is decoded from the S8_K table here; one block of 256
+__global__ void __launch_bounds__(256) k_hc_in(const uint8_t* __restrict__ emb, const int* __restrict__ tokp, const float* __restrict__ zk, const float* __restrict__ gz, const float* __restrict__ ge,
+                                               float* __restrict__ cat, int D, float eps) {
+    __shared__ float e[kMaxD];
+    __shared__ float sm[32];
+    const int nsb = D / 256, tok = *tokp;
+    const uint8_t* row = emb + static_cast<size_t>(tok) * nsb * 262;
+    float se = 0.0f, sz = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) {
+        const uint8_t* blk = row + static_cast<size_t>(d >> 8) * 262;
+        const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+        const float x = static_cast<float>(static_cast<int8_t>(blk[6 + (d & 255)])) * (Dh * (static_cast<float>(blk[2 + ((d & 255) >> 6)]) / 255.0f));
+        e[d] = x;
+        se += x * x;
+        sz += zk[d] * zk[d];
+    }
+    const float te = block_sum(se, sm), tz = block_sum(sz, sm);
+    const float re = rsqrtf(te / static_cast<float>(D) + eps), rz = rsqrtf(tz / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += 256) { cat[d] = zk[d] * rz * gz[d]; cat[D + d] = e[d] * re * ge[d]; }
+}
+
+// hidden-correction output of slot k in one kernel: zh = z_k + tmp (tmp = hc_down(...)); hout = RMSNorm(zh; final_norm); conf_k = sigmoid(conf_w . hout + conf_b); one block of 256
+__global__ void __launch_bounds__(256) k_hc_out(const float* __restrict__ zk, const float* __restrict__ tmp, const float* __restrict__ fn, const float* __restrict__ cw, const float* __restrict__ cb,
+                                                float* __restrict__ hout, SpecDevState* st, int slot, int D, float eps) {
+    __shared__ float zh[kMaxD];
+    __shared__ float sm[32];
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) { const float v = zk[d] + tmp[d]; zh[d] = v; ss += v * v; }
+    const float tot = block_sum(ss, sm);
+    const float rr = rsqrtf(tot / static_cast<float>(D) + eps);
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < D; d += 256) { const float h = zh[d] * rr * fn[d]; hout[d] = h; dot += cw[d] * h; }
+    const float t = block_sum(dot, sm);
+    if (threadIdx.x == 0) st->conf[slot] = sigmoidf_(t + cb[0]);
+}
+
 __global__ void k_conf(const float* __restrict__ hout, const float* __restrict__ cw, const float* __restrict__ cb, int D, SpecDevState* st, int slot) {
     __shared__ float sm[32];
     float s = 0.0f;
@@ -575,6 +738,8 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     const int Wwin = params.ctx_window > 0 ? nmax_ - B_ : 0;
     const float scale = 1.0f / std::sqrt(static_cast<float>(nope_ + rope_));
     const int tiles = (nmax_ + kKeyTile - 1) / kKeyTile;
+    // the fused attention needs the block queries in groups of 4, KL a multiple of 32 up to 512 and the scores in shared memory (the 96-row window; --spec-ctx 0 / large windows use the kernels below)
+    const bool fused_attn = params.fuse && B % 4 == 0 && KL_ % 32 == 0 && KL_ >= 128 && KL_ <= 512 && nope_ <= KL_ && (4 * (2 * KL_ + rope_ + nmax_)) * 4 <= 46000;
     auto gemv = [&](const DevMat& M, const float* act, int N, float* out, int os, bool acc) {
         if (params.split) gemv_small(M, act, N, out, os, acc, st_); else gpu::gemv_sk(M.p, M.code, M.rows, M.cols, act, false, N, out, os, acc, st_);
     };
@@ -601,21 +766,26 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     mark("anchor (eh_proj)");
     for (int i = 0; i < 5; ++i) {
         const DflyLayerW& L = W.L[i];
-        gpu::rmsnorm(b.z, L.ln1, eps, b.zn, B, D, st_);
         k_gather_row<<<(D + 255) / 256, 256, 0, st_>>>(b.g + static_cast<size_t>(i) * rows_max_ * D, &d_st_->grow, D, b.ga);
         gemv(L.cond, b.ga, 1, b.cp, D, false);
-        k_add_bcast<<<(B * D + 255) / 256, 256, 0, st_>>>(b.zn, b.cp, b.zc, B, D);
+        k_rms_add<<<B, 256, 0, st_>>>(b.z, L.ln1, b.cp, b.zc, D, eps);
         mark("layer: norm + cond_proj");
         gemv8(L.qkg, b.zc, B, b.qkg, Ltot, false);                         // [q | kv_a | gate logits] of the 8 slots in one pass
         const float* qp = b.qkg;
         k_latent<<<B, 256, 0, st_>>>(b.qkg + Hq, Ltot, L.kvln, b.latblk, nullptr, KL_, rope_, eps);
         const float* gatep = b.qkg + Hq + Wd;
         mark("layer: q / kv_a / g projections");
+        if (fused_attn) {
+            constexpr int QPB = 4;
+            const size_t smem = (static_cast<size_t>(QPB) * (2 * KL_ + rope_ + nmax_)) * sizeof(float);
+            k_attn_fused<QPB><<<dim3(H_, B / QPB), KL_, smem, st_>>>(qp, Ltot, L.wk, L.wv, b.lat[i], b.latblk, &d_st_->len, Wwin, gatep, Ltot, B, H_, nope_, rope_, KL_, vh_, nmax_, scale, b.av);
+        } else {
         k_qabs<<<dim3(B, H_), 256, nope_ * 4, st_>>>(qp, Ltot, L.wk, b.qabs, H_, nope_, rope_, KL_);
         k_scores<<<dim3(H_, tiles), 256, B * Wd * 4, st_>>>(b.qabs, qp, Ltot, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, nope_, rope_, KL_, nmax_, scale, b.scores);
         k_softmax<<<H_ * B, 256, 0, st_>>>(b.scores, &d_st_->len, Wwin, B, nmax_);
         k_ctx<<<dim3(H_, B), 256, 0, st_>>>(b.scores, b.lat[i], b.latblk, &d_st_->len, Wwin, B, H_, KL_, rope_, nmax_, b.ctx);
         k_vproj<<<dim3(B, H_), 256, KL_ * 4, st_>>>(b.ctx, L.wv, gatep, Ltot, b.av, H_, vh_, KL_);
+        }
         mark("layer: attention kernels");
         gemv8(L.dense, b.av, B, b.z, D, true);
         mark("layer: dense");
@@ -628,15 +798,11 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
     }
     // left-to-right sweep: hidden correction, confidence, screen head, pick
     for (int k = 0; k < K; ++k) {
-        gpu::embed_s8k(m_->embed.p, D, ids + k, 1, b.pe, st_);
-        gpu::rmsnorm(b.z + static_cast<size_t>(k) * D, W.hc_z, eps, b.cat2, 1, D, st_);
-        gpu::rmsnorm(b.pe, W.hc_e, eps, b.cat2 + D, 1, D, st_);
+        k_hc_in<<<1, 256, 0, st_>>>(m_->embed.p, ids + k, b.z + static_cast<size_t>(k) * D, W.hc_z, W.hc_e, b.cat2, D, eps);
         gemv(W.hcgu, b.cat2, 1, b.hg, 2 * D, false);
         gpu::swiglu(b.hg, 2 * D, b.hg + D, 2 * D, 0.0f, true, b.ha, D, 1, D, st_);
-        k_copy_f<<<(D + 255) / 256, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, D);
-        gemv(W.hc_down, b.ha, 1, b.zh, D, true);
-        gpu::rmsnorm(b.zh, W.final_norm, eps, b.hout, 1, D, st_);
-        k_conf<<<1, 256, 0, st_>>>(b.hout, W.conf_w, W.conf_b, D, d_st_, k);
+        gemv(W.hc_down, b.ha, 1, b.zh, D, false);
+        k_hc_out<<<1, 256, 0, st_>>>(b.z + static_cast<size_t>(k) * D, b.zh, W.final_norm, W.conf_w, W.conf_b, b.hout, d_st_, k, D, eps);
         mark("sweep: hidden correction");
         gemv(W.screen, b.hout, 1, b.slog, Vs_, false);
         mark("sweep: screen head gemv");
