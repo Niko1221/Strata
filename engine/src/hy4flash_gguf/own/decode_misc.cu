@@ -26,19 +26,19 @@ void need_stream(const char* who, const void* stream) {
 // ------------------------------------------------------------------ activation quantisers
 
 template <bool VEC>
-__global__ void quant_k(const float* x, ActBlock* out, long long n_blocks) {
+__global__ void quant_k(const float* x, char* out, long long n_blocks, int nb, int K, size_t row, size_t dsz) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_blocks) return;
     float v[32];
     load32<VEC>(x + i * 32, v);
-    quantize_block_regs(v, out + i);
+    store_dec_block(out, i, nb, K, row, dsz, v);
 }
 
 __device__ __forceinline__ float silu_dev(float g) { return __fdiv_rn(g, __fadd_rn(1.0f, expf(-g))); }
 
 /// CLAMP: gate bounded above by `limit` only, up at both ends. MASKED: columns with mask[col] < 0 are skipped.
 template <bool VEC, bool CLAMP, bool MASKED>
-__global__ void swiglu_quant_k(const float* gate, const float* up, ActBlock* out, long long n_blocks, int blocks_per_col,
+__global__ void swiglu_quant_k(const float* gate, const float* up, char* out, long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz,
                                float limit, const int32_t* mask) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_blocks) return;
@@ -55,7 +55,7 @@ __global__ void swiglu_quant_k(const float* gate, const float* up, ActBlock* out
         }
         h[e] = __fmul_rn(silu_dev(ge), ue);
     }
-    quantize_block_regs(h, out + i);
+    store_dec_block(out, i, blocks_per_col, K, row, dsz, h);
 }
 
 bool aligned16(const void* a, const void* b = nullptr) {
@@ -69,11 +69,12 @@ void swiglu_launch(const char* who, const float* gate, const float* up, void* ou
     if (n_in <= 0 || n_in % 32 != 0 || ncols < 1) throw std::invalid_argument(std::string(who) + ": bad shape");
     const long long nb = (long long) ncols * (n_in / 32);
     const auto s = static_cast<cudaStream_t>(stream);
-    auto* o = static_cast<ActBlock*>(out);
+    auto* o = static_cast<char*>(out);
+    const size_t row = act_row_size(n_in), dsz = row_dsz(n_in);
     if (aligned16(gate, up))
-        swiglu_quant_k<true, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, limit, mask);
+        swiglu_quant_k<true, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
     else
-        swiglu_quant_k<false, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, limit, mask);
+        swiglu_quant_k<false, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
 }
 
 // ------------------------------------------------------------------ expert combine
@@ -236,9 +237,9 @@ void quantize_act(const float* x, void* out, int n_in, int ncols, void* stream) 
     const long long nb = (long long) ncols * (n_in / 32);
     const auto s = static_cast<cudaStream_t>(stream);
     if (aligned16(x))
-        quant_k<true><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<ActBlock*>(out), nb);
+        quant_k<true><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
     else
-        quant_k<false><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<ActBlock*>(out), nb);
+        quant_k<false><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
 }
 
 void swiglu_quantize_act(const float* gate, const float* up, void* out, int n_in, int ncols, void* stream) {

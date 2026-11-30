@@ -1,7 +1,7 @@
 // Tests of the own decode kernels (own_decode.hpp): the float64 oracle of FORMAT-SPEC.md plus rule E, golden vectors,
 // synthetic edge blocks, every variant of the matvec family against its single-column / grouped reference bit for bit,
 // the SwiGLU quantisers, the combine, the dequantiser, the BF16 matvec and a graph-capture check.
-// usage: decode_test [format_vectors_dir]      (exit 77: no GPU)
+// usage: decode_test [format-vectors dir]      (exit 77: no GPU)
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -41,7 +41,7 @@ void ck(cudaError_t e, const char* what = "") {
 struct Dev {
     void* p = nullptr;
     size_t n = 0;
-    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes ? bytes : 1), "malloc"); }
+    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes ? bytes : 1), "malloc"); ck(cudaMemset(p, 0, bytes ? bytes : 1), "zero"); }   // zeroed: initcheck must only see the kernels' own reads
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     template <class T> T* as() const { return static_cast<T*>(p); }
@@ -193,6 +193,26 @@ std::vector<own::ActBlock> host_quant(const std::vector<float>& x, int K, int co
     return a;
 }
 
+/// The decode image on the device (own_decode.hpp layout: q[K], d[K/32], s[K/32] a column) unpacked to ActBlocks, which
+/// also checks the layout the matvec kernels rely on (offsets, padding rounding, 16-byte alignment of the rows).
+std::vector<own::ActBlock> read_image(const Dev& img, int K, int cols) {
+    const size_t row = own::act_row_size(K);
+    CHECK(row % 16 == 0 && row >= (size_t) K + 8 * (K / 32), "decode image row size %zu for K %d", row, K);
+    const auto bytes = img.get<uint8_t>(own::act_size(K, cols));
+    const int nb = K / 32;
+    const size_t dsz = ((size_t) K / 8 + 15) / 16 * 16;
+    std::vector<own::ActBlock> a((size_t) cols * nb);
+    for (int c = 0; c < cols; ++c)
+        for (int b = 0; b < nb; ++b) {
+            own::ActBlock& A = a[(size_t) c * nb + b];
+            const uint8_t* col = bytes.data() + (size_t) c * row;
+            std::memcpy(&A.d, col + K + 4 * b, 4);
+            std::memcpy(&A.s, col + K + dsz + 4 * b, 4);
+            std::memcpy(A.q, col + 32 * b, 32);
+        }
+    return a;
+}
+
 /// device image of x (through the own GPU quantiser)
 void quant_dev(const std::vector<float>& x, int K, int cols, Dev& img) {
     Dev dx(x.size() * 4);
@@ -226,7 +246,7 @@ void test_quantiser() {
     CHECK(ref[8].d == 0.f && ref[8].s == 0.f, "amax just below the threshold must flush");
     Dev img(own::act_size(K, 3));
     quant_dev(x, K, 3, img);
-    const auto got = img.get<own::ActBlock>(ref.size());
+    const auto got = read_image(img, K, 3);
     int bad = 0;
     for (size_t i = 0; i < ref.size(); ++i) bad += std::memcmp(&ref[i], &got[i], sizeof(own::ActBlock)) != 0;
     CHECK(bad == 0, "quantiser differs from the host reference in %d of %zu blocks", bad, ref.size());
@@ -236,7 +256,7 @@ void test_quantiser() {
     Dev img2(own::act_size(K, 3));
     own::quantize_act(reinterpret_cast<float*>(dx.as<char>() + 4), img2.p, K, 3, g_stream);
     ck(cudaStreamSynchronize(g_stream));
-    const auto got2 = img2.get<own::ActBlock>(ref.size());
+    const auto got2 = read_image(img2, K, 3);
     CHECK(std::memcmp(got2.data(), ref.data(), ref.size() * sizeof(own::ActBlock)) == 0, "unaligned quantiser path differs");
     // block 1 (a tie everywhere): q = +-127 exactly, d = 0.5/127, s = 0
     CHECK(ref[1].q[0] == 127 && ref[1].q[1] == -127 && ref[1].s == 0.0f, "tie block");
@@ -362,7 +382,7 @@ void test_mmvq_case(int type, int K, int n_out, int ncols, uint32_t seed) {
     dw.put(w);
     quant_dev(x, K, ncols, img);
     {
-        const auto gi = img.get<own::ActBlock>(ah.size());
+        const auto gi = read_image(img, K, ncols);
         size_t first = ah.size(), nbad = 0;
         for (size_t b = 0; b < ah.size(); ++b) if (std::memcmp(&gi[b], &ah[b], sizeof(own::ActBlock))) { if (first == ah.size()) first = b; ++nbad; }
         CHECK(nbad == 0, "%s K%d ncols%d: device image differs from the host quantiser in %zu of %zu blocks, first %zu", type_name(type), K, ncols, nbad, ah.size(), first);
@@ -413,6 +433,8 @@ void test_mmvq_all() {
             for (int n_out : {1, 16, 259}) {
                 for (int ncols : {1, 2, 3, 4, 5, 6, 7, 8}) { test_mmvq_case(type, K, n_out, ncols, 1000 + cases); ++cases; }
                 test_mmvq_case(type, K, n_out, 11, 5000 + cases);
+                test_mmvq_case(type, K, n_out, 16, 5500 + cases);
+                test_mmvq_case(type, K, n_out, 13, 5700 + cases);
                 test_mmvq_case(type, K, n_out, 17, 6000 + cases);
                 cases += 2;
             }
@@ -550,8 +572,8 @@ void test_grouped(int type) {
         CHECK(bad == 0, "%s grouped(null index) differs: %d", type_name(type), bad);
     }
     // grouped_multi: group g applies matrix g (or ids) to ncols columns
-    for (int ncols : {1, 2, 3, 5, 8}) {
-        const int n_group = 6;
+    for (int ncols : {1, 2, 3, 5, 8, 9, 16}) {
+        const int n_group = std::min(6, 64 / ncols);
         std::vector<int32_t> ids = {3, 0, -1, 5, 5, 23};
         Dev di(ids.size() * 4), y1((size_t) n_group * ncols * n_out * 4);
         di.put(ids);
@@ -574,7 +596,7 @@ void test_grouped(int type) {
             }
         CHECK(bad == 0, "%s grouped_multi ncols %d: %d differ", type_name(type), ncols, bad);
     }
-    CHECK(!own::mmvq_grouped_multi(type, dw.p, wstride, img.p, xrow, nullptr, K, n_out, 1, 9, g_stream, nullptr), "grouped_multi must decline ncols 9");
+    CHECK(!own::mmvq_grouped_multi(type, dw.p, wstride, img.p, xrow, nullptr, K, n_out, 1, 17, g_stream, nullptr), "grouped_multi must decline ncols 17");
     // mmvq_pair == two mmvq
     for (int ncols : {1, 2, 4, 8, 9}) {
         const int Kp = 1536;
@@ -623,7 +645,7 @@ void test_swiglu() {
         else if (mode == 1) own::swiglu_clamp_quantize_act(dg.as<float>(), du.as<float>(), img.p, K, cols, limit, g_stream);
         else own::swiglu_clamp_quantize_act_masked(dg.as<float>(), du.as<float>(), img.p, K, cols, limit, dm.as<int32_t>(), g_stream);
         ck(cudaStreamSynchronize(g_stream));
-        const auto got = img.get<own::ActBlock>((size_t) cols * (K / 32));
+        const auto got = read_image(img, K, cols);
         int bad = 0, untouched = 0;
         for (int c = 0; c < cols; ++c)
             for (int b = 0; b < K / 32; ++b) {
@@ -822,7 +844,7 @@ int main(int argc, char** argv) {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
     ck(cudaStreamCreate(&g_stream));  // a blocking stream: the synchronous cudaMemcpy uploads are ordered before its kernels
-    const std::string vec = argc > 1 ? argv[1] : "format_vectors";
+    const std::string vec = argc > 1 ? argv[1] : "format-vectors";
     test_quantiser();
     test_golden(vec);
     test_dequant_synthetic();
