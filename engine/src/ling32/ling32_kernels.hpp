@@ -49,6 +49,9 @@ void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStr
 void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv, const float* vconv, float* conv_hist, float* qn, float* kn, float* vc, int N, int H, int hd,
               cudaStream_t s);
 // S [H, hd, hd] is read and updated in place; out [N, H*hd] is the gated, normed head output (before o_proj).
+// kda_prep + kda_step + the history update in one kernel (the sequential recurrence only: decode and verify batches)
+void kda_step_fused(float* S, const float* proj, int proj_stride, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias,
+                    const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s);
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
               const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s);
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence

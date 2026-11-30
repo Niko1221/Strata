@@ -251,8 +251,12 @@ struct Ling32Engine::Impl {
         gemv(K.qkvfg, a, N, proj, 5 * C, false);
         gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
         mark(L_KDA_PROJ);
-        gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st);
-        gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st);
+        if (!(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && E.opt.fuse_kda) {
+            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st);
+        } else {
+            gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st);
+            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st);
+        }
         mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);
         gemv(K.o, o, N, x, D, true);

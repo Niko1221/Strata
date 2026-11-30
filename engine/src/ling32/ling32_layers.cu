@@ -104,6 +104,73 @@ __global__ void kda_hist_kernel(const float* __restrict__ proj, int ps, float* _
 
 // the recurrence: per head, thread v owns column v of S[h][d][v] in registers for the whole batch.
 //   S *= exp(g)[d];  pred = k^T S;  S += k (beta (v - pred))^T;  o = q^T S;  y = RMSNorm(o) * o_norm * sigmoid(g_proj)
+// The sequential KDA step with the causal conv / SiLU / L2 norm of kda_prep and the conv-history update folded in (one launch instead of three; the arithmetic is the same).
+template <int HD>
+__global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ S, const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw,
+                                                            const float* __restrict__ vw, float* __restrict__ hist, const float* __restrict__ beta_raw, const float* __restrict__ A_log,
+                                                            const float* __restrict__ dt_bias, const float* __restrict__ o_norm, float lower_bound, float eps, float* __restrict__ out, int N, int H) {
+    const int h = blockIdx.x, v = threadIdx.x, C = H * HD, c = h * HD + v;
+    __shared__ float sk[HD], sq[HD], sg[HD];
+    __shared__ float sm[40];
+    float s[HD];
+    float* Sh = S + static_cast<size_t>(h) * HD * HD;
+#pragma unroll
+    for (int d = 0; d < HD; ++d) s[d] = Sh[static_cast<size_t>(d) * HD + v];
+    const float a_exp = expf(A_log[h]);
+    for (int t = 0; t < N; ++t) {
+        float y[3];
+#pragma unroll
+        for (int which = 0; which < 3; ++which) {
+            const float* w = (which == 0 ? qw : which == 1 ? kw : vw) + static_cast<size_t>(c) * 4;
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = t - 3 + j;
+                const float x = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : hist[(static_cast<size_t>(which) * C + c) * 3 + (3 + idx)];
+                acc += w[j] * x;
+            }
+            y[which] = siluf(acc);
+        }
+        const float qs = block_sum(y[0] * y[0], sm), ks = block_sum(y[1] * y[1], sm);
+        sq[v] = y[0] * (1.0f / sqrtf(qs + 1e-6f)) * rsqrtf(static_cast<float>(HD));
+        sk[v] = y[1] * (1.0f / sqrtf(ks + 1e-6f));
+        sg[v] = expf(lower_bound * sigmoidf(a_exp * (proj[static_cast<size_t>(t) * ps + 3 * C + c] + dt_bias[c])));
+        __syncthreads();
+        const float beta = sigmoidf(beta_raw[static_cast<size_t>(t) * H + h]);
+        const float vt = y[2];
+        float pred = 0.0f;
+#pragma unroll
+        for (int d = 0; d < HD; ++d) {
+            s[d] *= sg[d];
+            pred += sk[d] * s[d];
+        }
+        const float delta = beta * (vt - pred);
+        float o = 0.0f;
+#pragma unroll
+        for (int d = 0; d < HD; ++d) {
+            s[d] += sk[d] * delta;
+            o += sq[d] * s[d];
+        }
+        const float ss = block_sum(o * o, sm);
+        const float r = 1.0f / sqrtf(ss / static_cast<float>(HD) + eps);
+        out[static_cast<size_t>(t) * C + c] = o * r * o_norm[v] * sigmoidf(proj[static_cast<size_t>(t) * ps + 4 * C + c]);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
+    // conv history: the last 3 raw projections of this channel (only this thread reads and writes them)
+#pragma unroll
+    for (int which = 0; which < 3; ++which) {
+        float* hp = hist + (static_cast<size_t>(which) * C + c) * 3;
+        const float old[3] = {hp[0], hp[1], hp[2]};
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int idx = N - 3 + j;
+            hp[j] = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : old[3 + idx];
+        }
+    }
+}
+
 template <int HD>
 __global__ void __launch_bounds__(HD) kda_step_kernel(float* __restrict__ S, const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vc,
                                                       const float* __restrict__ f_raw, int fs, const float* __restrict__ g_raw, int gs, const float* __restrict__ beta_raw,
@@ -608,6 +675,14 @@ void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const
     kda_prep_kernel<<<dim3(N, H), hd, 0, s>>>(proj, ps, qw, kw, vw, hist, qn, kn, vc, H, hd);
     const int C = H * hd;
     kda_hist_kernel<<<dim3((C + 127) / 128, 3), 128, 0, s>>>(proj, ps, hist, N, C);
+}
+
+
+void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias,
+                    const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s) {
+    if (hd == 128) kda_step_fused_kernel<128><<<H, 128, 0, s>>>(S, proj, ps, qw, kw, vw, hist, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
+    else if (hd == 64) kda_step_fused_kernel<64><<<H, 64, 0, s>>>(S, proj, ps, qw, kw, vw, hist, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
+    else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
 }
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
