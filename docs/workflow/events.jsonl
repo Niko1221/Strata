@@ -217,3 +217,5 @@
 {"time": "2026-11-30T06:43:19+00:00", "taskId": "STREAM-DEPTH-3-4", "event": "review", "actor": "9ba7a8a6-9973-4bce-8a66-93acde030932", "verdict": "CODE_APPROVED", "failedCriterion": null}
 {"time": "2026-11-30T06:43:19+00:00", "taskId": "STREAM-DEPTH-3-4", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G4", "to": "G5"}
 {"time": "2026-11-30T06:43:19+00:00", "taskId": "STREAM-DEPTH-3-4", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "G5", "to": "ARCHIVED"}
+{"time": "2026-11-30T06:51:58+00:00", "taskId": "STREAM-DEPTH-3-4", "event": "artifact", "actor": "A", "name": "CLEANUP_REPORT", "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/CLEANUP_REPORT.json", "status": "PASS"}
+{"time": "2026-11-30T06:51:58+00:00", "taskId": "STREAM-DEPTH-3-4", "event": "transition", "actor": "443fddf1-c6a1-4de1-a762-0b61e5ca941c", "from": "ARCHIVED", "to": "CLEANUP"}
