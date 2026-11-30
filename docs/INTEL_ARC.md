@@ -711,6 +711,24 @@ cache changed nothing, so it was not the cause of the original slowdown; keep it
 risen from 54 to 66.8 GiB and the engine's private memory to 50.2 GiB. Restart the engine when turns slow down, between
 long sessions.
 
+**A 128K cap is free.** `--max-context` sizes only the streamed KV pool at load, so halving 262144 to 131072 halves that
+pinned allocation and nothing else:
+
+| max-context | pinned KV at load | commit at load | 20K | 63K | 119K |
+|---|---|---|---|---|---|
+| 262144 | 3.09 GiB | 54.0 GiB | 15 s / 82-89 tok/s | 45 s / 80-87 tok/s | not measured |
+| 131072 | 1.55 GiB | 52.2 GiB | 16.7 s / 68.5 tok/s | 36.1 s / 82.6 tok/s | 57.8 s / 83.1 tok/s |
+
+The speed is unchanged within run-to-run noise at 128 output tokens, the pinned RAM halves, and a request over the cap
+is refused instead of starting a five-minute prefill. The 119K probe completed with a correct answer.
+
+**A client timeout looks like a server failure but is not.** A harness pointed straight at 8080 failed a 29.5K-token
+prompt five times with nothing wrong on this side: the prompts never reach the proxy's capture, and the log shows each
+attempt completing at 39-115 s (prefill 32-71 s, generation 7-44 s at 11-28 tok/s because the engine had been up ~14 h).
+The client's roughly 60 s timeout explains exactly which attempts passed and which failed; each retry also re-read the
+context cold. Point clients at the proxy, raise their timeout to minutes, cut retries, and restart the engine first.
+
+
 Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
 Coder IQ1_M, temperature 0, one slot, `--prefill 2048`, `--vram-reserve-mib 512`. On a 64 GB machine the ceiling for
 this workload is **commit**, not free RAM: read `TotalVirtualMemorySize - FreeVirtualMemory` before blaming the
