@@ -424,6 +424,21 @@ class ToolLoop(unittest.TestCase):
             self.post(req)
             self.assertNotIn("fake__echo", self.engine.prompt_text(-1))
 
+    def test_tool_choice_none_runs_no_mcp_tool(self):
+        """#4839: strata_mcp True with tool_choice "none": the MCP tools are neither offered nor run - the model's
+        well-formed call stays the answer's text."""
+        self.start(call_script("fake__echo", text="hi"))
+        code, text = self.post({"strata_mcp": True, "tool_choice": "none"})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        self.assertFalse([c for c in cs if "strata_mcp" in c])                   # nothing ran
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertFalse([tc for c in cs for tc in c["choices"][0]["delta"].get("tool_calls") or []])
+        content = "".join(c["choices"][0]["delta"].get("content") or "" for c in cs)
+        self.assertIn("<function=fake__echo>", content)                          # the call is the text it was written as
+        self.assertNotIn("fake__echo", self.engine.prompt_text(0))               # not even offered: use_mcp is off
+        self.assertNotIn('"call"', Path(self.log.name).read_text())              # the MCP server saw no tools/call
+
     def test_own_tools_still_go_to_the_client(self):
         own = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {
             "q": {"type": "string"}}}}}]
