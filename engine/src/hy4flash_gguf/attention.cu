@@ -1267,8 +1267,42 @@ int mla_sm_count() {
     return sms;
 }
 
-/// Informational: Strata's kernel splits every fp32 operand into two fp16 planes (hi, lo).
-int mla_mma_prec(int) { return 2; }
+/// Decode planes: the device's per-block shared-memory limit decides, as it did for the replaced kernel (two planes need 121,344 bytes, which the 99 KB parts - Ada,
+/// consumer Blackwell, Ampere GA10x - do not have); cached per calling thread, refreshed when the thread changes device.
+int mla_decode_planes() {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static thread_local int cached_device = -1, planes = 2;
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess && device != cached_device) {
+        int bytes = 0;
+        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess) {
+            planes = bytes >= 121344 ? 2 : 1;
+            cached_device = device;
+        }
+    }
+    return planes;
+#else
+    return 2;
+#endif
+}
+
+/// Operand planes of the tensor-core kernel: 1 = every fp32 operand rounded to fp16, 2 = hi + lo split (about fp32 products).  Prompts (more than kGemmT tokens)
+/// take 1 plane, decode and verify windows mla_decode_planes().  STRATA_HY4_FLASH_ATTN_MMA_PREC forces both (1..3; 3 behaves as 2),
+/// STRATA_HY4_FLASH_ATTN_MMA_PREC_PREFILL sets the prompt value.
+int mla_mma_prec(int n_tok) {
+    static const int want = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_MMA_PREC");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n >= 1 && n <= 3 ? n : 0;
+    }();
+    if (want != 0) return want;
+    static const int prompt = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_MMA_PREC_PREFILL");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n >= 1 && n <= 3 ? n : 1;
+    }();
+    return n_tok > kGemmT ? prompt : mla_decode_planes();
+}
 
 /// The tensor-core path serves the 512 + 64 geometry with a multiple of 32 heads.
 bool mla_mma_usable(int kv_lora, int n_rot, int n_head, bool kv_fp16) {
@@ -1302,13 +1336,10 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
         return v != nullptr ? std::atoi(v) : -1;
     }();
     if (override_to >= 1) return override_to < kMaxSplit ? override_to : kMaxSplit;
-    const long long rows = (long long) ((n_head + kMmaTile - 1) / kMmaTile) * n_tok;
-    if (rows <= 0) return 1;
-    long long sp = (2ll * mla_sm_count() + rows - 1) / rows;
-    const long long by_tile = (n_kv_reserved + kMmaC - 1) / kMmaC;
-    if (sp > by_tile) sp = by_tile;
-    if (sp > kMaxSplit) sp = kMaxSplit;
-    return sp < 1 ? 1 : (int) sp;
+    // The planner of Strata's kernel (wave-aware, sized from the reserved length).  One assumption for sizing and for launching, whatever the cache format and plane
+    // count of the call: the split count only has to be the same in mla_attention_scratch_bytes and in the launch (it is passed to the kernel explicitly).
+    return std::max(1, strata::kernels::mla_latent_suggest_splits(n_head, n_tok, n_kv_reserved, strata::kernels::MlaCacheType::kF16,
+                                                                  strata::kernels::MlaPrecision::kTcFast, false));
 }
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
@@ -1316,7 +1347,7 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved) {
 /// One call of Strata's mla_latent_attn partial kernel: per (head, query, split) the unnormalised weighted latent sum and (max, denominator), in the
 /// layout mla_merge_k reads.  The reserved length `max_kv` sizes the chunks, never the live length, so a captured graph keeps its grid.
 template <class KvT>
-void mma_launch(int max_kv, const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr, const kv_pe_t<KvT>* k_pe, int kv_lora, int n_rot,
+void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe, const KvT* kv_cmpr, const kv_pe_t<KvT>* k_pe, int kv_lora, int n_rot,
                 int n_head, int n_tok, int n_kv, int n_split, const int32_t* d_n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                 int causal_window, float kq_scale, float* part, float* pmd, void* stream, const uint32_t* sel_mask, int mask_words,
                 const int32_t* sel_slots, int n_sel, bool per_query) {
@@ -1346,7 +1377,7 @@ void mma_launch(int max_kv, const float* q_absorbed, const float* q_pe, const Kv
     a.part = part; a.pmd = pmd;
     a.n_split = n_split;
     a.bit_exact_per_query = per_query;
-    a.precision = sk::MlaPrecision::kTcSplit;
+    a.precision = prec <= 1 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kTcSplit;
     a.use_pdl = true;
     const cudaError_t e = sk::mla_latent_attn_partials(a, static_cast<cudaStream_t>(stream));
     if (e != cudaSuccess)
@@ -1502,7 +1533,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Log the selected attention implementation once.
     [[maybe_unused]] static const bool said = [&] {
         std::fprintf(stderr, "hy4_flash attention: %s\n",
-                     mma ? "tensor cores (Strata's mla_latent_attn, 16 heads a block, FP16 hi + lo planes)"
+                     mma ? (mla_mma_prec(n_tok) <= 1 ? "tensor cores (Strata's mla_latent_attn, 16 heads a block, 1 FP16 plane)" : "tensor cores (Strata's mla_latent_attn, 16 heads a block, FP16 hi + lo planes)")
                      : fused ? "the scalar split-KV kernel"
                              : "the two-pass scalar kernels");
         return true;
@@ -1635,7 +1666,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
         if (mma) {
-            mma_launch<KvT>(kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
+            mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
                             pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
                             stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
         } else
