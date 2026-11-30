@@ -4494,6 +4494,28 @@ class Service:
         """forced_call's opening of the call the reply must make, in this model's spelling."""
         return self._force_text(force) if self._force_text is not None else force
 
+    def _supports_logit_bias(self) -> bool:
+        """The engine takes token biases (its INFO says so) and is not the all-cards split engine - the same rule
+        logit_bias.validate_request fails a request on."""
+        return bool(getattr(self.engine, "info", {}).get("logit_bias") == 1
+                    and not getattr(self.engine, "split_engine", False))
+
+    def tool_call_ban_ids(self) -> tuple[int, ...]:
+        """#4839: the vocabulary ids of the single special tokens that open a tool call in the active parser's dialect
+        (parser_cls.tool_call_openers(), the one accessor every parser defines).  tool_choice "none" bans them so the
+        model cannot start a call although its tools stay in the prompt.  A tokenizer whose specials are not a
+        {tag: id} map (the ByteTokenizer, '<' there being ordinary text; a {tag: True} presence map) gets nothing -
+        never ban a multi-token, an ASCII string or a bool (True is an int, but it means "present", not token id 1)."""
+        specials = getattr(self.tok, "special_tokens", None)
+        if not isinstance(specials, dict):
+            return ()
+        openers = getattr(self.parser_cls, "tool_call_openers", lambda: ())()
+        n_vocab = len(getattr(self.tok, "tokens", ())) or None
+        ids = {tid for tid in (specials.get(tag) for tag in openers)
+               if isinstance(tid, int) and not isinstance(tid, bool)
+               and tid >= 0 and (n_vocab is None or tid < n_vocab)}
+        return tuple(sorted(ids))
+
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
@@ -6063,7 +6085,7 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, parse_tools=True) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
@@ -6079,7 +6101,8 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                 parse_tools)
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6087,7 +6110,7 @@ class Service:
                 ka.release()
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, parse_tools=True) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -6108,6 +6131,15 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        if not parse_tools and self._supports_logit_bias() and (ban_ids := self.tool_call_ban_ids()):
+            # #4839: tool_choice "none" keeps its tools in the prompt and bans the dialect's call opener instead of
+            # hiding them (the engine's own way to forbid a token); merged over the caller's biases, a shallow copy -
+            # the request dict is nobody's to change.  No opener token (ByteTokenizer) or no logit_bias engine: no injection.
+            n_vocab = len(getattr(self.tok, "tokens", ())) or None
+            bias = bias_api.normalize((sampling or {}).get("logit_bias"), n_vocab)
+            merged = {**bias, **{tid: -100.0 for tid in ban_ids}}
+            if n_vocab is None or sum(b == -100.0 for b in merged.values()) < n_vocab:   # the ban must not eat the whole vocabulary
+                sampling = {**(sampling or {}), "logit_bias": merged}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
@@ -6133,9 +6165,13 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
-                                 recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if not parse_tools:            # #4839 tool_choice "none": no call is read at all - no tools given to the parser
+            parser = self.parser_cls(thinking=thinking, tools=None, stream_tools=True, recover=False,
+                                     declared_only=True, deferred=False, parse_tools=False)
+        else:
+            parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+                                     recover=self.tool_call_recovery, declared_only=declared_only,
+                                     deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -6151,9 +6187,10 @@ class Service:
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
-        # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
-                    if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        # the names the parser takes as declared: the request's tools and those its history called (#4663);
+        # under tool_choice "none" nothing is declared and the markup hold (which retries on tool markup) is off (#4839)
+        declared = [] if not parse_tools else [t.get("name") for t in with_history_tools(tools, sampling) or []
+                                               if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
@@ -6586,10 +6623,14 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
-                                    parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
-                                                             stream_tools=True, recover=self.tool_call_recovery,
-                                                             declared_only=declared_only,
-                                                             deferred=deferred or self.undeclared_tool_calls == "call")
+                                    parser = (self.parser_cls(thinking=False, tools=None, stream_tools=True,
+                                                              recover=False, declared_only=True, deferred=False,
+                                                              parse_tools=False) if not parse_tools
+                                              else self.parser_cls(thinking=False,
+                                                                   tools=with_history_tools(tools, sampling),
+                                                                   stream_tools=True, recover=self.tool_call_recovery,
+                                                                   declared_only=declared_only,
+                                                                   deferred=deferred or self.undeclared_tool_calls == "call"))
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -7003,9 +7044,11 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  parse_tools=True):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
+    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run.
+    `parse_tools` false (tool_choice "none"): see Service._run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
@@ -7040,7 +7083,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                       declared_only=True, parse_tools=parse_tools):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -7162,7 +7206,8 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False,
+                     parse_tools=True):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -7174,7 +7219,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+                           deferred=deferred, parse_tools=parse_tools):
         if kind == "ping":
             yield None
             continue
@@ -8427,10 +8472,12 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
-                tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+            # #4839: tool_choice "none" keeps the request's tools in the prompt (the conversation's cached prefix,
+            # the same prompt tokens as absent / "auto"): no call is read and the engine bans the dialect's opener.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools))   # a bad value is a 400 before anything is sent
+            messages, validator = prepare_format(req.get("response_format"), messages,
+                                                 with_tools=bool(tools) and not no_tools)
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -8458,7 +8505,7 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = (not no_tools) and req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py); "none" runs no MCP tool
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -8478,7 +8525,8 @@ def make_handler(svc: Service):
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, None if no_tools else tools, max_new, cancel, run=run,
+                                   force=force, parse_tools=not no_tools)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -8589,7 +8637,8 @@ def make_handler(svc: Service):
                 yield from asm.start()
                 done = None
                 quiet = time.monotonic()                     # #7132: the last time a byte went out
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force,
+                                       parse_tools=tool_choice_of(req.get("tool_choice"))[0] != "none"):
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
@@ -8687,14 +8736,18 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
+            # #4839: tool_choice "none" keeps the tools in the prompt (request_tools does not hide them anymore);
+            # no call is read (parse_tools) and the engine bans the dialect's opener.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = prepare_format(responses_api.text_format(req), messages,
+                                                     with_tools=bool(tools) and not no_tools)
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -8741,16 +8794,17 @@ def make_handler(svc: Service):
             # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
             # conversation where the search answered; after the prompt is made (so its start, and the conversation
             # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
-            # guessed one.  tool_choice "none" (tools None) hides the found tools too.
+            # guessed one.  tool_choice "none" (#4839) reads no call, so the found tools join neither parser nor response.
             found, found_names = responses_api.client_found_tools(req)
-            if tools is not None and found:
+            if tools is not None and found and not no_tools:
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
-            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
+            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), {} if no_tools else names,
                                           "reasoning.encrypted_content" in include, validator is not None)
-            # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req, force
+            # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...);
+            # "none": the parser gets no tools either (the prompt above kept them), and Service.run reads no call
+            return ids, thinking, None if no_tools else tools, max_new, asm, validator, req, force
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
@@ -8767,9 +8821,12 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+            # #4839: Anthropic's {"type": "none"} keeps the tools in the prompt (the KV prefix, and /v1/messages/count_tokens
+            # renders the same prompt): no call is read and the engine bans the dialect's opener.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            if no_tools:
+                callable_tools, deferred = None, False
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
@@ -8798,7 +8855,7 @@ def make_handler(svc: Service):
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred)
+                                      deferred=deferred, parse_tools=not no_tools)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))

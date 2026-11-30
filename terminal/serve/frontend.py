@@ -1791,8 +1791,13 @@ class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:       # the special tokens that open a call in this parser's dialect
+        return (CALL_START,)                             # (tool_choice "none" bans them, see Service.tool_call_ban_ids)
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -1879,6 +1884,14 @@ class OutputParser:
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
+        # tool_choice "none" (#4839): the request's tools stay in the prompt (the conversation's cached prefix), but no
+        # call is read: an opener that arrives is the answer's text, and nothing counts as declared (the aliases and
+        # the drifted openers a recovery reads need the call forms, which are off here).
+        self.parse_tools = parse_tools
+        if not parse_tools:
+            self.schemas, self.aliases = {}, {}
+            self.deferred = self.recover = False
+            self.declared_only = True
         self._reset_scan()
 
     @property
@@ -2683,7 +2696,7 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(CALL_START) if self.parse_tools else -1
                 stray = self._stray_think_at() if self.after_think else -1
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
@@ -2736,9 +2749,12 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
-                    if self.recover and self.schemas:
-                        tags += (FUNCTION_CALLS_START, "<invoke ")
+                    if self.parse_tools:
+                        tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                        if self.recover and self.schemas:
+                            tags += (FUNCTION_CALLS_START, "<invoke ")
+                    else:                                        # tool_choice "none": no call can open here, only a stray `</think>` can
+                        tags = (THINK_END,) if self.after_think else ()
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
@@ -2746,7 +2762,7 @@ class OutputParser:
                         opener = tail.lstrip(" \t")         # indented like _opener_ok allows: whole parsing takes it
                         if tail and FUNC_START.startswith(opener) and self._ok_at(k + len(tail) - len(opener)):
                             j = min(j, k)
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while tags and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
@@ -3060,9 +3076,9 @@ class JsonOutputParser(OutputParser):
     not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
 
 
 class Hy4OutputParser(OutputParser):
@@ -3071,11 +3087,16 @@ class Hy4OutputParser(OutputParser):
     OutputParser's.  A call is in the declared-tool form once translated, so the recovery that reads a drifted opener is on, as for the JSON form."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the dialect's own openers (the base's translated form never arrives)
+        from serve import hy4_dialect                            # (imported here, as in __init__: no eager cycle)
+        return (hy4_dialect.CALLS, hy4_dialect.CALL)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
@@ -3093,13 +3114,18 @@ class InklingOutputParser(JsonOutputParser):
     so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
         self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # the channel tags that carry a call (the base's CALL_START never arrives)
+        from serve import inkling_dialect                        # (imported here, as in __init__: no eager cycle)
+        return (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT)
 
     @property
     def reasoning_now(self) -> bool:

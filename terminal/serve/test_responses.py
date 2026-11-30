@@ -133,7 +133,11 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        # #4839: tool_choice "none" keeps its tools (the prompt stays the conversation's cached prefix; the route
+        # reads no call and the engine bans the dialect's opener)
+        self.assertEqual([t["name"] for t in request_tools({"tools": TOOLS, "tool_choice": "none"})[0]],
+                         ["exec_command"])
+        self.assertIsNone(request_tools({"tools": [], "tool_choice": "none"})[0])
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -1065,6 +1069,32 @@ class ForcedToolChoice(Server):
                 self.assertEqual([o["type"] for o in r["output"]], ["message"])
                 self.assertEqual(log.getvalue().count("[strata] tool_choice"), 1, log.getvalue())
 
+    def test_none_keeps_the_tools_in_the_prompt_and_reads_no_call(self):
+        """#4839: "none" renders the same prompt as absent / "auto" (the cached prefix) and no function_call comes
+        back even when the model writes a valid call for a declared tool."""
+        call = "</think>\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n</parameter>\n" \
+               "</function>\n</tool_call>"
+
+        def says_call(ids, max_new, sampling, cancel, embeddings=None):
+            self.engine.prompts.append(list(ids))
+            for t in (self.tok.encode(call, parse_special=True) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
+                if cancel.is_set():
+                    return
+                yield t
+        first_prompt = None
+        for extra in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}):
+            with self.subTest(extra=extra):
+                self.engine.prompts, self.engine.generate = [], says_call
+                code, r = self.post(self.request(**extra))
+                self.assertEqual(code, 200, r)
+                self.assertEqual([o["type"] for o in r["output"]],
+                                 ["message"] if extra.get("tool_choice") == "none" else ["function_call"], r)
+                self.assertIn("Runs a command.", self.tok.decode(self.engine.prompts[0]))   # tools: also under "none"
+                if first_prompt is not None:
+                    self.assertEqual(self.engine.prompts[0], first_prompt)      # identical prefix
+                else:
+                    first_prompt = self.engine.prompts[0]
+
     def test_a_too_long_compaction_prompt_keeps_the_force_on_its_second_try(self):
         """The fallback of #924 renders the request again: the opening must be in that prompt too."""
         self.svc.codex_compaction_cache = True
@@ -1134,9 +1164,9 @@ class CodexCompactionOverHttp(Server):
         self.parser_tools = []
         run = self.svc.run
 
-        def recorded(ids, thinking, tools, *rest):
+        def recorded(ids, thinking, tools, *rest, **kw):
             self.parser_tools.append(tools)
-            return run(ids, thinking, tools, *rest)
+            return run(ids, thinking, tools, *rest, **kw)
         self.svc.run = recorded
 
     def compaction(self, meta, output="before", between=None, **extra):
@@ -1190,6 +1220,24 @@ class CodexCompactionOverHttp(Server):
         self.assertEqual(again, plain)
         self.assertEqual(self.parser_tools[-1], None)
 
+
+    def test_a_compaction_with_tool_choice_none_keeps_the_kept_tools_and_parses_no_call(self):
+        """#4839 on the cached route: the compaction request sends tools: [] with tool_choice "none" - the kept
+        conversation tools stay in the prompt (the cache's whole point), the parser gets none and parse_tools=False,
+        and the model's tool-call markup comes back as plain text (zero function_call)."""
+        seen, run = [], self.svc.run
+
+        def recorded(ids, thinking, tools, *rest, **kw):
+            seen.append((tools, kw.get("parse_tools")))
+            return run(ids, thinking, tools, *rest, **kw)
+        self.svc.run = recorded
+        self.addCleanup(setattr, self.svc, "run", run)
+        prompt, code, r = self.compaction(codex_meta("compaction"), tool_choice="none")
+        self.assertEqual(code, 200, r)
+        self.assertTrue(prompt.startswith(self.first_prompt + CALL + "<|im_end|>"))   # the cached conversation ...
+        self.assertIn("Runs a command.", prompt[:prompt.index("<|im_end|>")])          # ... with its tools shown
+        self.assertEqual(seen[-1], (None, False))               # parser: the request's tools (none), no call parsing
+        self.assertNotIn("function_call", [o["type"] for o in r["output"]], r)
 
     def test_a_request_that_fails_leaves_the_kept_tools_as_they_were(self):
         before, code, r = self.compaction(codex_meta("compaction"))
