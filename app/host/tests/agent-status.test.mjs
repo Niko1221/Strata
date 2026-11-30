@@ -187,6 +187,11 @@ test('a start failure from the agent reads in plain words and keeps the raw text
   assert.match(f.details, /waiting for workflowEngine/);
   assert.doesNotMatch(plainTurnFailure(new Error('turn/start: boom')).message, /turn\/start/);
 });
+test('a gateway or rpc failure at the start of a turn reads in plain words too', () => {
+  for (const raw of ['gateway: the connection closed', 'rpc error: code = Unavailable'])
+    assert.match(plainTurnFailure(new Error(raw)).message, /could not start this message/);
+  assert.doesNotMatch(plainTurnFailure(new Error('gatewayless thing failed')).message, /could not start this message/);   // a word of its own only
+});
 
 import { createSessionWhenReady, AgentUnavailable } from '../server/agent/agent-bridge.mjs';
 test('first chat on a fresh start waits for the Harness plugins instead of failing', async () => {

@@ -344,7 +344,7 @@ ENGINE_STOP_PATTERNS = (
     re.compile(r"cannot start the prompt path", re.I),
     re.compile(r"device buffers .* do not fit", re.I),
     re.compile(r"weight arena (does not fit|failed)|cudaMalloc\(\d+\) for the weight arena failed", re.I),
-    re.compile(r"(session state|head|native dense projections|weights).*(out of memory|does not fit|failed)", re.I),
+    re.compile(r"\b(session state|head|native dense projections|weights)\b.*(out of memory|does not fit|failed)", re.I),
 )
 ENGINE_LINE = re.compile(r"^(?:\[strata\]\s*)?strata (?:generate|serve|mtp|dflash2|prefill): ", re.I)
 # a line that only reports what the walk did, never why a start stopped

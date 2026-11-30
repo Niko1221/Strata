@@ -77,7 +77,7 @@ export function plainUpdateError(error, subject = 'engine', retry = undefined) {
     message = `The update didn't pass its safety check, so it was not installed. ${keep}`;
     next = 'Try again later.';
   }
-  if (retry) next = next.split(`${button} in Settings`).join(retry).replace(/in Settings/g, '').replace(/ {2,}/g, ' ').replace(/ ([.,])/g, '$1');
+  if (retry) next = next.split(`${button} in Settings`).join(retry).replace(/\bin Settings\b/g, '').replace(/ {2,}/g, ' ').replace(/ ([.,])/g, '$1');
   return { message: `${message} ${next}`.trim(), headline: message, next, details: raw || undefined };
 }
 

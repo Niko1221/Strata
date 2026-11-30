@@ -32,6 +32,12 @@ class TheEnginesReason(unittest.TestCase):
                          "use a shorter context, or read prompts in smaller chunks (--prefill 512)")
         self.assertEqual(vram_fit.engine_stop_reason(CACHE_STOP), "layer split, CUDA1 expert cache: no room")
 
+    def test_the_session_state_and_dense_weight_lines_are_memory_stops(self):
+        # the engine's own wording (src/program/generate.cpp); the pattern's word boundaries were backspace bytes until this test
+        self.assertEqual(vram_fit.engine_stop_reason(["strata generate: session state allocation failed"]), "session state allocation failed")
+        self.assertEqual(vram_fit.engine_stop_reason(["strata generate: layer split, CUDA1: the session state failed"]), "layer split, CUDA1: the session state failed")
+        self.assertEqual(vram_fit.engine_stop_reason(["strata generate: native dense projections: out of memory"]), "native dense projections: out of memory")
+
     def test_other_stops_and_the_walks_own_lines_are_not_a_memory_stop(self):
         self.assertIsNone(vram_fit.engine_stop_reason(["strata generate: something else is wrong", "ggml_cuda_init: failed to initialize CUDA"]))
         self.assertIsNone(vram_fit.engine_stop_reason([]))
