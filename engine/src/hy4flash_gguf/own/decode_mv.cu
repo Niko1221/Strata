@@ -2,15 +2,19 @@
 // Clean-room (FORMAT-SPEC.md, act_format.hpp and public maths only). One templated kernel serves every variant: the
 // variants differ only in how an "item" (one weight matrix applied to up to NC activation columns) is addressed.
 //
-// A warp computes one output row of every column of its item.  Reduction contract (see own_decode.hpp): each lane keeps
-// one fp32 partial per column, fed in a fixed order by the lane's fixed share of the row's blocks:
+// A warp computes R output rows (and, for a gate/up pair, the same R rows of the second matrix) of every column of its
+// item: S = R (or 2R) independent "streams" of weights share each activation load.  Reduction contract (see
+// own_decode.hpp): each lane keeps one fp32 partial per (stream, column), fed in a fixed order by the lane's fixed share
+// of the row's blocks:
 //   Q8_0: warp iteration it covers blocks 8*it .. 8*it+7; lane = 4*(block % 8) + part, part = 8 of the 32 int8.
 //   Q4_K: one 256-superblock a warp iteration; lane = 8*g + m reads qs word 8g+m (g: 64-element group, m: 4 bytes) and so
 //         owns elements 4m..4m+3 of sub-blocks 2g and 2g+1; lane m == 0 also applies the minimum terms of both.
 //   Q6_K: two superblocks a warp iteration (half-warp each); lane = 16*h + 8*n + u reads 4 consecutive quants of the
 //         four 32-runs p = 0..3 of 128-half n (16 elements), one exact int32 dot a run, scaled by its sub-block scale.
-// then the 32 partials are added by xor-butterfly 16, 8, 4, 2, 1.  Window / pair / grouped / multi-column launches
-// therefore give each output the same bits.
+// then the 32 partials are added by xor-butterfly 16, 8, 4, 2, 1.  R, pairing, window, grouped and multi-column
+// launches therefore give each output the same bits.
+//
+// Activation images must be 8-byte aligned (blocks are 40 bytes, so every block then is too).
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -25,8 +29,8 @@
 namespace strata::hy4_flash::own {
 namespace {
 
-constexpr int kRowsPerBlock = 4;  // warps a block
-constexpr int kBlockThreads = 32 * kRowsPerBlock;
+constexpr int kWarpsPerBlock = 4;
+constexpr int kBlockThreads = 32 * kWarpsPerBlock;
 constexpr int kMaxGridY = 65535;
 
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
@@ -42,14 +46,14 @@ __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
 #endif
 }
 
-__device__ __forceinline__ unsigned ld_u16(const char* p) {
-    return __ldg(reinterpret_cast<const unsigned short*>(p));
-}
+__device__ __forceinline__ unsigned ld_u16(const char* p) { return __ldg(reinterpret_cast<const unsigned short*>(p)); }
 __device__ __forceinline__ unsigned ld_u32(const char* p) { return __ldg(reinterpret_cast<const unsigned*>(p)); }
 /// A 4-byte value at a 2-byte aligned address.
 __device__ __forceinline__ unsigned ld_u32_h(const char* p) { return ld_u16(p) | (ld_u16(p + 2) << 16); }
 __device__ __forceinline__ float ld_f32(const char* p) { return __ldg(reinterpret_cast<const float*>(p)); }
 __device__ __forceinline__ int ld_i32(const char* p) { return __ldg(reinterpret_cast<const int*>(p)); }
+__device__ __forceinline__ float2 ld_f32x2(const char* p) { return __ldg(reinterpret_cast<const float2*>(p)); }
+__device__ __forceinline__ int2 ld_i32x2(const char* p) { return __ldg(reinterpret_cast<const int2*>(p)); }
 __device__ __forceinline__ float h2f(unsigned bits) { return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))); }
 
 constexpr int kActBlockB = 40;
@@ -71,77 +75,99 @@ struct WType<kTypeQ6_K> {
 };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Row functions: add the lane's share of one weight row's products into acc[j] for each of the nc active columns.
-// xb: first column's image, cs: byte distance between columns.
+// Row functions: add the lane's share of S weight rows' products into acc[s][j] for each of the nc active columns.
+// wr[s]: row s; xb: first column's image, cs: byte distance between columns.
 // ---------------------------------------------------------------------------------------------------------------
 
-template <int NC>
-__device__ __forceinline__ void row_q8_0(const char* wrow, int nb, const char* xb, size_t cs, int nc, int lane,
-                                         float (&acc)[NC]) {
+template <int NC, int S>
+__device__ __forceinline__ void row_q8_0(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int nc, int lane,
+                                         float (&acc)[S][NC]) {
     const int part = lane & 3;
     const int bl = lane >> 2;
-#pragma unroll 4
+#pragma unroll 2
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int b = b0 + bl;
         if (b < nb) {
-            const char* wp = wrow + 34 * b;
-            const float dw = h2f(ld_u16(wp));
-            const char* q = wp + 2 + 8 * part;
-            const int w0 = static_cast<int>(ld_u32_h(q));
-            const int w1 = static_cast<int>(ld_u32_h(q + 4));
+            float dw[S];
+            int w0[S], w1[S];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* wp = wr[s] + 34 * b;
+                dw[s] = h2f(ld_u16(wp));
+                const char* q = wp + 2 + 8 * part;
+                w0[s] = static_cast<int>(ld_u32_h(q));
+                w1[s] = static_cast<int>(ld_u32_h(q + 4));
+            }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 if (j < nc) {
                     const char* ab = xb + j * cs + (size_t) kActBlockB * b;
                     const float da = ld_f32(ab);
-                    const int a0 = ld_i32(ab + kActQ + 8 * part);
-                    const int a1 = ld_i32(ab + kActQ + 8 * part + 4);
-                    const int s = dp4a_s8(w1, a1, dp4a_s8(w0, a0, 0));
-                    acc[j] = __fmaf_rn(static_cast<float>(s), __fmul_rn(dw, da), acc[j]);
+                    const int2 a = ld_i32x2(ab + kActQ + 8 * part);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        const int sum = dp4a_s8(w1[s], a.y, dp4a_s8(w0[s], a.x, 0));
+                        acc[s][j] = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw[s], da), acc[s][j]);
+                    }
                 }
             }
         }
     }
 }
 
-template <int NC>
-__device__ __forceinline__ void row_q4_k(const char* wrow, int nsb, const char* xb, size_t cs, int nc, int lane,
-                                         float (&acc)[NC]) {
+template <int NC, int S>
+__device__ __forceinline__ void row_q4_k(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int nc, int lane,
+                                         float (&acc)[S][NC]) {
     const int g = lane >> 3;
     const int m = lane & 7;
     const unsigned sh = (g & 1) * 16;
     const bool hi = g >= 2;
-#pragma unroll 3
+#pragma unroll 2
     for (int sb = 0; sb < nsb; ++sb) {
-        const char* p = wrow + 144 * sb;
-        const unsigned dd = ld_u32(p);
-        const unsigned w0 = ld_u32(p + 4) >> sh, w1 = ld_u32(p + 8) >> sh, w2 = ld_u32(p + 12) >> sh;
-        const unsigned qs = ld_u32(p + 16 + 32 * g + 4 * m);
-        const float d = h2f(dd & 0xffffu), dmin = h2f(dd >> 16);
-        // the two 6-bit scales and minimums of sub-blocks 2g, 2g+1, one per byte (FORMAT-SPEC section 3)
-        const unsigned scp = hi ? ((w2 & 0x0f0fu) | (((w0 >> 6) & 0x0303u) << 4)) : (w0 & 0x3f3fu);
-        const unsigned mnp = hi ? (((w2 >> 4) & 0x0f0fu) | (((w1 >> 6) & 0x0303u) << 4)) : (w1 & 0x3f3fu);
-        const float dsc0 = __fmul_rn(d, static_cast<float>(scp & 0xffu));
-        const float dsc1 = __fmul_rn(d, static_cast<float>((scp >> 8) & 0xffu));
-        const float mm0 = m == 0 ? __fmul_rn(dmin, static_cast<float>(mnp & 0xffu)) : 0.0f;
-        const float mm1 = m == 0 ? __fmul_rn(dmin, static_cast<float>((mnp >> 8) & 0xffu)) : 0.0f;
-        const int lo4 = static_cast<int>(qs & 0x0f0f0f0fu);
-        const int hi4 = static_cast<int>((qs >> 4) & 0x0f0f0f0fu);
+        unsigned dd[S], w0[S], w1[S], w2[S], qs[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* p = wr[s] + 144 * sb;
+            dd[s] = ld_u32(p);
+            w0[s] = ld_u32(p + 4);
+            w1[s] = ld_u32(p + 8);
+            w2[s] = ld_u32(p + 12);
+            qs[s] = ld_u32(p + 16 + 32 * g + 4 * m);
+        }
+        float dsc0[S], dsc1[S], mm0[S], mm1[S];
+        int lo4[S], hi4[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const unsigned a0 = w0[s] >> sh, a1 = w1[s] >> sh, a2 = w2[s] >> sh;
+            const float d = h2f(dd[s] & 0xffffu), dmin = h2f(dd[s] >> 16);
+            // the two 6-bit scales and minimums of sub-blocks 2g, 2g+1, one per byte (FORMAT-SPEC section 3)
+            const unsigned scp = hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
+            const unsigned mnp = hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
+            dsc0[s] = __fmul_rn(d, static_cast<float>(scp & 0xffu));
+            dsc1[s] = __fmul_rn(d, static_cast<float>((scp >> 8) & 0xffu));
+            mm0[s] = m == 0 ? __fmul_rn(dmin, static_cast<float>(mnp & 0xffu)) : 0.0f;
+            mm1[s] = m == 0 ? __fmul_rn(dmin, static_cast<float>((mnp >> 8) & 0xffu)) : 0.0f;
+            lo4[s] = static_cast<int>(qs[s] & 0x0f0f0f0fu);
+            hi4[s] = static_cast<int>((qs[s] >> 4) & 0x0f0f0f0fu);
+        }
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
             if (j < nc) {
                 const char* a0b = xb + j * cs + (size_t) kActBlockB * (8 * sb + 2 * g);
                 const char* a1b = a0b + kActBlockB;
-                const float da0 = ld_f32(a0b), sa0 = ld_f32(a0b + 4);
-                const float da1 = ld_f32(a1b), sa1 = ld_f32(a1b + 4);
-                const int i0 = dp4a_s8(lo4, ld_i32(a0b + kActQ + 4 * m), 0);
-                const int i1 = dp4a_s8(hi4, ld_i32(a1b + kActQ + 4 * m), 0);
-                float a = acc[j];
-                a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0, da0), a);
-                a = __fmaf_rn(-mm0, sa0, a);
-                a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1, da1), a);
-                a = __fmaf_rn(-mm1, sa1, a);
-                acc[j] = a;
+                const float2 ds0 = ld_f32x2(a0b), ds1 = ld_f32x2(a1b);
+                const int q0 = ld_i32(a0b + kActQ + 4 * m), q1 = ld_i32(a1b + kActQ + 4 * m);
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const int i0 = dp4a_s8(lo4[s], q0, 0);
+                    const int i1 = dp4a_s8(hi4[s], q1, 0);
+                    float a = acc[s][j];
+                    a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0[s], ds0.x), a);
+                    a = __fmaf_rn(-mm0[s], ds0.y, a);
+                    a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1[s], ds1.x), a);
+                    a = __fmaf_rn(-mm1[s], ds1.y, a);
+                    acc[s][j] = a;
+                }
             }
         }
     }
@@ -153,9 +179,9 @@ __device__ __forceinline__ int bias32_bytes(unsigned x) {
     return static_cast<int>((x & 0x1f1f1f1fu) | (mk * 7u));
 }
 
-template <int NC>
-__device__ __forceinline__ void row_q6_k(const char* wrow, int nsb, const char* xb, size_t cs, int nc, int lane,
-                                         float (&acc)[NC]) {
+template <int NC, int S>
+__device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int nc, int lane,
+                                         float (&acc)[S][NC]) {
     const int h = lane >> 4;
     const int u = lane & 15;
     const int n = u >> 3;
@@ -165,58 +191,65 @@ __device__ __forceinline__ void row_q6_k(const char* wrow, int nsb, const char* 
     for (int it = 0; 2 * it < nsb; ++it) {
         const int sb = 2 * it + h;
         if (sb < nsb) {
-            const char* p = wrow + 210 * sb;
-            const unsigned qla = ld_u32_h(p + 64 * n + 4 * up);
-            const unsigned qlb = ld_u32_h(p + 64 * n + 32 + 4 * up);
-            const unsigned qh = ld_u32_h(p + 128 + 32 * n + 4 * up);
-            const float d = h2f(ld_u16(p + 208));
-            int qv[4];
-            qv[0] = bias32_bytes((qla & 0x0f0f0f0fu) | ((qh & 0x03030303u) << 4));
-            qv[1] = bias32_bytes((qlb & 0x0f0f0f0fu) | (((qh >> 2) & 0x03030303u) << 4));
-            qv[2] = bias32_bytes(((qla >> 4) & 0x0f0f0f0fu) | (((qh >> 4) & 0x03030303u) << 4));
-            qv[3] = bias32_bytes(((qlb >> 4) & 0x0f0f0f0fu) | (((qh >> 6) & 0x03030303u) << 4));
-            int sc[4];
+            int qv[S][4], sc[S][4];
+            float d[S];
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                sc[r] = static_cast<int>(static_cast<signed char>(__ldg(reinterpret_cast<const unsigned char*>(p + 192 + 8 * n + 2 * r + sub))));
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 210 * sb;
+                const unsigned qla = ld_u32_h(p + 64 * n + 4 * up);
+                const unsigned qlb = ld_u32_h(p + 64 * n + 32 + 4 * up);
+                const unsigned qh = ld_u32_h(p + 128 + 32 * n + 4 * up);
+                d[s] = h2f(ld_u16(p + 208));
+                qv[s][0] = bias32_bytes((qla & 0x0f0f0f0fu) | ((qh & 0x03030303u) << 4));
+                qv[s][1] = bias32_bytes((qlb & 0x0f0f0f0fu) | (((qh >> 2) & 0x03030303u) << 4));
+                qv[s][2] = bias32_bytes(((qla >> 4) & 0x0f0f0f0fu) | (((qh >> 4) & 0x03030303u) << 4));
+                qv[s][3] = bias32_bytes(((qlb >> 4) & 0x0f0f0f0fu) | (((qh >> 6) & 0x03030303u) << 4));
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    sc[s][r] = static_cast<int>(static_cast<signed char>(__ldg(reinterpret_cast<const unsigned char*>(p + 192 + 8 * n + 2 * r + sub))));
+            }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 if (j < nc) {
-                    float a = acc[j];
+                    float da[4];
+                    int aq[4];
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         const char* ab = xb + j * cs + (size_t) kActBlockB * (8 * sb + 4 * n + r);
-                        const float da = ld_f32(ab);
-                        const int isum = dp4a_s8(qv[r], ld_i32(ab + kActQ + 4 * up), 0);
-                        a = __fmaf_rn(static_cast<float>(sc[r] * isum), __fmul_rn(d, da), a);
+                        da[r] = ld_f32(ab);
+                        aq[r] = ld_i32(ab + kActQ + 4 * up);
                     }
-                    acc[j] = a;
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        float a = acc[s][j];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const int isum = dp4a_s8(qv[s][r], aq[r], 0);
+                            a = __fmaf_rn(static_cast<float>(sc[s][r] * isum), __fmul_rn(d[s], da[r]), a);
+                        }
+                        acc[s][j] = a;
+                    }
                 }
             }
         }
     }
 }
 
-template <int T, int NC>
-__device__ __forceinline__ void row_dot(const char* wrow, int n_in, const char* xb, size_t cs, int nc, int lane,
-                                        float (&acc)[NC]) {
-    if constexpr (T == kTypeQ8_0) row_q8_0<NC>(wrow, n_in / 32, xb, cs, nc, lane, acc);
-    else if constexpr (T == kTypeQ4_K) row_q4_k<NC>(wrow, n_in / 256, xb, cs, nc, lane, acc);
-    else row_q6_k<NC>(wrow, n_in / 256, xb, cs, nc, lane, acc);
+template <int T, int NC, int S>
+__device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, const char* xb, size_t cs, int nc, int lane,
+                                        float (&acc)[S][NC]) {
+    if constexpr (T == kTypeQ8_0) row_q8_0<NC, S>(wr, n_in / 32, xb, cs, nc, lane, acc);
+    else if constexpr (T == kTypeQ4_K) row_q4_k<NC, S>(wr, n_in / 256, xb, cs, nc, lane, acc);
+    else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, nc, lane, acc);
 }
 
-template <int NC>
-__device__ __forceinline__ void butterfly(float (&acc)[NC]) {
-#pragma unroll
-    for (int j = 0; j < NC; ++j) {
-        float v = acc[j];
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
-        acc[j] = v;
-    }
+__device__ __forceinline__ float butterfly1(float v) {
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
 }
 
 struct DArgs {
@@ -235,11 +268,13 @@ struct DArgs {
 
 /// MODE 0: item = (group, chunk of NC columns of that group). MODE 1 (window): item = entry; the entry leads a run of
 /// up to NC consecutive entries with the same matrix index, which share the weight loads.
-template <int T, int NC, bool PAIR, int MODE>
+/// R rows a warp; PAIR adds the same rows of the second matrix.
+template <int T, int NC, bool PAIR, int MODE, int R>
 __global__ void __launch_bounds__(kBlockThreads) mv_kernel(const DArgs a) {
+    constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
-    if (row >= a.n_out) return;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * R;
+    if (row0 >= a.n_out) return;
     constexpr size_t kBlk = WType<T>::kBlockBytes;
     const size_t wrow_bytes = (size_t) (a.n_in / WType<T>::kBlockElems) * kBlk;
     const int nchunk = (a.ncols + NC - 1) / NC;
@@ -270,26 +305,33 @@ __global__ void __launch_bounds__(kBlockThreads) mv_kernel(const DArgs a) {
         }
         const int mi = a.idx != nullptr ? a.idx[g] : g;
         if (mi < 0) continue;
-        float acc[NC];
+        const char* wr[S];
 #pragma unroll
-        for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
-        row_dot<T, NC>(a.w0 + (size_t) mi * a.ws0 + (size_t) row * wrow_bytes, a.n_in, xb, cs, nc, lane, acc);
-        butterfly<NC>(acc);
+        for (int r = 0; r < R; ++r) {
+            const size_t rr = (size_t) min(row0 + r, a.n_out - 1) * wrow_bytes;   // a row past the end repeats the last
+            wr[r] = a.w0 + (size_t) mi * a.ws0 + rr;
+            if constexpr (PAIR) wr[R + r] = a.w1 + (size_t) mi * a.ws1 + rr;
+        }
+        float acc[S][NC];
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
+        row_dot<T, NC, S>(wr, a.n_in, xb, cs, nc, lane, acc);
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[s][j] = butterfly1(acc[s][j]);
         if (lane == 0) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j)
-                if (j < nc) a.y0[yoff + (size_t) j * a.n_out + row] = acc[j];
-        }
-        if constexpr (PAIR) {
-            float acc2[NC];
+            for (int s = 0; s < S; ++s) {
+                const int row = row0 + (s % R);
+                float* y = (PAIR && s >= R) ? a.y1 : a.y0;
+                if (row < a.n_out) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j) acc2[j] = 0.0f;
-            row_dot<T, NC>(a.w1 + (size_t) mi * a.ws1 + (size_t) row * wrow_bytes, a.n_in, xb, cs, nc, lane, acc2);
-            butterfly<NC>(acc2);
-            if (lane == 0) {
-#pragma unroll
-                for (int j = 0; j < NC; ++j)
-                    if (j < nc) a.y1[yoff + (size_t) j * a.n_out + row] = acc2[j];
+                    for (int j = 0; j < NC; ++j)
+                        if (j < nc) y[yoff + (size_t) j * a.n_out + row] = acc[s][j];
+                }
             }
         }
     }
@@ -299,20 +341,21 @@ __global__ void __launch_bounds__(kBlockThreads) mv_kernel(const DArgs a) {
 // Host side
 // ---------------------------------------------------------------------------------------------------------------
 
-template <int T, int NC, bool PAIR, int MODE>
+template <int T, int NC, bool PAIR, int MODE, int R>
 void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
     const int cap = std::min(grid_y_cap, kMaxGridY);
-    const dim3 grid((unsigned) ((a.n_out + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) std::max(1, std::min(a.items, cap)), 1);
-    mv_kernel<T, NC, PAIR, MODE><<<grid, kBlockThreads, 0, s>>>(a);
+    const int rows_per_block = kWarpsPerBlock * R;
+    const dim3 grid((unsigned) ((a.n_out + rows_per_block - 1) / rows_per_block), (unsigned) std::max(1, std::min(a.items, cap)), 1);
+    mv_kernel<T, NC, PAIR, MODE, R><<<grid, kBlockThreads, 0, s>>>(a);
 }
 
 template <int T, bool PAIR, int MODE>
 void launch_nc(int nc_max, const DArgs& a, int cap, cudaStream_t s) {
-    if (MODE == 1) return launch<T, 8, PAIR, MODE>(a, cap, s);
-    if (nc_max <= 1) launch<T, 1, PAIR, MODE>(a, cap, s);
-    else if (nc_max <= 2) launch<T, 2, PAIR, MODE>(a, cap, s);
-    else if (nc_max <= 4) launch<T, 4, PAIR, MODE>(a, cap, s);
-    else launch<T, 8, PAIR, MODE>(a, cap, s);
+    if (MODE == 1) return launch<T, 8, PAIR, MODE, 1>(a, cap, s);
+    if (nc_max <= 1) launch<T, 1, PAIR, MODE, 2>(a, cap, s);
+    else if (nc_max <= 2) launch<T, 2, PAIR, MODE, 1>(a, cap, s);
+    else if (nc_max <= 4) launch<T, 4, PAIR, MODE, 1>(a, cap, s);
+    else launch<T, 8, PAIR, MODE, 1>(a, cap, s);
 }
 
 template <bool PAIR, int MODE>
@@ -336,6 +379,8 @@ void check_shape(const char* who, int type, int n_in, int n_out, int ncols, cons
                                     std::to_string(type));
 }
 
+int nc_for(int nc_max) { return nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 ? 4 : 8; }
+
 /// One matrix per group (stride ws), `ncols` columns, optionally paired, mode 0.
 bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const void* w2, size_t ws2, const void* x,
                  size_t xs, float* y1, float* y2, int n_in, int n_out, int n_group, int ncols, void* stream,
@@ -347,8 +392,8 @@ bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const vo
     check_shape(who, type, n_in, n_out, ncols, stream);
     if (n_group < 1) return true;
     const int nc_max = std::min(ncols, 8);
-    const int nchunk = (ncols + (nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 ? 4 : 8) - 1) /
-                       (nc_max <= 1 ? 1 : nc_max <= 2 ? 2 : nc_max <= 4 ? 4 : 8);
+    const int nc = nc_for(nc_max);
+    const int nchunk = (ncols + nc - 1) / nc;
     DArgs a{};
     a.w0 = static_cast<const char*>(w1);
     a.ws0 = ws1;
