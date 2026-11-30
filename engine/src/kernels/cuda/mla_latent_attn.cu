@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -33,7 +34,7 @@ constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
 constexpr int kR = 512, kP = 64, kW = kR + kP;
 constexpr int kMaxSplit = 64;
-__device__ __forceinline__ float neg_inf() { return -INFINITY; }
+__device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
 
 struct DevArgs {
     const float* q_abs; const float* q_rope;
@@ -653,7 +654,9 @@ bool mma_allowed(const MlaLatentArgs& a) {
 }
 
 // what kAuto does on this device / cache type (filled in from the measurements, see MLA-KERNEL.md)
-bool tc_by_default(const MlaLatentArgs&, const DevInfo&) { return false; }
+// fp32 caches stay on the scalar fp32 path (the accuracy reference; the split tensor-core path is only ~1.3x faster on the cards measured).  fp16 / Q8_0
+// caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
+bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
 Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
@@ -662,8 +665,12 @@ Chosen choose(const MlaLatentArgs& a) {
     if (fast_ok(a, rs.lat_stride, rs.pe_stride) && d.cc >= 61) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
+        // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
+        static const int force = [] { const char* e = std::getenv("STRATA_MLA_FORCE"); return !e ? 0 : !std::strcmp(e, "rm8") ? 1 : !std::strcmp(e, "generic") ? 2 : 0; }();
+        if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
+        if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
-        if (want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(a.type == MlaCacheType::kF16))) {
+        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(a.type == MlaCacheType::kF16))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
             c.rm = 16;
         }
