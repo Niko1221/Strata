@@ -1,11 +1,11 @@
-include(${CMAKE_CURRENT_LIST_DIR}/hy4_flash_mmq.cmake)
-target_sources(strata_kernels PRIVATE src/kernels/cuda/q4_pair_reuse.cu)
+# Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
+add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm_stub.cpp src/hy4flash_gguf/own/norm.cu src/hy4flash_gguf/own/router.cu)
+target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
   target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)
 endif()
-set_source_files_properties(src/kernels/cuda/q4_pair_reuse.cu src/hy4flash_gguf/ihc_fused.cu
-    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/host_memory.cpp src/hy4flash_gguf/cpu/expert_layout.cpp
     src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/native_q81.cpp src/hy4flash_gguf/cpu/pool.cpp)
@@ -47,7 +47,7 @@ if(STRATA_CPU_X86 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT STRATA_ENABLE_H
   endif()
 endif()
 target_link_libraries(strata_hy4_flash_cpu PUBLIC strata_kernels_cpu PRIVATE ggml-cpu)
-add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu src/hy4flash_gguf/ihc_fused.cu
+add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4flash_gguf/engine.cpp src/hy4flash_gguf/geometry.cpp src/hy4flash_gguf/ihc.cu
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
@@ -57,7 +57,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                            PRIVATE ${_strata_gpu_include_directories})
-target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_mmq strata_prefill strata_warnings
+target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_prefill strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)
 target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1)
@@ -81,9 +81,9 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_kernels CUDA::cudart)
 endif()
 if(STRATA_BUILD_TESTS)
-  add_executable(router_sigmoid_parity src/kernels/router_sigmoid_parity.cpp)
-  target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(router_sigmoid_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)
+  target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(router_sigmoid_parity PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})
   add_test(NAME router_sigmoid_parity COMMAND router_sigmoid_parity)
   add_executable(hy4_flash_sampler_test tests/hy4flash_gguf/sampler_test.cpp src/hy4flash_gguf/sampler.cpp)
   target_include_directories(hy4_flash_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -133,14 +133,14 @@ if(STRATA_BUILD_TESTS)
                              ${_strata_gpu_include_directories})
   # strata_kernels because attention.cu also holds mla_project, which reuses native_mmvq and
   # rms_norm_weighted - the rope kernel alone would not need it.
-  target_link_libraries(hy4_flash_rope_test PRIVATE strata_hy4_flash_mmq strata_prefill strata_kernels strata_warnings
+  target_link_libraries(hy4_flash_rope_test PRIVATE strata_hy4_flash_own strata_prefill strata_kernels strata_warnings
                         ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_rope_test COMMAND hy4_flash_rope_test)
 
   add_executable(hy4_flash_attention_window_parity tests/hy4flash_gguf/attention_window_parity.cu
                  src/hy4flash_gguf/attention.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_attention_window_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_attention_window_parity PRIVATE strata_hy4_flash_mmq strata_artifact strata_prefill
+  target_link_libraries(hy4_flash_attention_window_parity PRIVATE strata_hy4_flash_own strata_artifact strata_prefill
                        strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_attention_window_parity COMMAND hy4_flash_attention_window_parity)
   set_tests_properties(hy4_flash_attention_window_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -150,7 +150,7 @@ if(STRATA_BUILD_TESTS)
                  src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_prefill_slot_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                              ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_prefill_slot_parity PRIVATE strata_hy4_flash_mmq
+  target_link_libraries(hy4_flash_prefill_slot_parity PRIVATE strata_hy4_flash_own
                         strata_warnings ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_prefill_slot_parity COMMAND hy4_flash_prefill_slot_parity)
 
@@ -160,16 +160,6 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME hy4_flash_expert_window_parity COMMAND hy4_flash_expert_window_parity)
   set_tests_properties(hy4_flash_expert_window_parity PROPERTIES SKIP_RETURN_CODE 77)
 
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-    add_executable(hy4_flash_q4_pair_reuse tests/hy4flash_gguf/q4_pair_reuse.cu)
-    target_include_directories(hy4_flash_q4_pair_reuse PRIVATE ${_strata_gpu_include_directories})
-    target_compile_options(hy4_flash_q4_pair_reuse PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-    target_link_libraries(hy4_flash_q4_pair_reuse PRIVATE strata_kernels strata_artifact CUDA::cudart)
-    add_test(NAME hy4_flash_q4_pair_reuse COMMAND hy4_flash_q4_pair_reuse)
-    add_test(NAME hy4_flash_q4_pair_reuse_pdl COMMAND hy4_flash_q4_pair_reuse)
-    set_tests_properties(hy4_flash_q4_pair_reuse PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_DF_PDL=0;STRATA_MMVQ_ROWS=-1;STRATA_Q4_PAIR_REUSE=1")
-    set_tests_properties(hy4_flash_q4_pair_reuse_pdl PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_DF_PDL=1;STRATA_MMVQ_ROWS=-1;STRATA_Q4_PAIR_REUSE=1")
-  endif()
 
   # The Dfly drafter's load-time checks. Needs the drafter and the target (STRATA_DFLY_GGUF, STRATA_HY4_FLASH_GGUF)
   # and a device; without them it exits 77 and ctest reports it SKIPPED, not passed.
@@ -180,10 +170,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME hy4_flash_dfly_load COMMAND hy4_flash_dfly_load)
   set_tests_properties(hy4_flash_dfly_load PROPERTIES SKIP_RETURN_CODE 77)
 
-  add_executable(hy4_flash_ihc_parity tests/hy4flash_gguf/ihc_parity.cu src/hy4flash_gguf/ihc.cu src/hy4flash_gguf/ihc_fused.cu
+  add_executable(hy4_flash_ihc_parity tests/hy4flash_gguf/ihc_parity.cu src/hy4flash_gguf/ihc.cu
                  src/hy4flash_gguf/mat.cu src/hy4flash_gguf/attention.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_ihc_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_ihc_parity PRIVATE strata_hy4_flash_mmq strata_prefill strata_kernels strata_warnings
+  target_link_libraries(hy4_flash_ihc_parity PRIVATE strata_hy4_flash_own strata_prefill strata_kernels strata_warnings
                         ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_ihc_parity COMMAND hy4_flash_ihc_parity)
   # its hc_pre reference is the unfused path, so the fusion switch must not leak in from the caller

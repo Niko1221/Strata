@@ -6,6 +6,7 @@
 
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 
@@ -112,7 +113,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     hc_pre(x, hc_fn, hc_scale, hc_base, n_embd, hc, n_tok, /*n_out=*/hc, rms_eps, hc_eps,
            /*magnitude=*/0.f, hc_sc, mixes, pre, /*post=*/nullptr, reduced, stream, mc, hc_fn_type);
 
-    kernels::rms_norm_weighted_wide(reduced, output_norm, n_tok, n_embd, rms_eps, stream);
+    own::rms_norm_weighted_wide(reduced, output_norm, n_tok, n_embd, rms_eps, stream);
     if (hidden_out)
         cudaMemcpyAsync(hidden_out, reduced, (std::size_t) n_embd * n_tok * sizeof(float),
                         cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));

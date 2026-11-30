@@ -9,6 +9,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -663,7 +664,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     // rms + Q8_1, out of place
     const auto norm_q8 = [&](const float* in, const float* wt, float* out, void* q8, int rows, int cols) {
         if (!kernels::native_rms_norm_quantize_q8_1(in, wt, out, q8, rows, cols, eps, s)) {
-            kernels::rms_norm_block(in, wt, out, rows, cols, eps, s);
+            own::rms_norm_block(in, wt, out, rows, cols, eps, s);
             kernels::native_quantize_q8_1_wide(out, q8, cols, rows, s);
         }
     };
@@ -690,8 +691,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     for (int j = 1; j < w; ++j)
         check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
               "mask embedding");
-    kernels::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
-    kernels::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
+    own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
+    own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
     kernels::native_quantize_q8_1_wide(f_in, f_q8, 2 * n, 1, s);
     kernels::native_mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
     gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
@@ -749,14 +750,14 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         kernels::native_mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
         kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
     }
-    kernels::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
+    own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
     for (int j = 1; j <= k; ++j) {
         const float* hj = hs + (std::size_t) j * n;
         const float* prev = j == 1 ? e0 : eprev;
-        kernels::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
-        kernels::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
+        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
+        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
         kernels::native_quantize_q8_1_wide(c_in, c_q8, 2 * n, 1, s);
         kernels::native_mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
         kernels::native_mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);

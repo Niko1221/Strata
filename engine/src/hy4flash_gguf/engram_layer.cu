@@ -1,6 +1,7 @@
 // Compute the Engram injection from rows selected by the host-side hash.
 #include "strata/hy4flash_gguf/engram.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -267,7 +268,7 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
 
     // Use the same CUDA RMS reduction order for all four streams.
     // The cost is four extra launches an Engram layer, against four layers a token.
-    kernels::rms_norm_block(rows, nullptr, r, (long long) columns * n_tok, head_dim, kEngramEps, stream);
+    own::rms_norm_block(rows, nullptr, r, (long long) columns * n_tok, head_dim, kEngramEps, stream);
     launch_pdl(rows_normed_k, (unsigned) (columns * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                r, w.lookup_norm, valid, head_dim, columns, r);
 
@@ -281,11 +282,11 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them. The key and the
     // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
     // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
-    kernels::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
+    own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
     for (int t = 0; t < n_tok; ++t) {
-        kernels::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
+        own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
                                 nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
-        kernels::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
+        own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
                                 nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
     }
     static const bool reference_sum = [] {

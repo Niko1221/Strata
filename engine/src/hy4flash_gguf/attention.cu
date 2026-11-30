@@ -7,18 +7,16 @@
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_moe.hpp"
-#include "strata/kernels/native_router.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
-#include "reference_ops.hpp"
 
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -383,7 +381,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     // Apply weighted RMS normalization in place.
     if (!kernels::native_rms_norm_quantize_q8_1(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora,
                                                 rms_eps, stream)) {
-        kernels::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
+        own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
         kernels::native_quantize_q8_1_wide(out.q_resid, q8, q_lora, n_tok, stream);
     }
     // Only stage the FP16 image here. The previous step already produced Q8_1.
@@ -404,7 +402,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     // The latent is the FIRST kv_lora channels; only it is normed. Gathered rather than normed in place
     // because the rope part shares the row and must not be touched by the norm.
     gather_slice(kv_pe, out.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, n_tok, stream);
-    kernels::rms_norm_weighted_wide(out.kv_cmpr, kv_a_norm, n_tok, kv_lora, rms_eps, stream);
+    own::rms_norm_weighted_wide(out.kv_cmpr, kv_a_norm, n_tok, kv_lora, rms_eps, stream);
     rope_norm(kv_pe, out.k_pe, n_rot, n_rot, 1, n_tok, positions, rope_base, stream, kv_lora + n_rot,
               kv_lora, image);
 }
@@ -1547,31 +1545,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     p += ((std::size_t) n_head * n_tok * kernels::native_q8_1_bytes(kv_lora, 1) + 15) & ~(std::size_t) 15;
     void* vsc = static_cast<void*>(p);   // the batched per-head wv_b product's, sized in the bytes function
 
-    // Optionally compare attention against the external GGML diagnostic adapter.
-    static const char* diag_fa = std::getenv("STRATA_HY4_FLASH_DIAG_FA_LIBRARY");
-    auto eager_stream = [&] {
-        cudaStreamCaptureStatus capture;
-        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &capture) != cudaSuccess)
-            throw std::runtime_error("reference attention: cannot query capture state");
-        return capture == cudaStreamCaptureStatusNone;
-    };
-    if (std::is_same<KvT, __half>::value && reference_ops_path() && !pq && eager_stream()) {
-        using Fn = void (*)(const float*, const float*, const void*, const void*, const float*, int, int, int,
-                            int, int, const int*, const int*, const int*, int, float, float*, void*, size_t,
-                            const int*, int);
-        static auto fn = reference_op<Fn>("hy4_flash_reference_attention");
-        fn(q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, q_pos, kv_pos,
-           d_n_kv, causal_window, kq_scale, latent, stream, p - reinterpret_cast<char*>(latent), sel, n_sel);
-    } else if (diag_fa != nullptr && std::is_same<KvT, float>::value) {
-        using Fn = void (*)(const float*, const float*, const float*, const float*, const float*, int, int,
-                            int, int, int, const int*, const int*, int, float, float*, void*);
-        static void* handle = dlopen(diag_fa, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-        if (handle == nullptr) throw std::runtime_error(std::string("diag FA: ") + dlerror());
-        static Fn fn = reinterpret_cast<Fn>(dlsym(handle, "hy4_flash_diag_fa"));
-        if (fn == nullptr) throw std::runtime_error("diag FA: no hy4_flash_diag_fa");
-        fn(q_absorbed, q_pe, (const float*) kv_cmpr, (const float*) k_pe, sinks, kv_lora, n_rot, n_head,
-           n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, latent, stream);
-    } else if (split_path) {
+    if (split_path) {
         // The selection arrives as absolute positions. Expand it to one bit a cache slot ONCE here, so the
         // inner loop's test is the register-cheap thing it already does for causality instead of a search
         // through n_sel ids a key. `sel_mask == nullptr` means this block is dense and nothing is launched.
@@ -1879,7 +1853,7 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
     // Apply the gate before projecting with wo.
     const MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
     mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
-    kernels::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
+    own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mla_output: ") + cudaGetErrorString(e));
@@ -1918,12 +1892,6 @@ bool f32_dense_enabled();
 bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n_in, int n_out, int n_tok,
                         void* stream);
 
-static auto reference_ffn() {
-    using Fn = void (*)(const float*, const void*, int, const void*, int, const void*, int, float*, int,
-                        int, int, void*, float*, float*);
-    static auto fn = reference_op<Fn>("hy4_flash_reference_ffn");
-    return fn;
-}
 void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* w_up, int w_up_type,
                const void* w_down, int w_down_type, const float* post_norm, int n_embd, int n_ff, int n_tok,
                float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in) {
@@ -1932,13 +1900,6 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         throw std::invalid_argument("dense_ffn: a stream and non-null buffers");
     if (n_embd <= 0 || n_ff <= 0 || n_tok <= 0) throw std::invalid_argument("dense_ffn: positive extents");
 
-    if (n_tok > 1 && reference_ops_path()) {
-        auto* gate = static_cast<float*>(scratch);
-        reference_ffn()(x, w_gate, w_gate_type, w_up, w_up_type, w_down, w_down_type, out,
-                        n_embd, n_ff, n_tok, stream, gate, gate + size_t(n_ff) * n_tok);
-        kernels::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
-        return;
-    }
     char* p = static_cast<char*>(scratch);
     const std::size_t ff_bytes = ((std::size_t) n_ff * n_tok * sizeof(float) + 15) & ~(std::size_t) 15;
     float* gate = reinterpret_cast<float*>(p);
@@ -1986,7 +1947,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         kernels::native_swiglu_quantize_q8_1(gate, up, q8, n_ff, n_tok, stream);
         mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
     }
-    kernels::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
+    own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("dense_ffn: ") + cudaGetErrorString(e));
@@ -2706,11 +2667,6 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Compute the unclamped shared expert from the original hidden state.
     const auto shared_expert = [&](void* st, void* branch_q8) {
-        if (n_tok > 1 && reference_ops_path()) {
-            reference_ffn()(cur, w.gate_shexp, w.gate_shexp_type, w.up_shexp, w.up_shexp_type,
-                            w.down_shexp, w.down_shexp_type, shexp, n_embd, expert_ff, n_tok, st, sh_gate, sh_up);
-            return;
-        }
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
         // there it is two products over one activation image.
         if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
@@ -2754,43 +2710,19 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             throw std::runtime_error("latent_moe: the shared expert's stream could not join the pass");
         shared_expert(fork->stream, q8_sh);
     }
-    // gate_inp is F32. The diagnostic hook substitutes ggml_mul_mat for the native router GEMV.
-    static const char* diag_mm = std::getenv("STRATA_DIAG_ROUTER_LIBRARY");
-    if (diag_mm != nullptr) {
-        using Fn = void (*)(const float*, const float*, float*, int, int, int, void*);
-        static void* h = dlopen(diag_mm, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-        if (h == nullptr) throw std::runtime_error(std::string("diag router: ") + dlerror());
-        static Fn fn = reinterpret_cast<Fn>(dlsym(h, "hy4_flash_diag_mm_f32"));
-        if (fn == nullptr) throw std::runtime_error("diag router: no hy4_flash_diag_mm_f32");
-        fn(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
-    } else if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
+    // gate_inp is F32.
+    if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
     launch_pdl(f32_matvec_k, (unsigned) (n_expert * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                w.gate_inp, cur, logits, n_embd, n_expert, n_tok);
-    static const bool fuse_router_publish=[] {
-        static const char* e=std::getenv("STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH");
-        return e && std::atoi(e)!=0;
-    }();
-    const bool published_in_router=fuse_router_publish && asynchronous && n_tok==1 &&
-        kernels::native_router_sigmoid_supported(n_expert,k) && w.async_group->device_slot_of!=nullptr &&
-        w.async_group->permanent_slots>0;
-    // Initialization enables this only for the supported fused device-plan path.
-    // The warp publication fallback below also updates both copies defensively.
+    // The publication kernels below (one more launch than a router that publishes itself) update both copies.
     uint32_t* device_epoch=asynchronous?w.async_group->device_epoch:nullptr;
-    if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !kernels::native_router_sigmoid_supported(n_expert,k)))
+    if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
-    if(published_in_router) {
-        const auto& ag=*w.async_group;
-        kernels::NativeRouterPublishPlan plan{
-            &ag.mailbox->request,&ag.mailbox->fast_epoch,&ag.mailbox->error,
-            ag.mailbox->ids,ag.mailbox->hit,ag.device_slot_of,ag.hit_index,ag.miss_index,
-            ag.n_expert,ag.permanent_slots,device_epoch};
-        kernels::native_router_sigmoid_publish(logits,w.exp_probs_b,ids,rw,routed_scale,plan,stream);
-    } else
-        kernels::native_router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
     // It must not execute the product's lazy TLS shared branch as well.
     if(windowed)window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
-    if (asynchronous && !published_in_router) {
+    if (asynchronous) {
         const ExpertAsyncGroup& ag = *w.async_group;
         if (ag.device_slot_of != nullptr)
             {
@@ -3371,7 +3303,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         throw std::runtime_error("latent_moe: async shared branch join");
     launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
-    kernels::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
 
     if(windowed)window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
     if (asynchronous) {

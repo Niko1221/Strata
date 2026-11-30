@@ -5,10 +5,11 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/pdl.hpp"
 
-#include "reference_ops.hpp"
+
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -548,7 +549,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
     mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
-    kernels::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
+    own::rms_norm_weighted_wide(ik, w.k_norm, n_tok, kd, rms_eps, stream);
     const bool reference = reference_ops_path() != nullptr;
     using MatFn = void (*)(const void*, int, const float*, float*, int, int, int, void*);
     static auto mm = reference_ops_path() ? reference_op<MatFn>("hy4_flash_reference_mm") : nullptr;
@@ -581,7 +582,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
         reference_pool_four<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, cnt, n_tok);
     else
         pool_k<<<max_new, kd, 0, s>>>(vgs, w.ape, praw, kd, kp, n_tok, cnt);
-    kernels::rms_norm_weighted_wide(praw, w.compressor_norm, max_new, kd, rms_eps, stream);
+    own::rms_norm_weighted_wide(praw, w.compressor_norm, max_new, kd, rms_eps, stream);
     pool_pos<<<grid_for(max_new), kBlock, 0, s>>>(ppos, kp, max_new, n_tok, cnt);
     // Rotate only the tail of the 128-channel head.
     rope_norm_head_tail(praw, pstage, kd, n_rot, 1, max_new, ppos, freq_base, stream, image);

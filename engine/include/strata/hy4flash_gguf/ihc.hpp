@@ -24,12 +24,6 @@ void hc_reduce(const float* x, const float* w, int hidden, int hc, int n_tok, fl
 void hc_post(const float* y, const float* residual, const float* post, int hidden, int hc, int n_tok,
              float* out, void* stream);
 
-/// Enable fused hyper-connection normalization and quantization.
-bool hc_fuse_on();
-
-/// Fuse flat RMS normalization and activation quantization before computing the gates.
-void hc_pre_rms_quant_fused(const float* x, void* q8, int hc_width, int n_tok, float eps, void* stream);
-
 /// The whole pre half: rms -> quantize -> Q4_K matvec -> gates -> reduce. `fn` is the Q4_K matrix on the device,
 /// `scratch` at least hc_scratch_bytes(hc * hidden, n_tok). `mixes` is [n_out, n_tok] of caller-owned device
 /// floats (kept separate so a test can read it). Pass `post == nullptr` for the output reduce.

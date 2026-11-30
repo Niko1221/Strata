@@ -10,8 +10,8 @@
 #include "strata/hy4flash_gguf/round_state.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/native_router.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -408,7 +408,7 @@ struct Mtp::Impl {
         }
     }
     void norm(float* x, const char* name, int width, int nt) {
-        kernels::rms_norm_weighted_wide(x, weight(name), nt, width, g.rms_norm_eps, stream);
+        own::rms_norm_weighted_wide(x, weight(name), nt, width, g.rms_norm_eps, stream);
     }
     const float* run(const std::vector<int32_t>& tokens, const float* previous, std::vector<float>* logits,bool cache_only=false) {
         const bool device=device_draft||device_cache;
@@ -513,7 +513,7 @@ struct Mtp::Impl {
         float* scores=buffer("scores",g.n_experts*nt), *rw=buffer("router_weights",g.top_k*nt);
         auto* ids=buffer<int32_t>("router_ids",g.top_k*nt);
         router_mm<<<dim3(g.n_experts,nt),256,0,stream>>>(cur,weight("ffn_gate_inp.weight"),scores,d,g.n_experts);
-        kernels::native_router_sigmoid(scores,weight("exp_probs_b.bias"),ids,rw,g.n_experts,g.top_k,nt,g.routed_scale,stream);
+        own::router_sigmoid(scores,weight("exp_probs_b.bias"),ids,rw,g.n_experts,g.top_k,nt,g.routed_scale,stream);
         float* latent=buffer("latent",ed*nt), *gate=buffer("expert_gate",ff*g.top_k*nt), *up=buffer("expert_up",ff*g.top_k*nt);
         mm(cur,"ffn_routed_down.weight",latent,d,ed,nt);
         // Same adaptive block rule as llama.cpp MMVF and the shared BF16 kernel.

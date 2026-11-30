@@ -1,5 +1,5 @@
 // Compare sigmoid routing and expert weights against the CPU reference.
-#include "strata/kernels/native_router.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +36,7 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-/// llama.cpp's order, in double precision. `bias` may be empty.
+/// The model's definition (own.hpp), in double precision. `bias` may be empty.
 void reference(const float* logits, const std::vector<float>& bias, int n_expert, int k, double scale,
                std::vector<int>& ids, std::vector<double>& w) {
     std::vector<double> probs((size_t) n_expert), sel((size_t) n_expert);
@@ -74,45 +74,6 @@ struct Dev {
     }
 };
 
-// Compare fused T1 publication to the reference-checked plain route. Use a
-// non-identity slot map so confusing expert IDs and cache slots is observable.
-void check_publication(Dev& d, int experts, float scale,
-                       const std::vector<int32_t>& ids, const std::vector<float>& weights) {
-    const int k = (int)ids.size();
-    std::vector<int32_t> map(experts);
-    for (int i = 0; i < experts; ++i) map[i] = experts - 1 - i;
-    struct Mailbox {
-        uint32_t request, fast, error, epoch[2];
-        int32_t ids[16], slots[16], hit[16], miss[16];
-    };
-    Mailbox* device = nullptr;
-    int32_t* slots = nullptr;
-    cudaMalloc((void**)&device, sizeof(Mailbox));
-    cudaMalloc((void**)&slots, experts * sizeof(int32_t));
-    for (bool all_hit : {true, false}) {
-        Mailbox m{};
-        if (!all_hit) map[ids.front()] = -1;
-        cudaMemcpy(device, &m, sizeof(m), cudaMemcpyHostToDevice);
-        cudaMemcpy(slots, map.data(), experts * sizeof(int32_t), cudaMemcpyHostToDevice);
-        strata::kernels::NativeRouterPublishPlan plan{&device->request, &device->fast, &device->error,
-            device->ids, device->slots, slots, device->hit, device->miss, experts, experts, device->epoch};
-        strata::kernels::native_router_sigmoid_publish(d.logits, d.bias, d.ids, d.w, scale, plan, d.stream);
-        const bool completed = cudaStreamSynchronize(d.stream) == cudaSuccess;
-        cudaMemcpy(&m, device, sizeof(m), cudaMemcpyDeviceToHost);
-        std::vector<float> fused(k);
-        cudaMemcpy(fused.data(), d.w, k * sizeof(float), cudaMemcpyDeviceToHost);
-        bool ok = completed && fused == weights && m.request == 1 && m.fast == uint32_t(all_hit) &&
-                  m.epoch[0] == m.request && m.epoch[1] == m.fast;
-        for (int i = 0; i < k; ++i)
-            ok &= m.ids[i] == ids[i] && (!all_hit || (m.slots[i] == map[ids[i]] &&
-                                                       m.hit[i] == m.slots[i] && m.miss[i] == -1));
-        check(ok, "fused router IDs, weights, slots and epoch, width=" + std::to_string(experts) +
-                  (all_hit ? " all hits" : " with a miss"));
-    }
-    cudaFree(slots);
-    cudaFree(device);
-}
-
 /// One case: n_tok rows of logits, an optional bias, a scale. Returns the max weight error seen.
 double run_case(const std::string& name, const std::vector<float>& logits, const std::vector<float>& bias,
                 int n_tok, int n_expert, int k, float scale, bool* ids_all_match = nullptr) {
@@ -131,7 +92,7 @@ double run_case(const std::string& name, const std::vector<float>& logits, const
         cudaMemcpy(d.bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice);
     }
 
-    strata::kernels::native_router_sigmoid(d.logits, d.bias, d.ids, d.w, n_expert, k, n_tok, scale, d.stream);
+    strata::hy4_flash::own::router_sigmoid(d.logits, d.bias, d.ids, d.w, n_expert, k, n_tok, scale, d.stream);
     if (cudaStreamSynchronize(d.stream) != cudaSuccess) {
         std::printf("  %s: the kernel did not complete\n", name.c_str());
         ++g_fail;
@@ -142,7 +103,6 @@ double run_case(const std::string& name, const std::vector<float>& logits, const
     cudaMemcpy(got_ids.data(), d.ids, got_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(got_w.data(), d.w, got_w.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
-    if (n_tok == 1) check_publication(d, n_expert, scale, got_ids, got_w);
 
     double worst = 0.0;
     bool ids_ok = true;
@@ -177,13 +137,13 @@ double run_case(const std::string& name, const std::vector<float>& logits, const
 
 int main() {
     constexpr int NE = 512, K = 16;
-    if (!strata::kernels::native_router_sigmoid_supported(NE, K)) {
+    if (!strata::hy4_flash::own::router_sigmoid_supported(NE, K)) {
         std::printf("512/16 is not supported by this build\n");
         return 1;
     }
-    check(!strata::kernels::native_router_sigmoid_supported(512, 10),
+    check(!strata::hy4_flash::own::router_sigmoid_supported(512, 10),
           "512/10 is not claimed (it is the softmax path's shape, a different contract)");
-    check(!strata::kernels::native_router_sigmoid_supported(15, 16), "top-k cannot exceed the expert count");
+    check(!strata::hy4_flash::own::router_sigmoid_supported(15, 16), "top-k cannot exceed the expert count");
 
     std::mt19937 rng(20261106);
     std::normal_distribution<float> normal(0.f, 2.f);
@@ -287,6 +247,46 @@ int main() {
         for (size_t i = 0; i < logits.size(); ++i)
             logits[i] = (i % 5 == 0) ? 40.f : ((i % 5 == 1) ? -40.f : normal(rng) * 0.01f);
         run_case("saturated", logits, {}, n_tok, NE, K, 3.998f);
+    }
+
+    std::printf("a row's result does not depend on the other rows (bit for bit), and a repeat launch is identical\n");
+    {
+        const int n_tok = 17;
+        std::vector<float> logits((size_t) n_tok * NE), bias((size_t) NE);
+        for (float& v : logits) v = normal(rng);
+        for (float& v : bias) v = normal(rng) * 0.1f;
+        Dev d;
+        cudaStreamCreate(&d.stream);
+        cudaMalloc((void**) &d.logits, logits.size() * sizeof(float));
+        cudaMalloc((void**) &d.bias, bias.size() * sizeof(float));
+        cudaMalloc((void**) &d.ids, (size_t) n_tok * K * sizeof(int32_t));
+        cudaMalloc((void**) &d.w, (size_t) n_tok * K * sizeof(float));
+        cudaMemcpy(d.logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d.bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice);
+        std::vector<int32_t> all_ids((size_t) n_tok * K), again_ids((size_t) n_tok * K);
+        std::vector<float> all_w((size_t) n_tok * K), again_w((size_t) n_tok * K);
+        strata::hy4_flash::own::router_sigmoid(d.logits, d.bias, d.ids, d.w, NE, K, n_tok, 3.998f, d.stream);
+        cudaStreamSynchronize(d.stream);
+        cudaMemcpy(all_ids.data(), d.ids, all_ids.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(all_w.data(), d.w, all_w.size() * 4, cudaMemcpyDeviceToHost);
+        strata::hy4_flash::own::router_sigmoid(d.logits, d.bias, d.ids, d.w, NE, K, n_tok, 3.998f, d.stream);
+        cudaStreamSynchronize(d.stream);
+        cudaMemcpy(again_ids.data(), d.ids, again_ids.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(again_w.data(), d.w, again_w.size() * 4, cudaMemcpyDeviceToHost);
+        check(all_ids == again_ids && all_w == again_w, "two launches of the same input are identical");
+        bool same = true;
+        for (int t : {0, 5, 16}) {
+            std::vector<int32_t> one_ids(K);
+            std::vector<float> one_w(K);
+            strata::hy4_flash::own::router_sigmoid(d.logits + (size_t) t * NE, d.bias, d.ids, d.w, NE, K, 1, 3.998f,
+                                                   d.stream);
+            cudaStreamSynchronize(d.stream);
+            cudaMemcpy(one_ids.data(), d.ids, K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(one_w.data(), d.w, K * 4, cudaMemcpyDeviceToHost);
+            for (int r = 0; r < K; ++r)
+                same &= one_ids[r] == all_ids[(size_t) t * K + r] && one_w[r] == all_w[(size_t) t * K + r];
+        }
+        check(same, "rows 0, 5 and 16 alone equal the same rows of a 17-row launch");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");

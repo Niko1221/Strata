@@ -1,12 +1,20 @@
-#if defined(STRATA_HY4_FLASH_MMQ)
-#include "mmq/moe_mmq.hpp"
+#include "pgemm/prompt_gemm.hpp"
 #include <set>
-#endif
 #include "strata/hy4flash_gguf/expert_heat.hpp"
-#include "strata/kernels/native_router.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 
+// NVTX range markers for profiling: only where the toolkit ships the header (CUDA 13 without the nvtx package does not).
+#if defined(__has_include)
+#if __has_include(<nvtx3/nvToolsExt.h>)
 #include <nvtx3/nvToolsExt.h>
+#define STRATA_HY4_HAVE_NVTX 1
+#endif
+#endif
+#if defined(STRATA_HY4_HAVE_NVTX)
 namespace { struct OffloadNvtx { explicit OffloadNvtx(const char* n){nvtxRangePushA(n);} ~OffloadNvtx(){nvtxRangePop();} }; }
+#else
+namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
+#endif
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 
@@ -76,7 +84,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char* n){nvtxRangePu
 #include <unistd.h>
 #endif
 
-#include "reference_ops.hpp"
+
 
 namespace strata::hy4_flash {
 
@@ -368,10 +376,8 @@ public:
             // activation is zero, but a neighbouring tensor's NaN scale is NOT safe (NaN*0).
             // Match the existing MMQ allocator contract for every supported tensor/type.
             std::size_t guard = 0;
-#if defined(STRATA_HY4_FLASH_MMQ)
             if (!t->shape.empty() && t->shape[0] <= (uint64_t)std::numeric_limits<int64_t>::max())
-                guard = strata::hy4_flash::mmq::overread_bytes((int)t->type,(int64_t)t->shape[0]);
-#endif
+                guard = strata::hy4_flash::pgemm::overread_bytes((int)t->type,(int64_t)t->shape[0]);
             if (guard > max-total || guard > max-guard_total) {
                 err="dense arena MMQ guard overflow";return false;
             }
@@ -538,7 +544,7 @@ std::string blk(int l) { return "blk." + std::to_string(l) + "."; }
 bool graphs_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_GRAPHS");
-        return !reference_ops_path() && (v == nullptr || std::atoi(v) != 0);
+        return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }
@@ -1462,7 +1468,7 @@ struct ExpertSlices {
             const bool epoch_requested=de&&std::atoi(de)!=0;
             const char* rp=std::getenv("STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH");
             async_device_epoch=epoch_requested && async_device_plan && rp && std::atoi(rp)!=0 &&
-                               kernels::native_router_sigmoid_supported(n_expert,k);
+                               own::router_sigmoid_supported(n_expert,k);
             for(int pi=0;pi<n_pools && async_device_epoch;++pi)
                 if(pools[pi].n<=pools[pi].overflow)async_device_epoch=false;
             // Report whether all prerequisites for the timing epoch were satisfied.
@@ -1980,7 +1986,7 @@ struct ExpertSlices {
             total += (std::size_t) slots * q.stride_r[r];
         }
         // The MMQ tail guard, as everywhere else a sized slot is read by MMQ.
-        total += strata::hy4_flash::mmq::kSlotGuard;
+        total += strata::hy4_flash::pgemm::kSlotGuard;
         if (cudaMalloc(&pring.dev, total) != cudaSuccess) {
             cudaGetLastError();
             err = "prefill ring: no room for " + std::to_string(total >> 20) + " MiB";
@@ -3677,8 +3683,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const char* d = std::getenv(name);
             if (d && std::atoi(d) != 0) return false;
         }
-        if (std::getenv("STRATA_HY4_FLASH_DIAG_FA_LIBRARY") || std::getenv("STRATA_DIAG_ROUTER_LIBRARY"))
-            return false;
         return true;
     }();
     const bool verify_prepare = dfly_graph_option && graphs_enabled() && opt.exact_columns &&
@@ -4811,7 +4815,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!kernels::native_rms_norm_quantize_q8_1(reduced.as<float>(), anorm.as<float>(),
                                                     reduced.as<float>(), cur_q8.p, nt, n_embd, rms_eps,
                                                     stream)) {
-            kernels::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
             kernels::native_quantize_q8_1_wide(reduced.as<float>(), cur_q8.p, n_embd, nt, stream);
         }
         // The pair this half's projections read `reduced` through: the Q8_1 above, plus the FP16 image on a
@@ -5147,7 +5151,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!kernels::native_rms_norm_quantize_q8_1(reduced.as<float>(), fnorm.as<float>(),
                                                     reduced.as<float>(), f_cur_q8.p, nt, n_embd, rms_eps,
                                                     stream)) {
-            kernels::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
+            own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
             kernels::native_quantize_q8_1_wide(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
         }
         // The pair this half's projections read `reduced` through - the router, the shared expert and the

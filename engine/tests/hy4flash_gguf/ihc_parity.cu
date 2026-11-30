@@ -131,50 +131,11 @@ void guards() {
     check(threw, "hc_gates refuses n_out == hc when a post gate was asked for");
 }
 
-/// Compare fused flat RMS and quantization against the two independent launches.
-void fused_pre_vs_split(int hc_width, int nt) {
-    std::mt19937 rng(20261120u + (unsigned) hc_width + (unsigned) nt);
-    std::normal_distribution<float> nd(0.f, 2.f);
-    std::vector<float> x((size_t) hc_width * nt);
-    for (float& v : x) v = nd(rng);
-    const float eps = 1e-5f;
-    const size_t qb = strata::kernels::native_q8_1_bytes_wide(hc_width, nt);
-    const std::string what = "fused rms+quantise == split, width " + std::to_string(hc_width) + ", n_tok " +
-                             std::to_string(nt);
-    Buf dx = upload(x.data(), x.size() * 4), norm((size_t) hc_width * nt * 4), split_q(qb), fused_q(qb);
-    if (dx.p == nullptr || norm.p == nullptr || split_q.p == nullptr || fused_q.p == nullptr) {
-        check(false, what + " (device buffers)");
-        return;
-    }
-    cudaMemset(split_q.p, 0x5a, qb);
-    cudaMemset(fused_q.p, 0xa5, qb);
-    strata::hy4_flash::hc_flat_rms(dx.as<float>(), norm.as<float>(), hc_width, nt, eps, g_stream);
-    strata::kernels::native_quantize_q8_1_wide(norm.as<float>(), split_q.p, hc_width, nt, g_stream);
-    strata::hy4_flash::hc_pre_rms_quant_fused(dx.as<float>(), fused_q.p, hc_width, nt, eps, g_stream);
-    const bool ran = cudaStreamSynchronize(g_stream) == cudaSuccess;
-    std::vector<uint8_t> a(qb), b(qb);
-    cudaMemcpy(a.data(), split_q.p, qb, cudaMemcpyDeviceToHost);
-    cudaMemcpy(b.data(), fused_q.p, qb, cudaMemcpyDeviceToHost);
-    size_t bad = 0, first = qb;
-    for (size_t i = 0; i < qb; ++i)
-        if (a[i] != b[i]) {
-            if (bad == 0) first = i;
-            ++bad;
-        }
-    check(ran && bad == 0, what + (bad ? " (" + std::to_string(bad) + " of " + std::to_string(qb) +
-                                             " bytes differ, first " + std::to_string(first) + ")"
-                                       : ""));
-}
-
 /// The reference above IS hc_pre's unfused path: with the fusion off, hc_pre leaves the same Q8_1 in its
 /// scratch (after the F32 norm) as hc_flat_rms + native_quantize_q8_1_wide. The Q4_K matrix is all zeros -
 /// finite, and nothing here reads the mixes it produces.
 void hc_pre_unfused_is_the_reference(int nt) {
     constexpr int hidden = 3072, hc = 4, hc_width = hidden * hc;
-    if (strata::hy4_flash::hc_fuse_on()) {
-        check(false, "hc_pre's reference needs STRATA_HY4_FLASH_HC_FUSE off (it is set in this environment)");
-        return;
-    }
     std::mt19937 rng(7u + (unsigned) nt);
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> x((size_t) hc_width * nt);
@@ -200,21 +161,6 @@ void hc_pre_unfused_is_the_reference(int nt) {
     check(ran && a == b, "hc_pre (fusion off) quantises as hc_flat_rms + quantise, n_tok " + std::to_string(nt));
 }
 
-/// The widths the launcher must refuse: not whole 1024-element slices (4608 would leave its last 512
-/// elements unquantised), or outside the 1024-thread vector form (4096, 20480).
-void fused_pre_refuses() {
-    Buf dx((size_t) 20480 * 4), q(strata::kernels::native_q8_1_bytes_wide(20480, 1));
-    for (int w : {4608, 4096, 20480}) {
-        bool threw = false;
-        try {
-            strata::hy4_flash::hc_pre_rms_quant_fused(dx.as<float>(), q.p, w, 1, 1e-5f, g_stream);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        check(threw, "fused rms+quantise refuses width " + std::to_string(w));
-    }
-}
-
 }  // namespace
 
 int main() {
@@ -226,11 +172,8 @@ int main() {
     guards();
     std::printf("hc_reduce / hc_post against the CPU formula\n");
     synthetic_reduce_and_post();
-    std::printf("the fused HC pre-half against the split path\n");
+    std::printf("the HC pre-half against its split reference\n");
     for (int nt : {1, 2, 3, 4}) hc_pre_unfused_is_the_reference(nt);
-    for (int w : {5120, 9216, 12288, 16384})
-        for (int nt : {1, 2, 3, 4}) fused_pre_vs_split(w, nt);
-    fused_pre_refuses();
 
     cudaStreamDestroy(g_stream);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");

@@ -1,0 +1,81 @@
+// Strata's own prompt GEMM for the Hy4-Flash GGUF engine: quantised weights times a batch of activation rows.
+//
+// Clean-room module. Written from the call contracts of the engine (mat.cu, prefill_moe.cu, forward.cu) and from
+// phaseA-tests/hy4gguf/FORMAT-SPEC.md; no third-party kernel source was read for it.
+//
+// Weights stay in their GGUF blocks (Q4_K, Q6_K, Q8_0). Activations are rounded once per 32-value block to
+// signed 8-bit integers with a float scale (`quantize`), the integer products are exact, and the per-block float scales are
+// applied in fp32. `xq` is opaque to the callers: they only size it with `q8_bytes` and hand it back to `Context::run`.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace strata::hy4_flash::pgemm {
+
+/// The weight type ids are the GGUF ones: Q8_0 = 8, Q4_K = 12, Q6_K = 14.
+constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ4_K = 12;
+constexpr int kTypeQ6_K = 14;
+
+/// This build has the prompt-GEMM path.
+bool built();
+
+/// The type has a prompt kernel in this build.
+bool supported(int ggml_type);
+
+/// A kernel configuration exists for `w_rows` rows of this type. False never aborts: the caller keeps its own path.
+bool fits(int ggml_type, std::int64_t w_rows);
+
+/// Bytes of `rows` quantised activation rows of `cols` values (the row is padded; see the .cu).
+std::size_t q8_bytes(std::int64_t rows, std::int64_t cols);
+
+/// Bytes of one `[rows, cols]` weight matrix in `type` (rows x cols/block x block bytes).
+std::size_t matrix_bytes(int type, std::int64_t rows, std::int64_t cols);
+
+/// Row `i` of the output is row `ids[i]` of `x` (or row `i` when `ids == nullptr`); `x` has `ld` floats per row.
+void quantize(const float* x, const std::int32_t* ids, void* xq, int type, std::int64_t cols, std::int64_t ld,
+              std::int64_t rows, void* stream);
+
+/// The rows `quantize(x, src, ...)` would write for `tokens * k_used` expert-ordered rows, but each token's row is
+/// rounded once and stored at every row `slot[t * k_used + j]` (`slot` is the inverse of `src`). Same bytes as the plain call.
+void quantize_scatter(const float* x, const std::int32_t* slot, const std::int32_t* src, void* xq, int type,
+                      std::int64_t cols, std::int64_t ld, std::int64_t tokens, int k_used, void* stream);
+
+/// dst[i] = i
+void iota(std::int32_t* dst, std::int64_t n, void* stream);
+
+/// Bytes the kernels may read past the end of a weight matrix. Zero: the kernels stay inside the matrix.
+std::size_t overread_bytes(int type, std::int64_t cols);
+constexpr std::size_t kSlotGuard = 0;
+
+/// One launch: for each of `n` weight matrices z, the activation rows [bounds[z], bounds[z+1]) of `xq` times matrix z
+/// (`w_rows` x `w_cols`, `expert_bytes` apart from `w`), F32 into `dst[ids[r] * ld_dst + j]`. Overwrites; never accumulates.
+struct Product {
+    const void* w = nullptr;
+    int type = 0;
+    std::int64_t w_rows = 0, w_cols = 0;
+    std::size_t expert_bytes = 0;
+    int n = 1;
+    const void* xq = nullptr;
+    const std::int32_t* bounds = nullptr;   ///< device, n + 1 ints, absolute row numbers
+    const std::int32_t* ids = nullptr;      ///< device: output row = ids[row]
+    std::int64_t total_rows = 0;
+    std::int64_t max_rows = 0;              ///< the largest range (sizes the grid)
+    std::int64_t opt_rows = 0;              ///< a performance hint only; 0 = max_rows
+    float* dst = nullptr;
+    std::int64_t ld_dst = 0;
+};
+
+/// Enqueues on the given stream; never synchronises.
+class Context {
+public:
+    Context();
+    ~Context();
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+    void run(const Product& p, void* stream);
+};
+
+}  // namespace strata::hy4_flash::pgemm

@@ -1,7 +1,7 @@
 // src/hy4flash_gguf/prefill_moe.cu - see include/strata/hy4flash_gguf/prefill_moe.hpp.
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
-#include "mmq/moe_mmq.hpp"
+#include "pgemm/prompt_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <numeric>
 
-namespace MMQ = strata::hy4_flash::mmq;
+namespace MMQ = strata::hy4_flash::pgemm;
 
 namespace strata::hy4_flash {
 namespace {

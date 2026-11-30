@@ -1,6 +1,7 @@
 #include "strata/hy4flash_gguf/ihc.hpp"
 
 #include "strata/kernels/elementwise.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 
@@ -151,7 +152,7 @@ void hc_flat_rms(const float* x, float* out, int hc_width, int n_tok, float eps,
     // The shared block-per-row RMS (kernels/elementwise): same shape, same butterfly reduction, same 256
     // threads, so this is bitwise what `flat_rms` produced - it WAS this kernel, generalised and moved so
     // that the weighted in-place form the decode path needs is not a second copy of it.
-    kernels::rms_norm_block(x, nullptr, out, n_tok, hc_width, eps, stream);
+    own::rms_norm_block(x, nullptr, out, n_tok, hc_width, eps, stream);
 }
 
 void hc_gates(const float* mixes, const float* scale, const float* base, int hc, int n_tok, int n_out,
@@ -198,20 +199,11 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
-    // On the matvec path, produce Q8_1 directly from the norm without writing an FP32 intermediate.
-    const bool gemm = mat_gemm_path(mc, n_tok, kSiteMixes);
-    float* normed = gemm || fn_type == 0 || fn_type == 30 ? norm : nullptr;
-    // Fuse flat RMS normalization and quantization only on the supported projection path.
-    const int n4 = hc_width / 4;
-    const bool fused_rmsq = hc_fuse_on() && normed == nullptr && n_tok <= 4 && hc_width % 1024 == 0 && n4 > 1024 &&
-                            n4 <= 4096 && ((std::uintptr_t) x & 15) == 0;
-    if (fused_rmsq) {
-        hc_pre_rms_quant_fused(x, q8, hc_width, n_tok, rms_eps, stream);
-    } else if (!kernels::native_rms_norm_quantize_q8_1(x, nullptr, normed, q8, n_tok, hc_width, rms_eps, stream)) {
-        hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
-        kernels::native_quantize_q8_1_wide(norm, q8, hc_width, n_tok, stream);
-        normed = norm;
-    }
+    // The norm in F32, then the activation image from it (two launches; the fused rms + quantise of the old
+    // kernels is gone with the code it was written against).
+    hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+    kernels::native_quantize_q8_1_wide(norm, q8, hc_width, n_tok, stream);
+    float* normed = norm;
     // The shared pair, not a matvec of our own: Q4_K is type 12 in the engine's stable-id table. The Q8_1
     // came from the fused kernel above, so only the FP16 image is made here.
     const MatIn flat = mat_staged(mc, normed, q8, hc_width, n_tok, stream, kSiteMixes);

@@ -40,7 +40,6 @@
 #endif
 #include "strata/kernels/pdl.hpp"
 #if !defined(__HIPCC__)
-#include "q4_pair_reuse.hpp"
 #endif
 
 #include <cuda_fp16.h>
@@ -4770,14 +4769,6 @@ bool native_mmvq_grouped_pair(int ggml_type, const void* w1, std::size_t w1_stri
     const int rows = mmvq_rows(), rr = rows ? rows : WARPS;
     const unsigned half = small_k ? unsigned((std::size_t(n_out) + rr - 1) / rr) : unsigned(n_out);
     const dim3 grid(2 * half, unsigned(n_group));
-#if !defined(__HIPCC__)
-    if (q4_pair_reuse_enabled(n_in, n_out, n_group, rr)) {
-        q4_pair_reuse_launch(w1, w1_stride_bytes, w2, w2_stride_bytes, x_q8_1, x_stride_bytes,
-                             y1, y2, n_in, n_out, n_group, rr, stream, w_index, 0);
-        launch_check();
-        return true;
-    }
-#endif
     if (small_k) {
 #define STRATA_Q4K_PAIR(R) launch_mmvq(native_q4_k_mmvq_kernel<true, true, true, true, R>,         native_q4_k_mmvq_kernel<true, false, true, true, R>, grid, threads, s, a, x, y1, n_in, n_out, wg1,         xg, wi, b, y2, wg2, half)
         switch (rows) {
@@ -4802,29 +4793,11 @@ bool native_mmvq_grouped_pair_wide(int ggml_type, const void* w1, std::size_t w1
                                       float* y1, float* y2, int n_in, int n_out, int n_group,
                                       int groups_per_token, void* stream, const int32_t* w_index,
                                       int context_n_tok) {
-    // Dispatch all token/expert pairs together using the corresponding token's activation.
-#if defined(__HIPCC__)
-    // q4_pair_reuse is CUDA only (its header and kernel are not in a HIP build): the per-token loop runs.
+    // The H20-only token-sharing pair kernel is gone (it was a speed variant); callers loop per token.
     (void) w1; (void) w1_stride_bytes; (void) w2; (void) w2_stride_bytes; (void) x_q8_1; (void) x_stride_bytes;
     (void) y1; (void) y2; (void) n_in; (void) n_out; (void) n_group; (void) groups_per_token; (void) stream;
     (void) w_index; (void) context_n_tok; (void) ggml_type;
     return false;
-#else
-    if (ggml_type != 12 || context_n_tok != 1 || groups_per_token <= 0 || n_group % groups_per_token != 0)
-        return false;
-    if (n_group <= 0 || n_out <= 0 || w_index == nullptr) return false;
-    const int rows = mmvq_rows(), rr = rows ? rows : WARPS;
-    if (!q4_pair_reuse_enabled(n_in, n_out, n_group, rr)) return false;
-    validate_shape(n_in, 1, 256);
-    if (w1_stride_bytes % sizeof(Q4KBlock) != 0 || w2_stride_bytes % sizeof(Q4KBlock) != 0) return false;
-    if (x_stride_bytes % sizeof(Q81Block) != 0) return false;
-    validate_pointer(w1); validate_pointer(w2); validate_pointer(x_q8_1);
-    validate_pointer(y1); validate_pointer(y2); validate_stream(stream);
-    q4_pair_reuse_launch(w1, w1_stride_bytes, w2, w2_stride_bytes, x_q8_1, x_stride_bytes,
-                         y1, y2, n_in, n_out, n_group, rr, stream, w_index, groups_per_token);
-    launch_check();
-    return true;
-#endif
 }
 
 bool native_mmvq_window(int type, const void* weights, std::size_t ws, const void* x, std::size_t xs,

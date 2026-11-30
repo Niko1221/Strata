@@ -4,7 +4,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/gemm.hpp"
-#include "mmq/moe_mmq.hpp"
+#include "pgemm/prompt_gemm.hpp"
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -24,7 +24,7 @@
 #include <string>
 #include <stdexcept>
 
-namespace MMQ = strata::hy4_flash::mmq;
+namespace MMQ = strata::hy4_flash::pgemm;
 
 namespace strata::hy4_flash {
 namespace { thread_local bool decode_equivalent = false; }
