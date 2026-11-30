@@ -672,10 +672,16 @@ static void test_dequant() {
     }
 }
 
-/// Dense product through DenseGemm (own dequantise to fp16 + cuBLAS) against float64 of the fp16-rounded inputs, bound 1e-5 of the sum of
-/// absolute terms (fp32 accumulation), and its distance from the exact product, next to the int8 kernel's.
+/// Dense product through DenseGemm (own dequantise to fp16 + cuBLAS) against the float64 product of the fp16-ROUNDED inputs (weights
+/// rounded float32 -> fp16, activations rounded to fp16, both exactly as the device does), and its distance from the exact product,
+/// next to the int8 kernel's.
+/// BOUND 3e-5 x sum|terms| (the other products in this file keep 1e-5), with this reason: cuBLAS accumulates the fp16 products in fp32
+/// inside the tensor cores over K; against the float64 product of the same rounded inputs the worst case seen on z440 (RTX A4000, sm_86)
+/// is 1.04e-5 of sum|terms|, for Q4_K, 1536 rows, K = 1536, 33 tokens (a Q4_K weight is a difference of two large nearly equal parts, so
+/// sum|terms| is large against the sum and fp32 rounding shows up more); the Q8_0 and Q6_K cases are all <= 1.3e-6. The bound is a
+/// property of the fp32 accumulation inside cuBLAS, not of our dequantiser (which is bit-exact against the golden vectors, test [4]).
 static void test_dense_cublas() {
-    std::printf("[5] DenseGemm (own dequantise + cuBLAS fp16, fp32 accumulate): bound 1e-5 x sum|terms| of the fp16-rounded inputs\n");
+    std::printf("[5] DenseGemm (own dequantise + cuBLAS fp16, fp32 accumulate): bound 3e-5 x sum|terms| of the fp16-rounded inputs (fp32 accumulation inside cuBLAS)\n");
     struct C { int type; int64_t rows, K; int T; int64_t scratch_rows; };
     const C cs[] = {{8, 1536, 3072, 20, 1536}, {8, 512, 192, 70, 512}, {8, 3072, 1536, 64, 1000}, {12, 1536, 1536, 33, 1536},
                     {14, 1536, 1536, 33, 700}, {8, 130, 96, 9, 130}, {8, 3072, 8192, 40, 3072}, {8, 13824, 3072, 17, 13824}};
@@ -987,6 +993,100 @@ static void bench() {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ --table: end-to-end error note
+
+/// For each Hy4 dense shape (CLEAN-INTERFACES 1.3), T = 1024 activation rows of two families (gaussian, heavy-tailed t(2.5) clipped
+/// at +-1000), random Q8_0 weights: the error of the dense fp16 path (own dequantise + cuBLAS) and of the int8 path (rule E) against
+/// the float64 product of the ORIGINAL float activations and the exact float64 dequantised weights, as |err| / sum|w x| (max and rms
+/// over 300 random outputs per row of the table). No pass/fail; the numbers are for the end-to-end gate to judge.
+static void table_mode() {
+    struct S { const char* name; int type; int64_t rows, K; };
+    const S shapes[] = {
+        {"attn_q_a", 8, 1024, 3072},        {"attn_q_b (32 heads)", 8, 8192, 1024}, {"attn_q_b (64 heads)", 8, 16384, 1024},
+        {"attn_kv_a_mqa", 8, 576, 3072},    {"attn_gate (32 heads)", 8, 8192, 3072}, {"attn_gate (64 heads)", 8, 16384, 3072},
+        {"attn_output (32 heads)", 8, 3072, 8192}, {"attn_output (64 heads)", 8, 3072, 16384},
+        {"shexp gate/up, routed_down", 8, 1536, 3072}, {"shexp down, routed_up", 8, 3072, 1536},
+        {"dense ffn gate/up", 8, 13824, 3072}, {"dense ffn down", 8, 3072, 13824}, {"engram_kv", 8, 1536 * 10, 1536},
+        {"(Q4_K 1536x1536, int8 path serves it)", 12, 1536, 1536}, {"(Q6_K 1536x1536, int8 path serves it)", 14, 1536, 1536},
+    };
+    const int T = 1024, samples = 300;
+    const char* fam[] = {"gaussian", "heavy t(2.5)"};
+    std::printf("[table] |err| / sum|w x| against the float64 product of the original float activations and the exact dequantised weights, T = %d,\n"
+                "        %d random outputs per row; fp16 = own dequantise to fp16 + cuBLAS (inputs rounded to fp16), int8 = prompt GEMM (rule E)\n", T, samples);
+    std::printf("%-40s %6s %6s %-13s | %-23s | %-23s\n", "shape", "K", "rows", "activations", "fp16 path max / rms", "int8 path max / rms");
+    Rng rng(777);
+    std::mt19937_64 g(4321);
+    std::normal_distribution<double> nd(0, 1);
+    std::student_t_distribution<double> td(2.5);
+    for (const S& s : shapes) {
+        std::vector<uint8_t> W = pgref::random_matrix(rng, s.type, s.rows, s.K, 0);
+        uint8_t* dw = nullptr;
+        CK(cudaMalloc(reinterpret_cast<void**>(&dw), W.size()));
+        CK(cudaMemcpy(dw, W.data(), W.size(), cudaMemcpyHostToDevice));
+        const size_t rbytes = pgref::row_bytes(s.type, s.K);
+        for (int f = 0; f < 2; ++f) {
+            std::vector<float> X(static_cast<size_t>(T) * s.K);
+            for (auto& v : X) v = static_cast<float>(f == 0 ? nd(g) : std::max(-1000.0, std::min(1000.0, td(g))));
+            float* dx = dup(X);
+            __half* dxh = nullptr;
+            CK(cudaMalloc(reinterpret_cast<void**>(&dxh), X.size() * 2));
+            f2h_k<<<static_cast<unsigned>((X.size() + 255) / 256), 256>>>(dx, dxh, static_cast<long>(X.size()));
+            void* dxq = nullptr;
+            CK(cudaMalloc(&dxq, P::q8_bytes(T, s.K)));
+            P::quantize(dx, nullptr, dxq, s.type, s.K, s.K, T, nullptr);
+            std::vector<int32_t> hb = {0, T};
+            int32_t* db = dup(hb);
+            std::vector<int32_t> idn(static_cast<size_t>(T));
+            std::iota(idn.begin(), idn.end(), 0);
+            int32_t* did = dup(idn);
+            float *d16 = nullptr, *d8 = nullptr;
+            CK(cudaMalloc(reinterpret_cast<void**>(&d16), static_cast<size_t>(T) * s.rows * 4));
+            CK(cudaMalloc(reinterpret_cast<void**>(&d8), static_cast<size_t>(T) * s.rows * 4));
+            std::uint16_t* scratch = nullptr;
+            const int64_t selems = std::min<int64_t>(s.rows * s.K, 64ll << 20);
+            CK(cudaMalloc(reinterpret_cast<void**>(&scratch), static_cast<size_t>(selems) * 2));
+            void* ws = nullptr;
+            CK(cudaMalloc(&ws, 32u << 20));
+            P::DenseGemm dg;
+            std::string err;
+            dg.init_external(nullptr, scratch, selems, ws, 32u << 20, err);
+            const bool ok16 = dg.native(reinterpret_cast<const uint16_t*>(dxh), s.type, dw, d16, T, s.rows, s.K);
+            P::Context ctx;
+            P::Product p;
+            p.w = dw; p.type = s.type; p.w_rows = s.rows; p.w_cols = s.K; p.expert_bytes = W.size(); p.n = 1; p.xq = dxq;
+            p.bounds = db; p.ids = did; p.total_rows = T; p.max_rows = T; p.dst = d8; p.ld_dst = s.rows;
+            ctx.run(p, nullptr);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> y16(static_cast<size_t>(T) * s.rows), y8(y16.size());
+            CK(cudaMemcpy(y16.data(), d16, y16.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(y8.data(), d8, y8.size() * 4, cudaMemcpyDeviceToHost));
+            double mx16 = 0, mx8 = 0, s16 = 0, s8 = 0;
+            std::vector<double> yw(static_cast<size_t>(s.K));
+            const int be = pgref::block_elems(s.type);
+            for (int k = 0; k < samples; ++k) {
+                const int64_t t = rng.u() % static_cast<uint32_t>(T), j = rng.u() % static_cast<uint32_t>(s.rows);
+                for (int64_t kb = 0; kb < s.K / be; ++kb)
+                    pgref::dequant_block(s.type, W.data() + static_cast<size_t>(j) * rbytes + static_cast<size_t>(kb) * pgref::block_bytes(s.type), &yw[static_cast<size_t>(kb * be)]);
+                double ex = 0, mag = 0;
+                for (int64_t i = 0; i < s.K; ++i) {
+                    const double e = yw[static_cast<size_t>(i)] * static_cast<double>(X[static_cast<size_t>(t * s.K + i)]);
+                    ex += e;
+                    mag += std::fabs(e);
+                }
+                const double e16 = std::fabs(static_cast<double>(y16[static_cast<size_t>(t * s.rows + j)]) - ex) / (mag + 1e-300);
+                const double e8 = std::fabs(static_cast<double>(y8[static_cast<size_t>(t * s.rows + j)]) - ex) / (mag + 1e-300);
+                mx16 = std::max(mx16, e16); mx8 = std::max(mx8, e8);
+                s16 += e16 * e16; s8 += e8 * e8;
+            }
+            if (!ok16) std::printf("   (the fp16 path refused this shape)\n");
+            std::printf("%-40s %6lld %6lld %-13s | %9.2e / %9.2e | %9.2e / %9.2e\n", s.name, static_cast<long long>(s.K), static_cast<long long>(s.rows), fam[f],
+                        mx16, std::sqrt(s16 / samples), mx8, std::sqrt(s8 / samples));
+            cudaFree(dx); cudaFree(dxh); cudaFree(dxq); cudaFree(db); cudaFree(did); cudaFree(d16); cudaFree(d8); cudaFree(scratch); cudaFree(ws);
+        }
+        cudaFree(dw);
+    }
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) {
@@ -1000,13 +1100,18 @@ int main(int argc, char** argv) {
         std::printf("pgemm_test: the prompt GEMM needs sm_61 or newer, skipping\n");
         return 77;
     }
-    bool bench_mode = false;
+    bool bench_mode = false, table_flag = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--bench") bench_mode = true;
         else if (std::string(argv[i]) == "--quick") g_quick = true;
+        else if (std::string(argv[i]) == "--table") table_flag = true;
         else if (std::string(argv[i]) == "--only" && i + 1 < argc) g_only = argv[++i];
         else if (std::string(argv[i]) == "--cfg" && i + 1 < argc) g_cfg_only = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--reps" && i + 1 < argc) g_reps = std::atoi(argv[++i]);
+    if (table_flag) {
+        table_mode();
+        return 0;
+    }
     if (bench_mode) {
         bench();
         return 0;
