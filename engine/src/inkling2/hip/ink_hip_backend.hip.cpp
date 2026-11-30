@@ -7532,7 +7532,8 @@ private:
                 }
             }
         }
-        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0 && !(r9700_ && !r9700_->cfg.exact));
+        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that
+        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0 && !r9700_v2());
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
@@ -11285,7 +11286,7 @@ private:
             const bool r9700_qkv_nq =
                 (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
                  r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
-            const bool batch3_ctrl = (has_msgs && B <= 16 && (D & 3) == 0);
+            const bool batch3_ctrl = (has_msgs && B <= (r9700_v2() ? 16 : 12) && (D & 3) == 0);   // 0.2.23: 12
             bool r9700_ctrl_rms_done = false;
             bool r9700_ctrl_q8_packed = false;
             const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
