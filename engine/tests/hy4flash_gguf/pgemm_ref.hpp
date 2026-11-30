@@ -205,7 +205,7 @@ inline void random_block(Rng& r, int type, uint8_t* b, int style) {
     for (int i = 0; i < nb; ++i) b[i] = static_cast<uint8_t>(r.u());
     auto dval = [&](int which) -> uint16_t {
         if (style == 2) return which == 0 ? uint16_t(r.range(1, 40)) : uint16_t(0x7bff);   // subnormal / 65504
-        return rand_half(r, -16, -6);
+        return rand_half(r, -14, -6);
     };
     if (type == kQ8_0) {
         wr16(b, dval(0));

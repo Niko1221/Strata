@@ -38,11 +38,11 @@ constexpr int kStageBlocks = 8;   // activation blocks (32 values) per stage
 constexpr int kActWords = 10;     // words per activation block: d, s, 8 quant words
 constexpr int kAsw = 68;          // activation row stride in shared words (8 blocks x 8 + 4: conflict-free fragments)
 
-constexpr int kBlockBytes(int type) { return type == kTypeQ8_0 ? 34 : (type == kTypeQ4_K ? 144 : 210); }
-constexpr int kBlockElems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
+constexpr __host__ __device__ int kBlockBytes(int type) { return type == kTypeQ8_0 ? 34 : (type == kTypeQ4_K ? 144 : 210); }
+constexpr __host__ __device__ int kBlockElems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
 // bytes of one stage of one weight row, and the shared row stride in words
-constexpr int kStageBytes(int type) { return type == kTypeQ8_0 ? 8 * 34 : (type == kTypeQ4_K ? 144 : 210); }
-constexpr int kWsw(int type) { return type == kTypeQ8_0 ? 68 : (type == kTypeQ4_K ? 36 : 60); }
+constexpr __host__ __device__ int kStageBytes(int type) { return type == kTypeQ8_0 ? 8 * 34 : (type == kTypeQ4_K ? 144 : 210); }
+constexpr __host__ __device__ int kWsw(int type) { return type == kTypeQ8_0 ? 68 : (type == kTypeQ4_K ? 36 : 60); }
 
 struct Params {
     const std::uint8_t* w;
