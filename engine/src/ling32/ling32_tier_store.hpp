@@ -24,7 +24,7 @@ struct StoreOptions {
     bool zero_copy = false;        // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
     bool verify = true;            // compare a few slabs of every loaded tier with the file after the start-up fill
     int prefill_budget = 192;      // experts per layer prefetched for a batch (ranked union)
-    int prefill_min_batch = 32;    // a batch of fewer tokens is not prefetched (measured: a 47-token prompt prefilled 30 % slower with union prefetch)
+    int prefill_min_batch = 128;   // a batch of fewer tokens is not prefetched (measured: 47-68 token prompts prefilled 27 % slower with the union prefetch, a 391-token one 6 % faster)
     bool quiet = false;
 };
 
