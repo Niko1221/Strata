@@ -99,8 +99,11 @@ struct Ling32Engine::Impl {
     int* h_out = nullptr;                        // pinned copy of the result record (16 ints)
     int h_dnext = 0;
     bool upd_hook = false, upd_skip = false;     // forward(): append the drafter update after the body (prefill), unless this chunk is outside the drafter's window
+    float* tapn = nullptr;                       // scratch for a tap that goes through the final norm
     void copy_tap(int j, int N) {
-        cudaMemcpy2DAsync(taps + static_cast<size_t>(j) * D, static_cast<size_t>(c.D) * sizeof(float) * dfly.taps().size(), x, static_cast<size_t>(D) * sizeof(float), static_cast<size_t>(D) * sizeof(float), N,
+        const float* src = x;
+        if ((sp.tap_norm >> j) & 1) { gpu::rmsnorm(x, m.final_norm, c.eps, tapn, N, D, st); src = tapn; }
+        cudaMemcpy2DAsync(taps + static_cast<size_t>(j) * D, static_cast<size_t>(c.D) * sizeof(float) * dfly.taps().size(), src, static_cast<size_t>(D) * sizeof(float), static_cast<size_t>(D) * sizeof(float), N,
                           cudaMemcpyDeviceToDevice, st);
     }
     void enqueue_cycle(int N);
@@ -233,7 +236,7 @@ struct Ling32Engine::Impl {
         graphs.clear();
         gpu::moe_tc_free(tcw);
         dfly.destroy();
-        f(taps); f(snapS); f(snapH); f(tv); f(ti);
+        f(taps); f(tapn); f(snapS); f(snapH); f(tv); f(ti);
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         f(d_pos);
         f(ysh);
@@ -614,6 +617,25 @@ void Ling32Engine::checkpoint() {
 // ================================================================================================ speculative decoding (DFly)
 DflyDrafter* Ling32Engine::drafter() { return p_ ? &p_->dfly : nullptr; }
 
+bool Ling32Engine::debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err) {
+    Impl& I = *p_;
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    const int D = m_->cfg.D, nt = static_cast<int>(m_->dfl.taps.size());
+    reset();
+    taps.clear();
+    hfin.clear();
+    for (int t0 = 0; t0 < n; t0 += I.Nmax) {
+        const int nn = std::min(I.Nmax, n - t0);
+        if (!forward(ids + t0, nn, nn, nullptr, err)) return false;
+        const size_t a = taps.size(), b = hfin.size();
+        taps.resize(a + static_cast<size_t>(nn) * nt * D);
+        hfin.resize(b + static_cast<size_t>(nn) * D);
+        cudaMemcpy(taps.data() + a, I.taps, static_cast<size_t>(nn) * nt * D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hfin.data() + b, I.h, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    return true;
+}
+
 void Ling32Engine::spec_shutdown() {
     if (!p_) return;
     Impl& I = *p_;
@@ -624,7 +646,7 @@ void Ling32Engine::spec_shutdown() {
     for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
     I.dfly.destroy();
     auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
-    f(I.taps); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
+    f(I.taps); f(I.tapn); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
     if (I.h_out) { cudaFreeHost(I.h_out); I.h_out = nullptr; }
     I.taps_on = false;
     spec_on_ = false;
@@ -646,7 +668,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     I.snap_slots = I.sB;
     I.ext_len = 3 + I.sB + 1;
     I.Kt = p.temp > 0.0f ? std::max(1, std::min(p.top_k, 64)) : 1;
-    bool ok = I.alloc(I.taps, static_cast<size_t>(I.Nmax) * nt * c.D, err) && I.alloc(I.snapS, static_cast<size_t>(I.n_kda) * I.snap_slots * I.S_sz, err) &&
+    bool ok = I.alloc(I.tapn, static_cast<size_t>(I.Nmax) * c.D, err) && I.alloc(I.taps, static_cast<size_t>(I.Nmax) * nt * c.D, err) && I.alloc(I.snapS, static_cast<size_t>(I.n_kda) * I.snap_slots * I.S_sz, err) &&
               I.alloc(I.snapH, static_cast<size_t>(I.n_kda) * 3 * I.C * I.ext_len, err) && I.alloc(I.tv, static_cast<size_t>(I.sB + 1) * 64, err) && I.alloc(I.ti, static_cast<size_t>(I.sB + 1) * 64, err) &&
               cu(cudaMallocHost(reinterpret_cast<void**>(&I.h_out), 16 * sizeof(int)), "pinned", err);
     if (!ok) return false;

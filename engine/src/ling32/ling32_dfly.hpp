@@ -35,6 +35,7 @@ struct SpecParams {
     int ctx_window = 512;          // conditioning rows the drafter attends to (0 = all rows kept)
     bool rerank = true;            // rescore the 64 screen candidates with the exact lm_head rows
     int tap_after = 1;             // 1: the residual after the tap layer (default), 0: the residual entering it
+    int tap_norm = 0;              // bit j: tap j goes through the target's final RMSNorm first (HF output_hidden_states applies it to the last layer's output)
     int snap_slots = 0;            // set by the engine
 };
 
@@ -110,6 +111,7 @@ public:
     // debug / tests (blocking): the z block after the five layers, the corrected hidden, the screen logits of the last sweep slot, the cache rows
     bool debug_block(std::vector<float>& z, std::vector<float>& hout, std::vector<float>& conf, std::vector<float>& screen_last);
     bool debug_cache(int layer, int rows, std::vector<float>& out);
+    int cache_len();                                  // blocking
     SpecParams params;
     bool debug_keep = false;                          // keep the per-slot hidden / screen logits for debug_block
 

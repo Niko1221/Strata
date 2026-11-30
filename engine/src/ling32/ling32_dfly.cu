@@ -592,6 +592,13 @@ bool DflyDrafter::debug_block(std::vector<float>& z, std::vector<float>& hout, s
     return cudaGetLastError() == cudaSuccess;
 }
 
+int DflyDrafter::cache_len() {
+    cudaStreamSynchronize(st_);
+    SpecDevState hs;
+    cudaMemcpy(&hs, d_st_, sizeof hs, cudaMemcpyDeviceToHost);
+    return hs.len;
+}
+
 bool DflyDrafter::debug_cache(int layer, int rows, std::vector<float>& out) {
     cudaStreamSynchronize(st_);
     out.resize(static_cast<size_t>(rows) * (KL_ + rope_));

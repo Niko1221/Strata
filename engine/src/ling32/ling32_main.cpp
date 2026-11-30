@@ -132,7 +132,9 @@ struct RunOpts {
     int spec_ctx = 512;                 // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
-    std::string spec_sweep;             // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
+    std::string dump_cache;             // --dump-cache DIR (spec generation from --ids / --tokens): the drafter's cache rows of layers 0 and 4 after the run + the full token sequence
+    std::string dump_taps;            // --dump-taps DIR (with --spec dfly and --ids / --tokens): taps.f32 [n][5][D], hfin.f32 [n][D], ids.i32
+    std::string spec_sweep;            // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
     std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
     float spec_oracle_err = 0.3f;
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
@@ -375,6 +377,7 @@ int cmd_run(const RunOpts& o) {
             else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
             else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
             else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
             else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
             else if (k == "label") label = v;
         }
@@ -397,13 +400,14 @@ int cmd_run(const RunOpts& o) {
         else sweep.push_back("");
         for (const std::string& entry : sweep) {
         std::string label;
-        if (o.spec) { if (!init_spec(spec_params(entry, label))) return 1; }
+        if (entry.find("spec=off") != std::string::npos) { E.spec_shutdown(); label = "base"; }   // the no-spec baseline of the same process
+        else if (o.spec) { if (!init_spec(spec_params(entry, label))) return 1; }
         const std::string outdir = sweep.size() > 1 ? o.out + "/" + label : o.out;
         if (sweep.size() > 1) std::printf("=== spec config %s\n", label.c_str());
         std::filesystem::create_directories(outdir);
         std::ifstream jf(o.genjobs);
         std::string line;
-        long tot_tok = 0, tot_cyc = 0, tot_dr = 0, tot_acc = 0;
+        long tot_tok = 0, tot_cyc = 0, tot_dr = 0, tot_acc = 0, tot_hist[17] = {};
         double tot_s = 0;
         while (std::getline(jf, line)) {
             if (line.find('{') == std::string::npos) continue;
@@ -444,7 +448,15 @@ int cmd_run(const RunOpts& o) {
             std::printf("\n");
             tot_tok += static_cast<long>(gen_ids.size());
             tot_s += t_gen;
-            tot_cyc += ss.cycles; tot_dr += ss.drafted; tot_acc += ss.accepted;
+            tot_cyc += ss.cycles; tot_dr += ss.drafted; tot_acc += ss.accepted; for (int hh = 0; hh < 17; ++hh) tot_hist[hh] += ss.pos_hit[hh];
+        }
+        if (E.spec_active() && tot_cyc) {   // per-slot acceptance given all earlier slots accepted: P(a >= k + 1 | a >= k)
+            std::printf("accepted-length histogram (a = 0..8):");
+            for (int hh = 0; hh < 9; ++hh) std::printf(" %ld", tot_hist[hh]);
+            std::printf("\nper-slot conditional acceptance:");
+            long ge = tot_cyc;
+            for (int k = 0; k < 8; ++k) { long ge2 = 0; for (int hh = k + 1; hh < 17; ++hh) ge2 += tot_hist[hh]; std::printf(" %.2f", ge ? static_cast<double>(ge2) / ge : 0.0); ge = ge2; }
+            std::printf("\n");
         }
         std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
         if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
@@ -625,6 +637,16 @@ int cmd_run(const RunOpts& o) {
         std::printf("invariance: %d of %d rows bit-identical (N=1 steps vs one N=%d batch), worst |dlogit| %.3e\n", same, K, K, worst);
         return 0;
     }
+    if (E.spec_active() && !o.dump_taps.empty()) {   // the tap rows and final hidden rows of a token sequence (offline drafter experiments)
+        std::vector<float> tp, hf;
+        if (!E.debug_taps(ids.data(), static_cast<int>(ids.size()), tp, hf, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::filesystem::create_directories(o.dump_taps);
+        std::ofstream(o.dump_taps + "/taps.f32", std::ios::binary).write(reinterpret_cast<const char*>(tp.data()), static_cast<std::streamsize>(tp.size() * 4));
+        std::ofstream(o.dump_taps + "/hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
+        std::ofstream(o.dump_taps + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
+        std::printf("dumped %zu positions to %s\n", ids.size(), o.dump_taps.c_str());
+        return 0;
+    }
     if (E.spec_active()) {
         std::vector<int> out;
         double t_pre = 0, t_gen = 0;
@@ -646,6 +668,20 @@ int cmd_run(const RunOpts& o) {
         for (int t : out) std::printf(" %d", t);
         std::printf("\n");
         print_spec_stats(E.spec_stats(), t_gen, out.size());
+        if (!o.dump_cache.empty()) {   // the drafter cache against the rows a plain pass over the same tokens would produce (checked offline)
+            DflyDrafter* dr = E.drafter();
+            const int len = dr->cache_len();
+            std::filesystem::create_directories(o.dump_cache);
+            std::vector<int> all = ids;
+            all.insert(all.end(), out.begin(), out.end());
+            for (int li : {0, 4}) {
+                std::vector<float> rows;
+                dr->debug_cache(li, len, rows);
+                std::ofstream(o.dump_cache + "/cache" + std::to_string(li) + ".f32", std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * 4));
+            }
+            std::ofstream(o.dump_cache + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(all.data()), static_cast<std::streamsize>(all.size() * 4));
+            std::printf("drafter cache: %d rows after %zu prompt + %zu generated tokens (engine position %d)\n", len, ids.size(), out.size(), E.pos());
+        }
         return 0;
     }
     if (o.dist_n > 0) {   // the same histogram from the baseline sampler (one process, one seed stream)
@@ -756,6 +792,8 @@ int main(int argc, char** argv) {
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--spec-oracle") o.spec_oracle = nx();
         else if (a == "--spec-sweep") o.spec_sweep = nx();
+        else if (a == "--dump-taps") o.dump_taps = nx();
+        else if (a == "--dump-cache") o.dump_cache = nx();
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
