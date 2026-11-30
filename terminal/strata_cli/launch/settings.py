@@ -468,6 +468,9 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         if k == "STRATA_INK_TAIL_SKIP" and v in ("turbo", "turbo-max"):
             parts.append("--" + v)                      # the copyable line says --turbo / --turbo-max, as typed
             continue
+        if k == "STRATA_INK_FAST_KERNELS" and v == "1":
+            parts.append("--fast-kernels")               # the copyable line says --fast-kernels, as typed
+            continue
         parts.append(f"--set {k[2:] if k.startswith('--') else k}={v}" if v else f"--set {k[2:] if k.startswith('--') else k}")
     return " ".join(parts)
 
