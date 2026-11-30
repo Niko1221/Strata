@@ -144,6 +144,12 @@ if(STRATA_BUILD_TESTS)
                        strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_attention_window_parity COMMAND hy4_flash_attention_window_parity)
   set_tests_properties(hy4_flash_attention_window_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # black-box timing / accuracy of the public mla_attention(...) interface (not a ctest: run by hand)
+  add_executable(hy4_flash_mla_bench tests/hy4flash_gguf/mla_bench.cu
+                 src/hy4flash_gguf/attention.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/prefill_moe.cu)
+  target_include_directories(hy4_flash_mla_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hy4_flash_mla_bench PRIVATE strata_hy4_flash_mmq strata_artifact strata_prefill
+                       strata_kernels strata_warnings ${_strata_gpu_runtime_target})
 
   # Compare contiguous and scattered expert slots using identical synthetic weights.
   add_executable(hy4_flash_prefill_slot_parity tests/hy4flash_gguf/prefill_slot_parity.cu
