@@ -469,6 +469,7 @@ static void quick() {
     bit_exact_test("bit-exact batch vs one-token f32 T=16", MlaCacheType::kF32, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token f16 T=16", MlaCacheType::kF16, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token q8 T=8", MlaCacheType::kQ8_0, 32, 8, 900);
+    bit_exact_test("bit-exact N=9 vs N=1, f32, 4096 rows", MlaCacheType::kF32, 32, 9, 4096);
     bit_exact_test("bit-exact f16 per-query n_kv + window", MlaCacheType::kF16, 32, 12, 1500, true);
     bit_exact_test("bit-exact f32 per-query n_kv + window", MlaCacheType::kF32, 32, 12, 1500, true);
     graph_test();

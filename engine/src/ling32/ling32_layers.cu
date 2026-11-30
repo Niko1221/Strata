@@ -726,6 +726,9 @@ static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const flo
     a.q_rope = q + nope; a.qr_tok = static_cast<int64_t>(H) * (nope + rope); a.qr_head = nope + rope;
     a.lat = cache; a.type = cache_f32 ? sk::MlaCacheType::kF32 : sk::MlaCacheType::kF16; a.lat_stride = kv_lora + rope;
     a.kv_base_dev = d_pos0; a.max_kv = max_ctx;
+    // Batch invariance: for the batches a verify step uses (up to 16 tokens) the split-K partition is that of a one-token call, so row j of an N-token call is bit-identical
+    // to the one-token call at its position.  Prompt chunks (more tokens) size the partition from the batch instead (the scratch for 16+ tokens x 48 splits would be large).
+    a.bit_exact_per_query = N <= 16;
     a.out = ctx; a.out_tok = static_cast<int64_t>(H) * kv_lora; a.out_head = kv_lora;
     a.precision = mode == 2 ? sk::MlaPrecision::kTcSplit : mode == 3 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kSimt;
     return a;
