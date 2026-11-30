@@ -450,6 +450,8 @@ static void quick() {
     { Case c; c.name = "n_kv capped by q_pos + 1 (decode-equivalent window)"; c.pos_window = true; c.qcap = true; c.window = 0; c.L = 900; c.T = 6; go(c); }
     { Case c; c.name = "slot bitmask, dense"; c.mask = true; c.L = 1200; c.T = 3; go(c); }
     { Case c; c.name = "slot bitmask + sparse list + window (f16)"; c.type = MlaCacheType::kF16; c.mask = true; c.n_sel = 150; c.pos_window = true; c.L = 1300; c.T = 3; go(c); }
+    { Case c; c.name = "window=40 deep in a long cache (tile skipping)"; c.pos_window = true; c.window = 40; c.L = 3000; c.T = 5; go(c); }
+    { Case c; c.name = "window=40, f16, paged, mask"; c.type = MlaCacheType::kF16; c.pos_window = true; c.window = 40; c.page_size = 32; c.mask = true; c.L = 2500; c.T = 3; go(c); }
     { Case c; c.name = "kv_pos + window=100"; c.pos_window = true; c.L = 1100; c.T = 4; go(c); }
     { Case c; c.name = "n_kv per-query device array"; c.nkv_dev_array = true; c.L = 1000; c.T = 8; go(c); }
     { Case c; c.name = "n_kv device scalar"; c.nkv_dev_scalar = true; c.L = 1000; c.T = 2; go(c); }
@@ -467,6 +469,7 @@ static void quick() {
     bit_exact_test("bit-exact batch vs one-token f32 T=16", MlaCacheType::kF32, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token f16 T=16", MlaCacheType::kF16, 32, 16, 2300);
     bit_exact_test("bit-exact batch vs one-token q8 T=8", MlaCacheType::kQ8_0, 32, 8, 900);
+    bit_exact_test("bit-exact N=9 vs N=1, f32, 4096 rows", MlaCacheType::kF32, 32, 9, 4096);
     bit_exact_test("bit-exact f16 per-query n_kv + window", MlaCacheType::kF16, 32, 12, 1500, true);
     bit_exact_test("bit-exact f32 per-query n_kv + window", MlaCacheType::kF32, 32, 12, 1500, true);
     graph_test();
