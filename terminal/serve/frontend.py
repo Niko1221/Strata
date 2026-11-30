@@ -1875,7 +1875,8 @@ class OutputParser:
         # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
-        self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
+        self.rkind = ""              # what opened the call held in the reasoning ("rcall"): "call", "bare", "invoke" or "fc"
+        self.rfc = False             # inside an open `<function_calls>` wrapper in the reasoning (may hold more `<invoke>` calls before `</function_calls>`)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
@@ -2182,6 +2183,7 @@ class OutputParser:
                 if raw:
                     out.append(Event("reasoning", self._track(raw)))
         self.pending = []
+        self.rfc = False
         return out
 
     def _reset_scan(self):
@@ -2569,14 +2571,62 @@ class OutputParser:
             if self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
-                lead = 0 if self.rbare else len(CALL_START)   # #5804: a bare `<function=` call in the reasoning has no wrapper
+                lead = 0 if self.rkind in ("bare", "invoke") else len(FUNCTION_CALLS_START) if self.rkind == "fc" else len(CALL_START)
                 body = self.buf[lead:]
-                end, think = call_end(body, hold=False), body.find(THINK_END)
-                drop = len(CALL_END)
+                think = body.find(THINK_END)
+                # Claude's `<invoke name="T">...</invoke>` dialect inside the reasoning (bare, `<function_calls>` or `<tool_call>`)
+                s = body.lstrip()
+                m_open = _INVOKE_OPEN.match(s) if self.recover else None
+                is_invoke = self.rkind in ("invoke", "fc") or (
+                    self.rkind == "call" and m_open is not None and s[m_open.end():].lstrip(" \t")[:1] in ("", "\n", "<")
+                )
+                if is_invoke:
+                    m_end = _INVOKE_END.search(body)
+                    if m_end is not None and (think < 0 or think >= m_end.end()):
+                        end, drop = m_end.end(), 0
+                        if self.rkind == "call":
+                            rest = body[end:]
+                            tail = rest.lstrip()
+                            if not self._final and len(body) <= RCALL_MAX and (not tail or CALL_END.startswith(tail)):
+                                return out
+                            if tail.startswith(CALL_END):
+                                drop = len(rest) - len(tail) + len(CALL_END)
+                        call = None
+                        try:
+                            if m_open is not None:
+                                name = self.aliases.get(m_open.group(1), m_open.group(1))
+                                if self._callable(name):
+                                    call = parse_tool_call(invoke_to_template(body[:end]), self.schemas.get(name), self.notes, recover=True)
+                                    call.name = name
+                        except (ValueError, AttributeError):
+                            call = None
+                        raw = self.buf[:lead + end + drop]
+                        if call is not None or self.pending:
+                            self.pending.append([raw, call])    # settled by what follows it (see __init__)
+                        else:
+                            out.append(Event("reasoning", self._track(raw)))
+                            self.rfc = False
+                        self.buf = body[end + drop:]
+                        self.state, self.rkind = "reasoning", ""
+                        continue
+                    if think >= 0:                              # the thinking ended inside it: it never was a call
+                        out += self._release(False)
+                        out.append(Event("reasoning", self._track(self.buf[:lead + think])))
+                        self.buf = body[think:]
+                        self.state, self.rkind, self.rfc = "reasoning", "", False
+                    elif len(body) > RCALL_MAX:                 # a tag in the prose that never closes: stop holding the thinking back
+                        out += self._release(False)
+                        out.append(Event("reasoning", self._track(self.buf)))
+                        self.buf = ""
+                        self.state, self.rkind, self.rfc = "reasoning", "", False
+                    else:
+                        return out
+                    continue
+                end, drop = call_end(body, hold=False), len(CALL_END)
                 f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
                 if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
                     end, drop = f, 0
-                if self.rbare:
+                if self.rkind == "bare":
                     end, drop = f, 0                 # ... it ends at its own `</function>`
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
@@ -2594,17 +2644,17 @@ class OutputParser:
                     else:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + drop:]
-                    self.state, self.rbare = "reasoning", False
+                    self.state, self.rkind = "reasoning", ""
                 elif think >= 0:                     # the thinking ended inside it: it never was a call
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:lead + think])))
                     self.buf = body[think:]
-                    self.state, self.rbare = "reasoning", False
+                    self.state, self.rkind, self.rfc = "reasoning", "", False
                 elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
-                    self.state, self.rbare = "reasoning", False
+                    self.state, self.rkind, self.rfc = "reasoning", "", False
                 else:
                     return out
             elif self.state == "reasoning":
@@ -2617,17 +2667,41 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
+                    if self.rfc:
+                        if self.buf.startswith(FUNCTION_CALLS_END):
+                            self.pending[-1][0] += FUNCTION_CALLS_END
+                            self.buf = self.buf[len(FUNCTION_CALLS_END):]
+                            self.rfc = False
+                            continue
+                        if self.buf.startswith("<invoke "):
+                            m = _INVOKE_OPEN.match(self.buf)
+                            if m:
+                                if self._callable(m.group(1)):
+                                    self.state, self.rkind = "rcall", "invoke"
+                                    continue
+                            elif _INVOKE_PART.match(self.buf) and "\n" not in self.buf:
+                                return out
+                        if FUNCTION_CALLS_END.startswith(self.buf) or "<invoke ".startswith(self.buf):
+                            return out
                     bare = self._bare_in_reasoning() if self.recover and self.schemas else None
+                    dialect = self._dialect_opener() if self.recover and self.schemas else None
                     if self.buf.startswith(CALL_START):
-                        self.state = "rcall"
+                        self.state, self.rkind, self.rfc = "rcall", "call", False
                     elif bare is not None and bare[0] == 0:          # #5804: a bare `<function=` call after a call
                         if not bare[1]:
                             return out
-                        self.state, self.rbare = "rcall", True
+                        self.state, self.rkind, self.rfc = "rcall", "bare", False
+                    elif dialect is not None and dialect[0] == 0:    # #6022: `<function_calls>` / bare `<invoke>` after a call
+                        if dialect[1] == "hold":
+                            return out
+                        self.state, self.rkind = "rcall", dialect[1]
+                        self.rfc = dialect[1] == "fc"
                     elif self.buf.startswith(THINK_END):
                         out += self._release(True)
                     elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
-                            or (bare is None and self.recover and self.schemas and FUNC_START.startswith(self.buf)):
+                            or (self.recover and self.schemas and (
+                                (bare is None and FUNC_START.startswith(self.buf))
+                                or (dialect is None and (FUNCTION_CALLS_START.startswith(self.buf) or "<invoke ".startswith(self.buf))))):
                         return out
                     else:
                         out += self._release(False)
@@ -2635,28 +2709,40 @@ class OutputParser:
                 i = self.buf.find(THINK_END)
                 tool = self.buf.find(CALL_START) if self.schemas else -1
                 bare = self._bare_in_reasoning() if self.recover and self.schemas else None
-                if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool):
+                dialect = self._dialect_opener() if self.recover and self.schemas else None
+                if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool) and (dialect is None or bare[0] < dialect[0]):
                     # #5804 (recover): a declared tool's `<function=NAME>` at the start of a line, outside code, is a call in the reasoning too
                     if bare[0]:
                         out.append(Event("reasoning", self._track(self.buf[:bare[0]])))
                         self.buf = self.buf[bare[0]:]
                     if not bare[1]:                  # the name has not arrived: held
                         return out
-                    self.state, self.rbare = "rcall", True
+                    self.state, self.rkind = "rcall", "bare"
+                    continue
+                if dialect is not None and (i < 0 or dialect[0] < i) and (tool < 0 or dialect[0] < tool) and (bare is None or dialect[0] < bare[0]):
+                    # #6022 (recover): Claude's `<function_calls>` / bare `<invoke name="T">` at the start of a line, outside code, in the reasoning
+                    p, what = dialect
+                    if p:
+                        out.append(Event("reasoning", self._track(self.buf[:p])))
+                        self.buf = self.buf[p:]
+                    if what == "hold":               # the opener or its name has not arrived: held
+                        return out
+                    self.state, self.rkind = "rcall", what
+                    self.rfc = what == "fc"
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
                     if self._opener_ok():
                         self.buf = self.buf[tool:]
-                        self.state = "rcall"
+                        self.state, self.rkind = "rcall", "call"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
                         out.append(Event("reasoning", self._track(CALL_START)))
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, ((THINK_END, CALL_START, FUNC_START) if self.recover else (THINK_END, CALL_START))
-                                      if self.schemas else (THINK_END,))
+                    tags = (THINK_END, CALL_START, FUNC_START, FUNCTION_CALLS_START, "<invoke ") if self.recover else (THINK_END, CALL_START)
+                    keep = self._hold(self.buf, tags if self.schemas else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -2974,10 +3060,10 @@ class OutputParser:
             out += self.feed("")
         # The final feed may compact a still-incomplete streamed call again.
         self._restore_scan_body()
-        if self.state == "rcall" and reason in (None, "stop"):
+        if self.state == "rcall" and self.rkind in ("call", "bare") and reason in (None, "stop"):
             # #4427: a call in the reasoning whose `</function>` is the end of the output (the `</tool_call>` left out)
             # is as whole as one in the answer: it waits for the turn's end like the others
-            body = self.buf[0 if self.rbare else len(CALL_START):]
+            body = self.buf[0 if self.rkind == "bare" else len(CALL_START):]
             f = function_end(body)
             name = body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else ""
             name = self.aliases.get(name, name)
@@ -2986,7 +3072,7 @@ class OutputParser:
                     call = parse_tool_call(body[:f], self.schemas.get(name), self.notes, recover=self.recover)
                     call.name = name
                     self.pending.append([self.buf, call])
-                    self.buf, self.state, self.rbare = "", "reasoning", False
+                    self.buf, self.state, self.rkind = "", "reasoning", ""
                 except ValueError:
                     pass
         if self.pending:
@@ -3026,6 +3112,8 @@ class OutputParser:
             text = CALL_START + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
             out.append(Event(kind, text))
             self.buf = ""
+            if self.state == "rcall":
+                self.state, self.rkind, self.rfc = "reasoning", "", False
         return out
 
     def _finish_call(self, body: str) -> list[Event]:
