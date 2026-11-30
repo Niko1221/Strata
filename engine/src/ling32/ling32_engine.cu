@@ -614,9 +614,26 @@ void Ling32Engine::checkpoint() {
 // ================================================================================================ speculative decoding (DFly)
 DflyDrafter* Ling32Engine::drafter() { return p_ ? &p_->dfly : nullptr; }
 
+void Ling32Engine::spec_shutdown() {
+    if (!p_) return;
+    Impl& I = *p_;
+    cudaStreamSynchronize(I.st);
+    for (auto it = I.graphs.begin(); it != I.graphs.end();) {   // the speculative cycle graphs (key >= 2^40) refer to the buffers freed below
+        if (it->first >= (1L << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
+    }
+    for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
+    I.dfly.destroy();
+    auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
+    f(I.taps); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
+    if (I.h_out) { cudaFreeHost(I.h_out); I.h_out = nullptr; }
+    I.taps_on = false;
+    spec_on_ = false;
+}
+
 bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     Impl& I = *p_;
     const Cfg& c = m_->cfg;
+    if (spec_on_) spec_shutdown();
     if (!m_->dfl.loaded) { err = "speculative decoding needs the drafter (load the model with load_dfly)"; return false; }
     I.sp = p;
     I.sB = std::min(p.block, m_->dfl.B);

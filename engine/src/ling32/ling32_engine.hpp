@@ -82,6 +82,7 @@ public:
     // the committed tokens (accepted drafts then the bonus token).  Output tokens: first token, then the cycles' tokens in order.
     bool spec_init(const SpecParams& p, std::string& err);
     bool spec_active() const { return spec_on_; }
+    void spec_shutdown();                 // free the drafter / snapshots (spec_init may be called again with other parameters)
     bool spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err);
     bool spec_cycle(std::vector<int>& committed, std::string& err);
     const SpecStats& spec_stats() const { return sstats_; }

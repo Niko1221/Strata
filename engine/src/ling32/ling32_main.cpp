@@ -132,7 +132,8 @@ struct RunOpts {
     int spec_ctx = 512;                 // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
-    std::string spec_oracle;            // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
+    std::string spec_sweep;             // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
+    std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
     float spec_oracle_err = 0.3f;
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
@@ -357,19 +358,52 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
-    if (o.spec && o.jobs.empty()) {
+    // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
+    auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
         sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
         sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap;
-        if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return 1; }
+        std::stringstream es(entry);
+        std::string kv;
+        label.clear();
+        while (std::getline(es, kv, ',')) {
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "tap") sp.tap_after = v == "in" ? 0 : 1;
+            else if (k == "ctx") sp.ctx_window = std::atoi(v.c_str());
+            else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
+            else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "label") label = v;
+        }
+        if (label.empty()) { label = entry; for (char& ch : label) if (ch == ',' || ch == '=') ch = '_'; }
+        return sp;
+    };
+    auto init_spec = [&](const SpecParams& sp) -> bool {
+        if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
         std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
                     sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
+        return true;
+    };
+    if (o.spec && o.jobs.empty() && o.genjobs.empty()) {
+        std::string lbl;
+        if (!init_spec(spec_params("", lbl))) return 1;
     }
-    if (!o.genjobs.empty()) {   // continuation only, spec on or off: {"id","prompt_ids","gen"} per line -> DIR/<id>.gen.json
-        std::filesystem::create_directories(o.out);
+    if (!o.genjobs.empty()) {   // continuation only, spec on or off: {"id","prompt_ids","gen"} per line -> DIR/<id>.gen.json (one directory per --spec-sweep entry)
+        std::vector<std::string> sweep;
+        if (o.spec && !o.spec_sweep.empty()) { std::stringstream ss(o.spec_sweep); std::string t; while (std::getline(ss, t, ';')) if (!t.empty()) sweep.push_back(t); }
+        else sweep.push_back("");
+        for (const std::string& entry : sweep) {
+        std::string label;
+        if (o.spec) { if (!init_spec(spec_params(entry, label))) return 1; }
+        const std::string outdir = sweep.size() > 1 ? o.out + "/" + label : o.out;
+        if (sweep.size() > 1) std::printf("=== spec config %s\n", label.c_str());
+        std::filesystem::create_directories(outdir);
         std::ifstream jf(o.genjobs);
         std::string line;
-        long tot_tok = 0;
+        long tot_tok = 0, tot_cyc = 0, tot_dr = 0, tot_acc = 0;
         double tot_s = 0;
         while (std::getline(jf, line)) {
             if (line.find('{') == std::string::npos) continue;
@@ -404,14 +438,18 @@ int cmd_run(const RunOpts& o) {
                << ss.acceptance() << ",\"drafted\":" << ss.drafted << ",\"accepted\":" << ss.accepted << ",\"gen_ids\":[";
             for (size_t i = 0; i < gen_ids.size(); ++i) js << (i ? "," : "") << gen_ids[i];
             js << "]}\n";
-            write_text(std::filesystem::path(o.out) / (id + ".gen.json"), js.str());
+            write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
             std::printf("job %-12s prompt %5zu tok: prefill %.2f s, generated %zu tokens at %.1f tok/s", id.c_str(), prompt.size(), t_pre, gen_ids.size(), gen_ids.size() / std::max(1e-9, t_gen));
             if (E.spec_active()) std::printf("  | %.2f tok/verify, acceptance %.3f", ss.tokens_per_verify(), ss.acceptance());
             std::printf("\n");
             tot_tok += static_cast<long>(gen_ids.size());
             tot_s += t_gen;
+            tot_cyc += ss.cycles; tot_dr += ss.drafted; tot_acc += ss.accepted;
         }
-        std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)\n", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
+        std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
+        if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
+        std::printf("\n");
+        }
         return 0;
     }
 
@@ -717,6 +755,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--spec-oracle") o.spec_oracle = nx();
+        else if (a == "--spec-sweep") o.spec_sweep = nx();
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
