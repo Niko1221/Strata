@@ -3,7 +3,6 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/model_file.hpp"
-#include "strata/kernels/native_mmvq.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -22,9 +21,6 @@ int main(int argc,char** argv) {
         while(input>>value)tokens.push_back(value);
         const int prefix=std::atoi(argv[5]),window=std::atoi(argv[6]);
         if(prefix<1 || prefix>=(int)tokens.size() || window<1 || window>8)return 2;
-        strata::kernels::native_mmvq_set_q6_c50(true);
-        strata::kernels::native_mmvq_set_multi_exact(false);
-        strata::kernels::native_mmvq_set_rows(2);
         strata::hy4_flash::KvCache kv;
         if(!strata::hy4_flash::kv_cache_init(kv,g.trunk_blocks,g.kv_lora_rank,g.rope_dim,8192,err))throw std::runtime_error(err);
         strata::hy4_flash::DenseResidency dense;

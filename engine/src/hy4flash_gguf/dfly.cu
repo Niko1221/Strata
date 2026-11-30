@@ -6,11 +6,9 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -483,7 +481,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: the target's token_embd/output are not [n_embd, vocab]";
         return false;
     }
-    if (tw.output_type != 30 && !kernels::native_mmvq_supported(tw.output_type)) {
+    if (tw.output_type != 30 && !own::mmvq_supported(tw.output_type)) {
         err = "dfly bind: the target's output type " + std::to_string(tw.output_type) + " has no matvec";
         return false;
     }
@@ -537,8 +535,8 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.x, f4((long long) W * n)}, {(void**) &m.u, f4((long long) W * n)},
         {(void**) &m.attn_out, f4((long long) W * n)}, {(void**) &m.t, f4((long long) W * n)},
         {(void**) &m.ffn_out, f4((long long) W * n)}, {(void**) &m.hs, f4((long long) W * n)},
-        {&m.u_q8, kernels::native_q8_1_bytes_wide(n, W)}, {&m.t_q8, kernels::native_q8_1_bytes_wide(n, W)},
-        {(void**) &m.f_in, f4(2 * n)}, {&m.f_q8, kernels::native_q8_1_bytes_wide(2 * n, 1)},
+        {&m.u_q8, own::act_size(n, W)}, {&m.t_q8, own::act_size(n, W)},
+        {(void**) &m.f_in, f4(2 * n)}, {&m.f_q8, own::act_size(2 * n, 1)},
         {(void**) &m.f_delta, f4(n)},
         {&m.proj_sc, mla_project_scratch_bytes(n, m.q_lora, m.kv_lora, m.qk, m.n_rot, m.n_head, W)},
         {&m.abs_sc, mla_absorb_scratch_bytes(m.nope, W, m.n_head)},
@@ -549,11 +547,11 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.kqv, f4((long long) W * m.v_head * m.n_head)},
         {&m.out_sc, mla_output_scratch_bytes(n, m.v_head * m.n_head, W)},
         {(void**) &m.gate, f4((long long) W * m.n_ff)}, {(void**) &m.up, f4((long long) W * m.n_ff)},
-        {&m.ff_q8, kernels::native_q8_1_bytes_wide(m.n_ff, W)},
-        {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, kernels::native_q8_1_bytes_wide(2 * n, 1)},
+        {&m.ff_q8, own::act_size(m.n_ff, W)},
+        {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, own::act_size(2 * n, 1)},
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
-        {&m.cff_q8, kernels::native_q8_1_bytes_wide(m.n_corr, 1)},
-        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, kernels::native_q8_1_bytes_wide(n, 1)},
+        {&m.cff_q8, own::act_size(m.n_corr, 1)},
+        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
         {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
@@ -581,7 +579,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
-        kernels::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
+        own::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
     } catch (const std::exception& e) {
         cudaStreamSynchronize(m.stream);
         m.release_binding();
@@ -663,10 +661,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     };
     // rms + Q8_1, out of place
     const auto norm_q8 = [&](const float* in, const float* wt, float* out, void* q8, int rows, int cols) {
-        if (!kernels::native_rms_norm_quantize_q8_1(in, wt, out, q8, rows, cols, eps, s)) {
-            own::rms_norm_block(in, wt, out, rows, cols, eps, s);
-            kernels::native_quantize_q8_1_wide(out, q8, cols, rows, s);
-        }
+        own::rms_norm_block(in, wt, out, rows, cols, eps, s);
+        own::quantize_act(out, q8, cols, rows, s);
     };
     const auto F = [&](int gi) { return (const float*) glob[gi].p; };
 
@@ -686,15 +682,15 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
 
     // ---- x = E([anchor, MASK x k]); fusion into row 0 only
-    kernels::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
     check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
     for (int j = 1; j < w; ++j)
         check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
               "mask embedding");
     own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
     own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-    kernels::native_quantize_q8_1_wide(f_in, f_q8, 2 * n, 1, s);
-    kernels::native_mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
+    own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+    own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
     gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
 
     // ---- five layers
@@ -741,13 +737,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         // the MLP: no post-FFN norm, so not dense_ffn
         norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
         if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
-            !kernels::native_mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
+            !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
                                        w, s)) {
-            kernels::native_mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
-            kernels::native_mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
+            own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
+            own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
         }
-        kernels::native_swiglu_quantize_q8_1(gate, up, ff_q8, n_ff, w, s);
-        kernels::native_mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
+        own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
+        own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
         kernels::add_inplace(x, ffn_out, (int64_t) w * n, s);
     }
     own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
@@ -758,20 +754,20 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         const float* prev = j == 1 ? e0 : eprev;
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-        kernels::native_quantize_q8_1_wide(c_in, c_q8, 2 * n, 1, s);
-        kernels::native_mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-        kernels::native_mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
-        kernels::native_swiglu_quantize_q8_1(cg, cu, cff_q8, n_corr, 1, s);
-        kernels::native_mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+        own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
         check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
         kernels::add_inplace(h_corr, c_delta, n, s);
         if (tw.output_type == 30) {
             // The shared BF16 head consumes the original F32 activation, as in the target.
-            kernels::bf16_gemv_fp32_mmvf_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
+            own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
                                              n, vocab, 1, s);
         } else {
-            kernels::native_quantize_q8_1_wide(h_corr, h_q8, n, 1, s);
-            kernels::native_mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            own::quantize_act(h_corr, h_q8, n, 1, s);
+            own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
         }
         kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
         kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
@@ -780,7 +776,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         if (j < k) {
             row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
                 (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
-            kernels::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
+            own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
         }
     }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");

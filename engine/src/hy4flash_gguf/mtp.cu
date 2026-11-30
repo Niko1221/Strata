@@ -8,10 +8,9 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/round_state.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/native_mmvq.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -401,9 +400,9 @@ struct Mtp::Impl {
     }
     void mm(const float* x, const char* name, float* y, int in, int out, int nt) {
         const int type = types.at(name);
-        if (type == 30) kernels::bf16_gemv_fp32_mmvf_cols(x, weight<uint16_t>(name), y, in, out, nt, stream);
+        if (type == 30) own::bf16_gemv_cols(x, weight<uint16_t>(name), y, in, out, nt, stream);
         else {
-            auto* q = buffer<uint8_t>("mm_q8", kernels::native_q8_1_bytes_wide(in,nt));
+            auto* q = buffer<uint8_t>("mm_q8", own::act_size(in,nt));
             mat_apply(mat_stage(nullptr,x,q,in,nt,stream),type,weight(name),y,in,out,nt,stream);
         }
     }
@@ -446,7 +445,7 @@ struct Mtp::Impl {
         std::vector<int32_t> positions(nt);
         for(int i=0;i<nt;++i) positions[i]=base+i;
         if(!device)check(cudaMemcpyAsync(pos,positions.data(),nt*4,cudaMemcpyHostToDevice,stream));
-        void* q8=buffer<uint8_t>("cur_q8",kernels::native_q8_1_bytes_wide(d,nt));
+        void* q8=buffer<uint8_t>("cur_q8",own::act_size(d,nt));
         MatIn current=mat_stage(nullptr,cur,q8,d,nt,stream);
         void* psc=buffer<uint8_t>("project",mla_project_scratch_bytes(d,g.q_lora_rank,g.kv_lora_rank,g.qk_head_dim,g.rope_dim,nh,nt));
         MlaProjected pj{};
@@ -540,9 +539,9 @@ struct Mtp::Impl {
         if(logits || device_draft) {
             float* logit=buffer("logits",g.vocab_size);
             const float* last=state+(nt-1)*d;
-            if(output_type==30)kernels::bf16_gemv_fp32_mmvf(last,static_cast<const uint16_t*>(output),logit,d,g.vocab_size,stream);
-            else {void* q=buffer<uint8_t>("head_q8",kernels::native_q8_1_bytes(d,1));
-                kernels::native_quantize_q8_1(last,q,d,1,stream);kernels::native_mmvq(output_type,output,q,logit,d,g.vocab_size,1,stream);}
+            if(output_type==30)own::bf16_gemv(last,static_cast<const uint16_t*>(output),logit,d,g.vocab_size,stream);
+            else {void* q=buffer<uint8_t>("head_q8",own::act_size(d,1));
+                own::quantize_act(last,q,d,1,stream);own::mmvq(output_type,output,q,logit,d,g.vocab_size,1,stream);}
             if(device_draft){device_pick(logit,g.vocab_size,buffer<PickPart>("pick_parts",64),scratch.at("chain_token").as<int>(),chain_output,stream);
                 draft_advance_k<<<1,1,0,stream>>>(pos,scratch.at("chain_len").as<int>());}
             else {logits->resize(g.vocab_size);check(cudaMemcpyAsync(logits->data(),logit,(std::size_t)g.vocab_size*4,cudaMemcpyDeviceToHost,stream));}

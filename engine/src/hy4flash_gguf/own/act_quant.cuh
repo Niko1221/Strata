@@ -20,28 +20,40 @@ __device__ __forceinline__ float round_half_away_dev(float v) {
     return v >= 0.0f ? floorf(__fadd_rn(v, 0.5f)) : -floorf(__fadd_rn(-v, 0.5f));
 }
 
+/// THE ONE PLACE the stored `s` field of a block is formed (rule D: the float32 sum of the ORIGINAL values, added in
+/// index order). v: the 32 values, q: their 32 quants, d: the stored scale. A change of the rule (a sum made from the
+/// integers, say) is a change of this function and of act_format.hpp's quantize_act_block, nowhere else.
+__device__ __forceinline__ float act_sum_field(const float (&v)[32], const int (&q)[32], float d) {
+    (void) q;
+    (void) d;
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s = __fadd_rn(s, v[i]);
+    return s;
+}
+
 /// Quantise the 32 values v[0..31] into *out (rule D). `v` must be a fully unrolled register array.
 __device__ __forceinline__ void quantize_block_regs(const float (&v)[32], ActBlock* out) {
     float amax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
     const float id = amax > 0.0f ? __fdiv_rn(127.0f, amax) : 0.0f;
-    float s = 0.0f;
+    int q[32];
     int packed[8];
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
         unsigned word = 0;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const float x = v[4 * w + b];
-            s = __fadd_rn(s, x);
-            float r = round_half_away_dev(__fmul_rn(x, id));
+            float r = round_half_away_dev(__fmul_rn(v[4 * w + b], id));
             r = fminf(127.0f, fmaxf(-127.0f, r));
-            word |= (static_cast<unsigned>(static_cast<int>(r)) & 0xffu) << (8 * b);
+            q[4 * w + b] = static_cast<int>(r);
+            word |= (static_cast<unsigned>(q[4 * w + b]) & 0xffu) << (8 * b);
         }
         packed[w] = static_cast<int>(word);
     }
     const float d = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
+    const float s = act_sum_field(v, q, d);
     // d, s, then the 32 int8: 40 bytes, 4-byte aligned (the engine's buffers are at least that).
     int* o = reinterpret_cast<int*>(out);
     o[0] = __float_as_int(d);
