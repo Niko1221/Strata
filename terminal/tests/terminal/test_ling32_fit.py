@@ -1,0 +1,172 @@
+"""Ling-3.2-Air memory-tier fit rule (strata_control/ling32_fit.py), pinned two ways:
+
+1. against the ENGINE's planner: tests/data/ling32_fit_cases.json holds 328 cases (8..128 GiB cards, 8..256 GiB RAM, every --tier, budgets, contexts, prefetch off) whose
+   expected values come from compiling engine/include/strata/ling32/ling32_tier_planner.hpp and running it over Section 3 of the real SQ-96 file; the Python twin must agree on
+   every field of every case (same style as test_hy4_squant_fit.py: a table of hardware classes and the answer the engine gives);
+2. against the numbers P2-RESULTS.md reports for the real file (24 GB + 16 GB RAM: Mode C, 93 ranks...), and the hardware classes of the task (8 / 12 / 16 / 24 / 32 / 48 / 96 GB
+   cards, 16..256 GB RAM, unified-memory boxes: DGX Spark, Strix Halo).
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+from strata_control import ling32_fit as F
+
+CASES = json.loads((Path(__file__).resolve().parents[1] / "data" / "ling32_fit_cases.json").read_text(encoding="utf-8"))
+GIB = F.GIB
+
+
+def test_rank_table_is_the_real_one():
+    rt = F.rank_table()
+    # "TABLE total=82492784640 max_slab=6045696 min_slab=3096576 n_moe=40 prefix125=21322874880" from the engine's build_rank_table over Section 3
+    assert rt.n_exp == 512 and rt.total == 82_492_784_640 and rt.max_slab == 6_045_696 and rt.min_slab == 3_096_576
+    assert rt.bytes_of_ranks(125) == 21_322_874_880
+    assert CASES["table"].split()[1:] == ["total=%d" % rt.total, "max_slab=%d" % rt.max_slab, "min_slab=%d" % rt.min_slab, "n_moe=40", "prefix125=%d" % rt.bytes_of_ranks(125)]
+    # Section 4 is the whole file but the headers: 86,845,456,384 B = trunk + lookahead + experts + the small sections
+    assert rt.total < F.FILE_BYTES
+    # ranks are not equal (rank 0 is the heaviest: 156.1 MiB over the 40 layers, rank 511 the lightest: 120.9 MiB, P2-RESULTS.md)
+    assert abs(rt.prefix[1] / 1048576 - 156.1) < 0.1 and abs((rt.prefix[512] - rt.prefix[511]) / 1048576 - 120.9) < 0.1
+
+
+@pytest.mark.parametrize("case", CASES["cases"], ids=lambda c: "v%.0f-r%.0f-%s-c%d-vb%.0f-rb%.0f-t%d-p%d" % (c["hw"]["vram_bytes"] / GIB, c["hw"]["ram_bytes"] / GIB, c["tier"], c["ctx"], c["vram_budget"] / GIB,
+                                                                                                           c["ram_budget"] / GIB, c["turbo"], c["prefetch"]))
+def test_python_planner_equals_engine_planner(case):
+    got = F.plan_tier(case["hw"]["vram_bytes"], case["hw"]["ram_bytes"], tier=case["tier"], vram_budget=case["vram_budget"], ram_budget=case["ram_budget"], turbo_ssd=case["turbo"],
+                      prefetch=case["prefetch"], ctx=case["ctx"], chunk=case["chunk"])
+    for k, want in case["expect"].items():
+        assert got[k] == want, f"{k}: python {got[k]!r}, engine {want!r}"
+    assert (got["error"] != "") == (case["error"] != "")
+    if case["error"]:
+        assert got["error"] == case["error"]
+
+
+def p(vram, ram, **kw):
+    return F.plan(vram, ram, **kw)
+
+
+# ---- the hardware classes of the task: the engine's answer pinned as words ----
+
+def test_card_classes_with_plenty_of_ram():
+    # 96 GB card: everything resident (P2-RESULTS: "96 GB: Mode A")
+    a = p(96, 128)
+    assert a["tier"] == "A" and a["ssd_gb"] == 0 and a["ram_gb"] == 0 and a["vram_ranks"] == 512
+    # 48 GB card + 128 GB RAM: tier B, nothing on the SSD
+    b = p(48, 128)
+    assert b["tier"] == "B" and b["ssd_gb"] == 0 and b["ram_gb"] > 20 and 0 < b["vram_ranks"] < 512
+    # 32 / 24 / 16 / 12 / 8 GB cards with 128 GB RAM: B, and the card holds fewer ranks the smaller it is
+    ranks = [p(v, 128)["vram_ranks"] for v in (48, 32, 24, 16, 12, 8)]
+    assert all(p(v, 128)["tier"] == "B" for v in (32, 24, 16, 12, 8))
+    assert ranks == sorted(ranks, reverse=True) and len(set(ranks)) == len(ranks)
+
+
+def test_p2_results_numbers_for_the_real_file():
+    # P2-RESULTS.md section 2: "32 GB card + 64 GB RAM: Mode B, 136 ranks per layer on the card (21.6 GiB) + 697 slots, 55.2 GiB pinned" (its own chunk/ctx, free memory 31.4 GiB)
+    rt = F.rank_table()
+    # "24 GB + 16 GB RAM: Mode C", "8 GB + 16 GB: Mode C, 7 ranks (1.1 GiB) + 164 slots, SSD 68.6 GiB" (chunk 256, ctx 8192)
+    q = F.plan_tier(8 * GIB, 16 * GIB, chunk=256, ctx=8192)
+    assert q["mode"] == "C" and q["vram_ranks"] == 7 and q["dyn_slots"] == 164
+    assert abs(q["vram_prefix_bytes"] / GIB - 1.1) < 0.1 and abs(q["ssd_bytes"] / GIB - 68.6) < 0.2
+    q = F.plan_tier(24 * GIB, 16 * GIB, chunk=256, ctx=8192)
+    assert q["mode"] == "C" and q["vram_ranks"] == 93 and q["dyn_slots"] == 519
+    assert abs(q["vram_prefix_bytes"] / GIB - 14.8) < 0.1 and abs(q["ssd_bytes"] / GIB - 54.9) < 0.2
+    q = F.plan_tier(int(31.4 * GIB), 64 * GIB, chunk=256, ctx=8192)
+    assert q["mode"] == "B" and q["ssd_bytes"] == 0 and abs(q["vram_prefix_bytes"] / GIB - 21.6) < 0.7
+    assert rt.bytes_of_ranks(512) == rt.total
+
+
+def test_ram_decides_between_b_and_c():
+    # a 24 GB card keeps 88 ranks of 512: the experts that miss it are about 63 GiB; 96 GB RAM holds them (B), 64 GB does not (C, 8 GB from the SSD), and less RAM reads more
+    assert p(24, 96)["tier"] == "B" and p(24, 64)["tier"] == "C" and 0 < p(24, 64)["ssd_gb"] < 10
+    assert p(32, 64)["tier"] == "B" and p(48, 64)["tier"] == "B" and p(48, 32)["tier"] == "C"
+    c32 = p(24, 32)
+    c16 = p(24, 16)
+    assert c32["tier"] == "C" and c16["tier"] == "C" and c32["ssd_gb"] < c16["ssd_gb"]
+    # 8 GB card + 16 GB RAM and 8 GB card + 256 GB RAM
+    assert p(8, 16)["tier"] == "C" and p(8, 256)["tier"] == "B"
+    # an 8 GB card keeps only a sliver of hot experts: the engine's fixed needs are about 5 GiB at chunk 256
+    small = p(8, 64)
+    assert small["vram_ranks"] < 30 and small["vram_fixed"] / GIB > 4.5
+
+
+def test_user_tier_and_budgets_are_honoured():
+    # --tier C on a machine that could do B: the engine plans C with the 16 GiB RAM it assumes
+    forced = p(32, 128, tier="C")
+    assert forced["tier"] == "C" and forced["ram_budget"] == 16 * GIB and any("assuming a 16 GiB" in n for n in forced["notes"])
+    # --tier A on a card that cannot hold everything is an error, not a plan
+    assert p(24, 128, tier="A")["ok"] is False
+    # --tier B with too little RAM is an error
+    assert p(24, 16, tier="B")["ok"] is False
+    # budgets shrink what the plan may use
+    wide = p(32, 128)
+    narrow = p(32, 128, vram_budget_gib=12, ram_budget_gib=48)
+    assert narrow["vram_ranks"] < wide["vram_ranks"] and narrow["tier"] == "C" and narrow["ram_budget"] == 48 * GIB
+    # a budget above the hardware is cut to the hardware, with a note
+    over = p(16, 32, vram_budget_gib=200, ram_budget_gib=500)
+    assert any("above what the card has free" in n for n in over["notes"]) and any("above the available RAM" in n for n in over["notes"])
+    # turbo-ssd only exists in tier C
+    assert p(24, 16, turbo_ssd=True)["turbo_ssd"] is True and p(24, 128, turbo_ssd=True)["turbo_ssd"] is False
+
+
+def test_context_costs_little():
+    # the latent cache is 16 KiB a token: 128K is 2 GiB more than 8K minus 0.1, so the plan moves by a few ranks, not by tiers
+    a, b = p(24, 96, ctx=8192), p(24, 96, ctx=131072)
+    assert a["tier"] == b["tier"] == "B" and 0 < a["vram_ranks"] - b["vram_ranks"] < 25
+    assert F.DEFAULT_CONTEXT in F.CONTEXTS and max(F.CONTEXTS) == F.MAX_CONTEXT
+
+
+# ---- unified memory ----
+
+def test_unified_memory_boxes():
+    # DGX Spark (GB10, 128 GB pool, ~121 GiB usable): everything fits one pool
+    spark = p(None, 121, unified=True)
+    assert spark["tier"] == "A" and spark["ssd_gb"] == 0 and spark["unified"] is True
+    # Strix Halo with 96 GiB mappable (a 128 GB box set to the usual maximum): holds the 77 GiB of experts + trunk
+    assert p(None, 96, unified=True)["tier"] == "A"
+    # 64 GiB pool (a 64 GB Strix Halo or Mac): no tier B in one pool; the rest of the file is read from the SSD
+    small = p(None, 64, unified=True)
+    assert small["tier"] == "C" and small["ram_ranks"] == 0 and small["ssd_gb"] > 15 and any("one memory pool" in n for n in small["notes"])
+    # a 32 GiB pool
+    tiny = p(None, 32, unified=True)
+    assert tiny["tier"] == "C" and tiny["ssd_gb"] > small["ssd_gb"]
+
+
+# ---- advice, flags, words ----
+
+def test_advise_words_and_flags():
+    a = F.advise(96, 128)
+    assert a["tier"] == "A" and a["fits"] is True and a["args"] == [] and a["warnings"] == []
+    c = F.advise(8, 16, disk_free_gb=60, ssd_gbps=0.5)
+    assert c["tier"] == "C" and not c["fits"]
+    text = " | ".join(c["warnings"])
+    assert "read from the SSD" in text and "0.5 GB/s" in text and "free" in text and "GB are free" in text
+    t = F.advise(24, 16, turbo_ssd=True)
+    assert F.TURBO_SSD_NOTE in t["warnings"] and "faster, may change answers" in F.TURBO_SSD_NOTE
+    assert "--turbo-ssd" in t["args"]
+    # turbo-ssd outside tier C says it does nothing, and adds no false promise
+    n = F.advise(96, 128, turbo_ssd=True)
+    assert any("changes nothing" in w for w in n["warnings"])
+    # other backends are not ready
+    assert any("NVIDIA" in w for w in F.advise(24, 64, backend="hip")["warnings"])
+
+
+def test_tier_args_defaults_are_empty_and_aliases_map():
+    assert F.tier_args() == []
+    assert F.tier_args(tier="A") == ["--tier", "vram"] and F.tier_args(tier="B") == ["--tier", "hybrid"] and F.tier_args(tier="C") == ["--tier", "nvme"]
+    got = F.tier_args(tier="C", vram_budget_gib=10, ram_budget_gib=16, turbo_ssd=True, cpu_coexec=4, spec=True, map_experts=True)
+    assert got == ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4", "--spec", "dfly", "--map-experts"]
+    with pytest.raises(ValueError):
+        F.plan(24, 64, tier="D")
+
+
+def test_disk_and_download_sizes():
+    assert F.FILE_BYTES == 86_845_456_384 and F.VISION_BYTES == 869_351_424
+    assert F.disk_gb() == 86.85 and F.disk_gb(vision=True) == 87.71
+    low = F.advise(24, 64, disk_free_gb=80)
+    assert any("GB are free" in w for w in low["warnings"])
+    assert not any("GB are free" in w for w in F.advise(24, 64, disk_free_gb=500)["warnings"])
+
+
+def test_describe_matches_engine_text_shape():
+    d = F.describe(F.plan_tier(24 * GIB, 16 * GIB, chunk=256, ctx=8192))
+    assert d.startswith("tier C (card + RAM + SSD, O_DIRECT): lookahead k=4") and "VRAM 93 ranks/layer" in d and ", ring " in d and d.endswith("GiB")
