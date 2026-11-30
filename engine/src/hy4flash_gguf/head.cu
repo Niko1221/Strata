@@ -4,7 +4,7 @@
 #include "strata/hy4flash_gguf/ihc.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 
-#include "strata/kernels/dequant_bf16.hpp"
+#include "pgemm/dense_gemm.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -62,7 +62,7 @@ void embed_tokens(const void* token_embd, int type, const int32_t* tokens, int n
     float* rows = static_cast<float*>(scratch);
     for (int t = 0; t < n_tok; ++t) {
         if (tokens[t] < 0) throw std::invalid_argument("embed_tokens: a negative token id");
-        kernels::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream);
+        strata::hy4_flash::pgemm::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream);
     }
     // Then the broadcast into all hc streams, reading the scratch and writing `out` - so no element is read
     // after being overwritten, which an in-place version would have had to reason about.

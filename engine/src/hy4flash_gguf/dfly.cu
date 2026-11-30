@@ -7,7 +7,7 @@
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
+#include "pgemm/dense_gemm.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -581,7 +581,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         iota_k<<<blocks_for(m.max_tokens), kThreads, 0, m.stream>>>(m.d_kv_pos, m.max_tokens);
         if (cudaMemsetAsync(m.arg_sc, 0, (std::size_t) kernels::argmax_rows_scratch_bytes(1), m.stream) != cudaSuccess)
             throw std::runtime_error("the argmax scratch did not clear");
-        kernels::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
+        strata::hy4_flash::pgemm::dequant_f32(tw.token_embd_type, tw.token_embd, m.mask_id, 1, n, m.emask, m.stream);
     } catch (const std::exception& e) {
         cudaStreamSynchronize(m.stream);
         m.release_binding();
@@ -686,7 +686,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
 
     // ---- x = E([anchor, MASK x k]); fusion into row 0 only
-    kernels::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
+    strata::hy4_flash::pgemm::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
     check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
     for (int j = 1; j < w; ++j)
         check(cudaMemcpyAsync(x + (std::size_t) j * n, emask, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s),
@@ -780,7 +780,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         if (j < k) {
             row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
                 (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
-            kernels::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
+            strata::hy4_flash::pgemm::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s);
         }
     }
     check(cudaMemcpyAsync(host_ids.data(), d_ids, (std::size_t) k * 4, cudaMemcpyDeviceToHost, s), "draft copy");

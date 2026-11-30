@@ -3,7 +3,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/prefill/gemm.hpp"
+#include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
 #if defined(__HIPCC__)
@@ -35,7 +35,7 @@ namespace {
 constexpr int kBlock = 256;
 
 /// F32 -> FP16, the whole activation in one launch. `__float2half` is round-to-nearest-even, which is what
-/// `Gemm::native` expects of an FP16 activation (it is what the main engine's own writers produce).
+/// `DenseGemm::native` expects of an FP16 activation (it is what the main engine's own writers produce).
 __global__ __launch_bounds__(kBlock) void to_f16_k(const float* __restrict__ x, __half* __restrict__ y,
                                                    long long n) {
     for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
@@ -59,7 +59,7 @@ unsigned grid_for(long long n) {
 /// The definition the header keeps opaque.
 struct MatCtx {
     // Keep device workspaces when switching compute streams.
-    std::unique_ptr<strata::prefill::Gemm> gemm;
+    std::unique_ptr<strata::hy4_flash::pgemm::DenseGemm> gemm;
     bool strict_router = false;
     void* cublas = nullptr;            ///< our own handle for the router's SGEMM (Gemm keeps its own private)
     void* stream = nullptr;
@@ -160,10 +160,10 @@ bool build_gemm(MatCtx* mc, void* stream, std::string& err) {
         return false;
     }
     std::string gerr;
-    mc->gemm = std::make_unique<strata::prefill::Gemm>();
+    mc->gemm = std::make_unique<strata::hy4_flash::pgemm::DenseGemm>();
     if (!mc->gemm->init_external(stream, mc->wscratch, mc->wscratch_elems, mc->workspace, mc->ws_bytes,
                                  gerr)) {
-        err = "mat_ctx: prefill::Gemm::init_external: " + gerr;
+        err = "mat_ctx: DenseGemm::init_external: " + gerr;
         mc->gemm.reset();
         return false;
     }
@@ -190,10 +190,10 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
         // Destroy the old GEMM handle before rebinding the buffers to another stream.
         MatCtx* mc = slot.get();
         mc->gemm.reset();
-        auto g = std::make_unique<strata::prefill::Gemm>();
+        auto g = std::make_unique<strata::hy4_flash::pgemm::DenseGemm>();
         std::string gerr;
         if (!g->init_external(stream, mc->wscratch, mc->wscratch_elems, mc->workspace, mc->ws_bytes, gerr)) {
-            err = "mat_ctx: prefill::Gemm::init_external on a new stream: " + gerr;
+            err = "mat_ctx: DenseGemm::init_external on a new stream: " + gerr;
             slot.reset();   // the context is unusable now; the caller falls back to the matvecs
             return nullptr;
         }
@@ -441,7 +441,7 @@ bool dense_mmq(MatCtx* mc, int ggml_type, const void* w, const float* x, float* 
     }
 
     // The activation is [n_in, T] with a token's values contiguous, i.e. [T, n_in] row-major with n_in
-    // floats a row - the same reading `Gemm::native` is given, so no transpose here either.
+    // floats a row - the same reading `DenseGemm::native` is given, so no transpose here either.
     if (fresh) MMQ::quantize(x, nullptr, xq, ggml_type, n_in, n_in, T, stream);
 
     MMQ::Product p;
@@ -517,7 +517,8 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         kernels::native_mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
-    x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in);
+    if (!x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in))
+        kernels::native_mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
 }
 
 bool mat_ctx_require_prefill(MatCtx* mc, void* stream, std::string& err) {

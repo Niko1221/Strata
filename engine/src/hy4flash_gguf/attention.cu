@@ -8,7 +8,7 @@
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
+#include "pgemm/dense_gemm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -2395,7 +2395,10 @@ bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n
     float* dw = nullptr;
     const std::size_t bytes = (std::size_t) n_in * n_out * sizeof(float);
     if (cudaMalloc(&dw, bytes) != cudaSuccess) return false;
-    kernels::dequant_f32(type, w, 0, n_out, n_in, dw, stream);
+    if (!strata::hy4_flash::pgemm::dequant_f32(type, w, 0, n_out, n_in, dw, stream)) {
+        cudaFree(dw);
+        return false;
+    }
     if (cudaGetLastError() != cudaSuccess) {
         cudaFree(dw);
         return false;

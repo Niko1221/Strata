@@ -23,6 +23,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "pgemm_ref.hpp"
 
@@ -380,7 +381,13 @@ static Worst oracle_check(const Data& d, const std::vector<float>& out, Rng& rr,
     return w;
 }
 
+static bool g_quick = false;   // --quick: only the small cases (for compute-sanitizer)
 static void run_case(const Case& c, uint64_t seed, bool identity_tests) {
+    if (g_quick) {
+        int64_t R = 0;
+        for (int v : c.counts) R += v;
+        if (c.w_rows * c.K * c.n > (4ll << 20) || R * c.K > (4ll << 20)) return;
+    }
     Data d;
     make_data(d, c, seed);
     const std::vector<float> out = launch(d, 0, -1);
@@ -556,6 +563,188 @@ static void test_quantizer() {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ own dequantisers and DenseGemm
+
+static float to_f32(double v) { return static_cast<float>(v); }
+static double via_half(double v) { return pgref::half_to_double(pgref::float_to_half(to_f32(v))); }
+
+static void test_dequant() {
+    std::printf("[4] own dequantisers (dense_gemm.hpp) vs the golden vectors\n");
+    struct V { const char* base; int type; int cols; };
+    const V vs[] = {{"q4k_gate", 12, 256}, {"q4k_down", 12, 256}, {"q6k_down", 14, 256}, {"q8_0_ffn", 8, 32}, {"q8_0_embd", 8, 32}};
+    const std::string dir = STRATA_PGEMM_VECTORS;
+    for (const V& v : vs) {
+        std::vector<uint8_t> bin;
+        std::vector<double> exp;
+        if (!pgref::read_file(dir + "/" + v.base + ".bin", bin) || !pgref::read_doubles(dir + "/" + v.base + ".expected.txt", exp)) {
+            check(false, std::string(v.base) + ": files readable");
+            continue;
+        }
+        const int64_t total = static_cast<int64_t>(exp.size());
+        const int64_t rows = total / v.cols;   // every block its own row, plus a window [row0, row0 + nrows)
+        void* dw = nullptr;
+        CK(cudaMalloc(&dw, bin.size()));
+        CK(cudaMemcpy(dw, bin.data(), bin.size(), cudaMemcpyHostToDevice));
+        const int64_t row0 = 1, nr = rows - 2;
+        float* d32 = nullptr;
+        uint16_t* d16 = nullptr;
+        CK(cudaMalloc(reinterpret_cast<void**>(&d32), static_cast<size_t>(nr * v.cols) * 4));
+        CK(cudaMalloc(reinterpret_cast<void**>(&d16), static_cast<size_t>(nr * v.cols) * 2));
+        const bool ok1 = P::dequant_f32(v.type, dw, row0, nr, v.cols, d32, nullptr);
+        const bool ok2 = P::dequant_f16(v.type, dw, row0, nr, v.cols, d16, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> h32(static_cast<size_t>(nr * v.cols));
+        std::vector<uint16_t> h16(h32.size());
+        CK(cudaMemcpy(h32.data(), d32, h32.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h16.data(), d16, h16.size() * 2, cudaMemcpyDeviceToHost));
+        size_t bad32 = 0, bad16 = 0;
+        for (int64_t i = 0; i < nr * v.cols; ++i) {
+            const double e = exp[static_cast<size_t>(row0 * v.cols + i)];
+            const float ef = to_f32(e);
+            if (std::memcmp(&h32[static_cast<size_t>(i)], &ef, 4) != 0 && !(ef == 0 && h32[static_cast<size_t>(i)] == 0)) ++bad32;
+            const uint16_t eh = pgref::float_to_half(ef);
+            if (h16[static_cast<size_t>(i)] != eh && !((eh & 0x7fff) == 0 && (h16[static_cast<size_t>(i)] & 0x7fff) == 0)) ++bad16;
+        }
+        check(ok1 && ok2 && bad32 == 0 && bad16 == 0,
+              std::string(v.base) + " rows [1," + std::to_string(rows - 1) + "): float32 == float32(expected), fp16 == fp16(float32(expected)); " +
+                  std::to_string(bad32) + " / " + std::to_string(bad16) + " differ of " + std::to_string(nr * v.cols));
+        cudaFree(dw); cudaFree(d32); cudaFree(d16);
+    }
+    {   // BF16 and F16/F32 passthrough
+        std::vector<uint8_t> bin;
+        std::vector<double> exp;
+        const std::string dir2 = STRATA_PGEMM_VECTORS;
+        bool ok = pgref::read_file(dir2 + "/bf16_out.bin", bin) && pgref::read_doubles(dir2 + "/bf16_out.expected.txt", exp);
+        void* dw = nullptr;
+        float* d32 = nullptr;
+        CK(cudaMalloc(&dw, 64));
+        CK(cudaMalloc(reinterpret_cast<void**>(&d32), 128));
+        CK(cudaMemcpy(dw, bin.data(), 64, cudaMemcpyHostToDevice));
+        ok = ok && P::dequant_f32(30, dw, 0, 1, 32, d32, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> h(32);
+        CK(cudaMemcpy(h.data(), d32, 128, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 32 && ok; ++i) ok = static_cast<double>(h[static_cast<size_t>(i)]) == exp[static_cast<size_t>(i)];
+        check(ok, "bf16_out (BF16) -> float32 == expected");
+        cudaFree(dw); cudaFree(d32);
+    }
+    {   // synthetic edge blocks: extremes, subnormal / max d
+        Rng r(99);
+        for (int type : {12, 14, 8}) {
+            const int64_t K = type == 8 ? 128 : 512, rows = 24;
+            std::vector<uint8_t> m(P::matrix_bytes(type, rows, K));
+            const size_t rb = pgref::row_bytes(type, K);
+            for (int64_t j = 0; j < rows; ++j) {
+                std::vector<uint8_t> row = pgref::random_matrix(r, type, 1, K, static_cast<int>(j % 3));
+                std::memcpy(m.data() + static_cast<size_t>(j) * rb, row.data(), rb);
+            }
+            void* dw = nullptr;
+            float* d32 = nullptr;
+            CK(cudaMalloc(&dw, m.size() + 2));
+            CK(cudaMemcpy(static_cast<uint8_t*>(dw) + 2, m.data(), m.size(), cudaMemcpyHostToDevice));   // 2-byte aligned weights
+            CK(cudaMalloc(reinterpret_cast<void**>(&d32), static_cast<size_t>(rows * K) * 4));
+            const bool ok0 = P::dequant_f32(type, static_cast<uint8_t*>(dw) + 2, 0, rows, K, d32, nullptr);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> h(static_cast<size_t>(rows * K));
+            CK(cudaMemcpy(h.data(), d32, h.size() * 4, cudaMemcpyDeviceToHost));
+            size_t bad = 0;
+            for (int64_t j = 0; j < rows; ++j)
+                for (int64_t kb = 0; kb < K / pgref::block_elems(type); ++kb) {
+                    double y[256];
+                    pgref::dequant_block(type, m.data() + static_cast<size_t>(j) * rb + static_cast<size_t>(kb) * pgref::block_bytes(type), y);
+                    for (int i = 0; i < pgref::block_elems(type); ++i) {
+                        const float ef = to_f32(y[i]);
+                        const float g = h[static_cast<size_t>(j * K + kb * pgref::block_elems(type) + i)];
+                        if (std::memcmp(&g, &ef, 4) != 0 && !(g == 0 && ef == 0)) ++bad;
+                    }
+                }
+            check(ok0 && bad == 0, std::string("edge blocks (extremes, subnormal / 65504 d), ") + tname(type) + ": float32 == float32(float64 oracle), " + std::to_string(bad) + " differ");
+            cudaFree(dw); cudaFree(d32);
+        }
+    }
+}
+
+/// Dense product through DenseGemm (own dequantise to fp16 + cuBLAS) against float64 of the fp16-rounded inputs, bound 1e-5 of the sum of
+/// absolute terms (fp32 accumulation), and its distance from the exact product, next to the int8 kernel's.
+static void test_dense_cublas() {
+    std::printf("[5] DenseGemm (own dequantise + cuBLAS fp16, fp32 accumulate): bound 1e-5 x sum|terms| of the fp16-rounded inputs\n");
+    struct C { int type; int64_t rows, K; int T; int64_t scratch_rows; };
+    const C cs[] = {{8, 1536, 3072, 20, 1536}, {8, 512, 192, 70, 512}, {8, 3072, 1536, 64, 1000}, {12, 1536, 1536, 33, 1536},
+                    {14, 1536, 1536, 33, 700}, {8, 130, 96, 9, 130}, {8, 3072, 8192, 40, 3072}, {8, 13824, 3072, 17, 13824}};
+    uint64_t seed = 31000;
+    for (const C& c : cs) {
+        Case cc;
+        cc.name = "dense";
+        cc.type = c.type;
+        cc.n = 1;
+        cc.w_rows = c.rows;
+        cc.K = c.K;
+        cc.counts = {c.T};
+        cc.permute = false;
+        cc.w_off = 2;   // weights 2-byte aligned only
+        Data d;
+        make_data(d, cc, seed++);
+        // fp16 activations (host rounding, then upload)
+        std::vector<uint16_t> xh(d.X.size());
+        for (size_t i = 0; i < xh.size(); ++i) xh[i] = pgref::float_to_half(d.X[i]);
+        uint16_t* dxh = dup(xh);
+        std::uint16_t* scratch = nullptr;
+        const int64_t selems = c.scratch_rows * c.K;
+        CK(cudaMalloc(reinterpret_cast<void**>(&scratch), static_cast<size_t>(selems) * 2));
+        void* ws = nullptr;
+        CK(cudaMalloc(&ws, 32u << 20));
+        float* dy = nullptr;
+        CK(cudaMalloc(reinterpret_cast<void**>(&dy), static_cast<size_t>(c.T * c.rows) * 4));
+        P::DenseGemm g;
+        std::string err;
+        const bool init = g.init_external(nullptr, scratch, selems, ws, 32u << 20, err);
+        const bool ran = init && g.native(dxh, c.type, d.dw, dy, c.T, c.rows, c.K);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y(static_cast<size_t>(c.T * c.rows));
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        // the int8 kernel on the same data, for the comparison
+        const std::vector<float> yi = launch(d, 0, -1);
+        const size_t rbytes = pgref::row_bytes(c.type, c.K);
+        const int be = pgref::block_elems(c.type);
+        Rng rr(seed);
+        double worst_bound = 0, worst_f16 = 0, worst_i8 = 0, s2_f16 = 0, s2_i8 = 0;
+        int n = 0;
+        const int samples = 1500;
+        std::vector<double> yw(static_cast<size_t>(c.K));
+        for (int s = 0; s < samples; ++s) {
+            const int64_t t = rr.u() % static_cast<uint32_t>(c.T), j = rr.u() % static_cast<uint32_t>(c.rows);
+            const uint8_t* wrow = d.W.data() + static_cast<size_t>(j) * rbytes;
+            for (int64_t kb = 0; kb < c.K / be; ++kb) pgref::dequant_block(c.type, wrow + static_cast<size_t>(kb) * pgref::block_bytes(c.type), &yw[static_cast<size_t>(kb * be)]);
+            double o = 0, mag = 0, ex = 0, exmag = 0;
+            for (int64_t i = 0; i < c.K; ++i) {
+                const double wv = via_half(yw[static_cast<size_t>(i)]);
+                const double xv = pgref::half_to_double(xh[static_cast<size_t>(t * c.K + i)]);
+                o += wv * xv;
+                mag += std::fabs(wv * xv);
+                const double e = yw[static_cast<size_t>(i)] * static_cast<double>(d.X[static_cast<size_t>(t * c.K + i)]);
+                ex += e;
+                exmag += std::fabs(e);
+            }
+            const double got = y[static_cast<size_t>(t * c.rows + j)];
+            worst_bound = std::max(worst_bound, std::fabs(got - o) / (mag + 1e-30));
+            const double ef16 = std::fabs(got - ex) / (exmag + 1e-30);
+            const double ei8 = std::fabs(static_cast<double>(yi[static_cast<size_t>(t * d.ld + j)]) - ex) / (exmag + 1e-30);
+            worst_f16 = std::max(worst_f16, ef16);
+            worst_i8 = std::max(worst_i8, ei8);
+            s2_f16 += ef16 * ef16;
+            s2_i8 += ei8 * ei8;
+            ++n;
+        }
+        char buf[300];
+        std::snprintf(buf, sizeof buf, "%s rows=%-5lld K=%-5lld T=%-3d scratch=%lld rows: vs fp16-rounded inputs %.2e; vs exact: fp16 path max %.1e rms %.1e, int8 path max %.1e rms %.1e",
+                      tname(c.type), static_cast<long long>(c.rows), static_cast<long long>(c.K), c.T, static_cast<long long>(c.scratch_rows), worst_bound,
+                      worst_f16, std::sqrt(s2_f16 / n), worst_i8, std::sqrt(s2_i8 / n));
+        check(ran && worst_bound <= 1e-5, buf);
+        cudaFree(dxh); cudaFree(scratch); cudaFree(ws); cudaFree(dy);
+        free_data(d);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ cases
 
 static std::vector<int> counts_random(Rng& r, int n, int maxc, int empty_every) {
@@ -644,61 +833,30 @@ static float time_ms(int reps, F&& fn) {
     return ms / reps;
 }
 
-// ---- the dequantise + cuBLAS (fp16 tensor cores, fp32 accumulate) baseline of the bench: weights are dequantised to
-// fp16 on every call (as a per-chunk fallback must), the activation rows are converted to fp16, then one GEMM per matrix.
-// The dequantiser is element-wise and written from FORMAT-SPEC.md; it is not tuned.
-__global__ void dq_half_k(const uint8_t* w, int type, long rows, long K, __half* out) {
-    const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= rows * K) return;
-    const long row = i / K, k = i % K;
-    float v;
-    auto h2f = [](const uint8_t* p) { return __half2float(__ushort_as_half(static_cast<unsigned short>(p[0] | (p[1] << 8)))); };
-    if (type == 8) {
-        const uint8_t* b = w + (row * (K / 32) + k / 32) * 34;
-        v = h2f(b) * static_cast<float>(static_cast<int8_t>(b[2 + k % 32]));
-    } else if (type == 12) {
-        const uint8_t* b = w + (row * (K / 256) + k / 256) * 144;
-        const int e = static_cast<int>(k % 256), j = e / 32, g = j / 2, h = j & 1, l = e % 32;
-        const int q = h == 0 ? (b[16 + 32 * g + l] & 15) : (b[16 + 32 * g + l] >> 4);
-        const uint8_t* sc = b + 4;
-        int s, m;
-        if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
-        else { s = (sc[j + 4] & 15) + 16 * (sc[j - 4] >> 6); m = (sc[j + 4] >> 4) + 16 * (sc[j] >> 6); }
-        v = h2f(b) * static_cast<float>(s) * static_cast<float>(q) - h2f(b + 2) * static_cast<float>(m);
-    } else {
-        const uint8_t* b = w + (row * (K / 256) + k / 256) * 210;
-        const int e = static_cast<int>(k % 256), n = e / 128, r = e % 128, p = r / 32, l = r % 32;
-        const int lo = p < 2 ? (b[64 * n + 32 * (p & 1) + l] & 15) : (b[64 * n + 32 * (p & 1) + l] >> 4);
-        const int hi = (b[128 + 32 * n + l] >> (2 * p)) & 3;
-        const int sc = static_cast<int8_t>(b[192 + 8 * n + 2 * p + l / 16]);
-        v = h2f(b + 208) * static_cast<float>(sc) * static_cast<float>(lo + 16 * hi - 32);
-    }
-    out[i] = __float2half(v);
-}
+// ---- the baseline of the bench: Strata's own dequantise-to-fp16 kernel + one cuBLAS GEMM per matrix (pgemm::DenseGemm).
+// The fp16 activation image is built once outside the timing (the engine shares it between projections), as the int8
+// image is for the product above.
 __global__ void f2h_k(const float* x, __half* y, long n) {
     const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
 }
 
 template <class D>
-static float cublas_baseline_ms(const D& d, cublasHandle_t h, __half* wh, __half* xh, int reps) {
+static float dense_baseline_ms(const D& d, P::DenseGemm& g, __half* xh, int reps) {
     const Case& c = d.c;
-    const float one = 1.f, zero = 0.f;
+    const long maxr = *std::max_element(c.counts.begin(), c.counts.end());
+    f2h_k<<<static_cast<unsigned>((maxr * c.K + 255) / 256), 256>>>(d.dx, xh, maxr * c.K);
     auto once = [&] {
         for (int z = 0; z < c.n; ++z) {
             const long rows_z = d.bounds[z + 1] - d.bounds[z];
             if (rows_z == 0) continue;
-            const long tot = static_cast<long>(c.w_rows) * c.K;
-            dq_half_k<<<static_cast<unsigned>((tot + 255) / 256), 256>>>(d.dw + static_cast<size_t>(z) * d.stride, c.type, c.w_rows, c.K, wh);
-            f2h_k<<<static_cast<unsigned>((rows_z * c.K + 255) / 256), 256>>>(d.dx, xh, rows_z * c.K);
-            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(c.w_rows), static_cast<int>(rows_z), static_cast<int>(c.K), &one, wh,
-                         CUDA_R_16F, static_cast<int>(c.K), xh, CUDA_R_16F, static_cast<int>(c.K), &zero,
-                         d.ddst + static_cast<long>(d.bounds[z]) * d.ld, CUDA_R_32F, static_cast<int>(d.ld), CUBLAS_COMPUTE_32F,
-                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            g.native(reinterpret_cast<const uint16_t*>(xh), c.type, d.dw + static_cast<size_t>(z) * d.stride,
+                     d.ddst + static_cast<long>(d.bounds[z]) * d.ld, static_cast<int>(rows_z), c.w_rows, c.K);
         }
     };
     return time_ms(reps, once);
 }
+
 
 static const char* g_only = nullptr;
 static int g_cfg_only = -2, g_reps = 10;
@@ -716,6 +874,35 @@ static void bench() {
         {"dense Q8_0 attn_q_a 3072 -> 1024 T1024", 8, 1, 1024, 3072, 1024},
         {"grouped Q8_0 attn_k_b 64 heads K192 rows512 T1024", 8, 64, 512, 192, 1024},
         {"grouped Q8_0 attn_v_b 64 heads K512 rows256 T1024", 8, 64, 256, 512, 1024},
+        {"sweep ffn_gate 3072-13824 T=9", 8, 1, 13824, 3072, 9},
+        {"sweep ffn_gate 3072-13824 T=16", 8, 1, 13824, 3072, 16},
+        {"sweep ffn_gate 3072-13824 T=32", 8, 1, 13824, 3072, 32},
+        {"sweep ffn_gate 3072-13824 T=64", 8, 1, 13824, 3072, 64},
+        {"sweep ffn_gate 3072-13824 T=128", 8, 1, 13824, 3072, 128},
+        {"sweep ffn_gate 3072-13824 T=256", 8, 1, 13824, 3072, 256},
+        {"sweep ffn_gate 3072-13824 T=512", 8, 1, 13824, 3072, 512},
+        {"sweep q_a 3072-1024 T=9", 8, 1, 1024, 3072, 9},
+        {"sweep q_a 3072-1024 T=16", 8, 1, 1024, 3072, 16},
+        {"sweep q_a 3072-1024 T=32", 8, 1, 1024, 3072, 32},
+        {"sweep q_a 3072-1024 T=64", 8, 1, 1024, 3072, 64},
+        {"sweep q_a 3072-1024 T=128", 8, 1, 1024, 3072, 128},
+        {"sweep q_a 3072-1024 T=256", 8, 1, 1024, 3072, 256},
+        {"sweep q_a 3072-1024 T=512", 8, 1, 1024, 3072, 512},
+        {"sweep shexp 1536-3072 T=9", 8, 1, 3072, 1536, 9},
+        {"sweep shexp 1536-3072 T=16", 8, 1, 3072, 1536, 16},
+        {"sweep shexp 1536-3072 T=32", 8, 1, 3072, 1536, 32},
+        {"sweep shexp 1536-3072 T=64", 8, 1, 3072, 1536, 64},
+        {"sweep shexp 1536-3072 T=128", 8, 1, 3072, 1536, 128},
+        {"sweep shexp 1536-3072 T=256", 8, 1, 3072, 1536, 256},
+        {"sweep shexp 1536-3072 T=512", 8, 1, 3072, 1536, 512},
+        {"sweep attn_out 16384-3072 T=9", 8, 1, 3072, 16384, 9},
+        {"sweep attn_out 16384-3072 T=16", 8, 1, 3072, 16384, 16},
+        {"sweep attn_out 16384-3072 T=32", 8, 1, 3072, 16384, 32},
+        {"sweep attn_out 16384-3072 T=64", 8, 1, 3072, 16384, 64},
+        {"sweep attn_out 16384-3072 T=128", 8, 1, 3072, 16384, 128},
+        {"sweep attn_out 16384-3072 T=256", 8, 1, 3072, 16384, 256},
+        {"sweep attn_out 16384-3072 T=512", 8, 1, 3072, 16384, 512},
+
     };
     for (const B& b : bs) {
         if (g_only && !std::strstr(b.name, g_only)) continue;
@@ -773,17 +960,19 @@ static void bench() {
             std::printf("  %-52s dp4a    %8.3f ms  %7.1f Gop/s\n", b.name, ms, flops / ms / 1e6);
         }
         P::test_force(0, -1);
-        if (g_cfg_only == -2) {
-            cublasHandle_t h;
-            cublasCreate(&h);
-            __half *wh = nullptr, *xh = nullptr;
-            CK(cudaMalloc(reinterpret_cast<void**>(&wh), static_cast<size_t>(c.w_rows) * c.K * 2));
+        if (g_cfg_only == -2 || g_cfg_only == -1) {
+            P::DenseGemm g;
+            std::string err;
+            std::uint16_t* wh = nullptr;
+            __half* xh = nullptr;
+            const std::int64_t welems = c.w_rows * c.K;
+            CK(cudaMalloc(reinterpret_cast<void**>(&wh), static_cast<size_t>(welems) * 2));
             CK(cudaMalloc(reinterpret_cast<void**>(&xh), static_cast<size_t>(b.per) * c.K * 2));
-            const float ms = cublas_baseline_ms(d, h, wh, xh, 3);
+            g.init_external(nullptr, wh, welems, nullptr, 0, err);
+            const float ms = dense_baseline_ms(d, g, xh, 3);
             std::printf("  %-52s dequantise + cuBLAS fp16 %8.3f ms  %7.1f Gop/s\n", b.name, ms, flops / ms / 1e6);
             cudaFree(wh);
             cudaFree(xh);
-            cublasDestroy(h);
         }
         cudaFree(dg);
         free_data(d);
@@ -806,6 +995,7 @@ int main(int argc, char** argv) {
     bool bench_mode = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--bench") bench_mode = true;
+        else if (std::string(argv[i]) == "--quick") g_quick = true;
         else if (std::string(argv[i]) == "--only" && i + 1 < argc) g_only = argv[++i];
         else if (std::string(argv[i]) == "--cfg" && i + 1 < argc) g_cfg_only = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--reps" && i + 1 < argc) g_reps = std::atoi(argv[++i]);
@@ -816,6 +1006,8 @@ int main(int argc, char** argv) {
     test_vectors();
     test_quantizer();
     test_products();
+    test_dequant();
+    test_dense_cublas();
     std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "all ok", g_fail);
     return g_fail ? 1 : 0;
 }
