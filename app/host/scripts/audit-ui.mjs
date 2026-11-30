@@ -96,6 +96,8 @@ const BLUR_ALLOWED = new Set([
  */
 const ELEVATION_ALLOWED = new Set([
   '.main', // elevated inset workspace stage beside frosted navigation rail
+  '.main__head', // floating frosted glass page header over scrolling content
+  '.chat-toolbar', // floating frosted glass chat header over scrolling transcript
   '.modal',
   '.dialog-surface', // modal content sheet
   '.message-overflow[open] > div', // floating message menu

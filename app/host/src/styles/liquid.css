@@ -6978,6 +6978,92 @@ input[type='checkbox']:checked,
 .bcard__actions > .bchip {
   flex-shrink: 0;
 }
+
+/* --- 10. Floating Inset Stage Gutter & Frosted Liquid Glass Top Headers --- */
+:root {
+  --st-glass-bar: color-mix(in srgb, var(--st-stage-bg) 68%, transparent);
+}
+[data-theme='dark'] {
+  --st-glass-bar: color-mix(in srgb, var(--st-stage-bg) 56%, transparent);
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-theme='dark'] {
+    --st-glass-bar: var(--st-stage-bg);
+  }
+}
+[data-transparency='opaque'] {
+  --st-glass-bar: var(--st-stage-bg);
+}
+
+.nav__foot {
+  border-top-color: color-mix(in srgb, var(--st-hairline) 42%, transparent);
+}
+.nav__scroll:not(:hover)::-webkit-scrollbar-thumb {
+  background-color: transparent;
+}
+
+@media (min-width: 768px) {
+  .app:not([data-focus='true']) > .main {
+    margin: 10px 10px 10px 10px;
+    border-radius: var(--st-r-lg);
+    border: 1px solid var(--st-glass-rim);
+  }
+  .main {
+    box-shadow: var(--st-sh-card), inset 0 1px 0 var(--st-specular-soft);
+  }
+  .app:not([data-focus='true']) > .nav {
+    padding-left: 2px;
+    border-right: 0;
+    box-shadow: none;
+  }
+}
+
+.main__head {
+  -webkit-mask-image: none;
+  mask-image: none;
+  background: var(--st-glass-bar);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+  border-bottom: 1px solid color-mix(in srgb, var(--st-glass-rim) 55%, transparent);
+  box-shadow: var(--st-sh-bar), inset 0 1px 0 var(--st-specular-soft);
+}
+.main__head.main__head--plain {
+  background: var(--st-glass-bar);
+  border-bottom: 1px solid color-mix(in srgb, var(--st-glass-rim) 55%, transparent);
+}
+.main__head::after {
+  display: none;
+}
+.dialog-surface .main__head {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.chat-toolbar {
+  background: var(--st-glass-bar);
+  -webkit-backdrop-filter: var(--st-material-regular);
+  backdrop-filter: var(--st-material-regular);
+  border-bottom: 1px solid color-mix(in srgb, var(--st-glass-rim) 55%, transparent);
+  box-shadow: var(--st-sh-bar), inset 0 1px 0 var(--st-specular-soft);
+}
+
+/* Let non-chat Screen pages scroll underneath their sticky frosted .main__head so top blur & shadow match Chat */
+.main:not(:has(> .chat-toolbar)):not(.helper-window):has(> .main__head + .main__body) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-timeline: --transcript block;
+}
+.main:not(:has(> .chat-toolbar)):not(.helper-window):has(> .main__head + .main__body) > .main__head {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.main:not(:has(> .chat-toolbar)):not(.helper-window):has(> .main__head + .main__body) > .main__body {
+  flex: 1 0 auto;
+  overflow: visible;
+}
 .upnext__item {
   display: inline-flex;
   align-items: center;
