@@ -178,6 +178,7 @@ struct Ling32Engine::Impl {
                 h_pred[ki].assign(c.n_layers, nullptr);
                 pred_ok[ki].assign(c.n_layers, 0);
                 la_targets[ki].assign(c.n_layers, {});
+                if (!((o.lookahead_ks >> ki) & 1)) continue;   // this predictor is not wanted (the tiers use one: k = 2 for Mode B, k = 4 for Mode C)
                 for (int il = c.first_k_dense; il < c.n_layers; ++il) {
                     if (!alloc(d_pred[ki][il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred[ki][il]), N * kLookaheadTopN * sizeof(int)), "pinned", err))
                         return false;
@@ -312,7 +313,7 @@ struct Ling32Engine::Impl {
         const MoeLayer& M = m.layers[il].moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8;
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_;   // the grouped tensor-core path does not know the tiers' passes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
@@ -351,17 +352,22 @@ struct Ling32Engine::Impl {
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
-        if (grouped) {
-            const int P = N * c.top_k;
-            gpu::moe_tc_route(tcw, ridx, P, st);
-            gpu::moe_tc_gu(tcw, m.d_sec4, m.d_experts, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
-        } else {
-            gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
+        // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
+        const int passes = E.provider_ ? E.provider_->passes() : 1;
+        for (int pj = 0; pj < passes; ++pj) {
+            if (pj) slabs = E.provider_->next_pass(pj, st);
+            if (grouped) {
+                const int P = N * c.top_k;
+                gpu::moe_tc_route(tcw, ridx, P, st);
+                gpu::moe_tc_gu(tcw, m.d_sec4, m.d_experts, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
+            } else {
+                gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
+            }
+            mark(L_MOE_GU);
+            gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
+            if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
+            else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
-        mark(L_MOE_GU);
-        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
-        if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
-        else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
         mark(L_MOE_DN);
@@ -449,7 +455,7 @@ struct Ling32Engine::Impl {
             for (int ki = 0; ki < 2; ++ki) {
                 if (!pred_ok[ki][il]) continue;
                 pred_ok[ki][il] = 0;
-                E.stats_.add(il, kLookaheadKs[ki], h_ridx[il], h_rw[il], c.top_k, h_pred[ki][il], kLookaheadTopN, N, c.n_exp);
+                if (E.opt.lookahead_stats) E.stats_.add(il, kLookaheadKs[ki], h_ridx[il], h_rw[il], c.top_k, h_pred[ki][il], kLookaheadTopN, N, c.n_exp);
                 if (E.opt.capture) E.cap_[il].pred[ki].assign(h_pred[ki][il], h_pred[ki][il] + static_cast<size_t>(N) * kLookaheadTopN);
             }
     }
@@ -484,6 +490,7 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
     if (n_logits > N) n_logits = N;
     const auto t0 = std::chrono::steady_clock::now();
+    if (provider_) provider_->begin_forward(N);
     I.la_enabled = true;
     I.set_pos(pos_);
     cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
@@ -522,6 +529,7 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
     I.la_enabled = false;
     if (opt.lookahead) I.finish_lookahead(N);
+    if (provider_) provider_->end_forward();
     pos_ += N;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;

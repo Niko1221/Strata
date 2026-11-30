@@ -42,6 +42,8 @@ struct EngineOptions {
     int kda_seq_max_n = 16;        // batches of up to this many tokens use the sequential KDA recurrence (bit-identical to decode steps: verify batches); larger ones the chunk-parallel form
     bool kda_chunked = true;       // N > 1: the chunk-parallel KDA form (false: the sequential recurrence)
     bool lookahead_group_mask = true;   // rank with the router's group-limited mask (top-4 of 8 groups); false: no mask (L32-ART: better at K >= 16, the tail a prefetcher fills)
+    int lookahead_ks = 3;          // which predictors to evaluate: bit 0 = k 2, bit 1 = k 4 (the tiers use one)
+    bool lookahead_stats = true;   // log prediction vs truth (off in a tier run unless asked: it costs host time per layer)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
     bool capture = false;          // keep every layer's input / output residual and routing on the host (tests)
     int device = 0;
@@ -81,6 +83,13 @@ public:
     struct ExpertProvider {
         virtual ~ExpertProvider() = default;
         virtual const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) = 0;  // stream = the cudaStream_t of the compute stream
+        // Multi-pass layers (L32-TIER): after prepare(), passes() >= 1 says how many times the engine runs gu / act / dn for this layer; pass j >= 1 uses next_pass(j, stream), a table
+        // whose non-null entries are the experts of that pass.  A kernel skips a null entry, and the results of the other passes' pairs stay as they are.
+        virtual int passes() { return 1; }
+        virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }
+        // the forward() boundaries (the store counts tokens, and drops predictions of an earlier forward)
+        virtual void begin_forward(int /*n_tokens*/) {}
+        virtual void end_forward() {}
     };
     void set_expert_provider(ExpertProvider* p) { provider_ = p; }
     const LookaheadStats& lookahead_stats() const { return stats_; }

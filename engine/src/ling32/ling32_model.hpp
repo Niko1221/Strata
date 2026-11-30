@@ -65,7 +65,8 @@ struct Layer {
 
 struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
-    bool load_dfly = false;            // the 80 model.dfly.* tensors of the drafter (P3)
+    int lookahead_ks = 3;              // which of the Section 2 predictors to load: bit 0 = k 2, bit 1 = k 4 (51 MiB each)
+    bool load_dfly = false;           // the 80 model.dfly.* tensors of the drafter (P3)
     bool load_experts = true;          // false: the trunk only (tests of the trunk on a card too small for Mode A)
     bool map_experts = false;          // Linux, unified memory (GPU reads pageable host memory): map Section 4 of the file in place and let the kernels read the page cache; no copy, no 77 GiB of VRAM
     bool lock_mapped = false;          // mlock the mapping (needs RLIMIT_MEMLOCK); keeps the kernel from evicting slabs the GPU is reading

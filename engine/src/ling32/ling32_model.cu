@@ -245,6 +245,7 @@ struct LoaderImpl {
         const Cfg& c = m.cfg;
         for (int il = c.first_k_dense; il < c.n_layers; ++il)
             for (int k = 0; k < 2; ++k) {
+                if (!((opt.lookahead_ks >> k) & 1)) continue;
                 const std::string base = std::string("lookahead_router_k") + (k ? "4" : "2") + ".layers." + std::to_string(il);
                 const uint64_t before = cursor;
                 if (!mat(base + ".weight", c.n_exp, c.D, m.layers[il].moe.look[k], 2) || !f32(base + ".bias", c.n_exp, m.layers[il].moe.look_bias[k], 2)) return false;
