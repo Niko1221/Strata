@@ -28,8 +28,22 @@ struct Config {
     bool spec_opt = false;       // WinPath16 (M=16), INT4 screen head, PLD+tool spine, on-GPU sampled tree, C64 bspec
     bool async_ckpt = false;     // Single-pass prefill + async prompt checkpoint + BCO prewarm + radix prefix
     bool cand_rows = false;      // On-GPU exact top-128 candidate rows (eliminates 51 MB D2H logits at C64)
+    bool q8_trunk = false;       // FAST only: outlier-protected Q8_g32 + exact Col-2027 trunk (wmma_i8_k32 / sdot4)
+    bool q6_trunk = false;       // FAST only: MSE-clipped Q6_g32 + exact Col-2027 trunk on non-tapped layers (B <= 4)
+    bool q5_trunk = false;       // FAST only: MSE-clipped Q5_g32 + exact Col-2027 on non-tapped qkvrg (B <= 4)
+    bool q5_wo = false;          // FAST only: MSE-clipped Q5_g32 on non-tapped wo_ud [2304, 3072] (B <= 4)
+    bool w2_1exp = false;        // FAST only: single-wave 1-expert-per-CTA Block=64 MoE w2 at B <= 2
+    bool mall_pin = false;       // FAST only: non-temporal streaming on cold B<=4 weights to pin hot core in 64 MiB MALL
+    bool sf4_trunk = false;      // Opt-in only: SF4_g16 + exact Col-2027 skinny GEMV trunk on non-tapped layers (B <= 16)
+    bool q4_gvwo = false;        // Opt-in only: MSE-clipped INT4_g32 + exact Col-2027 on gate_attn/wv_dv/wo_ud of non-tapped layers (B <= 16)
+    bool q4_gatea = false;       // Opt-in only: MSE-clipped INT4_g32 + exact Col-2027 on gate_attn ONLY of non-tapped layers (B <= 16)
+    bool coda_sf4 = false;       // Opt-in only: load-time MX8 -> SF4 transcode on non-tapped coda layers L20..22
+    bool gqa4_attn = false;      // FAST only: GQA-4 shared-KV prefill / decode / tree FlashAttn + fused RelPos
+    bool kcoal_moe = false;      // FAST only: hybrid K-coalesced m_e<=8 active-expert MoE + per-32 FP8 WMMA MoE
+    bool q4_screen = false;      // FAST only: full-200K Q4_g32 unembed screen + exact S6_K top-512 rescore
+    bool df2_fast = false;       // FAST only: R9700 DFlash 2 fast path (concat wg/wu, v_perm SF4, Q4 head, C64 batch)
     int  prefill_chunk = 0;      // Effective prefill chunk (0 = default, up to 16384 on R9700)
-    int  bspec_k = 2;            // Batched C64 DSpark lookahead K in {1, 2}
+    int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
 };
 
 namespace detail {
@@ -162,7 +176,21 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         cfg.tree_fp8_moe   = detail::parse_env_truthy("STRATA_INK_R9700_TREE_FP8_MOE", false);
         cfg.fp8_decode     = detail::parse_env_truthy("STRATA_INK_R9700_FP8_DECODE", false);   // measured with DFlash 2: FP8 rows for B <= 16 lower decode (prose -14%, chat -16..-21%, tool -20% for the trunk), so off
         cfg.fused_rel_attn = detail::parse_env_truthy("STRATA_INK_R9700_FUSED_ATTN", true);
-        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", 8192);
+        cfg.q8_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q8_TRUNK", true);
+        cfg.q6_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q6_TRUNK", false);
+        cfg.q5_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q5_TRUNK", false);
+        cfg.q5_wo          = detail::parse_env_truthy("STRATA_INK_R9700_Q5_WO", false);
+        cfg.w2_1exp        = detail::parse_env_truthy("STRATA_INK_R9700_W2_1EXP", false);
+        cfg.mall_pin       = detail::parse_env_truthy("STRATA_INK_R9700_MALL_PIN", false);
+        cfg.sf4_trunk      = detail::parse_env_truthy("STRATA_INK_R9700_SF4_TRUNK", false);
+        cfg.q4_gvwo        = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GVWO", false);
+        cfg.q4_gatea       = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GATEA", false);
+        cfg.coda_sf4       = detail::parse_env_truthy("STRATA_INK_R9700_CODA_SF4", true);
+        cfg.gqa4_attn      = detail::parse_env_truthy("STRATA_INK_R9700_GQA4", true);
+        cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", true);
+        cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", true);
+        cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", true);
+        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", 16384);
         if (cfg.prefill_chunk < 512) cfg.prefill_chunk = 512;
         if (cfg.prefill_chunk > 16384) cfg.prefill_chunk = 16384;
     } else {
