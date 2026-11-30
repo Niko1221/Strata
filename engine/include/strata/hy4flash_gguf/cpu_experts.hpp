@@ -8,7 +8,7 @@
 
 namespace strata::hy4_flash {
 
-/// Persistent CPU expert pool. GPU-compatible mode uses the GPU activation quantization.
+/// Persistent CPU expert pool. Every row quantises its activations by rule E, the GPU's own activation block.
 class CpuExperts {
 public:
     explicit CpuExperts(int workers = 8);

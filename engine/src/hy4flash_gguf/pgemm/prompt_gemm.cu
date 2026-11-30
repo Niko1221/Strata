@@ -26,6 +26,7 @@
 #include <type_traits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #include "own/act_format.hpp"
 
@@ -428,7 +429,8 @@ __device__ __forceinline__ QBlock quant_block(float v, int lane) {
     float amax = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float id = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    const bool live = amax >= own::kActFlush;   // below it the block is flushed to zero (act_format.hpp)
+    const float id = live ? __fdiv_rn(127.f, amax) : 0.f;
     float r = round_half_away_dev(__fmul_rn(v, id));
     r = fminf(127.f, fmaxf(-127.f, r));
     const int q = static_cast<int>(r);
@@ -442,7 +444,7 @@ __device__ __forceinline__ QBlock quant_block(float v, int lane) {
         w |= (static_cast<std::uint32_t>(qq) & 0xffu) << (8 * k);
     }
     QBlock out;
-    out.d = amax > 0.f ? __fdiv_rn(amax, 127.f) : 0.f;
+    out.d = live ? __fdiv_rn(amax, 127.f) : 0.f;
     out.s = __fmul_rn(out.d, __int2float_rn(sq));
     out.qword = w;
     return out;
@@ -595,6 +597,16 @@ bool built() { return min_cc() >= 61; }
 bool supported(int t) { return type_ok(t); }
 
 bool fits(int t, std::int64_t w_rows) { return type_ok(t) && w_rows > 0 && w_rows <= (1ll << 24) && min_cc() >= 61; }
+
+bool dense_fits(int t, std::int64_t w_rows, std::int64_t w_cols) {
+    if (!fits(t, w_rows) || w_cols <= 0) return false;
+    if (t != kTypeQ8_0) return true;
+    static const bool force_int8 = [] {
+        const char* v = std::getenv("STRATA_PGEMM_DENSE_INT8");
+        return v != nullptr && *v != 0 && *v != 0x30;
+    }();
+    return force_int8;
+}
 
 std::size_t q8_bytes(std::int64_t rows, std::int64_t cols) {
     if (rows <= 0 || cols <= 0) return 0;

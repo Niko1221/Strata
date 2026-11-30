@@ -54,7 +54,7 @@
 namespace strata {
 
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
-inline const char* ggml_type_name(uint32_t t) {
+inline const char* gguf_type_name(uint32_t t) {
     switch (t) {
     case 0:
         return "F32";
@@ -294,7 +294,7 @@ struct TensorInfo {
         for (auto d : shape) n *= d;
         return n;
     }
-    const char* type_name() const { return ggml_type_name(type); }
+    const char* type_name() const { return gguf_type_name(type); }
 };
 
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or

@@ -1,7 +1,7 @@
 // engine/metal/src/hy4flash_gguf/model.cpp - see model.h.
 #include "model.h"
 
-#include "ref_quant.h"
+#include "own_quant.h"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 
@@ -178,8 +178,8 @@ std::string describe(const Model& m) {
                m.experts[j + 1].type[kDown] == m.experts[i].type[kDown])
             ++j;
         std::snprintf(b, sizeof b, "\n                 ordinal %2zu-%2zu (block %d-%d): gate %s, up %s, down %s", i, j,
-                      m.experts[i].block_id, m.experts[j].block_id, ref::type_name(m.experts[i].type[kGate]),
-                      ref::type_name(m.experts[i].type[kUp]), ref::type_name(m.experts[i].type[kDown]));
+                      m.experts[i].block_id, m.experts[j].block_id, hy4q::type_name(m.experts[i].type[kGate]),
+                      hy4q::type_name(m.experts[i].type[kUp]), hy4q::type_name(m.experts[i].type[kDown]));
         out += b;
         i = j + 1;
     }

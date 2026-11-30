@@ -70,7 +70,7 @@ struct MatCtx {
     std::int64_t wscratch_elems = 0;
     void* workspace = nullptr;
     std::size_t ws_bytes = 0;
-    std::unique_ptr<MMQ::Context> mctx;   ///< llama.cpp's MMQ keeps a stream-k fixup pool; one per context
+    std::unique_ptr<MMQ::Context> mctx;   ///< the prompt GEMM context (stateless today); one per context
     void* q8 = nullptr;                   ///< the quantised activation arena, bump-allocated like `f16`
     std::size_t q8_cap = 0, q8_used = 0;
     std::int32_t* ident = nullptr;        ///< iota(chunk_max): MMQ's dst row map, the identity here
@@ -404,9 +404,13 @@ bool dense_mmq(MatCtx* mc, int ggml_type, const void* w, const float* x, float* 
         ++mc->dense_mmq_declined;
         return false;
     }
+    if (!MMQ::dense_fits(ggml_type, n_out, n_in)) {   // cuBLAS on our own fp16 dequantisation is faster for this shape
+        ++mc->dense_mmq_declined;
+        return false;
+    }
     if (!MMQ::supported(ggml_type) || !MMQ::fits(ggml_type, n_out)) {
-        dense_mmq_say("a weight type or row count llama.cpp's MMQ has no tile for "
-                      "(K-quants need STRATA_MMQ_KQ=1 and the DSO beside the executable)");
+        dense_mmq_say("a weight type or row count the prompt GEMM has no kernel for "
+                      "(K-quant and Q8_0 weights, K a multiple of 32)");
         ++mc->dense_mmq_declined;
         return false;
     }

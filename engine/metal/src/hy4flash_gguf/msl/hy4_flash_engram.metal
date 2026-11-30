@@ -11,10 +11,10 @@
 //   out    = x + delta
 //
 // THE EPSILON IS NOT THE MODEL'S.  Every rms_norm here uses 1.1920929e-07 (FLT_EPSILON), not
-// attention.layer_norm_rms_epsilon (1e-5): the Engram path in the reference calls ggml_rms_norm with its own
+// attention.layer_norm_rms_epsilon (1e-5): the Engram path in the reference calls its rms norm with its own
 // value, and using the block's would move the result by ~1e-5 relative.
 //
-// F8_E4M3 (ggml type 43) IS NEW CODE.  A row is 96 values of ONE BYTE, no scale: bias 7, the OCP FN variant, so
+// F8_E4M3 (GGUF type 43) IS NEW CODE.  A row is 96 values of ONE BYTE, no scale: bias 7, the OCP FN variant, so
 // S.1111.111 is NaN and there are no infinities.  The table is the only F8_E4M3 tensor in the model and its 59 GiB
 // never become resident - the host preads the rows it needs (engram.h) into the buffer this reads.
 //
@@ -29,7 +29,7 @@ struct Hy4FlashEngramRowArgs {
     float eps;
 };
 
-// E4M3, the OCP FN variant (tmp/tests/hy4_flash/pyref/dequant.py _fp8_e4m3_table, which is bitwise ggml's to_float).
+// E4M3, the OCP FN variant (tmp/tests/hy4_flash/pyref/dequant.py _fp8_e4m3_table, which is bitwise the reference's decoder).
 static inline float hy4_flash_f8_e4m3(uchar b) {
     const float s = (b & 0x80) ? -1.0f : 1.0f;
     const uint e = (b >> 3) & 0xF;

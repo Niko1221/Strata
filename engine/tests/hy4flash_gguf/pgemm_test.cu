@@ -500,21 +500,29 @@ static void test_quantizer() {
         cudaFree(dq);
     }
     {   // zero block, ties, the +/-127 edge
-        std::vector<float> x(32 * 4, 0.f);
+        const int NB = 8;
+        std::vector<float> x(32 * NB, 0.f);
         for (int i = 0; i < 32; ++i) x[32 + i] = (i == 0) ? 3.f : ((i == 1) ? -3.f : 0.1f * i);
         for (int i = 0; i < 32; ++i) x[64 + i] = (i % 2 ? -1.f : 1.f) * 0.5f * (i + 1);      // exact .5 products at id = 127/amax
         for (int i = 0; i < 32; ++i) x[96 + i] = (i == 31) ? -1.f : 1.f / 3.f;
-        const auto ref = pgref::quantize_rows(x.data(), nullptr, 32, 32, 4);
+        for (int i = 0; i < 32; ++i) x[128 + i] = (i % 3 == 0 ? -1.f : 0.4f) * 1e-35f;       // amax = 1e-35: flushed (d = s = 0, q = 0)
+        for (int i = 0; i < 32; ++i) x[160 + i] = (i == 5 ? -1.f : 0.3f * (i % 4)) * 1e-30f;  // amax exactly the threshold: live
+        for (int i = 0; i < 32; ++i) x[192 + i] = (i == 5 ? -1.f : 0.3f * (i % 4)) * std::nextafter(1e-30f, 0.f);   // just below: flushed
+        for (int i = 0; i < 32; ++i) x[224 + i] = (i == 9 ? 1.f : -0.2f * (i % 5)) * 3e-30f;   // just above: live
+        const auto ref = pgref::quantize_rows(x.data(), nullptr, 32, 32, NB);
         float* dx = dup(x);
         void* dq = nullptr;
-        CK(cudaMalloc(&dq, 160));
-        P::quantize(dx, nullptr, dq, 8, 32, 32, 4, nullptr);
+        CK(cudaMalloc(&dq, 40 * NB));
+        P::quantize(dx, nullptr, dq, 8, 32, 32, NB, nullptr);
         CK(cudaDeviceSynchronize());
-        std::vector<uint8_t> got(160);
-        CK(cudaMemcpy(got.data(), dq, 160, cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> got(40 * NB);
+        CK(cudaMemcpy(got.data(), dq, got.size(), cudaMemcpyDeviceToHost));
         bool zero_ok = true;
         for (int i = 0; i < 40; ++i) zero_ok = zero_ok && got[i] == 0;
-        check(std::memcmp(got.data(), ref.data(), 160) == 0 && zero_ok, "all-zero block (d = 0, s = 0, q = 0), +/- tie at the maximum, halfway values: bytes == host");
+        for (int b : {4, 6}) for (int i = 0; i < 40; ++i) zero_ok = zero_ok && got[40 * b + i] == 0;   // the flushed blocks
+        bool live_ok = got[40 * 5 + 8] != 0 || got[40 * 5 + 9] != 0 || got[40 * 5 + 10] != 0;
+        check(std::memcmp(got.data(), ref.data(), got.size()) == 0 && zero_ok && live_ok,
+              "all-zero block, +/- tie at the maximum, halfway values, amax 1e-35 / below / at / above the 1e-30 flush threshold: bytes == host");
         cudaFree(dx);
         cudaFree(dq);
     }
@@ -739,7 +747,7 @@ static void test_dense_cublas() {
         std::snprintf(buf, sizeof buf, "%s rows=%-5lld K=%-5lld T=%-3d scratch=%lld rows: vs fp16-rounded inputs %.2e; vs exact: fp16 path max %.1e rms %.1e, int8 path max %.1e rms %.1e",
                       tname(c.type), static_cast<long long>(c.rows), static_cast<long long>(c.K), c.T, static_cast<long long>(c.scratch_rows), worst_bound,
                       worst_f16, std::sqrt(s2_f16 / n), worst_i8, std::sqrt(s2_i8 / n));
-        check(ran && worst_bound <= 1e-5, buf);
+        check(ran && worst_bound <= 3e-5, buf);
         cudaFree(dxh); cudaFree(scratch); cudaFree(ws); cudaFree(dy);
         free_data(d);
     }

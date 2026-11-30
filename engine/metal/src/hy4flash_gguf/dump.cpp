@@ -94,8 +94,8 @@ std::string Dump::close() {
         if (n.whole) {
             for (size_t i = 0; i < n.ne_one.size() && i < 4; ++i) ne[i] = n.ne_one[i];
         } else {
-            // ggml order; numpy sees (ne3, ne2, ne1, ne0), and check_block.py's POS_AXIS is a numpy axis, so
-            // numpy axis `pos_axis` is ggml index 3 - pos_axis.
+            // GGUF dimension order; numpy sees (ne3, ne2, ne1, ne0), and check_block.py's POS_AXIS is a numpy axis, so
+            // numpy axis `pos_axis` is GGUF index 3 - pos_axis.
             const int gpos = 3 - n.pos_axis;
             int g = 0;
             for (int i = 0; i < 4; ++i) {
