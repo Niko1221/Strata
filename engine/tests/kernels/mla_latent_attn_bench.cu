@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
         {"decode  N=1   ctx=1024 ", 1, 1023, 20, 200},   {"verify  N=16  ctx=4096 ", 16, 4080, 5, 100},
         {"verify  N=16  ctx=16384", 16, 16368, 3, 50},   {"prefill N=256 ctx=256  ", 256, 0, 2, 10},
         {"prefill N=256 ctx=4096 ", 256, 3840, 1, 5},
+        {"prefill N=256 ctx=16384", 256, 16128, 1, 3},
     };
     // fp16 copy of the cache for the fp16 rows
     std::vector<__half> hc16(hc.size());
