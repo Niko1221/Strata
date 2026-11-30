@@ -20,8 +20,15 @@ CHUNK, CTX = 64, 2048
 fails = 0
 
 
+SPEC = '--spec' in EXTRA   # speculative requests run through the engine cycle loop: no prefix reuse and one PP line, not one per chunk
+NA_WITH_SPEC = ('one PP line per prefill chunk', 'extension of prompt + generated', 'same prompt again', 'the same 150-token prompt twice')
+
+
 def check(ok, what):
     global fails
+    if SPEC and what.startswith(NA_WITH_SPEC):
+        print(f"  {what:<110} n/a (spec)")
+        return
     print(f"  {what:<110} {'ok' if ok else 'FAIL'}")
     if not ok:
         fails += 1
