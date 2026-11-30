@@ -16,6 +16,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace strata::ling32 {
 
@@ -354,6 +357,31 @@ struct LoaderImpl {
             }
             posix_fadvise(fd, static_cast<off_t>(base + off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
         };
+#elif defined(_WIN32)
+        // unbuffered reads (FILE_FLAG_NO_BUFFERING): 81 GB of slabs must not pass through the Windows file cache on a machine with 32 GB of system RAM.  The pinned staging
+        // buffers are page aligned and the section is 16 KiB aligned; anything else falls back to the buffered reader.  STRATA_L32_BUFFERED=1 turns this off.
+        HANDLE wh = INVALID_HANDLE_VALUE;
+        if (const char* bv = std::getenv("STRATA_L32_BUFFERED"); !(bv && bv[0] == '1'))
+            wh = CreateFileA(f.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) {
+            good = true;
+            const uint64_t at = base + off;
+            if (wh == INVALID_HANDLE_VALUE || (at & 4095u) || (reinterpret_cast<uintptr_t>(dst) & 4095u) || n > kStage) { good = f.reader().read_at(at, dst, n, er); return; }
+            const size_t want = (n + 4095u) & ~static_cast<size_t>(4095u);
+            size_t got = 0;
+            while (got < want) {
+                const uint64_t pos = at + got;
+                OVERLAPPED ov = {};
+                ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFu);
+                ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(want - got, 1u << 30));
+                DWORD r = 0;
+                if (!ReadFile(wh, dst + got, chunk, &r, &ov) || r == 0) break;
+                got += r;
+                if (r < chunk) break;
+            }
+            if (got < n) { good = false; er = "unbuffered read failed or short at Section 4 offset " + std::to_string(off + got); }
+        };
 #else
         auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) { good = f.reader().read_at(base + off, dst, n, er); };
 #endif
@@ -381,6 +409,9 @@ struct LoaderImpl {
         for (auto& p : pin) cudaFreeHost(p);
 #if defined(__linux__)
         if (fd >= 0) ::close(fd);
+#endif
+#if defined(_WIN32)
+        if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
 #endif
         if (!ok) return false;
         m.expert_bytes = total;

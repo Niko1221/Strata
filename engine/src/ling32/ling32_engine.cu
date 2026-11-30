@@ -443,7 +443,18 @@ struct Ling32Engine::Impl {
 bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
     destroy();
     opt = o;
-    gpu::g_tc_min_n = o.tc_min_n;
+#if defined(STRATA_USE_HIP)
+    {   // the tensor-core kernels are wave32 WMMA (RDNA3 / 3.5 / 4: gfx11xx, gfx12xx); other AMD targets keep the dp4a / float kernels
+        hipDeviceProp_t prop;
+        const bool wmma = hipGetDeviceProperties(&prop, o.device) == hipSuccess && (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+        if (!wmma && (o.tc_min_n > 0 || o.tc_moe_min_n > 0)) {
+            std::fprintf(stderr, "ling32: --tc / --tc-moe need WMMA (gfx11 / gfx12); %s has none, using the float kernels\n", prop.gcnArchName);
+            opt.tc_min_n = 0;
+            opt.tc_moe_min_n = 0;
+        }
+    }
+#endif
+    gpu::g_tc_min_n = opt.tc_min_n;
     gpu::g_tc_mode = o.tc_mode;
     m_ = &model;
     p_ = new Impl(*this, model);
