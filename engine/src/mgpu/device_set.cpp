@@ -76,10 +76,11 @@ int DeviceSet::primary() const {
         if (best < 0) { best = (int) i; continue; }
         const DeviceInfo& a = devices_[i];
         const DeviceInfo& b = devices_[(size_t) best];
-        // a clear speed lead wins; within 2 percent (two identical cards, clock jitter) the larger memory, then the lower index
+        // a clear speed lead wins; within 2 percent (two identical cards, clock jitter) clearly more memory (over 2 percent: two identical cards
+        // report sizes a few MiB apart), then the lower index
         const double sa = a.speed(), sb = b.speed();
         const bool close = sb > 0.0 && std::abs(sa - sb) <= 0.02 * sb;
-        if (!close ? sa > sb : (a.vram_total > b.vram_total)) best = (int) i;
+        if (!close ? sa > sb : ((double) a.vram_total > 1.02 * (double) b.vram_total)) best = (int) i;
     }
     return best;
 }

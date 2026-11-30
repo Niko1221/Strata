@@ -35,6 +35,9 @@ int main() {
         check(t.primary() == 1, "two equally fast cards: the larger memory is primary");
         DeviceSet u = make_synthetic(Backend::Cuda, {card("a", 48, 1.5, 16), card("b", 48, 1.5, 16)});
         check(u.primary() == 0, "identical cards: the lower index");
+        DeviceSet w = u;   // two identical cards report sizes a few MiB apart (z440: 16748576768 and 16750149632 bytes): still the lower index
+        w.dev_mut(1).vram_total += 1572864;
+        check(w.primary() == 0, "identical cards whose memory differs by MiB: the lower index");
         DeviceSet v = make_synthetic(Backend::Cuda, {card("a", 48, 1.50, 16), card("b", 48, 1.52, 16), card("c", 48, 1.49, 24)});
         check(v.primary() == 2, "within two percent counts as equal speed, so the 24 GB card wins");
         check(DeviceSet().primary() == -1, "an empty set has no primary");
