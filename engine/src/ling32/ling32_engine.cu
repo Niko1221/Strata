@@ -665,7 +665,7 @@ void Ling32Engine::checkpoint() {
 }
 
 // ================================================================================================ speculative decoding (DFly)
-DflyDrafter* Ling32Engine::drafter() { return p_ ? &p_->dfly : nullptr; }
+DflyDrafter* Ling32Engine::drafter() { return (p_ && !p_->stages.empty()) ? &p_->stages.front()->dfly : nullptr; }
 
 // ms per DflyDrafter::draft() with K slots rolled out (the backbone, the screen head sweep and D-cut), eager, from the current drafter state
 double Ling32Engine::debug_time_draft(int K, int reps) {
@@ -696,7 +696,7 @@ double Ling32Engine::debug_time_draft(int K, int reps) {
     return ms / reps;
 }
 
-std::string Ling32Engine::debug_profile_draft(int K, int reps) { return p_->dfly.profile_report(p_->h, p_->ids, K, reps); }
+std::string Ling32Engine::debug_profile_draft(int K, int reps) { return p_->stages.front()->dfly.profile_report(p_->stages.front()->h, p_->stages.front()->ids, K, reps); }
 
 void Ling32Engine::spec_diag(bool on) {
     StageCtx& I = *p_->stages.front();
