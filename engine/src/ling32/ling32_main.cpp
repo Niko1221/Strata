@@ -131,8 +131,8 @@ struct RunOpts {
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
-    bool turbo_ssd = false, prefetch = true, miss_stage = false, plan_table = false, plan_only = false;
-    int prefetch_width = 16, io_qd = 16, prefill_budget = 192;
+    bool turbo_ssd = false, prefetch = true, miss_stage = true, plan_table = false, plan_only = false;   // miss_stage: misses are DMA-copied into a card slot (measured 3x faster than reading them in place)
+    int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     int mla_kernel = 0;                 // --mla-kernel old|simt|tc|tcfast
@@ -248,6 +248,7 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.mode = vr >= rt.n_exp ? TierMode::A : plan.ssd_bytes == 0 ? TierMode::B : TierMode::C;
         plan.lookahead_k = plan.mode == TierMode::A ? 0 : plan.mode == TierMode::B ? 2 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
+        if (o.prefetch_width < 0) plan.prefetch_width = plan.mode == TierMode::C ? 4 : 0;
         if (o.force_dyn >= 0) plan.dyn_slots = o.force_dyn;
         else if (plan.dyn_slots < 24) plan.dyn_slots = 24;
         plan.slot_bytes = rt.max_slab;
@@ -811,7 +812,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-width") o.prefetch_width = std::atoi(nx().c_str());
         else if (a == "--prefill-prefetch") o.prefill_budget = std::atoi(nx().c_str());
         else if (a == "--io-qd") o.io_qd = std::atoi(nx().c_str());
-        else if (a == "--miss") o.miss_stage = nx() == "stage";
+        else if (a == "--miss") o.miss_stage = nx() != "zc";
         else if (a == "--plan") { o.model = nx(); o.plan_only = true; }
         else if (a == "--plan-table") o.plan_table = true;
         else if (a == "--force-vram-ranks") o.force_vram_ranks = std::atoi(nx().c_str());

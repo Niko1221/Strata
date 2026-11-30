@@ -90,7 +90,7 @@ struct TierRequestOpts {
     bool turbo_ssd = false;        // --turbo-ssd: Mode C may skip a cold expert once the covered routing mass is >= turbo_threshold (OPT-IN, changes answers)
     float turbo_threshold = 0.90f;
     bool prefetch = true;          // lookahead prefetch on (false: demand loads only; the A/B switch of the measurements)
-    int prefetch_width = 16;       // experts per layer prefetched for a decode token (the owner: 16-24)
+    int prefetch_width = -1;       // experts per layer prefetched for a decode token; -1: the mode decides (B: 0, C: 4), measured on a 5090: more bytes than the PCIe has to spare make decode slower (see P2-RESULTS)
     int io_qd = 16;                // O_DIRECT reads in flight (8-16)
 };
 
@@ -205,6 +205,7 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     if (rq.tier != TierRequest::Nvme && b_fits) {
         p.mode = TierMode::B;
         p.lookahead_k = 2;
+        if (rq.prefetch_width < 0) p.prefetch_width = 0;   // decode: the PCIe link is the limit, extra bytes cost more than they hide; prefill unions are still prefetched
         p.ram_ranks = rt.n_exp - p.vram_ranks;
         p.ram_prefix_bytes = rest;
         p.ssd_bytes = 0;
@@ -216,6 +217,7 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     // Mode C
     p.mode = TierMode::C;
     p.lookahead_k = 4;
+    if (rq.prefetch_width < 0) p.prefetch_width = 4;
     p.turbo_ssd = rq.turbo_ssd;
     p.ring_bytes = (ram_free_for_experts >= 6 * GiB) ? 1024 * MiB : 512 * MiB;
     p.ring_slots = std::max<int>(2 * p.io_qd + 8, static_cast<int>(p.ring_bytes / std::max<uint64_t>(1, rt.max_slab)));

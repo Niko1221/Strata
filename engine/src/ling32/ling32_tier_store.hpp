@@ -21,7 +21,7 @@ namespace strata::ling32 {
 struct StoreOptions {
     int device = 0;
     int max_tokens = 256;          // forward() batch size (sizes the host tables)
-    bool zero_copy = true;         // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
+    bool zero_copy = false;        // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
     bool verify = true;            // compare a few slabs of every loaded tier with the file after the start-up fill
     int prefill_budget = 192;      // experts per layer prefetched for a batch (ranked union)
     bool quiet = false;

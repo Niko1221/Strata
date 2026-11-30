@@ -89,6 +89,8 @@ struct ExpertStore::Impl {
         bool src_host = false;
         cudaEvent_t wait_ev = nullptr;
     };
+    bool fake_floor = false;                // STRATA_L32_TIER_FAKE=1: timing floor (see prepare)
+    std::vector<int> fake_eid;
     std::vector<Item> items;
     std::vector<std::vector<int>> groups;   // stage items per group (item indices)
     int n_pass = 1, cur_il = 0, cur_np = 0;
@@ -156,6 +158,14 @@ struct ExpertStore::Impl {
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
+        if (const char* fk = std::getenv("STRATA_L32_TIER_FAKE")) if (fk[0] == '1' && vp > 0) {
+            fake_floor = true;
+            fake_eid.assign(static_cast<size_t>(c.n_moe()), 0);
+            for (int l = 0; l < c.n_moe(); ++l)
+                for (int e = 0; e < E; ++e)
+                    if (ed[static_cast<size_t>(l * E + e)].off + ed[static_cast<size_t>(l * E + e)].body_bytes <= vp) { fake_eid[static_cast<size_t>(l)] = e; break; }
+            std::printf("tier store: STRATA_L32_TIER_FAKE on: every expert is read from a slab on the card (timing floor, wrong answers)\n");
+        }
         worker = std::thread([this] { worker_main(); });
         return true;
     }
@@ -389,6 +399,9 @@ struct ExpertStore::Impl {
             it.off = ed[static_cast<size_t>(it.gi)].off;
             it.bytes = ed[static_cast<size_t>(it.gi)].body_bytes;
             if (it.off + it.bytes <= vp) { it.kind = 0; it.ptr = vram + it.off; ++S.hit_vram; S.b_vram_prefix += it.bytes; continue; }
+            if (fake_floor) {   // STRATA_L32_TIER_FAKE=1 (timing only, the answers are garbage): every expert is read from rank 0's slab of its layer on the card: the compute floor without any transfer
+                it.kind = 0; it.ptr = vram + ed[static_cast<size_t>(base + fake_eid[static_cast<size_t>(il - first_k)])].off; ++S.hit_vram; continue;
+            }
             int ds = dyn_of[static_cast<size_t>(it.gi)];
             // the prefetch copy is being enqueued (a few microseconds).  The wait drops the lock, and the prefetcher may then evict the slot before we mark it used:
             // look the mapping up again after every wake-up.
@@ -653,6 +666,7 @@ struct ExpertStore::Impl {
             std::lock_guard<std::mutex> lk(mu);
             r.fwd = fwd_id;
             ++S.pf_requests;
+            if (n == 1 && plan.prefetch_width <= 0) return;   // decode prefetch off (the Mode B default)
         }
         r.il = il;
         r.k = k;
@@ -717,7 +731,7 @@ struct ExpertStore::Impl {
             std::lock_guard<std::mutex> lk(mu);
             if (r.fwd != fwd_id || r.il <= cur_layer) { ++S.pf_stale; return; }
             const int base = (r.il - first_k) * E;
-            const int limit = r.n == 1 ? std::max(plan.prefetch_width, 1) : so.prefill_budget;
+            const int limit = r.n == 1 ? plan.prefetch_width : so.prefill_budget;
             int issued = 0;
             for (int e : r.ranked) {
                 if (e < 0 || e >= E) continue;
@@ -837,7 +851,7 @@ void ExpertStore::end_forward() { p_->end_forward(); }
 void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }
 TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
-void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(1, w); }
+void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(0, w); }
 void ExpertStore::set_miss_stage(bool stage) { std::lock_guard<std::mutex> lk(p_->mu); p_->so.zero_copy = !stage; }
 uint64_t ExpertStore::gpu_bytes() const { return p_->gpu_alloc; }
 uint64_t ExpertStore::pinned_bytes() const { return p_->pinned_alloc; }
