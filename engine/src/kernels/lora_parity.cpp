@@ -66,23 +66,40 @@ double rel_err(const std::vector<float>& got, const std::vector<double>& want, i
 }  // namespace
 
 int main() {
-    constexpr int64_t L = 8, NIN = 6144, NOUT = 2560, R = 50, LDX = NIN + 64, LDY = NOUT + 32;
-    constexpr int64_t kLayer = 3, kOff = 2;   // adapted / not adapted
+    constexpr int64_t L = 8, NIN = 6144, NOUT = 2560, R = 50, RW = 80, R1 = 32, R2 = 48, LDX = NIN + 64, LDY = NOUT + 32;
+    constexpr int64_t kAdaptedLayer = 3, kUnadaptedLayer = 2, kWideRankLayer = 6, kStackedLayer = 7;
     constexpr float kScale = 0.75f;
-    std::mt19937 rng(4321);
+    constexpr double kScale1 = 0.75, kAlpha1 = 32.0, kScale2 = -0.5, kAlpha2 = 32.0;
+    std::mt19937 rng(4321), rng2(8765);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     std::vector<k::LoraLayerHost> layers((size_t) L);
-    k::LoraLayerHost& h = layers[(size_t) kLayer];
+    k::LoraLayerHost& h = layers[(size_t) kAdaptedLayer];
     h.rank = R; h.n_in = NIN; h.n_out = NOUT;
     h.a.resize((size_t) (R * NIN));
     h.b.resize((size_t) (NOUT * R));
     for (float& v : h.a) v = nd(rng) * 0.02f;
     for (float& v : h.b) v = nd(rng) * 0.05f * kScale;   // the loader folds the scale into B
     layers[5] = h;                                       // a second adapted layer (5), kOff stays empty
+    k::LoraLayerHost& hw = layers[(size_t) kWideRankLayer];
+    hw.rank = RW; hw.n_in = NIN; hw.n_out = NOUT;
+    hw.a.resize((size_t) (RW * NIN));
+    hw.b.resize((size_t) (NOUT * RW));
+    for (float& v : hw.a) v = nd(rng2) * 0.02f;
+    for (float& v : hw.b) v = nd(rng2) * 0.05f * kScale;
+    std::vector<float> a1((size_t) (R1 * NIN)), b1((size_t) (NOUT * R1)), a2((size_t) (R2 * NIN)), b2((size_t) (NOUT * R2));
+    for (float& v : a1) v = nd(rng2) * 0.02f;
+    for (float& v : b1) v = nd(rng2) * 0.05f;
+    for (float& v : a2) v = nd(rng2) * 0.02f;
+    for (float& v : b2) v = nd(rng2) * 0.05f;
+    const float s1 = (float) (kScale1 * kAlpha1 / (double) R1);
+    const float s2 = (float) (kScale2 * kAlpha2 / (double) R2);
+    const bool stacked_ok = layers[(size_t) kStackedLayer].stack(NIN, NOUT, R1, s1, a1, b1) &&
+                            layers[(size_t) kStackedLayer].stack(NIN, NOUT, R2, s2, a2, b2);
     std::string err;
     if (!k::lora_upload(layers, err)) { std::fprintf(stderr, "lora_upload: %s\n", err.c_str()); return 2; }
-    check(k::lora().covers(kLayer) && k::lora().covers(5) && !k::lora().covers(kOff) && !k::lora().covers(L),
+    check(k::lora().covers(kAdaptedLayer) && k::lora().covers(5) && k::lora().covers(kWideRankLayer) &&
+              k::lora().covers(kStackedLayer) && !k::lora().covers(kUnadaptedLayer) && !k::lora().covers(L),
           "covers(): adapted layers only");
     check(k::lora_enabled(), "starts on");
 
@@ -98,25 +115,45 @@ int main() {
     up(dx, x);
     up(dx16, x16);
 
-    // reference y0 + B (A x) in double, from the fp32 or the fp16-rounded x
-    auto reference = [&](int64_t n, bool f16) {
-        std::vector<double> want((size_t) (n * NOUT));
-        std::vector<double> hv((size_t) R);
+    auto add_ab = [&](std::vector<double>& out, const std::vector<float>& a, const std::vector<float>& b,
+                      int64_t r, double scale, int64_t n, bool f16) {
+        std::vector<double> hv((size_t) r);
         for (int64_t t = 0; t < n; ++t) {
-            for (int64_t r = 0; r < R; ++r) {
+            for (int64_t j = 0; j < r; ++j) {
                 double acc = 0.0;
                 for (int64_t i = 0; i < NIN; ++i) {
                     const float xv = f16 ? strata::kernels::f32_from_f16(x16[(size_t) (t * LDX + i)]) : x[(size_t) (t * LDX + i)];
-                    acc += (double) h.a[(size_t) (r * NIN + i)] * xv;
+                    acc += (double) a[(size_t) (j * NIN + i)] * xv;
                 }
-                hv[(size_t) r] = acc;
+                hv[(size_t) j] = acc;
             }
             for (int64_t o = 0; o < NOUT; ++o) {
-                double acc = y0[(size_t) (t * LDY + o)];
-                for (int64_t r = 0; r < R; ++r) acc += (double) h.b[(size_t) (o * R + r)] * hv[(size_t) r];
-                want[(size_t) (t * NOUT + o)] = acc;
+                double acc = 0.0;
+                for (int64_t j = 0; j < r; ++j) acc += scale * (double) b[(size_t) (o * r + j)] * hv[(size_t) j];
+                out[(size_t) (t * NOUT + o)] += acc;
             }
         }
+    };
+    auto y0_rows = [&](int64_t n) {
+        std::vector<double> want((size_t) (n * NOUT));
+        for (int64_t t = 0; t < n; ++t)
+            for (int64_t o = 0; o < NOUT; ++o) want[(size_t) (t * NOUT + o)] = y0[(size_t) (t * LDY + o)];
+        return want;
+    };
+    auto reference = [&](int64_t n, bool f16) {
+        std::vector<double> want = y0_rows(n);
+        add_ab(want, h.a, h.b, R, 1.0, n, f16);
+        return want;
+    };
+    auto reference_wide = [&](int64_t n, bool f16) {
+        std::vector<double> want = y0_rows(n);
+        add_ab(want, hw.a, hw.b, RW, 1.0, n, f16);
+        return want;
+    };
+    auto reference_stack = [&](int64_t n, bool f16) {
+        std::vector<double> want = y0_rows(n);
+        add_ab(want, a1, b1, R1, kScale1 * kAlpha1 / (double) R1, n, f16);
+        add_ab(want, a2, b2, R2, kScale2 * kAlpha2 / (double) R2, n, f16);
         return want;
     };
 
@@ -124,8 +161,8 @@ int main() {
     for (const int64_t n : {1, 3, 8, 300}) {
         for (const bool f16 : {false, true}) {
             up(dy, y0);
-            if (f16) k::lora_apply_f16(kLayer, dx16, LDX, n, dy, LDY, nullptr);
-            else k::lora_apply(kLayer, dx, LDX, n, dy, LDY, nullptr);
+            if (f16) k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
+            else k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
             ck(cudaDeviceSynchronize(), "apply");
             const double e = rel_err(down(dy, y0.size()), reference(n, f16), n, NOUT, LDY);
             char what[96];
@@ -135,7 +172,7 @@ int main() {
     }
     {   // the padding columns past n_out are never written
         up(dy, y0);
-        k::lora_apply(kLayer, dx, LDX, 300, dy, LDY, nullptr);
+        k::lora_apply(kAdaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
         const std::vector<float> got = down(dy, y0.size());
         bool pad_ok = true;
         for (int64_t t = 0; t < 300; ++t)
@@ -149,7 +186,7 @@ int main() {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
-    k::lora_apply(kLayer, dx, LDX, 8, dy, LDY, s);
+    k::lora_apply(kAdaptedLayer, dx, LDX, 8, dy, LDY, s);
     ck(cudaStreamEndCapture(s, &graph), "end capture");
     ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
 
@@ -157,8 +194,8 @@ int main() {
     check(!k::lora_enabled(), "lora_set_enabled(false)");
     for (const int64_t n : {1, 8, 300}) {
         up(dy, y0);
-        k::lora_apply(kLayer, dx, LDX, n, dy, LDY, nullptr);
-        k::lora_apply_f16(kLayer, dx16, LDX, n, dy, LDY, nullptr);
+        k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, nullptr);
+        k::lora_apply_f16(kAdaptedLayer, dx16, LDX, n, dy, LDY, nullptr);
         ck(cudaDeviceSynchronize(), "apply off");
         char what[96];
         std::snprintf(what, sizeof what, "off, %3lld tokens: y bitwise unchanged", (long long) n);
@@ -177,16 +214,16 @@ int main() {
 
     {   // not a check: the cost per adapted layer, decode / verify windows and a prompt chunk
         cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
+        ck(cudaEventCreate(&e0), "event");
+        ck(cudaEventCreate(&e1), "event");
         for (const int64_t n : {1, 4, 8, 300}) {
-            for (int i = 0; i < 20; ++i) k::lora_apply(kLayer, dx, LDX, n, dy, LDY, s);
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < 500; ++i) k::lora_apply(kLayer, dx, LDX, n, dy, LDY, s);
-            cudaEventRecord(e1, s);
+            for (int i = 0; i < 20; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
+            ck(cudaEventRecord(e0, s), "record");
+            for (int i = 0; i < 500; ++i) k::lora_apply(kAdaptedLayer, dx, LDX, n, dy, LDY, s);
+            ck(cudaEventRecord(e1, s), "record");
             ck(cudaEventSynchronize(e1), "timing");
             float ms = 0.0f;
-            cudaEventElapsedTime(&ms, e0, e1);
+            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
             std::printf("  timing: %lld tokens, %.1f us per call (rank %lld, %lld -> %lld)\n", (long long) n,
                         1000.0f * ms / 500.0f, (long long) R, (long long) NIN, (long long) NOUT);
         }
@@ -195,43 +232,84 @@ int main() {
             cudaGraph_t gg = nullptr;
             cudaGraphExec_t ge = nullptr;
             ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture 48");
-            for (int l = 0; l < 48; ++l) k::lora_apply(l % 2 ? 5 : kLayer, dx, LDX, n, dy, LDY, s);
+            for (int l = 0; l < 48; ++l) k::lora_apply(l % 2 ? 5 : kAdaptedLayer, dx, LDX, n, dy, LDY, s);
             ck(cudaStreamEndCapture(s, &gg), "end 48");
             ck(cudaGraphInstantiate(&ge, gg, 0), "instantiate 48");
-            for (int i = 0; i < 10; ++i) cudaGraphLaunch(ge, s);
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < 200; ++i) cudaGraphLaunch(ge, s);
-            cudaEventRecord(e1, s);
+            for (int i = 0; i < 10; ++i) ck(cudaGraphLaunch(ge, s), "launch 48");
+            ck(cudaEventRecord(e0, s), "record");
+            for (int i = 0; i < 200; ++i) ck(cudaGraphLaunch(ge, s), "launch 48");
+            ck(cudaEventRecord(e1, s), "record");
             ck(cudaEventSynchronize(e1), "timing 48");
             float ms = 0.0f;
-            cudaEventElapsedTime(&ms, e0, e1);
+            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
             std::printf("  timing: %lld tokens, a graph of 48 layers: %.1f us per replay (%.2f us per layer)\n", (long long) n,
                         1000.0f * ms / 200.0f, 1000.0f * ms / 200.0f / 48.0f);
-            cudaGraphExecDestroy(ge);
-            cudaGraphDestroy(gg);
+            (void) cudaGraphExecDestroy(ge);
+            (void) cudaGraphDestroy(gg);
         }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
+        for (const int64_t n : {1, 8, 300}) {
+            for (int i = 0; i < 20; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
+            ck(cudaEventRecord(e0, s), "record");
+            for (int i = 0; i < 500; ++i) k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, s);
+            ck(cudaEventRecord(e1, s), "record");
+            ck(cudaEventSynchronize(e1), "timing wide");
+            float ms = 0.0f;
+            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+            std::printf("  timing: %lld tokens, %.1f us per call (rank %lld, %lld -> %lld)\n", (long long) n,
+                        1000.0f * ms / 500.0f, (long long) RW, (long long) NIN, (long long) NOUT);
+        }
+        (void) cudaEventDestroy(e0);
+        (void) cudaEventDestroy(e1);
     }
 
     std::printf("4. edges\n");
     up(dy, y0);
-    k::lora_apply(kOff, dx, LDX, 8, dy, LDY, nullptr);
-    k::lora_apply(kOff, dx, LDX, 300, dy, LDY, nullptr);
-    ck(cudaDeviceSynchronize(), "apply kOff");
+    k::lora_apply(kUnadaptedLayer, dx, LDX, 8, dy, LDY, nullptr);
+    k::lora_apply(kUnadaptedLayer, dx, LDX, 300, dy, LDY, nullptr);
+    ck(cudaDeviceSynchronize(), "apply unadapted");
     check(std::memcmp(down(dy, y0.size()).data(), y0.data(), y0.size() * sizeof(float)) == 0, "a layer without an adapter: untouched");
     bool threw = false;
     ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture 2");
-    try { k::lora_apply(kLayer, dx, LDX, k::kLoraCaptureTokens + 1, dy, LDY, s); } catch (const std::runtime_error&) { threw = true; }
+    try { k::lora_apply(kAdaptedLayer, dx, LDX, k::kLoraCaptureTokens + 1, dy, LDY, s); } catch (const std::runtime_error&) { threw = true; }
     cudaGraph_t g2 = nullptr;
-    cudaStreamEndCapture(s, &g2);
-    if (g2) cudaGraphDestroy(g2);
-    cudaGetLastError();
+    (void) cudaStreamEndCapture(s, &g2);
+    if (g2) (void) cudaGraphDestroy(g2);
+    (void) cudaGetLastError();
     check(threw, "captured call above kLoraCaptureTokens throws");
+    check(!layers[(size_t) kStackedLayer].stack(NIN, NOUT, k::kLoraMaxRank, 1.0f, {}, {}), "stack above kLoraMaxRank rejected");
 
-    cudaGraphExecDestroy(exec);
-    cudaGraphDestroy(graph);
-    cudaStreamDestroy(s);
+    std::printf("5. rank > 64 and stacked adapters\n");
+    for (const int64_t n : {1, 8, 300}) {
+        for (const bool f16 : {false, true}) {
+            up(dy, y0);
+            if (f16) k::lora_apply_f16(kWideRankLayer, dx16, LDX, n, dy, LDY, nullptr);
+            else k::lora_apply(kWideRankLayer, dx, LDX, n, dy, LDY, nullptr);
+            ck(cudaDeviceSynchronize(), "apply wide");
+            const double e = rel_err(down(dy, y0.size()), reference_wide(n, f16), n, NOUT, LDY);
+            char what[96];
+            std::snprintf(what, sizeof what, "rank %lld, %3lld tokens, %s x: rel err %.2e (< 1e-4)",
+                          (long long) RW, (long long) n, f16 ? "fp16" : "fp32", e);
+            check(e < 1e-4, what);
+        }
+    }
+    check(stacked_ok && layers[(size_t) kStackedLayer].rank == R1 + R2, "stacked rank is r1 + r2");
+    for (const int64_t n : {1, 8, 300}) {
+        for (const bool f16 : {false, true}) {
+            up(dy, y0);
+            if (f16) k::lora_apply_f16(kStackedLayer, dx16, LDX, n, dy, LDY, nullptr);
+            else k::lora_apply(kStackedLayer, dx, LDX, n, dy, LDY, nullptr);
+            ck(cudaDeviceSynchronize(), "apply stack");
+            const double e = rel_err(down(dy, y0.size()), reference_stack(n, f16), n, NOUT, LDY);
+            char what[96];
+            std::snprintf(what, sizeof what, "stacked (%lld + %lld), %3lld tokens, %s x: rel err %.2e (< 1e-4)",
+                          (long long) R1, (long long) R2, (long long) n, f16 ? "fp16" : "fp32", e);
+            check(e < 1e-4, what);
+        }
+    }
+
+    (void) cudaGraphExecDestroy(exec);
+    (void) cudaGraphDestroy(graph);
+    (void) cudaStreamDestroy(s);
     std::printf(g_fail ? "lora_parity: %d FAILED\n" : "lora_parity: all ok\n", g_fail);
     return g_fail ? 1 : 0;
 }
