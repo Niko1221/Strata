@@ -146,8 +146,11 @@ Set `STRATA_INK_PREFILL_REUSE_KV=1` before starting the Inkling CUDA engine to
 pack each complete 2048-token tile of global K/V history once per chunk and
 share it across that chunk's query blocks. The option takes effect on the
 tiled tensor-core attention path when the chunk has more than 256 queries
-and at least 2048 earlier positions. It uses the existing controller scratch
-space. The default is off. Measure cold prompt reads at the context lengths
+and at least 2048 earlier positions. Each stage reuses its controller scratch
+after the Q/K/V controllers finish and before the MLP controller runs.
+The in-place FP8 trunk has scratch for only 48 rows and keeps the original
+per-query-block packing. FP8 K/V storage is a separate option. The default
+for tile reuse is off. Measure cold prompt reads at the context lengths
 and concurrency used by your application.
 
 ## Hy4-Flash across two Spark hosts
