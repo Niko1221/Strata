@@ -335,16 +335,16 @@ def build_fixture(out_path: str, seed: int = 20261130) -> None:
     hdr = json.dumps({"version": 11, "seed": 20261128, "x_offset": x_off, "records": recs}).encode()
     sec5_b = pad16k(struct.pack("<I", len(hdr)) + hdr + bytes(blob))
 
-    chat_template = ""
-    tpl = os.environ.get("LING32_CHAT_TEMPLATE")
-    if tpl and os.path.exists(tpl):
-        chat_template = open(tpl, encoding="utf-8").read()
+    chat_template = "{{ messages }}"   # stand-in when the repo's copy of the real template is not next to this file
+    tpl = os.environ.get("LING32_CHAT_TEMPLATE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "terminal", "tests", "data", "ling32", "chat_template.jinja")
+    if os.path.exists(tpl):
+        chat_template = open(tpl, encoding="utf-8", newline="").read()
     manifest = {
         "format": "strata/1.1", "page_alignment_bytes": PAGE, "strata_family": "bailing_moe_v3", "build": "FIXTURE",
         "universal_tiered_container": True, "mla_absorbable": True,
         "config": {"model_type": "bailing_moe_v3_vl", "text_config": c},
         "n_moe_layers": n_moe, "n_experts_per_layer": NE,
-        "chat_template": chat_template, "tokenizer_json": "",
+        "chat_template": chat_template, "tokenizer_json": '{"version":"1.0"}',
         "trunk_tensors": idx1, "section2_tensors": idx2,
     }
     comp = zstd.ZstdCompressor(level=3, write_content_size=True).compress(json.dumps(manifest).encode())

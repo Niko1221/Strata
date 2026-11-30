@@ -45,6 +45,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
 
+add_executable(strata-ling32 ling32_main.cpp)
+target_link_libraries(strata-ling32 PRIVATE ling32_core)
+
 enable_testing()
 find_package(Python3 COMPONENTS Interpreter)
 set(_tests_dir "${engine_root}/tests/ling32")
