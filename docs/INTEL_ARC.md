@@ -692,12 +692,31 @@ again, with its prefix cached, reached the first token in **0.4 s** and decoded 
 was 18.4 GiB after the restart and 56.8 GiB with the model loaded and one 63K request behind it; free VRAM fell from
 1,520 to 654 MiB, the extra 32K of resident KV.
 
+**The resident-KV size has an optimum, and it is not the maximum.** Four fresh-engine arms, each a 19,897-token probe
+then a 62,587-token one, temperature 0, one slot:
+
+| fresh engine | 20K: first token | 20K: decode | 63K: first token | 63K: decode |
+|---|---|---|---|---|
+| kv 65536, cache 2 GiB | 138 s | 58-66 tok/s | 35.5 s | 74-81 tok/s |
+| **kv 32768, cache 2 GiB** | **15 s** | **82-89 tok/s** | **45 s** | **80-87 tok/s** |
+| kv 65536, cache 0 | 137 s | 62-66 tok/s | - | - |
+| kv 65536, expert cache 11000 | 88 s | 72-76 tok/s | - | - |
+
+At 20K, doubling the resident KV to 65536 costs VRAM the expert cache needs: nine times slower to the first token and
+about a quarter off decode, for a context that already fits in 32K. At 63K the two are equal. Removing the conversation
+cache changed nothing, so it was not the cause of the original slowdown; keep it at 2 GiB for prefix reuse.
+
+**An engine that has been serving for hours degrades.** The same kv 65536 config that reads 20K in 15 s fresh took
+**385-428 s** after about two hours and 101 requests and decoded at **3.5-13 tok/s**; a restart restored it. Commit had
+risen from 54 to 66.8 GiB and the engine's private memory to 50.2 GiB. Restart the engine when turns slow down, between
+long sessions.
+
 Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
 Coder IQ1_M, temperature 0, one slot, `--prefill 2048`, `--vram-reserve-mib 512`. On a 64 GB machine the ceiling for
 this workload is **commit**, not free RAM: read `TotalVirtualMemorySize - FreeVirtualMemory` before blaming the
-network, and keep the client's planned context at about 96K or below. A cold 63K prefill is half a minute of silence,
-which is enough for a client's idle timeout to retry the whole turn; a recording proxy that answers a streaming
-request immediately and sends an SSE `: keepalive` comment every 8 s makes those retries visible and prevents them.
+network, and keep the client's planned context at about 96K or below. A cold 63K prefill is 45 s of silence, which is
+enough for a client's idle timeout to retry the whole turn; a recording proxy that answers a streaming request
+immediately and sends an SSE `: keepalive` comment every 8 s makes those retries visible and prevents them.
 
 ## Reporting a problem
 
