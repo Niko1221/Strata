@@ -5,6 +5,7 @@
 #include "strata/ling32/ling32_sk.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::ling32 {
@@ -38,8 +39,15 @@ SelfcheckResult verify_section5_selfcheck(const std::vector<uint8_t>& s5, double
             rec.n = static_cast<size_t>(r.at("n_elems").i());
             const size_t eo = static_cast<size_t>(r.at("enc_offset").i()), eb = static_cast<size_t>(r.at("enc_bytes").i());
             const size_t dof = static_cast<size_t>(r.at("dec_f16_offset").i());
-            const int sb = sk_superblock_bytes(rec.code_id);
-            if (!sb || rec.n != n0 || rec.n % 256 || eb != rec.n / 256 * sb || eo + eb > blob_len || dof + rec.n * 2 > blob_len) {
+            // the real file also holds records of codecs its expert slabs do not use (S1.5, S2_E8P ...): Strata's decoders check the ones it has,
+            // S2_E8P (code 7: a codebook codec, not part of this engine) is reported as skipped
+            const int sb = static_cast<int>(quant::sk::superblock_bytes(static_cast<quant::sk::SkCode>(rec.code_id)));
+            if (!sb) {
+                rec.skipped = true;
+                res.records.push_back(rec);
+                continue;
+            }
+            if (rec.n != n0 || rec.n % 256 || eb != rec.n / 256 * sb || eo + eb > blob_len || dof + rec.n * 2 > blob_len) {
                 res.ok = false;
                 res.error = "Section 5 record for code " + std::to_string(rec.code_id) + " is malformed";
                 return res;
@@ -51,7 +59,11 @@ SelfcheckResult verify_section5_selfcheck(const std::vector<uint8_t>& s5, double
             for (size_t i = 0; i < rec.n; ++i) {
                 uint16_t fh;
                 std::memcpy(&fh, blob + dof + 2 * i, 2);
-                if (f32_to_f16_bits(w[i]) != fh) ++rec.dec_mismatch;
+                // the file's fp16 `dec` was rounded from a GPU decode: a weight on a rounding boundary may land one fp16 step away (real file: 2 of 2560
+                // for S6_K, 4 for S3_K); our float32 decode itself is bit-identical to the pack's CPU codec (ling32_codec_test).  Only a gap of 2+ steps counts.
+                const int d = std::abs(static_cast<int>(f32_to_f16_bits(w[i])) - static_cast<int>(fh));
+                if (d > 1) ++rec.dec_mismatch;
+                else if (d == 1) ++rec.dec_ulp1;
                 dot += static_cast<double>(w[i]) * x[i];
                 dot_h += static_cast<double>(w[i]) * xh[i];
                 mag += std::fabs(static_cast<double>(w[i]) * x[i]);

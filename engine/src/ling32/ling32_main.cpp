@@ -67,9 +67,11 @@ int cmd_selfcheck(const std::string& file) {
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const SelfcheckResult r = verify_section5_selfcheck(f);
-    for (const auto& rec : r.records)
-        std::printf("  S%d_K: %zu weights, fp16 mismatches %zu, dot err %.2e, fwht dot err %.2e  (Q8_1 activation path %.2e / %.2e)\n", rec.code_id, rec.n, rec.dec_mismatch, rec.err_dot,
+    for (const auto& rec : r.records) {
+        if (rec.skipped) { std::printf("  code %d: no decoder in this engine (skipped)\n", rec.code_id); continue; }
+        std::printf("  code %d: %zu weights, fp16 mismatches %zu (+%zu one step off), dot err %.2e, fwht dot err %.2e  (Q8_1 activation path %.2e / %.2e)\n", rec.code_id, rec.n, rec.dec_mismatch, rec.dec_ulp1, rec.err_dot,
                     rec.err_dot_fwht, rec.err_q8_dot, rec.err_q8_fwht);
+    }
     std::printf("Section 5 self-check: %s (max relative error %.2e)%s%s\n", r.ok ? "PASS" : "FAIL", r.max_rel_err, r.error.empty() ? "" : ": ", r.error.c_str());
     return r.ok ? 0 : 1;
 }

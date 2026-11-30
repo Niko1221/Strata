@@ -18,8 +18,10 @@ namespace strata::ling32 {
 
 struct SelfcheckRecord {
     int code_id = 0;
+    bool skipped = false;           // a codec this engine has no decoder for (S2_E8P)
     size_t n = 0;
-    size_t dec_mismatch = 0;        // weights whose fp16 rounding differs from the file's dec
+    size_t dec_mismatch = 0;        // weights whose fp16 rounding is 2+ steps from the file's dec (a failure)
+    size_t dec_ulp1 = 0;            // ... exactly one fp16 step away (rounding-boundary ties of the finaliser's GPU decode; reported)
     double err_dot = 0, err_dot_fwht = 0;   // |ours - file| / sum|w x|
     double err_q8_dot = 0, err_q8_fwht = 0; // the same for dot_sk_q8_1_row on a Q8_1 x (the activation path of the GEMVs)
 };
