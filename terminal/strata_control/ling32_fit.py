@@ -252,7 +252,7 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
         ch = chunk or chunk_for(vram_gib)
         got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_gib * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                         turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch)
-    got["tier"] = got["mode"]
+    got["tier"] = got["mode"] if got["ok"] else None            # an impossible choice (--tier A on a small card) has no tier: the error says why
     got["unified"] = bool(unified)
     got["chunk"], got["ctx"] = ch, n
     got["vram_gb"] = round((got["vram_prefix_bytes"] + got["dyn_bytes"]) / 1e9, 2)
@@ -315,5 +315,5 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
     need = disk_gb(vision)
     if disk_free_gb is not None and disk_free_gb < need + DISK_MARGIN_GB:
         warns.append(f"the files take {need:.0f} GB and {disk_free_gb:.0f} GB are free: free {need + DISK_MARGIN_GB - disk_free_gb:.0f} GB more or pick another folder")
-    return {"plan": p, "tier": p["mode"], "speed": SPEED_CLASS[p["mode"]], "args": tier_args(tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd),
+    return {"plan": p, "tier": p["tier"], "speed": SPEED_CLASS[p["tier"]] if p["tier"] else "cannot run with these choices", "args": tier_args(tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd),
             "warnings": warns, "fits": p["ok"] and p["mode"] == "A", "download_gb": need}

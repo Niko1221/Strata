@@ -10722,7 +10722,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx)
     say()
-    say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}")
+    say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]
     say(f"    video memory {p['vram_gb']:.1f} GB (experts + pool), RAM {p['ram_gb']:.1f} GB, SSD {p['ssd_gb']:.1f} GB of experts")
     for w in adv["warnings"]:

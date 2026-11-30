@@ -118,6 +118,13 @@ class Config(unittest.TestCase):
         cfg = derive(extra={"--cpu-coexec": "4"})
         self.assertEqual(value(cfg["args"], "--cpu-coexec"), "4")
 
+    def test_prefetch_keeps_its_word(self):
+        # found on the real engine (z440 smoke, case b): `--set prefetch=on` used to become a bare --prefetch that swallowed the next flag ("unknown option hybrid")
+        args = derive(tier="B", extra={"--prefetch": "on"})["args"]
+        self.assertEqual(value(args, "--prefetch"), "on")
+        self.assertEqual(value(args, "--tier"), "hybrid")
+        self.assertEqual(value(derive(extra={"--prefetch": "off"})["args"], "--prefetch"), "off")         # the engine's own word: --prefetch off turns the lookahead prefetch off
+
     def test_a_tier_of_an_earlier_run_is_replaced_not_doubled(self):
         base = {**BASE, "args": BASE["args"] + ["--tier", "hybrid"]}
         cfg = R.derive_config(base, S.LaunchSettings(family="ling-3.2-air", tier="C"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")

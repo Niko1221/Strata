@@ -94,7 +94,9 @@ def test_user_tier_and_budgets_are_honoured():
     forced = p(32, 128, tier="C")
     assert forced["tier"] == "C" and forced["ram_budget"] == 16 * GIB and any("assuming a 16 GiB" in n for n in forced["notes"])
     # --tier A on a card that cannot hold everything is an error, not a plan
-    assert p(24, 128, tier="A")["ok"] is False
+    assert p(24, 128, tier="A")["ok"] is False and p(24, 128, tier="A")["tier"] is None
+    adv = F.advise(24, 128, tier="A")
+    assert adv["tier"] is None and adv["fits"] is False and "--tier vram" in " ".join(adv["warnings"]) and "cannot run" in adv["speed"]
     # --tier B with too little RAM is an error
     assert p(24, 16, tier="B")["ok"] is False
     # budgets shrink what the plan may use

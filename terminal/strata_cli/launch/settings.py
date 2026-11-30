@@ -381,7 +381,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         return out
     if not adv["plan"]["ok"]:
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
-    elif adv["tier"] != "A":
+    elif adv["tier"] not in (None, "A"):
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
     if s.turbo_ssd:
@@ -433,7 +433,7 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
-WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft"})
+WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
 
 
 def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
