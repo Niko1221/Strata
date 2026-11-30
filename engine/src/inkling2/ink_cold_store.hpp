@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -143,12 +144,34 @@ public:
 #endif
         // Each slot stores one expert aligned up to `sector_align_` plus one trailing sector for unaligned file offsets!
         const size_t align = std::max<size_t>(4096u, sector_align_);
-        slot_stride_ = ((max_expert_bytes + align * 2u - 1u) / align) * align;
-        // Minimum 16 slots so Top-8 + prefetch + double-buffering never thrash.
-        const size_t min_slots = 16u;
-        const size_t want_slots = std::max(min_slots, budget_bytes / slot_stride_);
-        n_slots_ = static_cast<int>(std::min<size_t>(want_slots, 4096u));
+        const size_t min_slots = 16u;  // Top-8 + prefetch + double-buffering.
+        const size_t max_size = std::numeric_limits<size_t>::max();
+        const size_t overhead = align * 2u;
+        if (align == 0 || overhead > max_size - (align - 1u) ||
+            max_expert_bytes > max_size - overhead - (align - 1u)) {
+            close();
+            err = "InkColdStore: expert slot size overflows size_t";
+            return false;
+        }
+        const size_t unaligned_stride = max_expert_bytes + overhead;
+        slot_stride_ = ((unaligned_stride + align - 1u) / align) * align;
+        const size_t available_slots = slot_stride_ ? budget_bytes / slot_stride_ : 0u;
+        if (available_slots < min_slots) {
+            const size_t min_budget = slot_stride_ <= max_size / min_slots
+                ? slot_stride_ * min_slots : max_size;
+            close();
+            err = "InkColdStore: ring budget " + std::to_string(budget_bytes >> 20) +
+                  " MiB cannot hold the minimum 16 slots; need at least " +
+                  std::to_string(min_budget >> 20) + " MiB";
+            return false;
+        }
+        n_slots_ = static_cast<int>(std::min<size_t>(available_slots, 4096u));
         pool_bytes_ = static_cast<size_t>(n_slots_) * slot_stride_;
+        if (pool_bytes_ > budget_bytes) {
+            close();
+            err = "InkColdStore: internal ring budget calculation exceeded budget_bytes";
+            return false;
+        }
 
         if (alloc_fn_) {
             if (cold_16k_enabled()) {
