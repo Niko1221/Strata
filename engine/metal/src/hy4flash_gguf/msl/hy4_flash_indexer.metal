@@ -71,7 +71,7 @@ struct Hy4FlashKpoolArgs {
     uint out16_stride; // halves between groups of the cache output
     uint n_rot;        // rotated dims at the end of a pooled key (64)
     float eps;
-    float theta_scale; // powf(indexer base, -2 / n_rot), as ggml builds it
+    float theta_scale; // powf(indexer base, -2 / n_rot), as the reference builds it
 };
 
 // Test hook: 1 = the pooled key is rotated to its group's LAST position instead of its FIRST.  That is the

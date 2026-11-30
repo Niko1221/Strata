@@ -64,7 +64,7 @@ static inline void mm_deq16_iq2xxs(device const uchar* row, int k0, threadgroup 
     const float db = deq<T_IQ2_XXS>(b, (k0 & 255) >> 4, q, tab);
     for (int j = 0; j < 16; ++j) dst[j] = S(db * q[j]);
 }
-static inline void mm_scale_min_k4(int j, device const uchar* q, thread uint& d, thread uint& m) {
+static inline void mm_q4k_scale_min(int j, device const uchar* q, thread uint& d, thread uint& m) {
     if (j < 4) {
         d = q[j] & 63;
         m = q[j + 4] & 63;
@@ -80,7 +80,7 @@ static inline void mm_deq16_q4k(device const uchar* row, int k0, threadgroup S* 
     const int k = k0 & 255, c = k >> 6, hi = (k >> 5) & 1, l0 = k & 31;
     const float d = float(*(device const half*)b), mn = float(*(device const half*)(b + 2));
     uint s, m;
-    mm_scale_min_k4(2 * c + hi, b + 4, s, m);
+    mm_q4k_scale_min(2 * c + hi, b + 4, s, m);
     const float d1 = d * float(s), m1 = mn * float(m);
     device const uchar* q = b + 16 + 32 * c + l0;
     for (int j = 0; j < 16; ++j) {

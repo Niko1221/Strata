@@ -47,7 +47,11 @@ inline bool prefill_moe_mm_on() { return std::string(prefill_moe_mm_name()) != "
 
 inline std::vector<std::string> hy4_flash_kernel_files() {
     const std::string d = kernel_dir() + "/";
-    std::vector<std::string> f{d + "hy4_flash_fp.metal", "quant.metal", "units.metal", "gemv.metal",
+    // The block formats come from this engine's own files (hy4_flash_iq2xxs_grid.metal, hy4_flash_quant.metal,
+    // hy4_flash_units.metal, hy4_flash_gemv.metal, written from FORMAT-SPEC.md); the shared quant.metal / units.metal /
+    // gemv.metal and the quant header they need are not compiled into this library (hy4_flash_prelude() says so).
+    std::vector<std::string> f{d + "hy4_flash_fp.metal", d + "hy4_flash_iq2xxs_grid.metal", d + "hy4_flash_quant.metal",
+                               d + "hy4_flash_units.metal", d + "hy4_flash_gemv.metal",
                                d + "hy4_flash_common.metal", d + "hy4_flash_norm.metal", d + "hy4_flash_rope.metal",
                                d + "hy4_flash_act.metal", d + "hy4_flash_hc.metal", d + "hy4_flash_moe.metal",
                                d + "hy4_flash_router.metal", d + "hy4_flash_indexer.metal", d + "hy4_flash_attn.metal",
@@ -67,45 +71,46 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
     return f;
 }
 
-// Prepended to the source.  Empty: ggml-common.h is wanted (quant.metal's grids), and nothing is configured by a
-// define - the window size is a function constant and the shapes are arguments.
-inline std::string hy4_flash_prelude() { return ""; }
+// Prepended to the source.  NO_GGML_COMMON: the runtime must not prepend the shared quant header (this library has its own
+// tables, generated from the spec's data); nothing else is configured by a define - the window size is a function constant
+// and the shapes are arguments.
+inline std::string hy4_flash_prelude() { return "#define NO_GGML_COMMON\n"; }
 
 // ---- the dense GEMV, f32 activations ------------------------------------------------------------------------------
 // gemv.metal holds acc[NR][8], so one dispatch covers at most 8 tokens; prefill therefore runs ceil(T / 8) of them,
 // which is arithmetically what decode does for the same position.
 inline constexpr int kHy4FlashGemvMaxTok = 8;
 
-// GGML type ids of the dense weights hy4-flash reads with f32 activations.  Q8_0 (attn projections, token_embd), F32
+// GGUF type ids of the dense weights hy4-flash reads with f32 activations.  Q8_0 (attn projections, token_embd), F32
 // (hc_fn in this checkpoint) and BF16 (the output head) all read units.metal's RAW x plane, so no xprep pass is
 // needed and the activation stays f32 end to end.  Q3_K / Q4_K need the prepared planes instead.
-inline bool gemv_f32_raw_x(int ggml_type) { return ggml_type == 8 || ggml_type == 0 || ggml_type == 30; }
-inline int gemv_unit(int ggml_type) { return (ggml_type == 0 || ggml_type == 30) ? 16 : 32; }
+inline bool gemv_f32_raw_x(int gguf_type) { return gguf_type == 8 || gguf_type == 0 || gguf_type == 30; }
+inline int gemv_unit(int gguf_type) { return (gguf_type == 0 || gguf_type == 30) ? 16 : 32; }
 
 struct GemvTile {
     int lpr, nr, sg, ks;   // gemv<F, LPR, NR, SG, KS>
     int rows_per_tg() const { return (sg / ks) * (32 / lpr) * nr; }
-    std::string name(int ggml_type) const {
-        return "gemv_" + std::to_string(ggml_type) + "_" + std::to_string(lpr) + "_" + std::to_string(nr) + "_" +
+    std::string name(int gguf_type) const {
+        return "gemv_" + std::to_string(gguf_type) + "_" + std::to_string(lpr) + "_" + std::to_string(nr) + "_" +
                std::to_string(sg) + "_" + std::to_string(ks);
     }
     // The thread group shape the engine dispatches for this (logical) tile.  Q8_0's wide tile {32, 2, 8, 2} runs
     // with SG 16: with LPR and KS held, SG only sets how many row slots a thread group has (RS = SG / KS) - a row's
     // K halves keep ks = 0 / 1, the same u0 / u1 and the same k-ordered merge - so the rows' bits are the logical
     // tile's.  hy4_kernel_parity's gemv_q8 cases compare it with gemv on the logical tile.
-    GemvTile engine_tile(int ggml_type) const {
-        if (ggml_type == 8 && lpr == 32 && nr == 2 && sg == 8 && ks == 2) return {32, 2, 16, 2};
+    GemvTile engine_tile(int gguf_type) const {
+        if (gguf_type == 8 && lpr == 32 && nr == 2 && sg == 8 && ks == 2) return {32, 2, 16, 2};
         return *this;
     }
     // The kernel the engine runs for this tile: hy4_flash_gemv_q8.metal for Q8_0 (bitwise with gemv<Q8_0, ...>),
     // gemv.metal's gemv for every other format.  Named by engine_tile's shape.
-    std::string engine_name(int ggml_type) const {
-        if (ggml_type == 8) {
-            const GemvTile e = engine_tile(ggml_type);
+    std::string engine_name(int gguf_type) const {
+        if (gguf_type == 8) {
+            const GemvTile e = engine_tile(gguf_type);
             return "hy4_flash_gemv_q8_" + std::to_string(e.lpr) + "_" + std::to_string(e.nr) + "_" + std::to_string(e.sg) +
                    "_" + std::to_string(e.ks);
         }
-        return name(ggml_type);
+        return name(gguf_type);
     }
 };
 
@@ -121,7 +126,7 @@ struct GemvTile {
 // structural guarantee; hy4-flash's own kernels use hy4_flash_common.metal's written-out butterfly instead.
 inline constexpr uint32_t kGemvMidNr2Rows = 6144;
 inline constexpr uint32_t kGemvWideNr2Rows = 1024;
-inline GemvTile gemv_tile(int ggml_type, uint32_t n_in, uint32_t n_out) {
+inline GemvTile gemv_tile(int gguf_type, uint32_t n_in, uint32_t n_out) {
     // NR = 2 on the wide tile's first choice is BITWISE SAFE because a lane's unit sequence `u = u0 + li; u += LPR`
     // is a function of (li, LPR, KS) only - NR decides which ROWS a lane owns, never the order in which one row's
     // partial products accumulate, and `lane_sum<LPR>`'s tree and the K-split merge are unchanged.  LPR / KS / SG do
@@ -142,7 +147,7 @@ inline GemvTile gemv_tile(int ggml_type, uint32_t n_in, uint32_t n_out) {
     const GemvTile narrow[] = {{8, 1, 4, 1}, {4, 1, 4, 1}, {2, 1, 4, 1}, {1, 1, 4, 1}};
     const GemvTile* c = n_in >= 6144 ? wide : n_in <= 640 ? narrow : mid;
     const int n = n_in >= 6144 ? 5 : n_in <= 640 ? 4 : 5;
-    const int u = (int)n_in / gemv_unit(ggml_type);
+    const int u = (int)n_in / gemv_unit(gguf_type);
     for (int i = 0; i < n; ++i)
         if (u % c[i].ks == 0 && u / c[i].ks >= c[i].lpr / 2) return c[i];
     return {1, 1, 2, 1};
@@ -188,15 +193,15 @@ inline GemvTile gemv_tile(int ggml_type, uint32_t n_in, uint32_t n_out) {
 // which one row's partial products accumulate.
 inline constexpr uint32_t kGemvHeadNr2Rows = 512;   ///< per-head NR 2 guard: the minimum n_out
 inline constexpr int kGemvHeadNr2Units = 12;       ///< and the maximum units a row (192 / 16 for BF16)
-inline GemvTile gemv_head_tile(int ggml_type, uint32_t n_in, uint32_t n_out) {
-    const GemvTile t = gemv_tile(ggml_type, n_in, n_out);
+inline GemvTile gemv_head_tile(int gguf_type, uint32_t n_in, uint32_t n_out) {
+    const GemvTile t = gemv_tile(gguf_type, n_in, n_out);
     // A format with a BESPOKE engine kernel has its own instantiation list, so a tile gemv.metal provides may not
     // exist there - that is how Q8_0 would abort the engine.  Asking engine_name() rather than testing
-    // `ggml_type == 8` keeps this true if another format ever gets its own kernel.
-    if (t.engine_name(ggml_type) != t.name(ggml_type)) return t;
-    if (ggml_type != 30) return t;   // BF16 is the only format this guard covers (see above)
+    // `gguf_type == 8` keeps this true if another format ever gets its own kernel.
+    if (t.engine_name(gguf_type) != t.name(gguf_type)) return t;
+    if (gguf_type != 30) return t;   // BF16 is the only format this guard covers (see above)
     if (t.lpr == 8 && t.nr == 1 && t.sg == 4 && t.ks == 1 && n_out >= kGemvHeadNr2Rows &&
-        (int) n_in / gemv_unit(ggml_type) <= kGemvHeadNr2Units)
+        (int) n_in / gemv_unit(gguf_type) <= kGemvHeadNr2Units)
         return {8, 2, 4, 1};
     return t;
 }
@@ -207,8 +212,8 @@ inline GemvTile gemv_head_tile(int ggml_type, uint32_t n_in, uint32_t n_out) {
 // of two, so the activation is still f32 and nothing is quantized.  A format reads the plane its decoder's mask
 // trick needs, so the kind must match units.metal's XKind<F>.
 enum { kXkRaw = 0, kXkQ2 = 1, kXkP4 = 2, kXkP2 = 3 };
-inline int xprep_kind(int ggml_type) {
-    switch (ggml_type) {
+inline int xprep_kind(int gguf_type) {
+    switch (gguf_type) {
         case 42: return kXkQ2;             // Q2_0
         case 12: case 13: return kXkP4;    // Q4_K, Q5_K
         case 11: case 14: return kXkP2;    // Q3_K, Q6_K
@@ -218,7 +223,7 @@ inline int xprep_kind(int ggml_type) {
 // Floats xprep writes for a window of n_tok rows of n values.  The raw plane equals x, so a format whose kind is
 // kXkRaw can be given the activation buffer directly and no xprep pass is needed.
 inline size_t xprep_floats(uint32_t n, uint32_t n_tok) { return (size_t)n_tok * n * 4 + (size_t)n_tok * (n / 16); }
-inline bool xprep_needed(int ggml_type) { return xprep_kind(ggml_type) != kXkRaw; }
+inline bool xprep_needed(int gguf_type) { return xprep_kind(gguf_type) != kXkRaw; }
 
 // ---- the routed experts' GEMVs --------------------------------------------------------------------------------------
 // Frozen, like gemv_tile: a function of the format and the width, never of the window or of the group's entry count
@@ -233,19 +238,19 @@ inline bool xprep_needed(int ggml_type) { return xprep_kind(ggml_type) != kXkRaw
 // Q6_K / BF16 / Q8_0 keep the gate/up tile.  A down tile's rows a threadgroup therefore depend on the format, so
 // anything that sizes a down grid must ask for the DOWN's tile (MoeF32::down_rows_per_tg; forward.cpp keeps the
 // indirect grid widths per ordinal for the same reason).  hy4_flash_moe.metal instantiates exactly these tiles.
-inline GemvTile moe_tile(int /*ggml_type*/, uint32_t /*n_in*/) { return {8, 1, 4, 1}; }
-inline GemvTile moe_down_tile(int ggml_type, uint32_t n_in) {
-    return ggml_type == 12 /* Q4_K */ ? GemvTile{8, 2, 4, 1} : moe_tile(ggml_type, n_in);
+inline GemvTile moe_tile(int /*gguf_type*/, uint32_t /*n_in*/) { return {8, 1, 4, 1}; }
+inline GemvTile moe_down_tile(int gguf_type, uint32_t n_in) {
+    return gguf_type == 12 /* Q4_K */ ? GemvTile{8, 2, 4, 1} : moe_tile(gguf_type, n_in);
 }
-inline std::string moe_name(const char* kind, int ggml_type, const GemvTile& t) {
-    return std::string("hy4_flash_moe_") + kind + "_" + std::to_string(ggml_type) + "_" + std::to_string(t.lpr) + "_" +
+inline std::string moe_name(const char* kind, int gguf_type, const GemvTile& t) {
+    return std::string("hy4_flash_moe_") + kind + "_" + std::to_string(gguf_type) + "_" + std::to_string(t.lpr) + "_" +
            std::to_string(t.nr) + "_" + std::to_string(t.sg);
 }
-inline std::string moe_gu_name(int ggml_type, uint32_t n_in) {
-    return moe_name("gu", ggml_type, moe_tile(ggml_type, n_in));
+inline std::string moe_gu_name(int gguf_type, uint32_t n_in) {
+    return moe_name("gu", gguf_type, moe_tile(gguf_type, n_in));
 }
-inline std::string moe_down_name(int ggml_type, uint32_t n_in) {
-    return moe_name("down", ggml_type, moe_down_tile(ggml_type, n_in));
+inline std::string moe_down_name(int gguf_type, uint32_t n_in) {
+    return moe_name("down", gguf_type, moe_down_tile(gguf_type, n_in));
 }
 
 }  // namespace strata_hy4_flash_metal

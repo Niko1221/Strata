@@ -7,7 +7,7 @@
 
 #include "attn.h"
 #include "dispatch.h"
-#include "ref_quant.h"
+#include "own_quant.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -262,7 +262,7 @@ struct Mtp::Impl {
         const std::array<uint64_t, 3> k{(uint64_t) type, n_in, n_out};
         auto it = gemv_.find(k);
         if (it == gemv_.end())
-            it = gemv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) ref::row_bytes(type, (int) n_in)))
+            it = gemv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, (int) n_in)))
                      .first;
         return it->second;
     }
@@ -275,7 +275,7 @@ struct Mtp::Impl {
         if (it == gemvh_.end())
             it = gemvh_
                      .emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out,
-                                              (uint32_t) ref::row_bytes(type, (int) n_in), h))
+                                              (uint32_t) hy4q::row_bytes(type, (int) n_in), h))
                      .first;
         return it->second;
     }
@@ -300,7 +300,7 @@ struct Mtp::Impl {
     std::string quantize();
     static constexpr uint64_t kQ8Header = 4096;
     uint64_t q8_matrix_bytes(int k) const {   // gate / up: [eff rows][latent], down: [latent rows][eff]
-        return k < 2 ? (uint64_t) eff * ref::row_bytes(8, latent) : (uint64_t) latent * ref::row_bytes(8, eff);
+        return k < 2 ? (uint64_t) eff * hy4q::row_bytes(8, latent) : (uint64_t) latent * hy4q::row_bytes(8, eff);
     }
     std::string expert_file_q8(std::string& err);
 
@@ -571,9 +571,9 @@ std::string Mtp::Impl::open(Model& mm, mtl::Context& c, int lib_, int chunk) {
 
 namespace {
 
-/// BF16 rows -> Q8_0 with ggml's reference quantizer (ref::quantize_q8_0), `rows` rows of `n_in` values, on threads.
+/// BF16 rows -> Q8_0 with hy4q::quantize_q8_0 (FORMAT-SPEC section 7), `rows` rows of `n_in` values, on threads.
 void bf16_to_q8(const uint16_t* src, uint64_t rows, uint32_t n_in, uint8_t* dst, int threads) {
-    const size_t rb = ref::row_bytes(8, (int) n_in);
+    const size_t rb = hy4q::row_bytes(8, (int) n_in);
     std::atomic<uint64_t> next{0};
     std::vector<std::thread> th;
     for (int i = 0; i < threads; ++i)
@@ -588,7 +588,7 @@ void bf16_to_q8(const uint16_t* src, uint64_t rows, uint32_t n_in, uint8_t* dst,
                         const uint32_t b = (uint32_t) row[j] << 16;
                         std::memcpy(&f[j], &b, 4);
                     }
-                    ref::quantize_q8_0(f.data(), n_in, dst + r * rb);
+                    hy4q::quantize_q8_0(f.data(), n_in, dst + r * rb);
                 }
             }
         });
@@ -615,7 +615,7 @@ std::string Mtp::Impl::quantize() {
             if (i == OUT || i == EMBD || t[i]->type != 30 || t[i]->shape.size() < 2) continue;
             if (t[i]->shape[0] % 32 != 0) return std::string("MTP: ") + t[i]->name + " cannot be Q8_0 (row not 32-aligned)";
             slots.push_back(i);
-            total += (rows_of(t[i]) * ref::row_bytes(8, (int) t[i]->shape[0]) + 255) / 256 * 256;
+            total += (rows_of(t[i]) * hy4q::row_bytes(8, (int) t[i]->shape[0]) + 255) / 256 * 256;
         }
         qdense = cx->alloc((size_t) total);
         uint64_t at = 0;
@@ -627,7 +627,7 @@ std::string Mtp::Impl::quantize() {
                 return std::string("MTP: cannot read ") + t[i]->name;
             bf16_to_q8((const uint16_t*) src.data(), rows_of(t[i]), n_in, qdense.as<uint8_t>() + at, threads);
             wr[i] = WRef{&qdense, at, 8};
-            at += (rows_of(t[i]) * ref::row_bytes(8, (int) n_in) + 255) / 256 * 256;
+            at += (rows_of(t[i]) * hy4q::row_bytes(8, (int) n_in) + 255) / 256 * 256;
         }
         std::fprintf(stderr, "strata_hy4_flash_metal: MTP block's %zu dense matrices as Q8_0 (%.1f MB)\n", slots.size(), total / 1e6);
     }
@@ -635,7 +635,7 @@ std::string Mtp::Impl::quantize() {
         const gguf::Tensor* o = t[OUT];
         if (o->type != 30) return "MTP: output.weight is not BF16, HY4_FLASH_MTP_HEAD=q8_0 expects it";
         const uint32_t n_in = (uint32_t) o->shape[0];
-        qhead = cx->alloc((size_t) (rows_of(o) * ref::row_bytes(8, (int) n_in)));
+        qhead = cx->alloc((size_t) (rows_of(o) * hy4q::row_bytes(8, (int) n_in)));
         bf16_to_q8((const uint16_t*) ((const uint8_t*) m->dense.ptr + o->offset), rows_of(o), n_in, qhead.as<uint8_t>(),
                    threads);
         wr[OUT] = WRef{&qhead, 0, 8};
@@ -699,13 +699,13 @@ std::string Mtp::Impl::expert_file_q8(std::string& err) {
                     ok = false;
                     return;
                 }
-                const size_t rb = ref::row_bytes(8, (int) n_in);
+                const size_t rb = hy4q::row_bytes(8, (int) n_in);
                 for (uint64_t r = 0; r < rows; ++r) {
                     for (uint32_t j = 0; j < n_in; ++j) {
                         const uint32_t b = (uint32_t) bf[(size_t) (r * n_in + j)] << 16;
                         std::memcpy(&f[j], &b, 4);
                     }
-                    ref::quantize_q8_0(f.data(), n_in, q.data() + r * rb);
+                    hy4q::quantize_q8_0(f.data(), n_in, q.data() + r * rb);
                 }
                 const off_t at = (off_t) (kQ8Header + ((uint64_t) k * (uint64_t) n_experts + (uint64_t) e) * q8_matrix_bytes(k));
                 if (pwrite(out, q.data(), q.size(), at) != (ssize_t) q.size()) ok = false;
@@ -724,11 +724,11 @@ std::string Mtp::Impl::expert_file_q8(std::string& err) {
     return path;
 }
 
-/// The token embeddings of rows [q0, q0 + T) into `emb`: ref::dequant is ggml's own arithmetic (forward.cpp's
+/// The token embeddings of rows [q0, q0 + T) into `emb`: hy4q::dequant_row is FORMAT-SPEC section 2 (forward.cpp's
 /// embed_window does the same for the trunk).
 std::string Mtp::Impl::embed(const int32_t* tokens, int q0, int T) {
     const gguf::Tensor* te = t[EMBD];
-    const size_t rb = ref::row_bytes(te->type, n);
+    const size_t rb = hy4q::row_bytes(te->type, n);
     float* dst = emb.as<float>();
     std::vector<uint8_t> raw(rb);
     for (int i = 0; i < T; ++i) {
@@ -736,7 +736,7 @@ std::string Mtp::Impl::embed(const int32_t* tokens, int q0, int T) {
         if (tok < 0 || tok >= vocab) return "MTP: token id " + std::to_string(tok) + " is outside the vocabulary";
         if (!m->tensor_bytes("token_embd.weight", (uint64_t) tok * rb, rb, raw.data()))
             return "MTP: cannot read row " + std::to_string(tok) + " of token_embd.weight";
-        ref::dequant(te->type, raw.data(), dst + (size_t) i * n, (size_t) n);
+        hy4q::dequant_row(te->type, raw.data(), dst + (size_t) i * n, (size_t) n);
     }
     int32_t* pb = pos.as<int32_t>();
     for (int i = 0; i < T; ++i) pb[i] = q0 + i;
@@ -747,7 +747,7 @@ std::string Mtp::Impl::embed(const int32_t* tokens, int q0, int T) {
 /// and the pooled key of every group they complete.  The block's own `anorm` / `state` rows stay for a full row.
 void Mtp::Impl::encode_rows(std::vector<mtl::Dispatch>& ds, int q0, int T) {
     const uint32_t uT = (uint32_t) T, un = (uint32_t) n;
-    // [rms(embd) * enorm ; rms(h) * hnorm] -> eh_proj (llama.cpp's ggml_concat(enorm(tok), hnorm(h)))
+    // [rms(embd) * enorm ; rms(h) * hnorm] -> eh_proj (llama.cpp's concat(enorm(tok), hnorm(h)))
     rms(ds, emb, 0, un, ENORM, joined, 0, 2 * un, un, T);
     rms(ds, hist, 4 * (size_t) q0 * n, un, HNORM, joined, 4 * (size_t) n, 2 * un, un, T);
     gvs(EH).append(ds, *wr[EH].buf, wr[EH].off, joined, 2 * un, state, un, 0, uT);
@@ -824,7 +824,7 @@ void Mtp::Impl::encode_full_a(std::vector<mtl::Dispatch>& ds, int q, int r) {
     gvs(Q_B).append(ds, *wr[Q_B].buf, wr[Q_B].off, q_resid, (uint32_t) ql, qb, uH * (uint32_t) qk, 0, 1);
     rope(ds, qb, uH, (uint32_t) qk, (uint32_t) (qk - rope_dim), uH * (uint32_t) qk, pos1, 1);
     const uint32_t nope = (uint32_t) (qk - rope_dim);
-    const size_t kb_head = (size_t) kv_lora * ref::row_bytes(wr[K_B].type, (int) nope);
+    const size_t kb_head = (size_t) kv_lora * hy4q::row_bytes(wr[K_B].type, (int) nope);
     gvh(wr[K_B].type, nope, (uint32_t) kv_lora, GemvHeads{(uint32_t) kb_head, (uint32_t) qk, (uint32_t) kv_w})
         .append_heads(ds, *wr[K_B].buf, wr[K_B].off, qb, uH * (uint32_t) qk, Q, uH * (uint32_t) kv_w, 0, 1, uH);
     {
@@ -892,7 +892,7 @@ void Mtp::Impl::encode_full_a(std::vector<mtl::Dispatch>& ds, int q, int r) {
                     uH, 1, (uint32_t) kSelCap, (uint32_t) kSelCap, (uint32_t) kv_w, (uint32_t) kv_lora, (uint32_t) kv_w,
                     "hy4_flash_mla_attn (mtp)");
     }
-    const size_t vb_head = (size_t) v_mla * ref::row_bytes(wr[V_B].type, kv_lora);
+    const size_t vb_head = (size_t) v_mla * hy4q::row_bytes(wr[V_B].type, kv_lora);
     gvh(wr[V_B].type, (uint32_t) kv_lora, (uint32_t) v_mla,
         GemvHeads{(uint32_t) vb_head, (uint32_t) kv_lora, (uint32_t) v_mla})
         .append_heads(ds, *wr[V_B].buf, wr[V_B].off, attn_o, uH * (uint32_t) kv_lora, kqv, uH * (uint32_t) v_mla, 0, 1,
@@ -963,8 +963,8 @@ void Mtp::Impl::encode_full_b1(std::vector<mtl::Dispatch>& ds, int r) {
     ma.down_off = sl_off[2];
     ma.gu_stride = slot_bytes;
     ma.d_stride = slot_bytes;
-    ma.gu_row = (uint32_t) ref::row_bytes(quant, latent);
-    ma.d_row = (uint32_t) ref::row_bytes(quant, eff);
+    ma.gu_row = (uint32_t) hy4q::row_bytes(quant, latent);
+    ma.d_row = (uint32_t) hy4q::row_bytes(quant, eff);
     ma.n_latent = (uint32_t) latent;
     ma.n_ff = (uint32_t) eff;
     ma.n_tok = 1;

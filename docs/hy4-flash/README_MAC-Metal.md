@@ -23,7 +23,7 @@ cmake -S engine/metal -B build-metal -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-metal -j
 ```
 
-ggml comes from the vendored `engine/third_party/strata-ggml` at the commit this repository pins, so nothing has to be fetched — the engine links `ggml-cpu` and `ggml-base` for the native expert formats' type traits and the CPU-side dot products. If you would rather build against your own llama.cpp checkout at that commit, point `-DSTRATA_GGML_DIR=` at it.
+The Metal build links no ggml and no llama.cpp code: not ggml-cpu, not ggml-base, in any configuration (the old ggml-cpu expert pool, -DSTRATA_OWN_CPU_QUANT=OFF, and the ggml oracle test build, -DSTRATA_BUILD_TESTS=ON, are refused by CMake). The block formats of the hy4-flash engine (the embedding rows, the Q8_0 requantiser of the MTP head, the Metal decoders) are Strata code written from the format description in phaseA-tests/hy4gguf/FORMAT-SPEC.md; the IQ2_XXS value grid is generated from the data file engine/metal/src/hy4flash_gguf/data/iq2xxs_grid.txt by engine/metal/tools/gen_hy4_iq2xxs_tables.py.
 
 Two of the resulting binaries are entry points: `strata` (the server, used by `strata launch`) and `strata_hy4_flash_metal` (an offline single-shot and benchmarking driver). The first build needs an accepted Xcode licence.
 
@@ -145,7 +145,7 @@ cmake -S engine/metal -B build-metal -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-metal -j
 ```
 
-ggml 来自仓库内置的 `engine/third_party/strata-ggml`,commit 已钉住,所以不需要额外拉取 —— 引擎链接 `ggml-cpu` 与 `ggml-base`,用的是原生专家格式的 type traits 与 CPU 侧点积。如果你更想用自己那份同 commit 的 llama.cpp checkout,用 `-DSTRATA_GGML_DIR=` 指过去即可。
+Metal 构建不链接任何 ggml 或 llama.cpp 代码:任何配置下都没有 ggml-cpu 与 ggml-base(旧的 ggml-cpu 专家池 -DSTRATA_OWN_CPU_QUANT=OFF 与 ggml 对照测试构建 -DSTRATA_BUILD_TESTS=ON 会被 CMake 拒绝)。hy4-flash 引擎的块格式(嵌入行、MTP 头的 Q8_0 重量化、Metal 解码器)是 Strata 依据 phaseA-tests/hy4gguf/FORMAT-SPEC.md 的格式描述写成的代码;IQ2_XXS 取值网格由数据文件 engine/metal/src/hy4flash_gguf/data/iq2xxs_grid.txt 经 engine/metal/tools/gen_hy4_iq2xxs_tables.py 生成。
 
 其中两个是入口:`strata`(服务,供 `strata launch` 使用)与 `strata_hy4_flash_metal`(离线单次推理与测速驱动器)。首次构建需要已接受的 Xcode 许可。
 
