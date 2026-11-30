@@ -170,7 +170,7 @@ export function Sidebar({ containerRef }: {
         <SidebarUpdateCard collapsed={collapsed}/>
         <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>
         {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
-        <div className="nav__bottom"><MoreMenu current={location.route} spaciousNav={spaciousNav} dark={dark} onToggleTheme={() => setTheme(dark ? 'light' : 'dark')}/><button type="button" className="st-btn st-btn--icon nav__settings-btn" aria-label={tr("Settings")} title={tr("Settings")} aria-current={location.query.get('settings') === '1' ? 'page' : undefined} data-active={location.query.get('settings') === '1' || undefined} onClick={() => go('settings')}><Icon name="settings" size={19}/></button></div>
+        <div className="nav__bottom"><MoreMenu current={location.route} settingsOpen={location.query.get('settings') === '1' || location.route === 'settings'} spaciousNav={spaciousNav} dark={dark} onToggleTheme={() => setTheme(dark ? 'light' : 'dark')}/></div>
       </div>
     </aside>
     {tr(menuId && menuSession ? <FloatingMenu anchor={menuTrigger.current} title={tr("Actions for {0}", [sessionTitle(menuSession)])} onClose={closeMenu}>
@@ -259,8 +259,9 @@ function NavLink({ route, label, icon, current, meta }: {
 }) {
     return <a className="navitem" href={href(route)} aria-current={current === route ? 'page' : undefined} title={tr(label)} aria-label={tr(label)}><Icon name={icon}/><span className="navitem__text">{tr(label)}</span>{tr(meta ? <span className="navitem__meta">{tr(meta)}</span> : null)}</a>;
 }
-function MoreMenu({ current, spaciousNav, dark, onToggleTheme }: {
+function MoreMenu({ current, settingsOpen, spaciousNav, dark, onToggleTheme }: {
     current: string;
+    settingsOpen: boolean;
     spaciousNav: boolean;
     dark: boolean;
     onToggleTheme: () => void;
@@ -272,6 +273,6 @@ function MoreMenu({ current, spaciousNav, dark, onToggleTheme }: {
     const overflowRoutes = spaciousNav
         ? ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const)
         : ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'monitor', label: 'Monitor', icon: 'activity' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const);
-    const overflowActive = overflowRoutes.some(d => d.route === current);
-    return <><button ref={ref} className="navitem nav__more" title={tr("More")} aria-label={tr("More")} aria-haspopup="menu" aria-expanded={open} data-active={overflowActive || undefined} aria-current={overflowActive ? 'page' : undefined} onClick={() => setOpen(v => !v)}><Icon name="ellipsis"/><span className="navitem__text">{tr("More")}</span></button>{tr(open ? <FloatingMenu anchor={ref.current} side title={tr("More")} onClose={() => { setOpen(false); }}>{overflowRoutes.map(d => <a key={d.route} role="menuitem" className="menu__item" href={href(d.route)} onClick={() => setOpen(false)}><Icon name={d.icon}/>{tr(d.label)}</a>)}<button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); onToggleTheme(); }}><Icon name={dark ? 'sun' : 'moon'}/>{tr(dark ? 'Switch to light mode' : 'Switch to dark mode')}</button>{appMode.canQuit ? <button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); setQuitOpen(true); }}><Icon name="x"/>{tr("Quit Strata")}</button> : null}</FloatingMenu> : null)}<QuitStrataDialog open={quitOpen} onClose={() => setQuitOpen(false)}/></>;
+    const overflowActive = overflowRoutes.some(d => d.route === current) || settingsOpen;
+    return <><button ref={ref} className="navitem nav__more" title={tr("More")} aria-label={tr("More")} aria-haspopup="menu" aria-expanded={open} data-active={overflowActive || undefined} aria-current={overflowActive ? 'page' : undefined} onClick={() => setOpen(v => !v)}><Icon name="ellipsis"/><span className="navitem__text">{tr("More")}</span></button>{tr(open ? <FloatingMenu anchor={ref.current} side title={tr("More")} onClose={() => { setOpen(false); }}>{overflowRoutes.map(d => <a key={d.route} role="menuitem" className="menu__item" href={href(d.route)} onClick={() => setOpen(false)}><Icon name={d.icon}/>{tr(d.label)}</a>)}<button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); onToggleTheme(); }}><Icon name={dark ? 'sun' : 'moon'}/>{tr(dark ? 'Light mode' : 'Dark mode')}</button><button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); go('settings'); }}><Icon name="settings"/>{tr("Settings")}</button>{appMode.canQuit ? <button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); setQuitOpen(true); }}><Icon name="x"/>{tr("Quit Strata")}</button> : null}</FloatingMenu> : null)}<QuitStrataDialog open={quitOpen} onClose={() => setQuitOpen(false)}/></>;
 }

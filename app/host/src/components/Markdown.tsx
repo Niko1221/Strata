@@ -199,7 +199,7 @@ function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClose
               <Icon name={wrap ? 'contract' : 'expand'} size={15}/>
             </button>) : null}
           {tr(preview && onPreview ? <CodePreviewBtn artifact={preview} onPreview={onPreview} onClose={onClosePreview}/> : null)}
-          <CopyBtn text={code} label="Code" title="Copy code" size={14} showLabel/>
+          <CopyBtn text={code} label="Code" title="Copy code" size={15}/>
         </span>
       </div>
       <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>

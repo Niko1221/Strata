@@ -3,7 +3,7 @@ import { tr } from '../lib/i18n';
 import { api } from '../lib/client';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { resumeAfterUpdate } from '../lib/agent-pause';
-import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useStrataUpdateWaiting } from '../lib/update-check';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
 import { flushSessions, getState, pushToast } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
 import { saveUiResumeSnapshot } from '../lib/ui-resume';
@@ -24,6 +24,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const watchedJobId = useRef<string | null>(null);
   const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
+  const lastCheck = useLastUpdateCheck(installedVersions);
   const native = useNative();
 
   useEffect(() => {
@@ -94,10 +95,16 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   };
 
   const isResumeOnly = paused && !busy && !updateWaiting;
+  const rawNextVersion = !isResumeOnly
+    ? (lastCheck?.strata?.status === 'available' ? lastCheck.strata.latestVersion : null) ?? native?.engine?.updateAvailable?.app ?? null
+    : null;
+  const versionBadge = rawNextVersion ? `v${String(rawNextVersion).replace(/^v/i, '')}` : null;
   const label = busy
     ? (applying ? tr('Applying update…') : tr('Downloading…'))
     : tr(isResumeOnly ? 'Resume agents' : 'Update available');
-  const title = isResumeOnly ? tr('Let the paused agents work again') : (busy && pct !== null ? `${label} ${pct}%` : label);
+  const title = isResumeOnly
+    ? tr('Let the paused agents work again')
+    : (busy && pct !== null ? `${label} ${pct}%` : versionBadge ? `${label} (${versionBadge})` : label);
   const progressStyle = busy && pct !== null ? ({ '--update-scale': (pct / 100).toFixed(3) } as CSSProperties) : undefined;
 
   return (
@@ -114,10 +121,18 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
       onClick={isResumeOnly ? () => void handleResume() : () => void startUpdate()}
     >
       <span className="nav-update-btn__icon" aria-hidden="true">
-        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : undefined}/>
+        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : 'nav-update-btn__glyph'}/>
+        {collapsed && !busy ? <span className="nav-update-btn__dot"/> : null}
       </span>
       {collapsed ? null : <span className="nav-update-btn__label">{label}</span>}
-      {!collapsed && busy && pct !== null && !applying ? <span className="nav-update-btn__pct">{pct}%</span> : null}
+      {!collapsed && busy && pct !== null && !applying ? (
+        <span className="nav-update-btn__pct">{pct}%</span>
+      ) : !collapsed && !busy ? (
+        <span className="nav-update-btn__meta" aria-hidden="true">
+          {versionBadge ? <span className="nav-update-btn__ver">{versionBadge}</span> : null}
+          <Icon name="chevron" size={12} className="nav-update-btn__arrow"/>
+        </span>
+      ) : null}
     </button>
   );
 }

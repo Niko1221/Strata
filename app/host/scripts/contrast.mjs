@@ -137,12 +137,12 @@ const PROBE = () => {
  */
 async function switchToDark(page) {
   if ((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark') return;
-  const direct = await page.$('button[title="Switch to dark mode"]');
+  const direct = await page.$('button[title="Dark mode"], button[title="Switch to dark mode"]');
   if (direct) { await direct.click(); return; }
   const more = await page.$('button.nav__more');
   if (!more) return;
   await more.click();
-  await page.click('button[role="menuitem"]:has-text("Switch to dark mode")');
+  await page.click('button[role="menuitem"]:has-text("Dark mode")');
 }
 
 async function nonText(theme) {

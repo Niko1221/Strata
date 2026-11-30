@@ -242,11 +242,12 @@ test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and S
   assert.match(rz, /className="rz__panel"/);
   assert.match(rz, /className="rz__para"/);
 
-  // Studio CodeFenceBlock with human language badge, wrap toggle, line numbers, and labelled CopyBtn
+  // Studio CodeFenceBlock with human language badge, wrap toggle, line numbers, and icon-only CopyBtn
   assert.match(lang, /export function codeLanguageLabel/);
   assert.match(md, /className="st-code__lang"/);
   assert.match(md, /st-code__wrap/);
-  assert.match(md, /<CopyBtn[^>]*\bshowLabel\b/);
+  assert.match(md, /<CopyBtn[^>]*title="Copy code"/);
+  assert.doesNotMatch(md, /<CopyBtn[^>]*\bshowLabel\b/);
   assert.match(copy, /showLabel\s*\?\s*'st-code__copy'\s*:\s*'st-btn--icon'/);
 });
 
