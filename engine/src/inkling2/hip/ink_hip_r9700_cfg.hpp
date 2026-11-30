@@ -48,6 +48,8 @@ struct Config {
     bool df2_fast = false;       // FAST only: R9700 DFlash 2 fast path (concat wg/wu, v_perm SF4, Q4 head, C64 batch)
     int  prefill_chunk = 0;      // FAST prefill chunk: 16384 for one user (was 8192 in 0.2.23), 2048 for --parallel 2.. unless STRATA_INK_R9700_CHUNK is set (then up to 16384 at >= 16). EXACT: 0 = the baseline 512
     int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
+    bool fast_kernels = false;   // The opt-in fast kernel set was asked for (--fast-kernels / STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 as its older name): the six switches below default to ON
+    bool v2 = false;             // The new fast code paths (ink_hip_r9700_v2.hip.h) may run: fast_kernels, or one of Q8_TRUNK / GQA4 / KCOAL_MOE / Q4_SCREEN / DF2_FAST / CODA_SF4 set to 1 by hand
 };
 
 namespace detail {
@@ -83,6 +85,13 @@ inline bool master_explicit() noexcept {
 
 inline bool master_env_on() noexcept {
     static const bool on = parse_env_truthy("STRATA_INK_R9700", kDefaultOn);
+    return on;
+}
+
+// The opt-in fast kernel set (owner 2026-11-30): --fast-kernels sets STRATA_INK_FAST_KERNELS=1; STRATA_INK_R9700=1 written out is the older name of the same request.
+// With neither, a verified R9700 runs exactly what 0.2.23 ran by default (FP8 prompt rows, fused RelPos attention, chunk 8192, the shipped DFlash 2 and MoE kernels).
+inline bool fast_kernels_env_on() noexcept {
+    static const bool on = parse_env_truthy("STRATA_INK_FAST_KERNELS", false) || (env_set("STRATA_INK_R9700") && parse_env_truthy("STRATA_INK_R9700", false));
     return on;
 }
 
@@ -161,6 +170,8 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
 
     cfg.enabled = true;
     cfg.exact = detail::exact_env_on();
+    cfg.fast_kernels = !cfg.exact && detail::fast_kernels_env_on();
+    const bool F = cfg.fast_kernels;   // default of the six new-kernel switches below
 
     // Lossless features (active in BOTH EXACT and FAST unless individually turned off via sub-switch=0):
     // Note: nt_mall defaults OFF in EXACT to guarantee 4/4 100% greedy bit-identity with OFF (verified on p620).
@@ -183,7 +194,7 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         cfg.tree_fp8_moe   = detail::parse_env_truthy("STRATA_INK_R9700_TREE_FP8_MOE", false);
         cfg.fp8_decode     = detail::parse_env_truthy("STRATA_INK_R9700_FP8_DECODE", false);   // measured with DFlash 2: FP8 rows for B <= 16 lower decode (prose -14%, chat -16..-21%, tool -20% for the trunk), so off
         cfg.fused_rel_attn = detail::parse_env_truthy("STRATA_INK_R9700_FUSED_ATTN", true);
-        cfg.q8_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q8_TRUNK", true);
+        cfg.q8_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q8_TRUNK", F);
         cfg.q6_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q6_TRUNK", false);
         cfg.q5_trunk       = detail::parse_env_truthy("STRATA_INK_R9700_Q5_TRUNK", false);
         cfg.q5_wo          = detail::parse_env_truthy("STRATA_INK_R9700_Q5_WO", false);
@@ -192,14 +203,15 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
         cfg.sf4_trunk      = detail::parse_env_truthy("STRATA_INK_R9700_SF4_TRUNK", false);
         cfg.q4_gvwo        = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GVWO", false);
         cfg.q4_gatea       = detail::parse_env_truthy("STRATA_INK_R9700_Q4_GATEA", false);
-        cfg.coda_sf4       = detail::parse_env_truthy("STRATA_INK_R9700_CODA_SF4", true);
-        cfg.gqa4_attn      = detail::parse_env_truthy("STRATA_INK_R9700_GQA4", true);
-        cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", true);
-        cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", true);
-        cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", true);
-        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", 16384);
+        cfg.coda_sf4       = detail::parse_env_truthy("STRATA_INK_R9700_CODA_SF4", F);
+        cfg.gqa4_attn      = detail::parse_env_truthy("STRATA_INK_R9700_GQA4", F);
+        cfg.kcoal_moe      = detail::parse_env_truthy("STRATA_INK_R9700_KCOAL_MOE", F);
+        cfg.q4_screen      = detail::parse_env_truthy("STRATA_INK_R9700_Q4_SCREEN", F);
+        cfg.df2_fast       = detail::parse_env_truthy("STRATA_INK_R9700_DF2_FAST", F);
+        cfg.prefill_chunk  = detail::parse_env_int("STRATA_INK_R9700_CHUNK", F ? 16384 : 8192);   // 8192: what 0.2.23 ran by default
         if (cfg.prefill_chunk < 512) cfg.prefill_chunk = 512;
         if (cfg.prefill_chunk > 16384) cfg.prefill_chunk = 16384;
+        cfg.v2 = F || cfg.q8_trunk || cfg.gqa4_attn || cfg.kcoal_moe || cfg.q4_screen || cfg.df2_fast || cfg.coda_sf4;
     } else {
         // EXACT is the lossless form (tokens equal to STRATA_INK_R9700=0): its prefill chunk is 0 (the baseline 512) and it NEVER uses the fixed SWA ring. FIXED_SWA keeps the ring at the
         // window with no margin, so a later row of a small batch overwrites a key an earlier row still reads (KLD 0.0144 at width 16, measured); a bigger chunk therefore cannot be

@@ -562,12 +562,12 @@ public:
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
     bool supports_batched_dspark() const noexcept override {
-        if (r9700_ != nullptr) return !r9700_->cfg.exact && r9700_->cfg.spec_opt && max_slots_ > 1;
+        if (r9700_ != nullptr) return r9700_v2() && r9700_->cfg.spec_opt && max_slots_ > 1;
         return halo_ && halo_->cfg.c64_spec && !halo_->cfg.exact_mode && has_dspark_;
     }
 
     int max_macro_prefill_tokens() const noexcept override {
-        if (r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
+        if (r9700_v2() && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
         return 0;
     }
 
@@ -578,7 +578,7 @@ public:
 
     int preferred_prefill_cap_with_decoders() const noexcept override {
         if (r9700_ != nullptr) {
-            if (!r9700_->cfg.exact && max_slots_ >= 16 && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
+            if (r9700_v2() && max_slots_ >= 16 && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
             if (r9700_->cfg.async_ckpt) return 256;
         }
         return 0;
@@ -837,7 +837,7 @@ public:
                 r9700_ = std::make_unique<r9700::R9700State>();
                 r9700_->cfg = rcfg;
                 if (opts.parallel >= 16) {
-                    if (r9700_->cfg.exact) {
+                    if (r9700_->cfg.exact || !r9700_->cfg.v2) {   // EXACT and the 0.2.23 default (no fast kernel set): 512 per step at 16+ users, as in 0.2.23
                         r9700_->cfg.prefill_chunk = std::min(r9700_->cfg.prefill_chunk, 512);
                         guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
                     } else {
@@ -855,7 +855,7 @@ public:
                 }
                 std::fprintf(stderr,
                              "[ink-hip] R9700 opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
-                             r9700_->cfg.exact ? "EXACT" : "FAST",
+                             r9700_->cfg.exact ? "EXACT" : (r9700_->cfg.v2 ? "FAST" : "DEFAULT (0.2.23 set)"),
                              (int)r9700_->cfg.q8_trunk, (int)r9700_->cfg.gqa4_attn, (int)r9700_->cfg.kcoal_moe,
                              (int)r9700_->cfg.q4_screen, (int)r9700_->cfg.df2_fast, (int)r9700_->cfg.fp8_moe,
                              r9700_->cfg.prefill_chunk);
@@ -1103,7 +1103,7 @@ public:
 
         // R9700 FAST v2: Outlier-Protected Q8_g32 + Exact Col-2027 Dense Trunk (saves 586-704 MiB VRAM BEFORE DFlash 2 & expert arena!)
         // + Full-200K Q4_g32 Unembed Screen (259 MiB, shared by target decode, C64 CandRows, tree verify, and DFlash 2 head!)
-        if (r9700_ && !r9700_->cfg.exact && c_.hidden == 2304 &&
+        if (r9700_v2() && c_.hidden == 2304 &&
             ((c_.n_head * c_.head_dim) & 63) == 0 && (c_.n_head * c_.head_dim) <= 4096) {
             const int D_tr = c_.hidden;
             const int q_d = c_.n_head * c_.head_dim;
@@ -1645,7 +1645,7 @@ public:
             // at a quarter of the card: 32 clients need 32 slots; a plan without them ended with "scratch alloc: out of memory" at the first batch).
             // (#6878: a slot's SWA pools grow past position swa_win up to the ring, which the slot estimate does not count.)
             const bool est_dspark_kv = has_dspark_ && !(r9700_ && max_slots_ >= 16);
-            const int est_ctx_cap = (r9700_ && !r9700_->cfg.exact && max_slots_ >= 16 && default_kv_dtype_ == KvDtype::FP8_E4M3) ? 1536 : 4096;
+            const int est_ctx_cap = (r9700_v2() && max_slots_ >= 16 && default_kv_dtype_ == KvDtype::FP8_E4M3) ? 1536 : 4096;
             const size_t kv_est =
                 (estimate_slot_bytes(std::min(max_ctx_, est_ctx_cap), default_kv_dtype_, est_dspark_kv).total_bytes() +
                  static_cast<size_t>(c_.n_swa_visits) * static_cast<size_t>(std::max(0, std::min(swa_ring_, std::min(max_ctx_, est_ctx_cap)) - c_.swa_win)) *
@@ -2173,7 +2173,7 @@ public:
         }
 
         // Opt-in R9700 load-time MX8 -> CODE_SF4 in-place transcode on non-tapped Coda layers (L20..22, preserves L23 in MX8!)
-        if (r9700_ && !r9700_->cfg.exact && r9700_->cfg.coda_sf4 && !ep2_active_ &&
+        if (r9700_v2() && r9700_->cfg.coda_sf4 && !ep2_active_ &&
             (c_.hidden & 31) == 0 && (c_.inter & 31) == 0) {
             const int D_e = c_.hidden;
             const int I_e = c_.inter;
@@ -2400,7 +2400,7 @@ public:
                 (void)alloc_gpu_buffer(r9700_->d_moe_small_eids, 128u * sizeof(int32_t), false);
                 (void)alloc_gpu_buffer(r9700_->d_moe_meta, 8u * sizeof(int32_t), false);
             }
-            if (!r9700_->cfg.exact) {
+            if (r9700_v2()) {
                 if (alloc_gpu_buffer(r9700_->d_sync_cnt, 256u * sizeof(uint32_t), false) == hipSuccess) {
                     (void)hipMemsetAsync(r9700_->d_sync_cnt.dev_ptr, 0, r9700_->d_sync_cnt.bytes, stream_);
                 }
@@ -2464,7 +2464,7 @@ public:
                 }
             }
             // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700 so grow_pool NEVER stalls mid-prefill or mid-decode!
-            if (!r9700_->cfg.exact && max_slots_ <= 4 && !mem_info_.is_uma) {
+            if (r9700_v2() && max_slots_ <= 4 && !mem_info_.is_uma) {
                 (void)hipMemGetInfo(&free_now, &tot_now);
                 const size_t elem_b = is_fp8 ? 1u : 2u;
                 const size_t sc_b   = is_fp8 ? (static_cast<size_t>(kKvPageTokens) * sizeof(float) * 2u) : 0u;
@@ -2776,7 +2776,7 @@ public:
         sl.max_ctx = max_ctx;
         sl.seq_len = 0;
         clear_slot_sconv(slot);
-        if (r9700_ && !r9700_->cfg.exact && max_slots_ == 1 && slot == 0 && !swa_pools_.empty()) {
+        if (r9700_v2() && max_slots_ == 1 && slot == 0 && !swa_pools_.empty()) {
             if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
             PromptCkpt& ck = ckpts_[0];
             const int n_pools = static_cast<int>(swa_pools_.size());
@@ -2987,7 +2987,7 @@ public:
         }
         const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
         const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-        const bool try_vram_ckpt = (r9700_ && !r9700_->cfg.exact && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
         if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
@@ -3151,6 +3151,10 @@ public:
         sl.tree_cool_rem = 0;
         return true;
     }
+
+    // R9700: the new fast kernel paths (--fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1, or one of their switches set by hand) may run. False in EXACT and in the 0.2.23 default.
+    bool r9700_v2() const noexcept { return r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.v2; }
+    bool fast_kernel_set_active() const noexcept override { return r9700_v2(); }
 
     // Largest batch forward_batch_chunk takes in one go: the TDR / VRAM guard cap, and the SWA ring margin when the
     // batch could overwrite in-window keys: some slot reaches position swa_ring_ (the ring wraps) and its positions in
@@ -3769,7 +3773,7 @@ public:
     }
 
     void prewarm_r9700_slot0_graphs(int max_ctx) {
-        if (!r9700_ || r9700_->cfg.exact || max_slots_ != 1 || r9700_->graphs_prewarmed) return;
+        if (!r9700_v2() || max_slots_ != 1 || r9700_->graphs_prewarmed) return;
         r9700_->graphs_prewarmed = true;
         if (!r9700::detail::parse_env_truthy("STRATA_INK_R9700_PREWARM", true)) return;
         const int hp = std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0;
@@ -3914,7 +3918,7 @@ public:
     }
 
     bool r9700_prepare_fast_scratch_impl(int B_act, int n_scr_rows, bool need_gqa_part, bool need_cand_cap, std::string& err) {
-        if (!r9700_ || r9700_->cfg.exact) return true;
+        if (!r9700_v2()) return true;
         const bool need_q8 = (r9700_->q8_trunk_ready || r9700_->cfg.kcoal_moe || r9700_->screen_q4_full_vocab > 0);
         const size_t need_rclip = static_cast<size_t>(B_act) * c_.n_head * 16u * sizeof(half_t);
         if (need_q8 && B_act > r9700_->q8_act_cap) invalidate_graph();
@@ -4628,7 +4632,7 @@ public:
     int df2_spec_step_greedy_r9700(
         int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
         int32_t* out_emitted, int* out_drafted, std::string& err) {
-        if (!r9700_ || r9700_->cfg.exact || !r9700_->cfg.spec_opt || !has_df2_ || !df2_ || max_emit <= 1 || out_emitted == nullptr) return 0;
+        if (!r9700_v2() || !r9700_->cfg.spec_opt || !has_df2_ || !df2_ || max_emit <= 1 || out_emitted == nullptr) return 0;
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
         auto& sl = slots_[slot];
         if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
@@ -5060,7 +5064,7 @@ public:
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
-        if (r9700_ && !r9700_->cfg.exact && r9700_->cfg.spec_opt && has_df2_) {
+        if (r9700_v2() && r9700_->cfg.spec_opt && has_df2_) {
             return df2_spec_step_greedy_r9700(slot, anchor_tok, anchor_pos, max_emit, out_emitted, out_drafted, err);
         }
         if (!has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
@@ -6341,7 +6345,7 @@ public:
         const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
         int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
         int max_stride, std::string& err) {
-        if (!r9700_ || r9700_->cfg.exact || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
+        if (!r9700_v2() || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
         if (r9700_->bspec_cool_rem > 0) {
             --r9700_->bspec_cool_rem;
             return 0;
@@ -7193,7 +7197,7 @@ private:
 
     bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
-        if (r9700_ != nullptr && !r9700_->cfg.exact) {
+        if (r9700_v2()) {
             B = std::max(B, std::min(max_ctx_, 512));
         }
         const int D = c_.hidden;
@@ -7211,7 +7215,7 @@ private:
             free_gpu_buffer(b);
             return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), "scratch alloc", err);
         };
-        const bool r97_slim = (r9700_ != nullptr && !r9700_->cfg.exact);
+        const bool r97_slim = (r9700_v2());
         const int b_qkvrg = (r97_slim && r9700_->q8_trunk_ready) ? std::min(B, 64) : B;
         const int b_ctrl  = (r97_slim && c_.gate_rank == 64 && (D & 63) == 0) ? std::min(B, 64) : B;
         const int b_rbias = ((r97_slim && (r9700_->cfg.gqa4_attn || (r9700_->cfg.fused_rel_attn && max_slots_ == 1))) ||
@@ -7530,7 +7534,7 @@ private:
         bool use_r9700_ms_wmma = false;
         bool r9700_ms_swa_safe = false;
         int  r9700_ms_n_tiles = 0;
-        if (r9700_ && !r9700_->cfg.exact && r9700_->cfg.gqa4_attn && !all_distinct_slots &&
+        if (r9700_v2() && r9700_->cfg.gqa4_attn && !all_distinct_slots &&
             !is_contiguous_single_slot && rec_slot < 0 && B >= 64 &&
             c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16) {
             std::vector<r9700::MultiSlotAttnTile> ms_tiles;
@@ -7652,7 +7656,7 @@ private:
             if (nq == 3) {
                 k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
             } else if (nq == 4) {
-                if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 256 && D == 2304) {
+                if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
                     r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
                 } else {
                     k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
@@ -7692,12 +7696,12 @@ private:
 
         int max_batch_pos = 0;
         for (int b = 0; b < B; ++b) max_batch_pos = std::max(max_batch_pos, batch.pos[b]);
-        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_ && !r9700_->cfg.exact ? (r9700_attn_tier(max_batch_pos) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
+        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_v2() ? (r9700_attn_tier(max_batch_pos) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
         // Pre-prepare R9700 FAST scratch BEFORE HIP Graph capture so zero hipMalloc happens inside stream capture!
-        if (r9700_ && !r9700_->cfg.exact) {
+        if (r9700_v2()) {
             const int n_want_est = (cand_out != nullptr || argmax_out_host != nullptr) ? batch.count_logits() : 0;
             if (!r9700_prepare_fast_scratch(B, n_want_est, r9700_->cfg.gqa4_attn, cand_out != nullptr, err)) {
                 return false;
@@ -7710,7 +7714,7 @@ private:
                          ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
                           (!all_distinct_slots && rec_slot >= 0 && n_groups == 1 && B >= 2 && B <= 8));
         // Skip 38 ms HIP Graph capture+instantiate on short / transient (kv_gen_sum, B) steps (e.g. 64-tok post-doc decode!):
-        if (use_graph && r9700_ && !r9700_->cfg.exact && all_distinct_slots) {
+        if (use_graph && r9700_v2() && all_distinct_slots) {
             static const int g_warm_env = r9700::detail::parse_env_int("STRATA_INK_R9700_GRAPH_WARM", -1);
             const int warm_need = (g_warm_env >= 0) ? g_warm_env : 1;
             if (r9700_->graph_seen_gen != kv_gen_sum || r9700_->graph_seen_B != B) {
@@ -7729,7 +7733,7 @@ private:
         const bool is_verify_graph = use_graph && !all_distinct_slots;
         const bool want_cand_graph = (cand_out != nullptr && r9700_ != nullptr);
         // The Q4 screen head only serves rows that are greedy (or drafted); a batch with a sampling row takes the exact unembed + top-128 (batch.sampled_rows, set by the serve loop).
-        const bool r9700_q4_cand_graph = (want_cand_graph && !r9700_->cfg.exact && r9700_->screen_q4_full_vocab > 0 && !batch.sampled_rows);
+        const bool r9700_q4_cand_graph = (want_cand_graph && r9700_v2() && r9700_->screen_q4_full_vocab > 0 && !batch.sampled_rows);
 
         auto finish_cand_extract = [&](int n_want, bool already_extracted = false) -> bool {
             if (!cand_out || !r9700_) return true;
@@ -7830,7 +7834,7 @@ private:
             if (!need_taps || notap) return;
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
                     } else {
                         (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -7893,7 +7897,7 @@ private:
         };
 
         const bool use_pass_msgs_all12 =
-            (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->q8_ctrl_ready &&
+            (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
              r9700_->d_core_msg_q.dev_ptr != nullptr && B <= r9700_->pass_msg_cap &&
              D == 2304 && (c_.core_end - c_.core_start) == 12);
         const int8_t* pass_mq8_ip = nullptr;
@@ -7914,14 +7918,14 @@ private:
             bool attn_norm_done = false;
             bool r9700_qkv_already_quant = false;
             const bool r9700_qkv_nq =
-                (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 256 && D == 2304 &&
+                (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304 &&
                  r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
             const bool batch3_ctrl = (has_msgs && B <= 12 && (D & 3) == 0);
-            const bool r9700_wmma3_ctrl = (has_msgs && r9700_ && !r9700_->cfg.exact && !exact_rows_ &&
+            const bool r9700_wmma3_ctrl = (has_msgs && r9700_v2() && !exact_rows_ &&
                                            B >= 13 && c_.gate_rank == 64 && (D & 63) == 0);
             bool r9700_ctrl_rms_done = false;
             bool r9700_ctrl_q8_packed = false;
-            const bool r9700_use_ctrl_q8 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->q8_ctrl_ready &&
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
                                             B <= 256 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
             if (r9700_qkv_nq && !has_msgs) {
                 int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
@@ -7985,7 +7989,7 @@ private:
                             bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
                     }
                     r9700_ctrl_q8_packed = true;
-                } else if (has_msgs && batch3_ctrl && r9700_ && !r9700_->cfg.exact && !exact_rows_ && D == 2304) {
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
                     BlockPtrs12 bp{};
                     const int nb = static_cast<int>(blk_ptrs.size());
                     for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
@@ -8082,7 +8086,7 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -8101,7 +8105,7 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -8221,7 +8225,7 @@ private:
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                             r9700::k_r9700_loop_ctrl_up_fast<true, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
                                 src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
                         } else {
@@ -8234,7 +8238,7 @@ private:
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                             r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
                                 src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
                         } else {
@@ -8453,7 +8457,7 @@ private:
                  (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn) &&
                  r9700_->ensure_attn_chunk(B, c_.n_head, kv_dim));
             const bool use_r9700_gqa4_dec =
-                (!use_r9700_chunk_attn && r9700_ && !r9700_->cfg.exact && r9700_->cfg.gqa4_attn && !exact_rows_ &&
+                (!use_r9700_chunk_attn && r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
                  c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16 &&
                  ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
                  r9700_->d_r_clip_f16.dev_ptr != nullptr &&
@@ -8526,11 +8530,11 @@ private:
                 pmark(3);
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
                 const half_t* rpt = use_fused_rel ? reinterpret_cast<const half_t*>(r9700_->rel_proj_t_f16[ip].dev_ptr) : nullptr;
-                const bool use_gqa4_pf = (use_fused_rel && !r9700_->cfg.exact && r9700_->cfg.gqa4_attn &&
+                const bool use_gqa4_pf = (use_fused_rel && r9700_v2() && r9700_->cfg.gqa4_attn &&
                                           (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8);
                 if (use_gqa4_pf) {
                     const dim3 g4grid(c_.n_kv, (B + 63) / 64);
-                    r9700_pf_quant_aout = (!r9700_->cfg.exact && !exact_rows_ && r9700_->q8_trunk_ready &&
+                    r9700_pf_quant_aout = (r9700_v2() && !exact_rows_ && r9700_->q8_trunk_ready &&
                                            ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
                     static const bool keep_pf_aout_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
                     float* pf_aout_dst = (!r9700_pf_quant_aout || (visit == 0 && keep_pf_aout_dbg)) ? aout : nullptr;
@@ -9317,7 +9321,7 @@ private:
                 }
                 if (ip % c_.block_size == 0) {
                     run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, asc, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2);
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
                         blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
                         ++n_blocks;
@@ -9343,7 +9347,7 @@ private:
 
             // MoE sublayer: fused single-read 576-thread AttnRes+mlp_norm + Q8 LoopCtrl + Q8 Router (0 ACQ_REL flushes!)
             const bool use_r9700_fast_rq =
-                (r9700_ && !r9700_->cfg.exact && r9700_->cfg.kcoal_moe && !exact_rows_ && !ep2_active_ &&
+                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ && !ep2_active_ &&
                  layer_all_gpu_[ip] && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
@@ -9510,7 +9514,7 @@ private:
                     r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
                 }
             } else {
-                if ((B >= 8 || (r9700_ && !r9700_->cfg.exact)) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
+                if ((B >= 8 || (r9700_v2())) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
                     mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                     launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
                 } else {
@@ -9598,7 +9602,7 @@ private:
                 // Already completed on GPU 0 || GPU 1 above!
             } else if (layer_all_gpu_[ip] && (r9700_direct_b || exact_rows_)) {
                 const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
-                const bool use_r9700_q8_dir = (r9700_ && !r9700_->cfg.exact && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
@@ -9797,7 +9801,7 @@ private:
                     if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
                     if (all_distinct_slots && rec_slot < 0) {
                         const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                        if (r9700_v2() && !exact_rows_) {
                             r9700::k_r9700_moe_reduce_sconv_add<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
                                 y_part, tk_w, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
                                 reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
@@ -9880,7 +9884,7 @@ private:
                 } else if (!r9700_defer_topk_hyb) {
                     k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
                 }
-                const bool use_r9700_kcoal_moe = (r9700_ && !r9700_->cfg.exact && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                const bool use_r9700_kcoal_moe = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                   B <= 256 && D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                   r9700_->d_moe_small_eids.dev_ptr != nullptr &&
                                                   (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
@@ -9974,7 +9978,93 @@ private:
                             }
                         }
                     }
-                } else if (r9700_ && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
+                } else if (r9700_ && !r9700_v2() && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
+                    (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                    layer_dn_class_[ip] == layer_gu_class_[ip]) {
+                    // The 0.2.23 default (no fast kernel set): the FP8 MoE with the activation scaled once per row, byte for byte as 0.2.23 ran it
+                    uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
+                    float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    uint8_t* af = reinterpret_cast<uint8_t*>(sc_act_q8_.dev_ptr);
+                    float*   ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const bool is_sf4 = (layer_gu_class_[ip] == 1);
+                    r9700::k_r9700_quant_f32_to_fp8_row<<<B, 256, 0, stream_>>>(mlpin, xf, xd, B, D);
+                    r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
+                    int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
+                    if (B >= 1024) {
+                        r9700::k_r9700_moe_build_tiles<128><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<1, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<2, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_persist<1, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_persist<2, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    } else if (B >= 128) {
+                        r9700::k_r9700_moe_build_tiles<64><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<1, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<2, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_persist<1, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_persist<2, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    } else if (B <= 16 && !r9700_->cfg.tree_fp8_moe) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        r9700::k_r9700_moe_build_tiles<16><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_f16_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_f16_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_f16_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, d_act, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_f16_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        r9700::k_r9700_moe_build_tiles<16><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_bm16_persist_row<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_bm16_persist_row<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    }
+                } else if (r9700_v2() && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
                     (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                     layer_dn_class_[ip] == layer_gu_class_[ip]) {
                     // R9700 Native Zero-Spill Persistent FP8 WMMA MoE (per-32 X_d32 scale -> zero outlier crush!)
@@ -10590,7 +10680,7 @@ private:
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, false)) return false;
         }
-        if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+        if (r9700_v2() && !exact_rows_) {
             r9700::launch_r9700_copy_f32(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
         } else {
             (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -10617,7 +10707,7 @@ private:
                     bank_ptrs.clear();
                     n_bank = 0;
                     for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                        if (r9700_v2() && !exact_rows_) {
                             r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
                         } else {
                             (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -10625,7 +10715,7 @@ private:
                         bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
                         ++n_bank;
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
                         r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
                     } else {
@@ -10661,7 +10751,7 @@ private:
 
         // 3. Final output depth mix + output_norm (fused + optional Q8_pin quant for Q4 screen head!)
         float* h_norm = reinterpret_cast<float*>(sc_h_norm_.dev_ptr);
-        const bool fuse_out_q8 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 256 && D == 2304 &&
+        const bool fuse_out_q8 = (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304 &&
                                   r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && r9700_->q8_act_cap >= B);
         if (fuse_out_q8) {
             BlockPtrs12 bp{};
@@ -10782,7 +10872,7 @@ private:
             const int n_want = static_cast<int>(want_idx.size());
             if (n_want > 0) {
                 const int V = c_.vocab_unpadded;
-                const bool use_r9700_q4_head = (r9700_ && !r9700_->cfg.exact && !exact_rows_ &&
+                const bool use_r9700_q4_head = (r9700_v2() && !exact_rows_ &&
                                                 r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
@@ -11015,7 +11105,7 @@ private:
         if (B < 1 || B > max_b) return false;
         const bool want_exact = exact_verify_enabled_ && !(r9700_ && !r9700_->cfg.exact);
         const ExactRowsScope exact_scope(exact_rows_, want_exact);
-        if (r9700_ && !r9700_->cfg.exact) {
+        if (r9700_v2()) {
             if (!r9700_prepare_fast_scratch(B, B, r9700_->cfg.gqa4_attn, sampled_mode, err)) return false;
         }
         const int tprof_lvl = (std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0);
@@ -11052,7 +11142,7 @@ private:
             if (g_exec != nullptr && tg_slot == slot && tg_gen == kv_gen_sum && tg_scB == scratch_B_) {
                 return hip_ok(hipGraphLaunch(g_exec, stream_), "tree graph launch", err);
             }
-            if (r9700_ && !r9700_->cfg.exact && B <= 16) {
+            if (r9700_v2() && B <= 16) {
                 static const int tg_warm_env = r9700::detail::parse_env_int("STRATA_INK_R9700_TGRAPH_WARM", -1);
                 const int warm_need = (tg_warm_env >= 0) ? tg_warm_env : 1;
                 const int sm = sampled_mode ? 1 : 0;
@@ -11100,7 +11190,7 @@ private:
         auto maybe_tap = [&](int visit_id, const float* vec) {
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
                     } else {
                         (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -11162,7 +11252,7 @@ private:
         float* msc   = reinterpret_cast<float*>(sc_m_sconv_.dev_ptr);
 
         const bool use_pass_msgs_all12 =
-            (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->q8_ctrl_ready &&
+            (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
              r9700_->d_core_msg_q.dev_ptr != nullptr && B <= r9700_->pass_msg_cap &&
              D == 2304 && (c_.core_end - c_.core_start) == 12);
         const int8_t* pass_mq8_ip = nullptr;
@@ -11182,12 +11272,12 @@ private:
             bool attn_norm_done = false;
             bool r9700_qkv_already_quant = false;
             const bool r9700_qkv_nq =
-                (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 16 && D == 2304 &&
+                (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
                  r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
             const bool batch3_ctrl = (has_msgs && B <= 16 && (D & 3) == 0);
             bool r9700_ctrl_rms_done = false;
             bool r9700_ctrl_q8_packed = false;
-            const bool r9700_use_ctrl_q8 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->q8_ctrl_ready &&
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
                                             B <= 16 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
             if (r9700_qkv_nq && !has_msgs) {
                 int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
@@ -11249,7 +11339,7 @@ private:
                             bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
                     }
                     r9700_ctrl_q8_packed = true;
-                } else if (has_msgs && batch3_ctrl && r9700_ && !r9700_->cfg.exact && !exact_rows_ && D == 2304) {
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
                     BlockPtrs12 bp{};
                     const int nb = static_cast<int>(blk_ptrs.size());
                     for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
@@ -11303,7 +11393,7 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -11322,7 +11412,7 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -11442,7 +11532,7 @@ private:
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                             r9700::k_r9700_loop_ctrl_up_fast<true, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
                                 src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
                         } else {
@@ -11455,7 +11545,7 @@ private:
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                             r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
                                 src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
                         } else {
@@ -11636,7 +11726,7 @@ private:
             const int swa_w = is_swa ? c_.swa_win : 0;
             const int swa_r = is_swa ? swa_ring_ : 0;
             const bool use_r9700_gqa4_tree =
-                (r9700_ && !r9700_->cfg.exact && r9700_->cfg.gqa4_attn && !exact_rows_ &&
+                (r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
                  c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16 &&
                  ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
                  r9700_->d_gqa_part.dev_ptr != nullptr);
@@ -11814,7 +11904,7 @@ private:
             }
             const size_t h_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
             const size_t h_trec_st = static_cast<size_t>(kTreeMaxM) * static_cast<size_t>(D);
-            if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+            if (r9700_v2() && !exact_rows_) {
                 float* bsave_p = nullptr;
                 if (ip % c_.block_size == 0) {
                     bsave_p = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
@@ -11845,14 +11935,14 @@ private:
             }
 
             // MoE sublayer (fused AttnRes + mlp_norm + Q8_pin/FP16 quant on R9700 FAST!)
-            const bool r9700_tree_compact_f16 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B >= 3 &&
+            const bool r9700_tree_compact_f16 = (r9700_v2() && !exact_rows_ && B >= 3 &&
                                                  r9700_->d_moe_tiles.dev_ptr != nullptr &&
                                                  (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                  layer_dn_class_[ip] == layer_gu_class_[ip]);
             const bool use_direct_moe = !r9700_tree_compact_f16 && (B <= 6 || exact_rows_);
             const HipTailArgs tail_a = hip_tail_args(visit, use_direct_moe);
             const bool use_r9700_fast_rq =
-                (r9700_ && !r9700_->cfg.exact && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                  B <= 16 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
@@ -12018,7 +12108,7 @@ private:
                     r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
                 }
             } else {
-                if ((B >= 8 || (r9700_ && !r9700_->cfg.exact)) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
+                if ((B >= 8 || (r9700_v2())) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
                     mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                     launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
                 } else {
@@ -12036,7 +12126,7 @@ private:
 
             const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
             if (use_direct_moe) {
-                const bool use_r9700_q8_dir = (r9700_ && !r9700_->cfg.exact && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                                layer_dn_class_[ip] == layer_gu_class_[ip]);
@@ -12346,7 +12436,7 @@ private:
             }
 
             // Tree post-MLP ShortConv + residual add
-            if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+            if (r9700_v2() && !exact_rows_) {
                 r9700::k_r9700_shortconv4_tree_post<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
                     moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
                     d_tm,
@@ -12369,7 +12459,7 @@ private:
         };
 
         for (int ip = 0; ip < c_.core_start; ++ip) run_tree_visit(ip, false);
-        if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+        if (r9700_v2() && !exact_rows_) {
             r9700::launch_r9700_copy_f32(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
         } else {
             (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -12395,7 +12485,7 @@ private:
                     bank_ptrs.clear();
                     n_bank = 0;
                     for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                        if (r9700_v2() && !exact_rows_) {
                             r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
                         } else {
                             (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -12403,7 +12493,7 @@ private:
                         bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
                         ++n_bank;
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
                         r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
                     } else {
@@ -12422,7 +12512,7 @@ private:
                         msgs = reinterpret_cast<float*>(r9700_->d_pass_msgs.dev_ptr) + slot_base * 2304u;
                         pass_mq8_ip = reinterpret_cast<const int8_t*>(r9700_->d_pass_mq8.dev_ptr) + slot_base * 2304u;
                         pass_msc_ip = reinterpret_cast<const float*>(r9700_->d_pass_msc.dev_ptr) + slot_base * 72u;
-                    } else if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 16 && D == 2304) {
+                    } else if (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304) {
                         BlockPtrs12 bp{};
                         const int nb = static_cast<int>(bank_ptrs.size());
                         for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = bank_ptrs[i];
@@ -12444,7 +12534,7 @@ private:
 
         // Final output norm + tap + Zero-Logits-D2H Batched Unembed Argmax!
         float* h_norm = reinterpret_cast<float*>(sc_h_norm_.dev_ptr);
-        const bool fuse_tree_out_q8 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 16 && D == 2304 &&
+        const bool fuse_tree_out_q8 = (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
                                        r9700_->screen_q4_full_vocab > 0 && r9700_->q8_act_cap >= B);
         if (fuse_tree_out_q8) {
             BlockPtrs12 bp{};
@@ -12483,7 +12573,7 @@ private:
                     reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
                     r9700_->d_cand_fin.dev_ptr, B, V);
             }
-        } else if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->screen_q4_full_vocab > 0) {
+        } else if (r9700_v2() && !exact_rows_ && r9700_->screen_q4_full_vocab > 0) {
             launch_r9700_q4_head(h_norm, nullptr, B, /*mode=*/1,
                                  nullptr, nullptr, nullptr,
                                  reinterpret_cast<int32_t*>(d_tree_arg_out_.dev_ptr), nullptr, nullptr, tree_head_already_q8);
@@ -13227,7 +13317,7 @@ private:
         auto maybe_tap = [&](int visit_id, const float* vec) {
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_) {
+                    if (r9700_v2() && !exact_rows_) {
                         r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
                     } else {
                         (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
@@ -13296,12 +13386,12 @@ private:
             bool attn_norm_done = false;
             bool r9700_qkv_already_quant = false;
             const bool r9700_qkv_nq =
-                (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B <= 16 && D == 2304 &&
+                (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
                  r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
             const bool batch3_ctrl = (has_msgs && B <= 16 && (D & 3) == 0);
             bool r9700_ctrl_rms_done = false;
             bool r9700_ctrl_q8_packed = false;
-            const bool r9700_use_ctrl_q8 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && r9700_->q8_ctrl_ready &&
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
                                             B <= 16 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
             if (r9700_qkv_nq && !has_msgs) {
                 int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
@@ -13355,7 +13445,7 @@ private:
                             bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
                     }
                     r9700_ctrl_q8_packed = true;
-                } else if (has_msgs && batch3_ctrl && r9700_ && !r9700_->cfg.exact && !exact_rows_ && D == 2304) {
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
                     BlockPtrs12 bp{};
                     const int nb = static_cast<int>(blk_ptrs.size());
                     for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
@@ -13409,7 +13499,7 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -13428,7 +13518,7 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                         FPtr3 sp1{{target_in, nullptr, nullptr}};
                         MutFPtr3 dp1{{target_in, nullptr, nullptr}};
                         Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
@@ -13491,7 +13581,7 @@ private:
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
                             if (r9700_qkv_nq && D == 2304 && r9700_->d_sync_cnt.dev_ptr && r9700_->d_ctrl_ss.dev_ptr) {
                                 FPtr3 nw_p = is_swa
                                     ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
@@ -13520,7 +13610,7 @@ private:
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        if (r9700_ && !r9700_->cfg.exact && !exact_rows_ && c_.gate_rank <= 64) {
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
                             r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
                                 src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
                         } else {
@@ -14084,7 +14174,7 @@ private:
         }();
         if (env_override == 1) return true;
         if (env_override == 0) return false;
-        if (r9700_ && !r9700_->cfg.exact && r9700_->q8_trunk_ready && r9700_->cfg.kcoal_moe) return true;
+        if (r9700_v2() && r9700_->q8_trunk_ready && r9700_->cfg.kcoal_moe) return true;
         if (max_slots_ <= 16 || batch.n_tokens <= 16) return false;
         for (int b = 1; b < batch.n_tokens; ++b) if (batch.slot_ids[b] != batch.slot_ids[0]) return true;
         return false;
