@@ -1426,7 +1426,7 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
