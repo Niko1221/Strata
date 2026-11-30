@@ -1,6 +1,12 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the per-block unpack, scale and integer-
+// chain code of dot_q4_K / q5_K / iq4_xs / q8_0 _opt, which keep the integer steps, constants and float order of ggml-cpu/arch/arm/quants.c (about 90 of
+// 280 lines). The vector accumulation and the prefetching are ours.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // src/quant/arm/dot_neon.cpp - the Neon contract: ggml-cpu's dot products + ARM64 NEON dotprod vector-accumulated
 // and L1-prefetched optimizations for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, and IQ3_XXS (DGX Spark GB10 & Apple Silicon).
 // Compiled with the flags of cmake/backends/quant.cmake (armv8.2-a+dotprod+fp16+i8mm, no SVE).

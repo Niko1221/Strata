@@ -1,6 +1,12 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the NEON Q8_0, Q8_1 and Q8_K activation
+// quantizers (quantize_row_q8_0 / q8_1 / q8_K of ggml-cpu/arch/arm/quants.c and ggml-quants.c), whose rounding, scales and block layout they keep (about
+// 40 of 170 lines).
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // arm_act.inc - ARM64 NEON activation quantizers for Q8_0, Q8_1, and Q8_K.
 // Q8_0 / Q8_1 round half to even (vcvtnq_s32_f32) with vectorized narrow-and-store.
 // Q8_K matches quantize_q8_K_ref byte-for-byte on both GCC (-ffp-contract=fast) and Clang (unfused mul+add)

@@ -1,6 +1,13 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the per-block unpack, scale and integer-
+// chain code of dot_q8_0 / q4_K / q5_K / q6_K / iq4_xs / iq3_xxs _opt and of the x4 kernels, which keep the integer steps, constants and float order of
+// the AVX2 branches of ggml-cpu/arch/x86/quants.c (about 170 of 600 lines). The prefetching, the dual accumulators and the 4-row activation sharing are
+// ours.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // src/quant/x86/dot_avx2.cpp - the Avx2 contract: ggml-cpu's dot products + bit-exact optimized AVX2 kernels for
 // Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS (dual accumulators, unrolled shifts, bit-3 sign LUT, L1 prefetching,
 // and 4-row shared-activation AVX2 dot_x4 kernels). Strictly AVX2+FMA+F16C only: 0 EVEX/ZMM instructions.

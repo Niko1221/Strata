@@ -1,3 +1,8 @@
+# Portions of this file follow gguf-py (llama.cpp pin 3cf03257f219afbe7334045ff7c6a06ac68c627d, gguf-py/gguf/*.py), MIT licence, Copyright (c) 2023
+# Georgi Gerganov (licence text: engine/third_party/strata-gguf-py/LICENSE). Derived: the names and shapes of gguf-py's API: GGMLQuantizationType,
+# quant_shape_to_byte_shape, the GGUFWriter add_* methods and the metadata value-type dispatch (about 35 of 540 lines).
+# The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+#
 """tools/strata_gguf.py - Strata's own GGUF reader and writer for the preparation tools (replaces llama.cpp's gguf-py in them).
 
 It covers what the tools use, with gguf-py's names so a tool written for either runs on it (see tools/_paths.py gguf_lib()):

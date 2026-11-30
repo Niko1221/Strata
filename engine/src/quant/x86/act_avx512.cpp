@@ -1,6 +1,12 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // SPDX-License-Identifier: MIT
 //
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d), MIT
+// licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the block steps of the Q8_0, Q8_1 and Q8_K
+// activation quantizers (max-abs reduction, scale, sub-block sums) of ggml-cpu/arch/x86/quants.c and ggml-quants.c (about 25 of 200 lines). The AVX-512
+// vectorisation is ours.
+// The rest is Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
+//
 // src/quant/x86/act_avx512.cpp - isolated AVX-512 activation quantizers for the Avx2 contract (Q8_0, Q8_1, Q8_K).
 // Compiled strictly in this AVX-512 TU so act_avx2.cpp emits 0 EVEX/ZMM instructions (safe for Alder/Raptor Lake).
 // Runtime-gated behind Isa::Avx512 (F/DQ/BW/VL + VNNI); bit-exact to act_avx2.cpp / quantize_q8_K_ref.

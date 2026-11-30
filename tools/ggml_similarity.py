@@ -231,13 +231,16 @@ def scan(ref_dirs, files, k_exact=12, k_norm=20, df_max=12, progress=None, min_r
                     cov[a0:b0] = True
         lt = rec["lines_of_tok"]
         derived = 0
+        dl = []
         if n:
             tot = np.bincount(lt)
             cvl = np.bincount(lt, weights=cov.astype(np.float64), minlength=len(tot))
-            derived = int(((tot >= 4) & (cvl >= 0.6 * tot)).sum())
+            mask = (tot >= 4) & (cvl >= 0.6 * tot)
+            derived = int(mask.sum())
+            dl = [int(i) for i in np.nonzero(mask)[0]]
         top = max(best.items(), key=lambda kv: kv[1])[0] if best else None
         out[p] = {"tokens": n, "lines": rec["nlines"], "cov_exact": covs.get("exact", 0.0), "cov_norm": covs.get("norm", 0.0),
-                  "cov": float(cov.mean()) if n else 0.0, "derived_lines": derived,
+                  "cov": float(cov.mean()) if n else 0.0, "derived_lines": derived, "derived_line_numbers": dl,
                   "best": ref.files[top] if top is not None else "", "marker": rec["text_marker"]}
     return out
 
