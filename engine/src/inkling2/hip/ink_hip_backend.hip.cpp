@@ -3165,7 +3165,17 @@ public:
                     break;
                 }
             }
-            if (single_contig) return cap;
+            if (single_contig) {
+                // The full cap is only safe when forward_batch_chunk then runs the intra-chunk attention (use_r9700_chunk_attn), which needs the chunk scratch: it reads the chunk's own K/V
+                // from the contiguous buffers and writes the ring after attention. Without that scratch the ordinary path stores all B keys into a ring of window + chunk positions
+                // first (the overwrite class of FIXED_SWA), so a failed allocation falls through to the span split below.
+                if (!r9700_) return cap;   // Strix Halo: its own fused SWA path, unchanged
+                const int B_try = std::min(batch.n_tokens, cap);
+                if (c_.head_dim == 128 && c_.d_rel <= 16 && B_try >= 64 &&
+                    r9700_->ensure_attn_chunk(B_try, c_.n_head, c_.n_kv * c_.head_dim)) {
+                    return cap;
+                }
+            }
         }
         if (swa_span_cap_ <= 0 || batch.n_tokens <= swa_span_cap_) return cap;
         int lo[kMaxParallelSlots], hi[kMaxParallelSlots];
