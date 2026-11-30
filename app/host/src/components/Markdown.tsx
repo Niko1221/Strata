@@ -339,17 +339,24 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
         if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1])) {
             const cells = (row: string) => row.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
             const header = cells(line);
+            const aligns = cells(lines[i + 1]).map(s => /^:-+:$/.test(s) ? 'center' as const : /^-+:$/.test(s) ? 'right' as const : undefined);
             const rows: string[][] = [];
             const key = i;
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
                 rows.push(cells(lines[i++]));
-            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
+            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
             continue;
         }
         if (/^>\s?/.test(line)) {
-            nodes.push(<blockquote key={i}>{tr(inline(line.replace(/^>\s?/, ''), onOpenLink, imageSession, fileHandlers))}</blockquote>);
-            i++;
+            const quoteKey = i;
+            const quoteLines: ReactNode[] = [];
+            while (i < lines.length && /^>\s?/.test(lines[i])) {
+                const qText = lines[i++].replace(/^>\s?/, '');
+                if (quoteLines.length) quoteLines.push(<br key={`qb-${i}`}/>);
+                quoteLines.push(<Fragment key={`qt-${i}`}>{tr(inline(qText, onOpenLink, imageSession, fileHandlers))}</Fragment>);
+            }
+            nodes.push(<blockquote key={quoteKey}>{quoteLines}</blockquote>);
             continue;
         }
         // One paragraph: a single newline inside it is a soft break (a space); two spaces or a backslash at the end of a line is a hard break (#3818).

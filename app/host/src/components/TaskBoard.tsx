@@ -58,7 +58,8 @@ function day(at: number, now: number) {
   const d = new Date(at), n = new Date(now);
   const midnight = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((midnight(n) - midnight(d)) / 86_400_000);
-  if (days <= 0) return tr('today {0}', [clock(at)]);
+  if (days === 0) return tr('today {0}', [clock(at)]);
+  if (days < 0) return `${d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' })} · ${clock(at)}`;
   if (days === 1) return tr('yesterday');
   return d.toLocaleDateString(localeTag(), { weekday: 'short', day: 'numeric', month: 'short' });
 }

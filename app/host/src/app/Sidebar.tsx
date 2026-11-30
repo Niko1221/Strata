@@ -32,7 +32,7 @@ export function Sidebar({ containerRef }: {
     const rail = useStore(s => s.rail);
     const navOpen = useStore(s => s.navOpen);
     const collapsed = compact ? !navOpen : rail;
-    const spaciousNav = useMedia('(min-height: 760px)') && !collapsed;
+    const spaciousNav = useMedia('(min-height: 760px)');
     const theme = useStore(s => s.theme);
     const systemDark = useMedia('(prefers-color-scheme: dark)');
     const dark = theme === 'dark' || theme === 'system' && systemDark;
@@ -114,9 +114,10 @@ export function Sidebar({ containerRef }: {
       <div className="nav__top">{tr(!collapsed ? <a className="nav__brand" href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative className="nav__brand-lockup"/></a> : null)}<button type="button" className="nav__collapse" aria-label={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} title={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} onClick={handleToggleSidebar}><Icon name="panel" size={20}/></button></div>
       <div className="nav__scroll">
         <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}><Icon name="new-chat" size={18}/><span className="nav__rail-hide">{tr("New chat")}</span></button>
+        {tr(collapsed ? <button type="button" className="navitem nav__search-rail" title={tr("Search chats")} aria-label={tr("Search chats")} onClick={() => setRecentOpen(true)}><Icon name="search"/></button> : null)}
         {tr(collapsed ? <a className="navitem nav__tasks-rail" href={href('tasks')} aria-current={location.route === 'tasks' ? 'page' : undefined} title={tr("Tasks")} aria-label={tr("Tasks")}><Icon name="clock"/></a> : null)}
         <TaskTree collapsed={collapsed}/>
-        {tr(collapsed ? <div className="nav-recent" aria-label={tr("Recent chats")}>{tr(recentChats(sessions, activeSession).map((session, index) => <RecentChatLink key={session.id} session={session} slot={index + 1} active={activeSession === session.id && location.route === 'chat'}/>))}</div> : null)}
+        {tr(collapsed ? <div className="nav-recent" aria-label={tr("Recent chats")}>{tr(recentChats(sessions, activeSession).map((session, index) => <RecentChatLink key={session.id} session={session} slot={index + 1} active={activeSession === session.id && location.route === 'chat'} unread={!working.has(session.id) && isUnread(session, activeSession)}/>))}</div> : null)}
         {!collapsed ? <div className="ws">
           <div className="ws__head">{tr(searchOpen ? <div className="nav-search"><Icon name="search" size={16}/><input ref={searchInput} className="st-input st-input--bare" type="search" placeholder={tr("Search chats…")} aria-label={tr("Search chats")} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
                     if (e.key === 'Escape') {
@@ -209,10 +210,11 @@ export function Sidebar({ containerRef }: {
     <Dialog open={recentOpen} title={tr("All chats")} onClose={() => setRecentOpen(false)}><div className="stack"><label className="row small"><input type="checkbox" checked={includeArchived} onChange={e => setIncludeArchived(e.target.checked)}/>{tr("Include archived chats")}</label><input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(matching.map(s => <button className="recent-chat" key={s.id} onClick={() => { selectSession(s.id); go('chat', s.id); setRecentOpen(false); }}><span>{sessionTitle(s)}</span><span className="xs muted">{tr(relTime(s.updatedAt))}</span></button>))}{tr(!matching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null)}</div></Dialog>
   </>;
 }
-function RecentChatLink({ session, active, slot }: {
+function RecentChatLink({ session, active, slot, unread }: {
     session: Session;
     active: boolean;
     slot: number;
+    unread?: boolean;
 }) {
     const binding = bindingFor('chat:slot:' + slot, { key: String(slot), mod: true, shift: false, alt: false });
     const keys = bindingKeys(binding, MOD);
@@ -244,7 +246,7 @@ function RecentChatLink({ session, active, slot }: {
                 event.stopPropagation();
                 setOpen(false);
             }
-        }}><Icon name="chat"/><span className="nav-chat-number" aria-hidden="true">{tr(slot)}</span></a>
+        }}><Icon name="chat"/><span className="nav-chat-number" aria-hidden="true">{tr(slot)}</span>{unread ? <span className="nav-recent__dot" aria-hidden="true"/> : null}</a>
     {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{session.messages.length ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
   </>;
 }

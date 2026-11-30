@@ -93,7 +93,7 @@ export function CommandPalette({ open }: {
     /** Ranked, scoped and explained: the match indices drive the highlighting. */
     const filtered = useMemo(() => {
         const { scope, term } = parseScope(query);
-        const pool = !query.trim() ? [...commands.filter(c => ['new', 'go:models', 'go:monitor', 'go:tasks'].includes(c.id)), ...extras.filter(c => c.scope === 'session').slice(0, 4)] : scope === 'all' ? all : all.filter((c) => c.scope === scope);
+        const pool = !query.trim() ? [...commands.filter(c => ['new', 'go:models', 'go:monitor', 'go:tasks', 'go:skills', 'go:serving', 'go:settings'].includes(c.id)), ...extras.filter(c => c.scope === 'session' && c.id !== `session:${activeId}`).slice(0, 4)] : scope === 'all' ? all : all.filter((c) => c.scope === scope);
         return rank(term, pool, (c) => [c.label, c.keywords ?? '', c.hint ?? '']).map(({ item, indices }) => ({
             ...item,
             indices,
@@ -145,7 +145,6 @@ export function CommandPalette({ open }: {
         <div className="modal__head">
           <Icon name="search" size={18} style={{ color: 'var(--st-ink-muted)' }}/>
           <input ref={inputRef} className="st-input st-input--bare" style={{ flex: 1 }} placeholder={tr("Search chats, screens or actions…")} aria-label={tr("Search commands")} aria-activedescendant={flat[cursor] ? `command-${flat[cursor].id}` : undefined} value={query} onChange={(e) => setQuery(e.target.value)} {...ime.events} onKeyDown={onKeyDown}/>
-          <kbd className="kbd">{tr("esc")}</kbd>
         </div>
         <div className="palette__list" ref={listRef}>
           {tr(flat.length === 0 ? (<div className="small muted" style={{ padding: 18 }}>{tr("Nothing matches “{0}”. Try > for commands, # for conversations, or @ for workspaces.", [query])}</div>) : (grouped.map(([group, items]) => (<div key={group} style={{ marginBottom: 6 }}>

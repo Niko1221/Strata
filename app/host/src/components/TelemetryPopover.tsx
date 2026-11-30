@@ -63,13 +63,15 @@ export function ChatTelemetry({ session }: {
     const approx = m.estimated ? tr('≈ ') : tr('');
     const dur = (n: number) => elapsed(n);
     const hw = monitor?.hardware;
-    const cpuLoad = hw?.cpuLoad ?? null;
-    const gpuLoad = hw?.gpuLoad ?? null;
-    const vramUsedGb = hw?.vramUsedGb ?? null;
-    const vramTotalGb = hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
-    const ramUsedGb = hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
-    const ramTotalGb = hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
-    const gpuTempC = hw?.gpuTempC ?? null;
+    const nhw = running?.metrics?.hardware;
+    const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
+    const cpuLoad = (typeof nhw?.cpu_pct === 'number' ? nhw.cpu_pct : typeof nhw?.cpu === 'number' ? nhw.cpu : null) ?? hw?.cpuLoad ?? null;
+    const gpuLoad = (typeof nhw?.gpu_util === 'number' ? nhw.gpu_util : null) ?? hw?.gpuLoad ?? null;
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? hw?.vramUsedGb ?? null;
+    const vramTotalGb = toGb(nhw?.gpu_mem_total) || hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
+    const ramTotalGb = toGb(nhw?.ram_total) || hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
+    const gpuTempC = (typeof nhw?.gpu_temp === 'number' ? nhw.gpu_temp : null) ?? hw?.gpuTempC ?? null;
     const hasSystemMetrics = cpuLoad !== null || gpuLoad !== null || vramUsedGb !== null || vramTotalGb > 0 || ramUsedGb !== null || ramTotalGb > 0;
     const fmtGb = (used: number | null, total: number) => used !== null && total > 0 ? `${used.toFixed(1)}/${Math.round(total)} GB` : total > 0 ? `${Math.round(total)} GB` : tr('—');
     const cpuChip = cpuLoad !== null ? `${Math.round(cpuLoad)}%` : tr('—');
@@ -119,7 +121,7 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const int = (n: number) => String(Math.round(n));
     const fmtTps = (n: number) => (n >= 100 ? String(Math.round(n)) : n.toFixed(1));
     const dur = (n: number) => elapsed(n);
-    const fmtCompact = (n: number | null) => n === null ? '0' : compactTokens(n).toLowerCase();
+    const fmtCompact = (n: number | null) => n === null ? '0' : compactTokens(n);
     const usedVal = m.used ?? m.total ?? 0;
     const pct = m.max ? Math.min(100, Math.max(0, (100 * usedVal) / m.max)) : 0;
     const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'good';
@@ -155,13 +157,15 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const showSpeeds = working || liveDecodeTps !== null || livePromptTps !== null;
 
     const hw = monitor?.hardware;
-    const cpuLoad = hw?.cpuLoad ?? null;
-    const gpuLoad = hw?.gpuLoad ?? null;
-    const vramUsedGb = hw?.vramUsedGb ?? null;
-    const vramTotalGb = hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
-    const ramUsedGb = hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
-    const ramTotalGb = hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
-    const gpuTempC = hw?.gpuTempC ?? null;
+    const nhw = running?.metrics?.hardware;
+    const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
+    const cpuLoad = (typeof nhw?.cpu_pct === 'number' ? nhw.cpu_pct : typeof nhw?.cpu === 'number' ? nhw.cpu : null) ?? hw?.cpuLoad ?? null;
+    const gpuLoad = (typeof nhw?.gpu_util === 'number' ? nhw.gpu_util : null) ?? hw?.gpuLoad ?? null;
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? hw?.vramUsedGb ?? null;
+    const vramTotalGb = toGb(nhw?.gpu_mem_total) || hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
+    const ramTotalGb = toGb(nhw?.ram_total) || hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
+    const gpuTempC = (typeof nhw?.gpu_temp === 'number' ? nhw.gpu_temp : null) ?? hw?.gpuTempC ?? null;
     return <>
       <button
         ref={ref}

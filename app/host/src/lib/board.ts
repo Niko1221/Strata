@@ -138,6 +138,17 @@ function lastAssistant(s: Session) {
 /** Dismissed: the person dismissed it at or after the moment of the thing shown. */
 const dismissed = (ackedAt: string | null | undefined, since: number) => !!ackedAt && time(ackedAt) >= since;
 
+const nextUpcomingAt = (t: Task, now: number): number => {
+  let at = time(t.nextRunAt);
+  if (!at || at >= now || t.status === 'running') return at;
+  const step = t.frequency === 'hourly' ? 3_600_000 : t.frequency === 'weekly' ? 7 * DAY : DAY;
+  if (at < now) at += Math.ceil((now - at) / step) * step;
+  if (t.frequency === 'weekdays') {
+    while ([0, 6].includes(new Date(at).getUTCDay())) at += DAY;
+  }
+  return at;
+};
+
 export function boardCards(input: BoardInput): BoardResult {
   const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
   const live = new Set(input.liveChats), loops = new Set(input.loopChats);
@@ -150,7 +161,7 @@ export function boardCards(input: BoardInput): BoardResult {
     if (t.archived || !t.id) continue;
     const base = { key: `task:${t.id}`, source: 'task' as const, id: t.id, title: t.title };
     const ran = time(t.lastRunAt), fin = time(t.finishedAt) || ran;
-    if (t.enabled && t.nextRunAt) upcoming.push({ id: t.id, title: t.title, at: time(t.nextRunAt) });
+    if (t.enabled && t.nextRunAt) upcoming.push({ id: t.id, title: t.title, at: nextUpcomingAt(t, now) });
     if (t.status === 'running') { columns.running.push({ ...base, column: 'running', at: ran, timeKind: 'started', line: plainLine(t.lastLine ?? '') || undefined, busy: true, primary: 'stop-task', menu: ['open-task'] }); continue; }
     if (dismissed(t.ackedAt, fin)) continue;
     const failed = t.status === 'error' || t.status === 'cancelled' || t.status === 'interrupted';
