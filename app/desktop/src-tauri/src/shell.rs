@@ -190,8 +190,31 @@ mod native {
 
     const TRAY_ID: &str = "strata-tray";
 
-    fn show_main(app: &AppHandle) {
+    #[cfg(windows)]
+    fn set_webview_memory_low(window: &tauri::WebviewWindow, low: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = window.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        });
+    }
+
+    pub fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
+            #[cfg(windows)]
+            set_webview_memory_low(&window, false);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -233,6 +256,8 @@ mod native {
         }
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.hide();
+            #[cfg(windows)]
+            set_webview_memory_low(&window, true);
         }
     }
 
@@ -256,7 +281,7 @@ mod native {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use native::{hide_to_tray, notify, tray_exists};
+pub use native::{hide_to_tray, notify, show_main, tray_exists};
 
 /// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
 pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {

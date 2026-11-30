@@ -1,3 +1,4 @@
+import '../styles/model-run.css';
 import { CopyBtn } from '../components/CopyBtn';
 import { tr } from '../lib/i18n';
 import { appBaseUrl } from '../lib/connect-urls';

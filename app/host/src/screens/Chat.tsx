@@ -24,7 +24,7 @@ import { DEFAULT_PREVIEW_FRACTION, PREVIEW_SPLIT_KEY, previewWidth } from '../li
 import { ComposerControls } from '../components/ComposerControls';
 import { ChatPhotos } from '../components/ChatPhotos';
 import { useChatPhotos, removeChatPhoto } from '../lib/chat-photos';
-import { useNative } from '../lib/native';
+import { nativeState, useNative } from '../lib/native';
 import { COMPACT_FILES_FROM, fileAction, mainResult, previewOf } from '../lib/deliverables';
 import { noModelNotice } from '../lib/no-model';
 import { ReasoningBlock } from '../components/ReasoningBlock';
@@ -224,7 +224,12 @@ export function ChatScreen() {
     useEffect(() => () => localUrls.current.forEach(url => URL.revokeObjectURL(url)), []);
     function openPreview(item: PreviewArtifact) {
         endPreviewDeferral();
-        if (item.url?.startsWith('blob:'))
+        const prevItem = previews.find(p => p.id === item.id);
+        if (prevItem?.url?.startsWith('blob:') && prevItem.url !== item.url) {
+            URL.revokeObjectURL(prevItem.url);
+            localUrls.current = localUrls.current.filter(u => u !== prevItem.url);
+        }
+        if (item.url?.startsWith('blob:') && !localUrls.current.includes(item.url))
             localUrls.current.push(item.url);
         setPreviewTabClosed(session?.id, item.id, false, item.id);
         // The file was read just now: it replaces the tab of the same id when its content differs (it used to be dropped, keeping the first copy).
@@ -256,6 +261,11 @@ export function ChatScreen() {
     function closeTab(id: string) {
         if (session && id === liveBrowserId) {
             void closeBrowserSession(session.id);
+        }
+        const closing = previews.find(p => p.id === id);
+        if (closing?.url?.startsWith('blob:')) {
+            URL.revokeObjectURL(closing.url);
+            localUrls.current = localUrls.current.filter(u => u !== closing.url);
         }
         const next = closePreviewTab([...previews.map(p => ({ id: p.id })), ...extraTabs], selectedPreview, id);
         setPreviews(previews.filter(p => p.id !== id));
@@ -400,12 +410,14 @@ export function ChatScreen() {
      * the height stops growing settles it; the loop is bounded because a
      * transcript that never settles must not spin.
      */
+    const streamingRef = useRef(streaming);
+    streamingRef.current = streaming;
     const scrollToLatest = useCallback((smooth = true) => {
         const el = scroller.current;
         if (!el)
             return;
         pinned.current = true;
-        el.scrollTo({ top: el.scrollHeight, behavior: smooth ? scrollBehavior() : 'auto' });
+        el.scrollTo({ top: el.scrollHeight, behavior: smooth && !streamingRef.current ? scrollBehavior() : 'auto' });
         setAwayFromBottom(false);
     }, []);
     const scrollToLastPrompt = useCallback(() => {
@@ -550,8 +562,8 @@ export function ChatScreen() {
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
     }, [focusMode]);
-    const chatNative = useNative(), queuedPhotos = useChatPhotos(session?.id);
-    const readyForChat = !!loaded || !!chatNative?.instances.some(i => i.status === 'ready');
+    const nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready')), queuedPhotos = useChatPhotos(session?.id);
+    const readyForChat = !!loaded || nativeReady;
     useEffect(() => {
         if (setupVisible || !readyForChat || messageCount)
             return;
@@ -609,14 +621,14 @@ export function ChatScreen() {
         }
         if (timeSkip === null) {
             // No model to answer: say so plainly (or show the download), and do not start a run.
-            const why = noModelNotice(chatNative ?? null, { libraryLoaded: !!loaded });
+            const why = noModelNotice(nativeState(), { libraryLoaded: !!loaded });
             if (why) { pushToast('info', tr(why.title), tr(why.message)); return; }
         }
         actions.setDraft('');
         actions.clearAttachments();
         if (session) clearQuotes(session.id);
         void sendMessage(session ? quotedMessage(quotes, text, numberQuotes) : text);
-    }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, chatNative, loaded]);
+    }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, loaded]);
     const onComposerKey = useCallback((_e: React.KeyboardEvent) => { }, []);
     if (!session) {
         return (<>
@@ -891,11 +903,11 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     const clearDraft = useCallback(() => setDraft(''), [setDraft]);
     const clearAttachments = useCallback(() => setAttachedFiles([]), []);
     const handleSend = useCallback(() => onSubmit(draftRef.current, { ...actionsRef.current, clearAttachments }, attachedRef.current), [onSubmit, clearAttachments]);
-    const photos = useChatPhotos(session?.id), native = useNative();
+    const photos = useChatPhotos(session?.id), nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready'));
     const defaultMode = useStore(s => s.chatDefaults.mode);
     const chatMode = session?.preferences?.mode ?? defaultMode;
     const remotePick = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
-    const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady: !!native?.instances.some(i => i.status === 'ready') });
+    const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady });
     const whileBusy = useStore(s => s.whileBusy), parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
     const quoteList = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
@@ -1070,7 +1082,9 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     const workLog = useMemo(() => (m.role === 'assistant' && m.activity?.length ? summarizeWorkLog(m.activity, !!m.streaming) : null), [m.role, m.activity, m.streaming]);
     const [sentTime, setSentTime] = useState(() => relTime(m.at));
     const sentQuote = m.role === 'user' ? parseQuoted(m.content) : null;
-    const handleOpenFile = useCallback((filePath: string, fileName: string) => onOpenFile(filePath, fileName, m.content), [onOpenFile, m.content]);
+    const contentRef = useRef(m.content);
+    contentRef.current = m.content;
+    const handleOpenFile = useCallback((filePath: string, fileName: string) => onOpenFile(filePath, fileName, contentRef.current), [onOpenFile]);
     // #5993: which of this message's numbered quotes still have their source message in the chat ('1' / '0' each; '' when it has none), so a deleted source shows its label without the jump
     const quoteSourcesHere = useStore(s => m.quotes?.length ? m.quotes.map(q => s.sessions.find(x => x.id === activeSession)?.messages.some(y => y.id === q.messageId) ? '1' : '0').join('') : '');
     if (m.role === 'user') {

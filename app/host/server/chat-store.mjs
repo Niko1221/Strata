@@ -183,6 +183,17 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
       return queue(async () => {
         try { await io.unlink(fileOf(id)); } catch (e) { if (e?.code !== 'ENOENT') throw storeFailure(e); }
+        try {
+          const prefix = `${id}.rev`;
+          const conflictNames = await io.readdir(conflictsDir);
+          for (const name of conflictNames) {
+            if (name.startsWith(prefix) && /^\d+\.json$/.test(name.slice(prefix.length))) {
+              try { await io.unlink(join(conflictsDir, name)); } catch { /* already gone */ }
+            }
+          }
+        } catch (e) {
+          if (e?.code !== 'ENOENT') { /* best effort cleanup */ }
+        }
         const had = index.delete(id);
         // A chat the start-up read could not parse is in `damaged`, never in `index`: its file is now gone,
         // so the list must forget it too, or the page keeps showing an id with nothing behind it (#5421).

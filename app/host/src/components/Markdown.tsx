@@ -1,7 +1,8 @@
 import { tr } from '../lib/i18n';
+import { useStore } from '../lib/store';
 import { CopyBtn } from './CopyBtn';
 /** Safe, dependency-free rendering of the Markdown structures used in answers. */
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, memo, useMemo, useState, type ReactNode } from 'react';
 import { CodePreviewBtn } from './CodePreviewBtn';
 import { codePreview } from '../lib/code-preview';
 import { codeLanguageLabel } from '../lib/code-language';
@@ -176,7 +177,7 @@ export function continuesParagraph(lines: string[], at: number): boolean {
         return false;
     return !displayBlock(lines, at);
 }
-function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
+const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
     language: string;
     code: string;
     lineCount: number;
@@ -184,6 +185,7 @@ function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClose
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
 }) {
+    useStore(s => s.language);
     const [wrap, setWrap] = useState(false);
     const displayLang = codeLanguageLabel(language) || tr('code');
     const multiLine = lineCount >= 6;
@@ -204,7 +206,7 @@ function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClose
       </div>
       <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
     </div>);
-}
+}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
 function listIndent(line: string): number {
     let n = 0;
     for (let k = 0; k < line.length; k++) {
@@ -266,7 +268,80 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
         return null;
     return { node: ordered ? <ol key={key}>{tr(items)}</ol> : <ul key={key}>{tr(items)}</ul>, next: i };
 }
-export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder }: {
+/** Split long Markdown into immutable completed top-level segments + active streaming tail so streaming renders in O(L) instead of O(L^2). */
+export function splitMarkdownSegments(text: string): string[] {
+    const lines = text.split(/\r\n|\r|\n/);
+    if (lines.length < 16)
+        return [lines.join('\n')];
+    let mathHoldFrom = lines.length;
+    let fenceCheck = false;
+    let openMathDelim = '';
+    let openMathLine = -1;
+    for (let k = 0; k < lines.length; k++) {
+        const raw = lines[k];
+        if (/^\s*```/.test(raw)) {
+            fenceCheck = !fenceCheck;
+            continue;
+        }
+        if (fenceCheck)
+            continue;
+        const trimmed = raw.trim();
+        if (!openMathDelim) {
+            const d = trimmed.startsWith('$$') ? '$$' : trimmed.startsWith('\\[') ? '\\[' : '';
+            if (d) {
+                const closeDelim = d === '$$' ? '$$' : '\\]';
+                const rest = trimmed.slice(2);
+                if (rest.indexOf(closeDelim) < 0) {
+                    openMathDelim = closeDelim;
+                    openMathLine = k;
+                }
+            }
+        }
+        else if (k - openMathLine >= 60) {
+            openMathDelim = '';
+            openMathLine = -1;
+        }
+        else if (trimmed.indexOf(openMathDelim) >= 0) {
+            openMathDelim = '';
+            openMathLine = -1;
+        }
+    }
+    if (openMathDelim && openMathLine >= 0)
+        mathHoldFrom = openMathLine;
+
+    const segments: string[] = [];
+    let segStart = 0;
+    let segChars = 0;
+    let inFence = false;
+    let inToolCall = false;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*```/.test(line)) {
+            inFence = !inFence;
+            segChars += line.length + 1;
+            continue;
+        }
+        if (!inFence) {
+            if (!inToolCall && /^\s*<tool_call>/.test(line)) {
+                if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
+                    inToolCall = true;
+            }
+            else if (inToolCall && line.includes('</tool_call>')) {
+                inToolCall = false;
+            }
+        }
+        if (i > segStart && i < mathHoldFrom && !inFence && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
+            segments.push(lines.slice(segStart, i).join('\n'));
+            segStart = i;
+            segChars = 0;
+        }
+        segChars += line.length + 1;
+    }
+    segments.push(lines.slice(segStart).join('\n'));
+    return segments;
+}
+
+interface MarkdownProps {
     text: string;
     onOpenLink?: (url: string) => void;
     /** Where an HTML or Markdown code block can be shown in the sidebar: the message it belongs to, and the handlers that open and close a preview. */
@@ -277,8 +352,14 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
     imageSession?: string | null;
     onOpenFile?: (filePath: string, fileName: string) => void;
     onOpenFolder?: (filePath: string, dirPath: string) => void;
-}) {
-    const fileHandlers: FileClickHandlers | undefined = onOpenFile || onOpenFolder ? { onOpenFile, onOpenFolder } : undefined;
+}
+
+const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder }: MarkdownProps) {
+    useStore(s => s.language);
+    const fileHandlers: FileClickHandlers | undefined = useMemo(
+        () => (onOpenFile || onOpenFolder ? { onOpenFile, onOpenFolder } : undefined),
+        [onOpenFile, onOpenFolder],
+    );
     const nodes: ReactNode[] = [];
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
@@ -375,4 +456,11 @@ export function Markdown({ text, onOpenLink, previewId, onPreview, onClosePrevie
         nodes.push(isStepLead ? <p key={key} className="md-step-lead">{tr(parts)}</p> : <p key={key}>{tr(parts)}</p>);
     }
     return <>{tr(nodes)}</>;
+});
+
+export function Markdown(props: MarkdownProps) {
+    const segments = useMemo(() => splitMarkdownSegments(props.text), [props.text]);
+    if (segments.length === 1)
+        return <MarkdownSegment {...props} text={segments[0]}/>;
+    return <>{segments.map((seg, idx) => <MarkdownSegment key={idx} {...props} text={seg}/>)}</>;
 }

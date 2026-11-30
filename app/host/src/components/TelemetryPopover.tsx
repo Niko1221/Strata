@@ -100,13 +100,20 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     useEffect(() => {
         if (!working) return;
         setNow(Date.now());
-        void refreshNative();
         const t = setInterval(() => {
             setNow(Date.now());
+        }, 1000);
+        return () => clearInterval(t);
+    }, [working]);
+    useEffect(() => {
+        if (!open) return;
+        void refreshNative();
+        if (!working) return;
+        const t = setInterval(() => {
             void refreshNative();
         }, 700);
         return () => clearInterval(t);
-    }, [working]);
+    }, [open, working]);
     const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
     if (m.max === null && !m.hasReplies)
         return null;

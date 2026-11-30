@@ -38,7 +38,7 @@ export function ReasoningBlock({
   const fallbackMs = message.reasoningMs ?? (totalDurationMs && totalDurationMs >= 1000 ? totalDurationMs : undefined);
   const took = thoughtDuration(fallbackMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
-  const paragraphs = text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean);
+  const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
   const actionSteps = hasMeaningfulWorkSteps(workSteps)
     ? (workSteps ?? []).filter(s => s.kind !== 'start' && s.kind !== 'done' && s.kind !== 'think' && !/^(?:read|reading) your message$/i.test(s.title.trim()))
     : [];
@@ -54,7 +54,7 @@ export function ReasoningBlock({
       ) : null}
     </summary>
     <div className="rz__panel">
-      {actionSteps.length > 0 ? (
+      {open && actionSteps.length > 0 ? (
         <ol className="rz__steplist">
           {tr(actionSteps.map(step => (
             <li key={step.key} className="rz__stepitem">
@@ -66,9 +66,11 @@ export function ReasoningBlock({
           )))}
         </ol>
       ) : null}
-      <div className="rz__body" ref={body} tabIndex={0} aria-label={tr('Model reasoning')} onScroll={e => setStick(atBottom(e.currentTarget))}>
-        {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text}
-      </div>
+      {open ? (
+        <div className="rz__body" ref={body} tabIndex={0} aria-label={tr('Model reasoning')} onScroll={e => setStick(atBottom(e.currentTarget))}>
+          {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text}
+        </div>
+      ) : null}
       {open && thinking && !stick ? <button type="button" className="rz__jump" onClick={() => { setStick(true); }}><Icon name="chevron" size={11}/>{tr('Jump to latest')}</button> : null}
     </div>
   </details>;

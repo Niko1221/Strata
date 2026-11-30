@@ -48,7 +48,7 @@ export interface BrowserViewState {
   steps: BrowserStep[];
   consoleErrors: string[];
   updatedAt: number;
-  frame?: string;
+  frame?: string | null;
 }
 
 const views = new Map<string, BrowserViewState>();
@@ -69,22 +69,23 @@ export function applyBrowserViewEvent(raw: unknown): void {
   const sid = typeof incoming.sessionId === 'string' ? incoming.sessionId : '';
   if (!sid) return;
   const prev = views.get(sid);
+  const active = incoming.active === true;
   const next: BrowserViewState = {
     sessionId: sid,
-    active: incoming.active === true,
+    active,
     status: incoming.status ?? prev?.status ?? 'browsing',
     url: typeof incoming.url === 'string' ? incoming.url : (prev?.url ?? ''),
     displayUrl: typeof incoming.displayUrl === 'string' ? incoming.displayUrl : (prev?.displayUrl ?? ''),
     title: typeof incoming.title === 'string' ? incoming.title : (prev?.title ?? 'Live Browser'),
     isLocalStage: typeof incoming.isLocalStage === 'boolean' ? incoming.isLocalStage : (prev?.isLocalStage ?? false),
-    stageHtml: incoming.stageHtml !== undefined ? incoming.stageHtml : (prev?.stageHtml ?? null),
+    stageHtml: active ? (incoming.stageHtml !== undefined ? incoming.stageHtml : (prev?.stageHtml ?? null)) : null,
     viewport: incoming.viewport ?? prev?.viewport ?? { width: 1280, height: 800, preset: 'desktop' },
     cursor: incoming.cursor ?? prev?.cursor ?? { x: 640, y: 360, visible: false, label: null, clicking: false, clickSeq: 0 },
-    highlight: incoming.highlight !== undefined ? incoming.highlight : (prev?.highlight ?? null),
+    highlight: active ? (incoming.highlight !== undefined ? incoming.highlight : (prev?.highlight ?? null)) : null,
     steps: Array.isArray(incoming.steps) ? incoming.steps : (prev?.steps ?? []),
     consoleErrors: Array.isArray(incoming.consoleErrors) ? incoming.consoleErrors : (prev?.consoleErrors ?? []),
     updatedAt: typeof incoming.updatedAt === 'number' ? incoming.updatedAt : Date.now(),
-    frame: typeof incoming.frame === 'string' && incoming.frame ? incoming.frame : prev?.frame,
+    frame: active ? (typeof incoming.frame === 'string' && incoming.frame ? incoming.frame : prev?.frame ?? null) : null,
   };
   views.set(sid, next);
   fetched.add(sid);
@@ -114,8 +115,21 @@ export async function setBrowserViewport(sessionId: string, preset: 'desktop' | 
   if (res?.state) applyBrowserViewEvent(res.state);
 }
 
+export function hasActiveBrowserView(sessionId: string): boolean {
+  return views.get(sessionId)?.active === true;
+}
+
+export function forgetBrowserView(sessionId: string): void {
+  const had = views.delete(sessionId);
+  fetched.delete(sessionId);
+  if (had) notify();
+}
+
+export function getBrowserViewState(sessionId: string): BrowserViewState | null {
+  return views.get(sessionId) ?? null;
+}
+
 export async function closeBrowserSession(sessionId: string): Promise<void> {
-  views.delete(sessionId);
-  notify();
+  forgetBrowserView(sessionId);
   await api.post('/api/visual-browser/close', { sessionId }).catch(() => undefined);
 }

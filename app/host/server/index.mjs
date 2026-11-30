@@ -5,7 +5,7 @@ import './system-ca.mjs';        // #3722: the operating system's certificates, 
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
 import { findRunningConnector } from './cloudflared-find.mjs';
-import { openArtifact } from './artifacts.mjs';
+import { openArtifact, sweepIncomingEngines, sweepPreviews } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
@@ -373,7 +373,7 @@ const boot = await hardware.detect({ force: true });
 models.init(hub);
 engine.init(hub);
 monitor.init(hub, boot);
-monitor.setLiveProbe(() => native.hasLive());
+monitor.setLiveProbe(() => native.hasActiveWork());
 serving.init(hub, { port: PORT, host: HOST });
 runtimeModels=createRuntimeModels({hardware:()=>hardware.cachedHardware()??boot,library:()=>models.library(),requests:()=>serving.state().requests,real:models.REAL,changed:value=>{
   if(!models.REAL){const primary=value.instances.find(i=>i.id===value.defaultId);if(store.get().loaded!==(primary?.variantId??null))store.update({loaded:primary?.variantId??null});}
@@ -633,7 +633,16 @@ let workspaces = loadWorkspaces();
 const chatAttachments = createAttachments();
 const nativeDrops = createNativeDrops();
 const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: chatId => chatRoot(chatId), attachments: chatAttachments });
-try { uploads.sweep(); } catch { /* best effort */ }
+const PREVIEWS_DIR = join(store.HOME, 'previews');
+const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
+function runHousekeeping() {
+  try { uploads.sweep(); } catch { /* best effort */ }
+  try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
+  try { sweepIncomingEngines(INCOMING_ENGINE_DIR); } catch { /* best effort */ }
+}
+runHousekeeping();
+const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
+housekeepingTimer.unref?.();
 const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
 /* The person's own rules for every answer (#5084): the AGENTS.md the Harness reads in agent mode, added to the plain chat paths' prompt too. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
@@ -1766,8 +1775,13 @@ async function api(req, res, path, method, url) {
     const folder = join(store.DATA_DIR, 'incoming-engine');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const target = join(folder, name);
-    await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-    return json(res, 202, native.operation('install-engine-file', { path: target }));
+    try {
+      await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+      return json(res, 202, native.operation('install-engine-file', { path: target }));
+    } catch (err) {
+      try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      throw err;
+    }
   }
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
@@ -2242,8 +2256,13 @@ async function api(req, res, path, method, url) {
     if (id === workspaces[0]?.id) {
       return error(res, 400, 'The first workspace cannot be removed.');
     }
+    const removed = workspaces.find((w) => w.id === id);
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
+    if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
+      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
+    }
     return json(res, 200, { ok: true });
   }
 
@@ -3046,6 +3065,7 @@ const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SH
 let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
+  clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();

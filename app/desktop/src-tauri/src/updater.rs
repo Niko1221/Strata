@@ -523,6 +523,35 @@ fn handle(
     }
 }
 
+const STALE_TEMP_UPDATE_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Sweep stale `strata-app-update-*` temporary installer folders older than `max_age`.
+pub(crate) fn sweep_stale_temp_updates(temp_dir: &Path, now: std::time::SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else { return 0 };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("strata-app-update-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if is_stale && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Open the bridge on a free loopback port. Returns None if the listener cannot be bound (the app then simply has no
 /// in-app update; the Terminal's `strata update --app` still works).
 pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
@@ -533,6 +562,7 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     let app = app.clone();
     let secret = token.clone();
     std::thread::spawn(move || {
+        let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
         for stream in listener.incoming().flatten() {
             handle(stream, &app, &secret, host_port, &progress, &staged);
         }
@@ -616,10 +646,10 @@ mod tests {
 
     #[test]
     fn custom_profile_env_vars_detects_active_launcher_overrides() {
-        std::env::set_var("STRATA_DESKTOP_DATA_DIR", r"C:\Strata\Data");
+        std::env::set_var("STRATA_MODELS_DIR", r"C:\Strata\Models");
         let vars = custom_profile_env_vars();
-        assert!(vars.iter().any(|v| v == "STRATA_DESKTOP_DATA_DIR"), "{vars:?}");
-        std::env::remove_var("STRATA_DESKTOP_DATA_DIR");
+        assert!(vars.iter().any(|v| v == "STRATA_MODELS_DIR"), "{vars:?}");
+        std::env::remove_var("STRATA_MODELS_DIR");
     }
 
     #[test]
@@ -630,5 +660,24 @@ mod tests {
         let stop_at = section.find("!insertmacro StrataStopOwnProcesses \"$INSTDIR\"").expect("StrataStopOwnProcesses missing in Section Install");
         let copy_at = section.find("File \"${MAINBINARYSRCPATH}\"").expect("MAINBINARYSRCPATH missing in Section Install");
         assert!(stop_at < copy_at, "StrataStopOwnProcesses must run before extracting files");
+    }
+
+    #[test]
+    fn stale_temp_update_folders_are_swept_while_fresh_ones_stay() {
+        let root = std::env::temp_dir().join(format!("strata-updater-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale = root.join("strata-app-update-0.2.20");
+        let fresh = root.join("strata-app-update-0.2.23");
+        let unrelated = root.join("other-folder");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        //Simulate `now` 25 hours in the future for `stale`, then test both thresholds.
+        let future = std::time::SystemTime::now() + Duration::from_secs(25 * 3600);
+        assert_eq!(sweep_stale_temp_updates(&root, std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE), 0);
+        assert!(stale.exists() && fresh.exists());
+        assert_eq!(sweep_stale_temp_updates(&root, future, STALE_TEMP_UPDATE_AGE), 2);
+        assert!(!stale.exists() && !fresh.exists() && unrelated.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

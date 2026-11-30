@@ -1,3 +1,4 @@
+import '../styles/monitor.css';
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
 import { scopedMonitor, instanceLabel, deviceLabel } from '../lib/runtime-models';

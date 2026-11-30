@@ -24,7 +24,7 @@ import { forkFields, isForkJob, TIME_SKIP_DURATION, timeSkipPrompt, timeSkipTabI
 import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
 import { newestServingState } from './serving-state';
-import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos } from './chat-photos';
+import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
 import { applyNativeEvent, nativeState } from './native';
 import { pictureStatus } from './pictures';
@@ -35,9 +35,9 @@ import { postWithFolderFallback } from './folder-pick';
 import { copyChatFolder, folderCopied } from './chat-folder';
 import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot } from './ui-resume';
-import { applyBrowserViewEvent } from './browser-view';
+import { applyBrowserViewEvent, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
-import { createSessionWriter, exportSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
+import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
 import { createHttpTransport, hydrateChats, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
 import { copyText } from './clipboard';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
@@ -594,13 +594,14 @@ export function dismissToast(id: string) {
  * used. Nothing here re-renders a screen: the attributes do the work.
  */
 function applyPrefs() {
+  if (typeof document === 'undefined') return;
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
   root.dir = state.language === 'he' ? 'rtl' : 'ltr';             // #6060: Hebrew reads right to left
   if(state.fontFamily)root.style.setProperty('--st-font',`${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
   else root.style.removeProperty('--st-font');
-  root.dataset.theme = state.theme === 'system' ? matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light' : state.theme;
+  root.dataset.theme = state.theme === 'system' ? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : state.theme;
   document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', root.dataset.theme === 'dark' ? '#0e1113' : '#f9fafb');
   root.dataset.contrast = state.contrast;
   root.dataset.density = state.density;
@@ -1543,6 +1544,7 @@ export async function loadChatsFromHost() {
     return;
   }
   chatsRead = true;
+  purgeMigratedBrowserSessions(browserStorage);
   const sessions = result.sessions.map(fixSession);
   for (const s of sessions) { const rev = result.revs.get(s.id); if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev); }
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer });
@@ -1640,6 +1642,7 @@ export function setPreviewTabClosed(sessionId:string|undefined, artifactId:strin
  * stay, and picking one opens and remembers it as before. */
 export function setPreviewPanelClosed(sessionId: string | undefined) {
   if (!sessionId) return;
+  if (hasActiveBrowserView(sessionId)) void closeBrowserSession(sessionId);
   patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined }, false);
 }
 export function createChatShowcase() {
@@ -1710,9 +1713,18 @@ export function isUnread(s: Session, activeSession: string | null): boolean {
 }
 
 export function deleteSession(id: string) {
+  const removed = state.sessions.find((s) => s.id === id);
   const sessions = state.sessions.filter((s) => s.id !== id);
   persistSessions(sessions);
   set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
+  if (hasActiveBrowserView(id)) void closeBrowserSession(id);
+  else forgetBrowserView(id);
+  dropChatPhotoQueue(id);
+  if (removed) {
+    const keptPhotoIds = new Set(sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
+    const orphanPhotoIds = removed.messages.flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
+    if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
+  }
   // Tell the host too: its agent keeps a Harness session per chat id, and nothing else drops it.
   void api.post('/api/agent/chat/forget', { chatId: id }).catch(() => undefined);
 }
@@ -2736,7 +2748,9 @@ async function reconcileAgentTools() {
 
 
 export function setContrast(contrast: 'standard' | 'increased') { set({ contrast }); savePrefs(); }
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
+if (typeof matchMedia === 'function') {
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
+}
 
 export async function loadRuntimeModel(body:unknown){
   const result=await api.post<{state:RuntimeModels;instance:{id:string}}>('/api/runtime/load',body);

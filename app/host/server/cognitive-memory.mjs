@@ -169,64 +169,73 @@ function verifyCitations(citedFiles, workspacePath) {
 
 export function createCognitiveMemoryStore({ dataDir }) {
   const memoryDir = join(dataDir, 'memory');
-  mkdirSync(memoryDir, { recursive: true });
   const dbPath = join(memoryDir, 'cognitive.db');
-  const db = new DatabaseSync(dbPath);
+  let db = null;
+  let stmts = null;
 
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    CREATE TABLE IF NOT EXISTS memories (
-      id TEXT PRIMARY KEY,
-      scope TEXT NOT NULL,
-      workspace_key TEXT NOT NULL,
-      workspace_path TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      title TEXT NOT NULL,
-      content TEXT NOT NULL,
-      tags_json TEXT NOT NULL DEFAULT '[]',
-      citations_json TEXT NOT NULL DEFAULT '[]',
-      source TEXT NOT NULL DEFAULT 'tool',
-      embedding BLOB NOT NULL,
-      use_count INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_memories_scope_ws ON memories(scope, workspace_key);
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-      id UNINDEXED,
-      title,
-      content,
-      tags,
-      kind
-    );
-  `);
+  function ensureDb() {
+    if (db && stmts) return stmts;
+    mkdirSync(memoryDir, { recursive: true });
+    db = new DatabaseSync(dbPath);
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        workspace_key TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        citations_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'tool',
+        embedding BLOB NOT NULL,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memories_scope_ws ON memories(scope, workspace_key);
+      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        id UNINDEXED,
+        title,
+        content,
+        tags,
+        kind
+      );
+    `);
+    stmts = {
+      stmtInsert: db.prepare(`
+        INSERT INTO memories (id, scope, workspace_key, workspace_path, kind, title, content, tags_json, citations_json, source, embedding, use_count, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `),
+      stmtUpdate: db.prepare(`
+        UPDATE memories
+        SET kind = ?, title = ?, content = ?, tags_json = ?, citations_json = ?, source = ?, embedding = ?, updated_at = ?
+        WHERE id = ?
+      `),
+      stmtDelete: db.prepare(`DELETE FROM memories WHERE id = ?`),
+      stmtDeleteFts: db.prepare(`DELETE FROM memories_fts WHERE id = ?`),
+      stmtInsertFts: db.prepare(`INSERT INTO memories_fts (id, title, content, tags, kind) VALUES (?, ?, ?, ?, ?)`),
+      stmtById: db.prepare(`SELECT * FROM memories WHERE id = ?`),
+      stmtCandidates: db.prepare(`
+        SELECT * FROM memories
+        WHERE scope = 'global' OR (scope = 'workspace' AND workspace_key = ?)
+        ORDER BY updated_at DESC
+      `),
+      stmtAll: db.prepare(`SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?`),
+      stmtBumpUse: db.prepare(`UPDATE memories SET use_count = use_count + 1 WHERE id = ?`),
+      stmtScopeRows: db.prepare(`
+        SELECT id, source, use_count, updated_at FROM memories
+        WHERE scope = ? AND workspace_key = ?
+        ORDER BY CASE WHEN source = 'auto' THEN 0 ELSE 1 END ASC, use_count ASC, updated_at ASC
+      `),
+    };
+    return stmts;
+  }
 
-  const stmtInsert = db.prepare(`
-    INSERT INTO memories (id, scope, workspace_key, workspace_path, kind, title, content, tags_json, citations_json, source, embedding, use_count, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-  `);
-  const stmtUpdate = db.prepare(`
-    UPDATE memories
-    SET kind = ?, title = ?, content = ?, tags_json = ?, citations_json = ?, source = ?, embedding = ?, updated_at = ?
-    WHERE id = ?
-  `);
-  const stmtDelete = db.prepare(`DELETE FROM memories WHERE id = ?`);
-  const stmtDeleteFts = db.prepare(`DELETE FROM memories_fts WHERE id = ?`);
-  const stmtInsertFts = db.prepare(`INSERT INTO memories_fts (id, title, content, tags, kind) VALUES (?, ?, ?, ?, ?)`);
-  const stmtById = db.prepare(`SELECT * FROM memories WHERE id = ?`);
-  const stmtCandidates = db.prepare(`
-    SELECT * FROM memories
-    WHERE scope = 'global' OR (scope = 'workspace' AND workspace_key = ?)
-    ORDER BY updated_at DESC
-  `);
-  const stmtAll = db.prepare(`SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?`);
-  const stmtBumpUse = db.prepare(`UPDATE memories SET use_count = use_count + 1 WHERE id = ?`);
-  const stmtScopeRows = db.prepare(`
-    SELECT id, source, use_count, updated_at FROM memories
-    WHERE scope = ? AND workspace_key = ?
-    ORDER BY CASE WHEN source = 'auto' THEN 0 ELSE 1 END ASC, use_count ASC, updated_at ASC
-  `);
+  const hasDb = () => Boolean(db) || existsSync(dbPath);
 
   function hydrateRow(row, workspacePath = null) {
     if (!row) return null;
@@ -253,6 +262,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }
 
   function enforceCap(scope, wsKey) {
+    const { stmtScopeRows, stmtDelete, stmtDeleteFts } = ensureDb();
     const rows = stmtScopeRows.all(scope, wsKey);
     if (rows.length <= MAX_MEMORIES_PER_SCOPE) return;
     const excess = rows.length - MAX_MEMORIES_PER_SCOPE;
@@ -274,6 +284,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }) {
     const cleanContent = String(content ?? '').trim().slice(0, 4000);
     if (!cleanContent) throw new Error('Memory content cannot be empty.');
+    const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
     const cleanTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
     const normScope = VALID_SCOPES.has(scope) ? scope : (workspacePath ? 'workspace' : 'global');
     const wsKey = normScope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
@@ -331,6 +342,8 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }
 
   function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
+    if (!hasDb()) return [];
+    const { stmtCandidates, stmtBumpUse } = ensureDb();
     const wsKey = normalizeWorkspaceKey(workspacePath);
     const maxOut = Math.max(1, Math.min(25, Number(limit) || 6));
     const candidates = stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind);
@@ -402,6 +415,8 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }
 
   function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50 } = {}) {
+    if (!hasDb()) return [];
+    const { stmtAll, stmtCandidates } = ensureDb();
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
     if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath));
     const wsKey = normalizeWorkspaceKey(workspacePath);
@@ -409,6 +424,8 @@ export function createCognitiveMemoryStore({ dataDir }) {
   }
 
   function forget({ id = null, query = null, workspacePath = '' } = {}) {
+    if (!hasDb()) return { removed: 0, ids: [] };
+    const { stmtById, stmtDelete, stmtDeleteFts } = ensureDb();
     if (id) {
       const existing = stmtById.get(String(id));
       if (!existing) return { removed: 0, ids: [] };
@@ -520,9 +537,32 @@ export function createCognitiveMemoryStore({ dataDir }) {
     return saved;
   }
 
-  function close() {
-    try { db.close(); } catch { /* ignore */ }
+  function forgetWorkspace(workspacePath) {
+    if (!hasDb()) return { removed: 0 };
+    const wsKey = normalizeWorkspaceKey(workspacePath);
+    if (!wsKey) return { removed: 0 };
+    const { stmtDelete, stmtDeleteFts } = ensureDb();
+    const rows = db.prepare(`SELECT id FROM memories WHERE scope = 'workspace' AND workspace_key = ?`).all(wsKey);
+    if (!rows.length) return { removed: 0 };
+    db.exec('BEGIN');
+    try {
+      for (const row of rows) {
+        stmtDelete.run(row.id);
+        stmtDeleteFts.run(row.id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+    return { removed: rows.length };
   }
 
-  return { remember, recall, list, forget, recallForFirstTurn, consolidateTurn, close, dbPath };
+  function close() {
+    try { db?.close(); } catch { /* ignore */ }
+    db = null;
+    stmts = null;
+  }
+
+  return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };
 }

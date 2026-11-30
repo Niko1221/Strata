@@ -9,7 +9,7 @@
  * fused via Reciprocal Rank Fusion (RRF) with contextual `File | Scope | Lines` provenance headers.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { cosineInt8, embedTextInt8, normalizeWorkspaceKey } from './cognitive-memory.mjs';
@@ -132,19 +132,35 @@ function toFtsQuery(query) {
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
-export function createWorkspaceIndexManager({ dataDir }) {
+export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
   const rootDir = join(dataDir, 'memory', 'workspaces');
-  mkdirSync(rootDir, { recursive: true });
   const openDbs = new Map();
+  const dbLimit = Math.max(1, Number(maxOpenDbs) || 4);
+
+  function dbPathForKey(wsKey) {
+    const hash = createHash('sha256').update(wsKey).digest('hex').slice(0, 16);
+    return join(rootDir, `ws_${hash}.db`);
+  }
 
   function openWorkspaceDb(workspacePath) {
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) throw new Error('A valid workspace folder is required for workspace_search.');
     const cached = openDbs.get(wsKey);
-    if (cached) return cached;
+    if (cached) {
+      openDbs.delete(wsKey);
+      openDbs.set(wsKey, cached);
+      return cached;
+    }
 
-    const hash = createHash('sha256').update(wsKey).digest('hex').slice(0, 16);
-    const dbPath = join(rootDir, `ws_${hash}.db`);
+    mkdirSync(rootDir, { recursive: true });
+    while (openDbs.size >= dbLimit) {
+      const oldestKey = openDbs.keys().next().value;
+      const oldest = openDbs.get(oldestKey);
+      openDbs.delete(oldestKey);
+      try { oldest?.db?.close(); } catch { /* ignore */ }
+    }
+
+    const dbPath = dbPathForKey(wsKey);
     const db = new DatabaseSync(dbPath);
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -319,9 +335,10 @@ export function createWorkspaceIndexManager({ dataDir }) {
     const maxOut = Math.max(1, Math.min(20, Number(limit) || 6));
     const filterNorm = pathFilter ? String(pathFilter).replace(/\\/g, '/').toLowerCase() : null;
 
+    // Phase 1: lightweight metadata + Int8 embeddings only (no header/body strings loaded into V8)
     const allChunks = filterNorm
-      ? db.prepare('SELECT * FROM chunks WHERE lower(rel_path) LIKE ?').all(`%${filterNorm}%`)
-      : db.prepare('SELECT * FROM chunks').all();
+      ? db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ?').all(`%${filterNorm}%`)
+      : db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks').all();
     const validChunks = allChunks.filter(c => !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
     if (!validChunks.length) return { stats, results: [] };
 
@@ -387,24 +404,57 @@ export function createWorkspaceIndexManager({ dataDir }) {
 
     // Deduplicate excessive chunks from the same file (at most 2 per file unless filtered)
     const perFile = new Map();
-    const results = [];
+    const winners = [];
     for (const [id, score] of [...rrf.entries()].sort((a, b) => b[1] - a[1])) {
       const ch = chunkById.get(id);
       const count = perFile.get(ch.rel_path) ?? 0;
       if (!filterNorm && count >= 2) continue;
       perFile.set(ch.rel_path, count + 1);
+      winners.push({ id, score, ch });
+      if (winners.length >= maxOut) break;
+    }
+    if (!winners.length) return { stats, results: [] };
+
+    // Phase 2: hydrate header, body, end_line ONLY for the winning <= maxOut chunks
+    const placeholders = winners.map(() => '?').join(', ');
+    const hydratedRows = db.prepare(`SELECT id, end_line, header, body FROM chunks WHERE id IN (${placeholders})`)
+      .all(...winners.map(w => w.id));
+    const hydratedById = new Map(hydratedRows.map(r => [r.id, r]));
+
+    const results = [];
+    for (const { id, score, ch } of winners) {
+      const full = hydratedById.get(id);
+      if (!full) continue;
       results.push({
         file: ch.rel_path,
         scope: ch.scope || null,
         startLine: ch.start_line,
-        endLine: ch.end_line,
-        header: ch.header,
+        endLine: full.end_line,
+        header: full.header,
         score: Number(score.toFixed(4)),
-        snippet: ch.body,
+        snippet: full.body,
       });
-      if (results.length >= maxOut) break;
     }
     return { stats, results };
+  }
+
+  function removeWorkspace(workspacePath) {
+    const wsKey = normalizeWorkspaceKey(workspacePath);
+    if (!wsKey) return false;
+    const cached = openDbs.get(wsKey);
+    if (cached) {
+      openDbs.delete(wsKey);
+      try { cached.db.close(); } catch { /* ignore */ }
+    }
+    const dbPath = cached?.dbPath ?? dbPathForKey(wsKey);
+    let removed = false;
+    for (const suffix of ['', '-wal', '-shm']) {
+      const target = `${dbPath}${suffix}`;
+      if (existsSync(target)) {
+        try { rmSync(target, { force: true }); removed = true; } catch { /* ignore */ }
+      }
+    }
+    return removed;
   }
 
   function close() {
@@ -414,5 +464,5 @@ export function createWorkspaceIndexManager({ dataDir }) {
     openDbs.clear();
   }
 
-  return { syncWorkspace, searchWorkspace, close };
+  return { syncWorkspace, searchWorkspace, removeWorkspace, close, _openCount: () => openDbs.size };
 }

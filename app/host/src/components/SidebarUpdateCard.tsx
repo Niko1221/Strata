@@ -25,7 +25,9 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
   const lastCheck = useLastUpdateCheck(installedVersions);
-  const native = useNative();
+  const hasRelevantJobs = useNative(n => !!n?.jobs?.some(j => j.kind === 'update-strata' || j.id === watchedJobId.current));
+  const appUpdateOffer = useNative(n => n?.engine?.updateAvailable?.app ?? '');
+  const native = useNative(n => (hasRelevantJobs ? n : null));
 
   useEffect(() => {
     let alive = true;
@@ -96,7 +98,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
 
   const isResumeOnly = paused && !busy && !updateWaiting;
   const rawNextVersion = !isResumeOnly
-    ? (lastCheck?.strata?.status === 'available' ? lastCheck.strata.latestVersion : null) ?? native?.engine?.updateAvailable?.app ?? null
+    ? (lastCheck?.strata?.status === 'available' ? lastCheck.strata.latestVersion : null) ?? (appUpdateOffer || null)
     : null;
   const versionBadge = rawNextVersion ? `v${String(rawNextVersion).replace(/^v/i, '')}` : null;
   const label = busy

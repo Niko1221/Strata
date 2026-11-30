@@ -145,7 +145,23 @@ export function materializeSkills(root, skills, folders = {}) {
 const OWNED = '.strata-skills.json';
 /** Where a removed skill's folder goes: next to the agent skills folder, outside what the agent scans. */
 export const SKILLS_REMOVED = 'skills-removed';
-const KEEP_REMOVED = 40;
+export const KEEP_ARCHIVED_SKILLS = 40;
+export const MAX_ARCHIVED_SKILLS_BYTES = 128 * 1024 * 1024;
+const KEEP_REMOVED = KEEP_ARCHIVED_SKILLS;
+
+function directoryBytes(root) {
+  let total = 0;
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) total += directoryBytes(full);
+    else if (entry.isFile()) {
+      try { total += statSync(full).size; } catch { /* ignore */ }
+    }
+  }
+  return total;
+}
 
 /** The folder names Strata wrote here the last time, or null when there is no note yet (a folder from 0.2.20 or older). */
 function readOwned(root) {
@@ -183,7 +199,7 @@ function isForeign(root, name, manifest) {
 }
 
 /** Move a user-created or workspace skill folder into `skills-removed/<name>-<time>` (#7209). */
-export function archiveSkillFolder(sourceDir, removedRoot) {
+export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REMOVED, maxBytes = MAX_ARCHIVED_SKILLS_BYTES } = {}) {
   const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
   mkdirSync(removedRoot, { recursive: true });
   const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
@@ -192,8 +208,28 @@ export function archiveSkillFolder(sourceDir, removedRoot) {
     rmSync(sourceDir, { recursive: true, force: true });
   }
   try {
-    const old = readdirSync(removedRoot, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
-    for (const gone of old.slice(0, Math.max(0, old.length - KEEP_REMOVED))) rmSync(join(removedRoot, gone), { recursive: true, force: true });
+    const entries = readdirSync(removedRoot, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .map(e => {
+        const full = join(removedRoot, e.name);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(full).mtimeMs; } catch { /* ignore */ }
+        return { name: e.name, full, mtimeMs };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.mtimeMs - b.mtimeMs);
+    while (entries.length > maxCount) {
+      const gone = entries.shift();
+      rmSync(gone.full, { recursive: true, force: true });
+    }
+    if (Number.isFinite(maxBytes) && maxBytes >= 0) {
+      const sized = entries.map(e => ({ ...e, bytes: directoryBytes(e.full) }));
+      let totalBytes = sized.reduce((sum, e) => sum + e.bytes, 0);
+      while (sized.length > 0 && totalBytes > maxBytes) {
+        const oldest = sized.shift();
+        rmSync(oldest.full, { recursive: true, force: true });
+        totalBytes -= oldest.bytes;
+      }
+    }
   } catch { /* the backups are a convenience */ }
   return to;
 }

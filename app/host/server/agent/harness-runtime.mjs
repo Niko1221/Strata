@@ -110,6 +110,7 @@ export class HarnessProcess {
           // The address is out: the rest of the agent's life streams its log to stdout, and nothing here reads it. Without
           // this the string and the regex grew with the whole uptime of one long session (the app's memory climbed until WebView2 OOMed).
           child.stdout.removeListener('data', onData);
+          child.stdout?.resume?.();
           text = '';
           resolveInfo({ port: Number(m[1]), token: m[2], baseUrl: `http://127.0.0.1:${m[1]}` });
         } else if (text.length > 64 * 1024) {

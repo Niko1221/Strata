@@ -1,10 +1,11 @@
+import '../styles/board.css';
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
 import { useLocation, navigate } from '../lib/router';
 import { useEffect, useState } from 'react';
 import { Btn, Dialog, Icon, IconBtn, Select, Seg, ErrorNotice } from '../components/ui';
 import { TaskBoard } from '../components/TaskBoard';
-import { useNative } from '../lib/native';
+import { nativeState, useNative } from '../lib/native';
 import { Markdown } from '../components/Markdown';
 import { Screen } from '../components/layout';
 import { api } from '../lib/client';
@@ -15,9 +16,9 @@ import { scheduleText, TaskDetail } from '../components/TaskDetail';
 export function TasksScreen() {
     const location = useLocation();
     const library = useStore(s => s.library);
-    const native = useNative();
+    const nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready'));
+    const native = nativeReady ? nativeState() : null;
     const loaded = library?.variants.find(v => v.id === library.loaded);
-    const nativeReady = !!native?.instances.some(i => i.status === 'ready');
     // #5383: a model is ready in the native app (its instances), or in the older runtime (library.loaded): Run now needs one of them
     const canRun = !!loaded || !!native?.instances.some(i => i.status === 'ready');
     const [tasks, setTasks] = useState<Task[]>([]), [query, setQuery] = useState(''), [sort, setSort] = useState('next'), archived = false;
@@ -32,18 +33,24 @@ export function TasksScreen() {
     useEffect(() => {
         let alive = true;
         const load = () => {
-            if (alive)
-                void refresh().catch(e => {
-                    if (alive) {
-                        setError(e.message);
-                        setReady(true);
-                    }
-                });
+            if (!alive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'))
+                return;
+            void refresh().catch(e => {
+                if (alive) {
+                    setError(e.message);
+                    setReady(true);
+                }
+            });
+        };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible')
+                load();
         };
         load();
         const timer = setInterval(load, 3000);
         window.addEventListener('strata:tasks', load);
-        return () => { alive = false; clearInterval(timer); window.removeEventListener('strata:tasks', load); };
+        document.addEventListener('visibilitychange', onVisible);
+        return () => { alive = false; clearInterval(timer); window.removeEventListener('strata:tasks', load); document.removeEventListener('visibilitychange', onVisible); };
     }, []);
     async function action(fn: () => Promise<unknown>) {
         setPending(true);

@@ -1,9 +1,9 @@
 import {sessionTitle} from '../lib/session-title';
 import { tr } from '../lib/i18n';
-import { useNative } from '../lib/native';
+import { nativeState, useNative } from '../lib/native';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote } from '../lib/composer-model';
-import { useBoard } from '../lib/use-board';
+import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -28,7 +28,7 @@ export function Sidebar({ containerRef }: {
 }) {
     useBindings();
     const location = useLocation();
-    const { board } = useBoard();
+    const boardNeed = useBoardNeed();
     const compact = useMedia('(max-width: 1279px)');
     const rail = useStore(s => s.rail);
     const navOpen = useStore(s => s.navOpen);
@@ -41,7 +41,7 @@ export function Sidebar({ containerRef }: {
     // Chat files the host has a name for but cannot read: listed at the foot of the chat list so one can be deleted (#5421).
     const damaged = useStore(s => s.damagedChats), newer = useStore(s => s.newerChats);
     const library = useStore(s => s.library);
-    const monitor = useStore(s => s.monitor);
+    const monitorPhase = useStore(s => s.monitor?.phase ?? null);
     const workspaces = useStore(s => s.workspaces);
     const activeWorkspace = useStore(s => s.activeWorkspace);
     const activeSession = useStore(s => s.activeSession);
@@ -89,17 +89,25 @@ export function Sidebar({ containerRef }: {
         toggleRail();
     }
     const current = library?.variants.find(v => v.id === library.loaded);
-    const native = useNative(), nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
+    const nativeChipKey = useNative(n => {
+        const inst = n?.instances.find(i => i.id === n.defaultId);
+        if (!inst) return '';
+        const fam = n?.catalog?.families.find(f => f.sizes.some(s => s.id === inst.model));
+        const sz = fam?.sizes.find(s => s.id === inst.model);
+        return `1\x1f${fam?.title ?? ''}\x1f${inst.label}\x1f${inst.model}\x1f${sz?.model ?? ''}\x1f${inst.gpus.join(',')}\x1f${inst.status}\x1f${inst.phase}`;
+    });
+    const native = nativeChipKey ? nativeState() : null;
+    const nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
+    const nativeFamily = nativeCurrent ? native?.catalog?.families.find(f => f.sizes.some(s => s.id === nativeCurrent.model)) : undefined;
+    const nativeSize = nativeFamily?.sizes.find(s => s.id === nativeCurrent!.model);
     // A model picked from an API connection (chat header) is a model to chat with: the chip names it and its connection while no local model is loaded.
     const remoteChoice = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
     const remoteChosen = !current && !nativeCurrent ? chosenRemote(remoteProviders, remoteChoice) : null;
-    const nativeFamily = nativeCurrent ? native?.catalog?.families.find(f => f.sizes.some(s => s.id === nativeCurrent.model)) : undefined;
     const modelName = nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? remoteChosen?.model.name ?? tr('No model loaded');
     // The version from the catalog and the card it runs on ("Q2_0 · GPU 2"), not the file id.
-    const nativeSize = nativeCurrent ? nativeFamily?.sizes.find(s => s.id === nativeCurrent.model) : undefined;
     const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = nativeSecond ?? current?.quant ?? remoteChosen?.connection.name ?? tr('View model versions');
-    const phase = nativeCurrent ? (nativeCurrent.status === 'ready' ? nativeCurrent.phase : nativeCurrent.status) : monitor?.phase ?? 'idle';
+    const phase = nativeCurrent ? (nativeCurrent.status === 'ready' ? nativeCurrent.phase : nativeCurrent.status) : monitorPhase ?? 'idle';
     const status = phase === 'unavailable' ? 'Status unavailable' : phase === 'error' ? 'Error' : phase === 'loading' ? 'Loading' : !current && !nativeCurrent && !remoteChosen ? 'No model loaded' : phase === 'reading' ? 'Reading prompt' : phase === 'thinking' ? 'Thinking' : phase === 'generating' ? 'Generating' : 'Ready';
     // The model is busy with a chat that is not the one in front of the person: the chip says which one (a title, or how many).
     const awayChats = [...working].filter(id => !(location.route === 'chat' && id === activeSession));
@@ -168,7 +176,7 @@ export function Sidebar({ containerRef }: {
       <div className="nav__foot">
         <SidebarUpdateCard collapsed={collapsed}/>
         <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>
-        <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={board.need > 0 ? board.need : undefined}/>
+        <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
         {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
         <div className="nav__bottom"><MoreMenu current={location.route} settingsOpen={location.query.get('settings') === '1' || location.route === 'settings'} spaciousNav={spaciousNav} dark={dark} onToggleTheme={() => setTheme(dark ? 'light' : 'dark')}/></div>
       </div>

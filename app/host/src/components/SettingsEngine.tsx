@@ -1,3 +1,4 @@
+import '../styles/engine-tab.css';
 import { useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { useNative } from '../lib/native';

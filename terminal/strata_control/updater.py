@@ -50,6 +50,7 @@ from strata_control import atomic as _atomic_mod
 STATE_DIR = ".updates"
 STAGE_DIR = ".s"                 # staging is short on purpose: <components>\.s\<4 hex>\engine\<folder> (see longpath.py)
 SKEW_FREE_BYTES = 1.15
+STALE_PARTIAL_SECONDS = 24 * 3600
 
 
 def megabytes(n) -> int:
@@ -775,9 +776,43 @@ def _serving_or_empty(ctx: Context) -> list[dict]:
         return []
 
 
+def sweep_stale_partials(root: Path, *, now: float | None = None, max_age_s: float = STALE_PARTIAL_SECONDS,
+                         lock_held: bool = False) -> list[str]:
+    """Remove abandoned `.updates/partial/*` files older than `max_age_s` when `update.lock` is not held by another updater."""
+    partial_dir = updates_dir(root) / "partial"
+    if not partial_dir.is_dir():
+        return []
+
+    def _clean() -> list[str]:
+        removed: list[str] = []
+        now_ts = time.time() if now is None else now
+        try:
+            entries = list(partial_dir.iterdir())
+        except OSError:
+            return removed
+        for item in entries:
+            try:
+                st = item.lstat()
+                if not item.is_dir() and (now_ts - st.st_mtime) > max_age_s:
+                    item.unlink(missing_ok=True)
+                    removed.append(item.name)
+            except OSError:
+                continue
+        return removed
+
+    if lock_held:
+        return _clean()
+    try:
+        with update_lock(root):
+            return _clean()
+    except (UpdateError, OSError):
+        return []
+
+
 def check(ctx: Context) -> dict:
     """Read the signed feed and say what an update would do for the engine, Control and the app. Downloads nothing but the feed."""
     with update_lock(ctx.components):
+        sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
@@ -811,6 +846,100 @@ def new_stage(root: Path, prefix: str = "") -> Path:
         stage = base / (prefix + uuid.uuid4().hex[:4])
         if not stage.exists():
             return stage
+
+
+def _existing_engine_roots(components_root: Path, exclude: Path) -> list[Path]:
+    """Existing engine package folders under `<components>/engine/*` (and `<components>/shapes/*/engine/*`) to deduplicate against."""
+    excl = longpath.long_path(exclude).resolve()
+    bases = [ec.engine_dir(components_root)]
+    shapes = components_root / "shapes"
+    if shapes.is_dir():
+        try:
+            for shape_dir in sorted(shapes.iterdir()):
+                if shape_dir.is_dir() and not shape_dir.name.startswith("."):
+                    bases.append(shape_dir / "engine")
+        except OSError:
+            pass
+    roots: list[Path] = []
+    for base in bases:
+        if not base.is_dir():
+            continue
+        try:
+            for sub in sorted(base.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    if longpath.long_path(sub).resolve() != excl:
+                        roots.append(sub)
+        except OSError:
+            continue
+    return roots
+
+
+def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) -> int:
+    """Hard-link regular files in `component` whose `(bytes, sha256)` match a verified regular file in an existing
+    `<components>/engine/<other>/` folder. Falls back seamlessly to keeping the extracted file on any OSError / EXDEV / EMLINK.
+    Returns total deduplicated bytes."""
+    by_hash: dict[tuple[int, str], list[tuple[str, Path]]] = {}
+    for other_dir in _existing_engine_roots(components_root, component.root):
+        try:
+            other = ec.read_manifest_any(other_dir)
+            other_lp = longpath.long_path(other.root)
+            for rel, digest, size in other.files:
+                if size <= 0:
+                    continue
+                by_hash.setdefault((size, digest), []).append((rel, other_lp / rel))
+        except (ec.ComponentProblem, OSError):
+            continue
+    if not by_hash:
+        return 0
+    verified_digest: dict[tuple[int, int, int, int], str] = {}
+    folder = longpath.long_path(component.root)
+    saved_bytes = 0
+    for rel, digest, size in component.files:
+        if size <= 0:
+            continue
+        candidates = by_hash.get((size, digest))
+        if not candidates:
+            continue
+        target = folder / rel
+        try:
+            t_stat = target.lstat()
+            if target.is_symlink() or not target.is_file() or t_stat.st_size != size:
+                continue
+        except OSError:
+            continue
+        need_exec = os.name != "nt" and bool(t_stat.st_mode & 0o111)
+        ordered = sorted(candidates, key=lambda item: 0 if item[0] == rel else 1)
+        for _cand_rel, cand in ordered:
+            try:
+                c_stat = cand.lstat()
+                if cand.is_symlink() or not cand.is_file() or c_stat.st_size != size:
+                    continue
+                if c_stat.st_ino and c_stat.st_ino == t_stat.st_ino and c_stat.st_dev == t_stat.st_dev:
+                    saved_bytes += size
+                    break
+                if need_exec and not os.access(cand, os.X_OK):
+                    continue
+                cache_key = (c_stat.st_dev, c_stat.st_ino, c_stat.st_size, c_stat.st_mtime_ns)
+                actual = verified_digest.get(cache_key)
+                if actual is None:
+                    actual = ec._sha256(cand)
+                    verified_digest[cache_key] = actual
+                if actual != digest:
+                    continue
+            except OSError:
+                continue
+            tmp_link = target.with_name(f".hl-{uuid.uuid4().hex[:8]}-{target.name}")
+            try:
+                os.link(cand, tmp_link)
+                os.replace(tmp_link, target)
+                saved_bytes += size
+                break
+            except OSError:
+                try:
+                    tmp_link.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return saved_bytes
 
 
 def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, archive: Path, *, component_id: str = ec.COMPONENT_ID) -> tuple[Path, ec.EngineComponent]:
@@ -852,6 +981,7 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
         why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
         if why:
             raise UpdateError("; ".join(why), 5)
+        dedupe_engine_files(component, ctx.components)
         _warn_if_deep(ctx, ctx.components / "engine" / folder_name(pkg), max((len(rel) for rel, _, _ in component.files), default=0) + 1)
         return stage_root, component
     except BaseException:
@@ -1599,8 +1729,16 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
             else:
                 final = live / f"{name}-{pkg.manifest_sha256[:8]}"
                 _move_dir(staged_folder, final)
+                try:
+                    dedupe_engine_files(ec.read_manifest(final), root)
+                except (ec.ComponentProblem, OSError):
+                    pass
         else:
             _move_dir(staged_folder, final)
+            try:
+                dedupe_engine_files(ec.read_manifest(final), root)
+            except (ec.ComponentProblem, OSError):
+                pass
         ctx.say("switch", f"Switching to engine {pkg.label}", component="engine")
         section = state.section("engine")
         old_pin = section.pop("pinned", None)
@@ -1667,6 +1805,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
     fmt = _archive_format(archive)
     state_root = ctx.components
     with update_lock(state_root):
+        sweep_stale_partials(state_root, lock_held=True)
         state = State(state_root)
         stage_root = new_stage(state_root)
         keep_stage = False
@@ -1702,6 +1841,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
             if why:
                 raise UpdateError("this file is not a Strata engine for this PC: " + "; ".join(why), 5)
+            dedupe_engine_files(component, state_root)
             # the staged folder gets the name an installed package has
             final_stage = stage_root / "engine" / folder_name(pkg)
             if final_stage != folder:
@@ -1777,6 +1917,7 @@ def rollback_engine(ctx: Context) -> dict:
     """Return to the previous engine version, which the last switch or update left. Nothing is downloaded. A pin makes the older
     package the one a start picks even though a newer one is installed; the next successful update clears it."""
     with update_lock(ctx.components):
+        sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         section = state.section("engine")
         previous = section.get("previous")
@@ -1933,6 +2074,47 @@ def _failed_mark_is_old(mark: dict, ctx: Context, hours: float = 24.0) -> bool:
         return False
 
 
+def _dedupe_control_python(target_dir: Path, previous_dir: Path) -> int:
+    """Hard-link identical read-only CPython runtime/wheel files (`python/`) between `previous_dir` and `target_dir`."""
+    cur_py = longpath.long_path(target_dir / "python")
+    prev_py = longpath.long_path(previous_dir / "python")
+    if not cur_py.is_dir() or not prev_py.is_dir():
+        return 0
+    saved = 0
+    for item in cur_py.rglob("*"):
+        try:
+            if item.is_symlink() or not item.is_file() or item.suffix == ".pyc" or "__pycache__" in item.parts:
+                continue
+            t_stat = item.lstat()
+            if t_stat.st_size < 4096:
+                continue
+            rel = item.relative_to(cur_py)
+            cand = prev_py / rel
+            c_stat = cand.lstat()
+            if cand.is_symlink() or not cand.is_file() or c_stat.st_size != t_stat.st_size:
+                continue
+            if c_stat.st_ino and c_stat.st_ino == t_stat.st_ino and c_stat.st_dev == t_stat.st_dev:
+                saved += t_stat.st_size
+                continue
+            if os.name != "nt" and bool(t_stat.st_mode & 0o111) and not os.access(cand, os.X_OK):
+                continue
+            if ec._sha256(cand) != ec._sha256(item):
+                continue
+            tmp_link = item.with_name(f".hl-{uuid.uuid4().hex[:8]}-{item.name}")
+            try:
+                os.link(cand, tmp_link)
+                os.replace(tmp_link, item)
+                saved += t_stat.st_size
+            except OSError:
+                try:
+                    tmp_link.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return saved
+
+
 def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     """Stage a newer Control bundle beside the running one, run it once (`--version`), and only then point the app and the
     terminal at it (``components/control/active.json``). The running Control is never modified."""
@@ -1960,17 +2142,21 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
             raise TestStartFailed(f"Control {pkg.version}", f"--version said {done.stdout.strip()[:120]!r} (exit {done.returncode})")
         final = control_dir(root) / pkg.version
         control_dir(root).mkdir(parents=True, exist_ok=True)
+        previous = active_control(root)
+        if previous and previous.get("folder") and previous.get("folder") != pkg.version:
+            prev_folder = control_dir(root) / previous["folder"]
+            if prev_folder.is_dir():
+                _dedupe_control_python(stage, prev_folder)
         if final.exists():
             shutil.rmtree(longpath.long_path(final), ignore_errors=True)
         _move_dir(stage, final)
         section = state.section("control")
-        previous = active_control(root)
         section["previous"] = previous
         pointer = control_dir(root) / "active.json"
         temp = pointer.with_suffix(".tmp")
         temp.write_text(json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256}), encoding="utf-8")
         _atomic_mod.replace(temp, pointer)
-        keep = {pkg.version} | ({previous["folder"]} if previous else set())
+        keep = {pkg.version} | ({previous["folder"]} if previous and previous.get("folder") else set())
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
                 shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
@@ -2044,6 +2230,15 @@ def update_app(ctx: Context, feed: feedmod.Feed) -> dict:
     name = Path(transfer.resolve_ref(transfer.base_of(feed.source), entry["url"]).replace("\\", "/")).name or f"strata-app-{feed.app.version}"
     target = target_dir / name
     _atomic_mod.replace(archive, target)
+    for other in list(target_dir.iterdir()):
+        if other != target:
+            try:
+                if other.is_dir() and not other.is_symlink():
+                    shutil.rmtree(longpath.long_path(other), ignore_errors=True)
+                else:
+                    other.unlink(missing_ok=True)
+            except OSError:
+                pass
     result.update({"changed": True, "status": "downloaded", "installed_after": None, "version": feed.app.version, "path": str(target),
                    "note": "Verified. Run the installer to finish; models and settings are kept."})
     return result
@@ -2112,6 +2307,7 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
     require_acquisition("the update")
     results, failure = [], None
     with update_lock(ctx.components):
+        sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         state.save()

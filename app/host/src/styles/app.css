@@ -144,21 +144,36 @@
   animation: none !important;
 }
 
+/* Pause infinite CSS animations and drop compositor blur layers while the window is minimized or hidden. */
+html[data-window-hidden] *,
+html[data-window-hidden] *::before,
+html[data-window-hidden] *::after {
+  animation-play-state: paused !important;
+}
+html[data-window-hidden] {
+  --st-material-thin: none;
+  --st-material-regular: none;
+  --st-material-thick: none;
+}
+
 /* ---- fluidity -------------------------------------------------------------
    Apple-style geometry and interruptible motion, using only features the app's
    runtime already supports (verified, not assumed). Each is guarded so a
    browser without it renders the same layout with square-ish corners and
    instant state changes. */
 
-/* Squircle corners — DSH applies the same superellipse through an @supports
-   guard. Applied globally, then reset on the shapes that must stay circular. */
+/* Squircle corners — scoped to major card/dialog/bubble/composer/button surfaces
+   so WebView2 does not tessellate superellipse paths across inline elements. */
 @supports (corner-shape: superellipse(1.5)) {
   :root {
     --st-corner-shape: superellipse(1.5);
   }
-  *,
-  *::before,
-  *::after {
+  .st-card,
+  .dialog-surface,
+  .modal,
+  .st-bubble,
+  .st-composer,
+  .st-btn {
     corner-shape: var(--st-corner-shape);
   }
   .st-pill,

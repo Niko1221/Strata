@@ -54,17 +54,19 @@ function schedule(){
  timeout=setTimeout(()=>{timeout=null;void refreshNative().finally(schedule);},wait);
 }
 const shown=()=>{if(!hidden()&&users){void refreshNative();schedule();}};
-export function useNative(){
- const value=useSyncExternalStore(fn=>{listeners.add(fn);return()=>listeners.delete(fn);},()=>state);
+const onVisibility=()=>{if(hidden()){if(timeout){clearTimeout(timeout);timeout=null;}}else shown();};
+const identityNative=<T,>(s:NativeState|null):T=>s as unknown as T;
+export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=identityNative):T{
+ const slice=useSyncExternalStore(subscribeNative,()=>selector(state),()=>selector(state));
+ const running=useSyncExternalStore(subscribeNative,()=>state?.jobs?.some(j=>j.state==='running')??false,()=>false);
  useEffect(()=>{
-  users++;void refreshNative().finally(schedule);
-  if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',shown);window.addEventListener('focus',shown);}
-  return()=>{users--;if(!users){if(timeout){clearTimeout(timeout);timeout=null;}if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',shown);window.removeEventListener('focus',shown);}}};
+  users++;if(!hidden())void refreshNative().finally(schedule);
+  if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',onVisibility);window.addEventListener('focus',shown);}
+  return()=>{users--;if(!users){if(timeout){clearTimeout(timeout);timeout=null;}if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('focus',shown);}}};
  },[]);
  // a new job (or its end) changes how fast the next poll should come
- const running=value?.jobs?.some(j=>j.state==='running')??false;
  useEffect(()=>{schedule();},[running]);
- return value;
+ return slice;
 }
 export const nativeState=()=>state;
 /** QAGUI 0213: the engine answered but Control's list of installed models has not arrived yet (the first seconds after a start): a downloaded model must not be offered as a download. */

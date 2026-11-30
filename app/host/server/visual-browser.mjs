@@ -8,9 +8,9 @@
  * local HTML deliverables right inside the right-hand sidebar.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
@@ -32,7 +32,29 @@ export const VIEWPORT_PRESETS = Object.freeze({
   mobile: { width: 390, height: 844, mobile: true, preset: 'mobile' },
 });
 
+export const MAX_SESSIONS = 2;
+export const SCREENCAST_IDLE_MS = 10_000;
+export const TEMP_DIR_MAX_AGE_MS = 2 * 3600_000;
 const IDLE_TTL_MS = 5 * 60 * 1000;
+
+/** Delete stale `strata-vbrowser-*` folders in `tmpdir()` older than `maxAgeMs` (default 2 hours). */
+export function sweepTempDirs({ baseDir = tmpdir(), maxAgeMs = TEMP_DIR_MAX_AGE_MS, now = Date.now } = {}) {
+  let swept = 0;
+  let entries = [];
+  try { entries = readdirSync(baseDir, { withFileTypes: true }); } catch { return 0; }
+  const cutoff = now() - maxAgeMs;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('strata-vbrowser-')) continue;
+    const full = join(baseDir, entry.name);
+    try {
+      if (statSync(full).mtimeMs <= cutoff) {
+        rmSync(full, { recursive: true, force: true });
+        swept++;
+      }
+    } catch { /* in use or already gone */ }
+  }
+  return swept;
+}
 const BLOCKED_HOSTS = new Set([
   '169.254.169.254',
   '100.100.100.200',
@@ -264,6 +286,10 @@ class CdpConnection {
     });
   }
 
+  call(method, params = {}, timeoutMs = 20_000) {
+    return this.send(method, params, timeoutMs);
+  }
+
   on(method, fn) {
     const list = this.events.get(method) ?? [];
     list.push(fn);
@@ -301,7 +327,13 @@ export function createVisualBrowserManager({
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
   animationDelayMs = 560,
+  maxSessions = MAX_SESSIONS,
+  screencastIdleMs = SCREENCAST_IDLE_MS,
+  sweepOnInit = true,
 } = {}) {
+  if (sweepOnInit) {
+    try { sweepTempDirs(); } catch { /* best effort */ }
+  }
   /** @type {Map<string, any>} */
   const sessions = new Map();
   /** @type {Map<string, { sessionId: string, html: string, title: string }>} */
@@ -336,6 +368,33 @@ export function createVisualBrowserManager({
     if (sess.idleTimer) clearTimeout(sess.idleTimer);
     sess.idleTimer = setTimeout(() => { void closeSession(sess.sessionId); }, IDLE_TTL_MS);
     sess.idleTimer.unref?.();
+  }
+
+  function armScreencastIdle(sess) {
+    if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    if (!(screencastIdleMs > 0)) return;
+    sess.screencastTimer = setTimeout(() => {
+      sess.screencastTimer = null;
+      if (!sess.active || !sess.cdp || sess.cdp.closed || !sess.screencastActive) return;
+      sess.screencastActive = false;
+      sess.cdp.send('Page.stopScreencast', {}, 2000).catch(() => {});
+    }, screencastIdleMs);
+    sess.screencastTimer.unref?.();
+  }
+
+  async function ensureScreencast(sess) {
+    if (!sess.cdp || sess.cdp.closed) return;
+    if (!sess.screencastActive) {
+      sess.screencastActive = true;
+      await sess.cdp.send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: 74,
+        maxWidth: 1280,
+        maxHeight: 900,
+        everyNthFrame: 1,
+      }, 4000).catch(() => { sess.screencastActive = false; });
+    }
+    armScreencastIdle(sess);
   }
 
   function addStep(sess, kind, label, detail = '') {
@@ -451,19 +510,18 @@ export function createVisualBrowserManager({
       }
     });
 
-    await cdp.send('Page.startScreencast', {
-      format: 'jpeg',
-      quality: 74,
-      maxWidth: 1280,
-      maxHeight: 900,
-      everyNthFrame: 1,
-    }).catch(() => {});
+    await ensureScreencast(sess);
   }
 
   async function ensureSession(sessionId) {
     const id = String(sessionId || 'default');
     let sess = sessions.get(id);
     if (!sess) {
+      while (sessions.size >= maxSessions) {
+        const oldest = [...sessions.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
+        if (!oldest) break;
+        await closeSession(oldest.sessionId);
+      }
       const stageToken = randomBytes(16).toString('hex');
       sess = {
         sessionId: id,
@@ -487,6 +545,8 @@ export function createVisualBrowserManager({
         proc: null,
         profileDir: null,
         idleTimer: null,
+        screencastTimer: null,
+        screencastActive: false,
         starting: null,
       };
       sessions.set(id, sess);
@@ -498,6 +558,8 @@ export function createVisualBrowserManager({
         sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
       }
       await sess.starting;
+    } else {
+      await ensureScreencast(sess);
     }
     return sess;
   }
@@ -672,16 +734,31 @@ export function createVisualBrowserManager({
     sessions.delete(String(sessionId));
     stagePages.delete(sess.stageToken);
     if (sess.idleTimer) clearTimeout(sess.idleTimer);
+    if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    sess.screencastActive = false;
     sess.active = false;
     sess.status = 'idle';
     sess.highlight = null;
     sess.cursor = { ...sess.cursor, visible: false, clicking: false, label: null };
+    if (sess.cdp && !sess.cdp.closed) {
+      try { await sess.cdp.call('Browser.close', {}, 400); } catch {}
+    }
     try { sess.cdp?.close(); } catch {}
     if (sess.proc) {
+      const pid = sess.proc.pid;
       try { sess.proc.kill(); } catch {}
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && sess.proc.exitCode === null) {
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+        if (alive) {
+          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
+        }
+      }
     }
     if (sess.profileDir) {
-      setTimeout(() => { try { rmSync(sess.profileDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
+      const userDataDir = sess.profileDir;
+      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
+      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
     }
     emit(sess, false);
   }
