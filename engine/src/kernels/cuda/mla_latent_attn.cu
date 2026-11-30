@@ -32,6 +32,7 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
+constexpr int kPreCap = 1024;     // rows of one block resolved up front (shared-memory table)
 constexpr int kR = 512, kP = 64, kW = kR + kP;
 constexpr int kMaxSplit = 64;
 __device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
@@ -93,6 +94,14 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
 __device__ __forceinline__ bool unit_any(const DevArgs& a, int t, int nkv, int qpos, int u0, int end_idx, int lane) {
     if (a.sel || !(a.kv_pos || a.sel_mask)) return true;   // causal-only: every slot below the end is visible; a gathered list has no order to exploit (dead entries are skipped tile by tile)
     const int p0 = resolve_row(a, t, nkv, qpos, u0 + lane, end_idx), p1 = resolve_row(a, t, nkv, qpos, u0 + 32 + lane, end_idx);
+    return __ballot_sync(0xffffffffu, (p0 >= 0) | (p1 >= 0)) != 0u;
+}
+
+// same, over any row resolver (the pre-resolved shared-memory table or the global-memory path)
+template <class F>
+__device__ __forceinline__ bool unit_any_f(const DevArgs& a, F&& rowfn, int u0, int lane) {
+    if (a.sel || !(a.kv_pos || a.sel_mask)) return true;
+    const int p0 = rowfn(u0 + lane), p1 = rowfn(u0 + 32 + lane);
     return __ballot_sync(0xffffffffu, (p0 >= 0) | (p1 >= 0)) != 0u;
 }
 
@@ -249,14 +258,19 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
                     const float s = sc[u];
                     const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
 #pragma unroll
+                    const __half2 s2 = __half2half2(__float2half_rn(s)), bias = __float2half2_rn(1152.0f);
+                    auto dq2 = [&](uint32_t u, uint32_t sel) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
+                        const uint32_t hb = __byte_perm(u, 0x64646464u, sel);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
+                        const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&hb), bias);
+                        const __half2 r = __hmul2(v, s2);
+                        return *reinterpret_cast<const uint32_t*>(&r);
+                    };
+#pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const uint32_t x = w[2 * j], y = w[2 * j + 1];
+                        const uint32_t x = w[2 * j] ^ 0x80808080u, y = w[2 * j + 1] ^ 0x80808080u;
                         uint4 o;
-                        __half2 h;
-                        h = __floats2half2_rn(q8_at(x, 0, s), q8_at(x, 1, s)); o.x = *reinterpret_cast<uint32_t*>(&h);
-                        h = __floats2half2_rn(q8_at(x, 2, s), q8_at(x, 3, s)); o.y = *reinterpret_cast<uint32_t*>(&h);
-                        h = __floats2half2_rn(q8_at(y, 0, s), q8_at(y, 1, s)); o.z = *reinterpret_cast<uint32_t*>(&h);
-                        h = __floats2half2_rn(q8_at(y, 2, s), q8_at(y, 3, s)); o.w = *reinterpret_cast<uint32_t*>(&h);
+                        o.x = dq2(x, 0x5140u); o.y = dq2(x, 0x5342u);
+                        o.z = dq2(y, 0x5140u); o.w = dq2(y, 0x5342u);
                         dst[j] = o;
                     }
                 } else {
@@ -292,7 +306,7 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
 
 // ---------------------------------------------------------------------------------------------------------------- the fast fp32 kernel
 constexpr size_t fast_smem_bytes(int rm) {
-    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 20;
+    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
 }
 
 template <int RM, int SR, int CT>
@@ -306,6 +320,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     int* Prow = reinterpret_cast<int*>(Corr + RM);    // [2][16]
     int* Pany = Prow + 2 * kBN;                       // [2] does the tile have a visible row
     int* Pnext = Pany + 2;                            // [3] next tile index of the two buffers, [2] the first tile
+    int* PreRow = Pnext + 3;                          // [kPreCap] pre-resolved rows of the whole block
     constexpr int RP = RM / 4;                        // rows per thread in the PV phase
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
@@ -320,6 +335,15 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     const int stride_units = a.nsplit;
     auto tile_start = [&](int tau) { return (s + (tau / (kUnit / kBN)) * stride_units) * kUnit + (tau % (kUnit / kBN)) * kBN; };
     const bool nonempty = tile_start(0) < end;
+    // rows of every tile of this block, resolved once up front when that needs global loads and the table fits
+    const int units_total = (end + kUnit - 1) / kUnit;
+    const int n_blk_units = units_total > s ? (units_total - s + a.nsplit - 1) / a.nsplit : 0;
+    const bool pre_ok = (a.kv_pos || a.sel || a.sel_mask || a.page_table) && n_blk_units * kUnit <= kPreCap;
+    auto rowv = [&](int idx) -> int {
+        if (idx >= end) return -1;
+        if (!pre_ok) return resolve_row(a, t, nkv, qpos, idx, end);
+        return PreRow[(((idx >> 6) - s) / a.nsplit) * kUnit + (idx & (kUnit - 1))];
+    };
 
     float acc[RP][8];
 #pragma unroll
@@ -340,10 +364,15 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             }
             *reinterpret_cast<float4*>(Qs + r * kW + c * 4) = v;
         }
+        if (pre_ok) {
+            for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
+                PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
+            __syncthreads();
+        }
         if (tid < 32) {
             int tau0 = 0;
-            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any(a, t, nkv, qpos, tile_start(tau0), end, tid)) tau0 += 4;
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(tau0) + tid, end) : -1;
+            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any_f(a, rowv, tile_start(tau0), tid)) tau0 += 4;
+            const int pr = tid < kBN ? rowv(tile_start(tau0) + tid) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
             if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
@@ -361,10 +390,10 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
         if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
             int tn = tau + 1;
-            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any(a, t, nkv, qpos, tile_start(tn), end, tid)) tn += 4;
+            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any_f(a, rowv, tile_start(tn), tid)) tn += 4;
             const int jn = tile_start(tn);
             if (jn < end) {
-                const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+                const int pr = tid < kBN ? rowv(jn + tid) : -1;
                 if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
                 const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
                 if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
@@ -722,18 +751,19 @@ bool mma_allowed(const MlaLatentArgs& a) {
 // caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
-// Single-plane tensor-core kernel: the target is two waves at one block per SM (2 x SMs blocks); the chunk count is the floor or the ceiling of target / tiles, whichever has
-// the smaller waves / chunks for the blocks that really fit (`resident`: 2 per SM for the 16-head tile, 1 for the 32-head tile).  Wave arithmetic alone over-splits (it ignores the
-// fixed per-block cost of loading the queries and the merge traffic), so no wider search.
-int pick_splits_tc(long tiles, long target, long resident, int units) {
+// Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does ceil(units / n) units of 64 slots
+// plus a fixed cost (loading its queries, the prologue: about 0.8 of a unit); a call takes waves(n) block times, and every extra chunk adds merge traffic (0.05 of a unit).
+int pick_splits_tc(long tiles, long resident, int units) {
     const int hi = units < kMaxSplit ? units : kMaxSplit;
-    long lo_n = target / tiles, hi_n = (target + tiles - 1) / tiles;
-    if (lo_n < 1) lo_n = 1;
-    if (lo_n > hi) lo_n = hi;
-    if (hi_n > hi) hi_n = hi;
-    if (hi_n < lo_n) hi_n = lo_n;
-    auto cost = [&](long n) { return static_cast<double>((tiles * n + resident - 1) / resident) / static_cast<double>(n); };
-    return static_cast<int>(cost(hi_n) < cost(lo_n) ? hi_n : lo_n);
+    int best = 1;
+    double best_cost = 1e30;
+    for (int n = 1; n <= hi; ++n) {
+        const long waves = (tiles * n + resident - 1) / resident;
+        const double per_block = 0.8 + static_cast<double>((units + n - 1) / n);
+        const double cost = static_cast<double>(waves) * per_block + 0.05 * n;
+        if (cost < best_cost) { best_cost = cost; best = n; }
+    }
+    return best;
 }
 
 Chosen choose(const MlaLatentArgs& a) {
@@ -762,7 +792,7 @@ Chosen choose(const MlaLatentArgs& a) {
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else if (c.variant == kVarTcFast) {
-        ns = pick_splits_tc(tiles, 2L * d.sm, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
     } else {
         const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
         ns = static_cast<int>((target + tiles - 1) / tiles);
@@ -885,8 +915,16 @@ cudaError_t launch_merge(const MlaLatentArgs& a, const Chosen& c, float* part, f
 }
 
 // Sets the dynamic shared-memory attributes of the kernels a call will use, so that a launch inside a captured graph configures nothing.
+template <int CT, bool SPLIT, int MT>
+void prep_tc() { set_smem(mla_tc_kernel<CT, SPLIT, MT>, tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT), MT, SPLIT)); }
+
 void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
     const int ct = static_cast<int>(a.type);
+    if (c.variant == kVarTcSplit) { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+    if (c.variant == kVarTcFast) {
+        if (c.rm == 32) { if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>(); else prep_tc<2, false, 2>(); }
+        else { if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>(); else prep_tc<2, false, 1>(); }
+    }
     if (c.variant == kVarFast16) {
         if (ct == 0) set_smem(mla_fast_kernel<16, 8, 0>, fast_smem_bytes(16)); else if (ct == 1) set_smem(mla_fast_kernel<16, 8, 1>, fast_smem_bytes(16)); else set_smem(mla_fast_kernel<16, 8, 2>, fast_smem_bytes(16));
     } else if (c.variant == kVarFast8) {
