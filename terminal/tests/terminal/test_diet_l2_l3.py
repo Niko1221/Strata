@@ -192,6 +192,53 @@ class ControlAndPackagingDietTests(unittest.TestCase):
             self.assertFalse((lib / "tkinter").exists())
             self.assertFalse((bundle / "python" / "include").exists())
 
+    def test_prune_old_engines_keeps_active_plus_one_previous_per_backend_and_skips_in_use(self):
+        from strata_control import folder_use
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "components"
+            eng = root / "engine"
+            for ver in ("0.1.50", "0.1.51", "0.1.52", "0.1.53"):
+                folder = eng / f"{ver}-windows-x86_64-cuda"
+                folder.mkdir(parents=True)
+                data = f"bin-{ver}".encode()
+                (folder / "strata.exe").write_bytes(data)
+                manifest = {
+                    "schema_version": 2, "id": ec.COMPONENT_ID, "version": ver, "build_id": ver,
+                    "platform": "windows-x86_64", "backend": "cuda", "archs": ["sm_86"], "entrypoint": "strata.exe",
+                    "files": [{"path": "strata.exe", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}],
+                }
+                (folder / ec.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+            hip_folder = eng / "0.1.48-windows-x86_64-hip"
+            hip_folder.mkdir(parents=True)
+            hip_data = b"hip-bin"
+            (hip_folder / "strata.exe").write_bytes(hip_data)
+            (hip_folder / ec.MANIFEST).write_text(json.dumps({
+                "schema_version": 2, "id": ec.COMPONENT_ID, "version": "0.1.48", "build_id": "0.1.48",
+                "platform": "windows-x86_64", "backend": "hip", "archs": ["gfx1100"], "entrypoint": "strata.exe",
+                "files": [{"path": "strata.exe", "bytes": len(hip_data), "sha256": hashlib.sha256(hip_data).hexdigest()}],
+            }), encoding="utf-8")
+
+            active = ec.read_manifest(eng / "0.1.53-windows-x86_64-cuda")
+            section = {"previous": "0.1.50-windows-x86_64-cuda"}
+            # Hold 0.1.50 busy first: only 0.1.51 is pruned while 0.1.50 is in use
+            with mock.patch.object(folder_use, "in_use", side_effect=lambda p: Path(p).name == "0.1.50-windows-x86_64-cuda"):
+                removed1 = upd.prune_old_engines(root, active=active, section=section)
+            self.assertEqual(removed1, ["0.1.51-windows-x86_64-cuda"])
+            self.assertTrue((eng / "0.1.50-windows-x86_64-cuda").is_dir())
+            self.assertTrue(hip_folder.is_dir(), "another GPU backend's engine is untouched")
+
+            # Once 0.1.50 is idle, pruning removes 0.1.50 and updates section['previous'] to 0.1.52
+            with mock.patch.object(folder_use, "in_use", return_value=False):
+                removed2 = upd.prune_old_engines(root, active=active, section=section)
+            self.assertEqual(removed2, ["0.1.50-windows-x86_64-cuda"])
+            self.assertEqual(section["previous"], "0.1.52-windows-x86_64-cuda")
+            remaining = sorted(p.name for p in eng.iterdir() if p.is_dir())
+            self.assertEqual(remaining, [
+                "0.1.48-windows-x86_64-hip",
+                "0.1.52-windows-x86_64-cuda",
+                "0.1.53-windows-x86_64-cuda",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

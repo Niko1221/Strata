@@ -17,8 +17,8 @@ What an engine update does, in order, and what keeps the old engine safe at each
    previous version for a manual rollback, and mark saved tuning presets for the short re-check.
 
 If any step fails, the live ``engine/`` folder has not changed: the previous engine keeps working, and what failed is
-named. Every older engine stays installed until the person deletes it (Settings > Engine, ``strata components remove``);
-``strata components use`` / ``rollback`` switch between them.
+named. Updates keep the active engine and one previous version in Settings > Engine (``strata components use`` /
+``rollback`` switch between them) and automatically prune older versions.
 Models and presets are never read, moved, deleted or downloaded here.
 """
 
@@ -1618,6 +1618,9 @@ def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENC
     shutil.rmtree(longpath.long_path(source), ignore_errors=True)         # the staging folder is removed again at the end; a held file waits
 
 
+KEEP_ENGINE_VERSIONS = 2
+
+
 def prune_engines(root: Path, keep: set[str]) -> list[str]:
     removed = []
     folder = ec.engine_dir(root)
@@ -1633,12 +1636,61 @@ def prune_engines(root: Path, keep: set[str]) -> list[str]:
     return removed
 
 
+def prune_old_engines(root: Path, *, active: ec.EngineComponent | None, section: dict | None = None) -> list[str]:
+    """Keep the active engine and at most one previous version for the same (platform, backend); remove older ones unless in use."""
+    if active is None:
+        return []
+    from strata_control import folder_use
+    found, _ = ec.scan(root)
+    same = [item for item in found if item.platform == active.platform and item.backend == active.backend and not item.local]
+    ordered = sorted(same, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    keep = {active.root.name}
+    prev_kept = None
+    for item in ordered:
+        if len(keep) >= KEEP_ENGINE_VERSIONS:
+            break
+        if item.root.name not in keep:
+            keep.add(item.root.name)
+            prev_kept = item.root.name
+    pin = ec.pinned_folder(root)
+    if pin:
+        keep.add(pin)
+    if isinstance(section, dict):
+        unproven = section.get("unproven")
+        if isinstance(unproven, dict) and isinstance(unproven.get("previous"), str) and unproven["previous"]:
+            keep.add(unproven["previous"])
+    removed: list[str] = []
+    for item in sorted(same, key=lambda item: item.root.name):
+        if item.root.name in keep:
+            continue
+        try:
+            if folder_use.in_use(item.root):
+                continue
+        except Exception:                                    # noqa: BLE001
+            pass
+        try:
+            shutil.rmtree(longpath.long_path(item.root))
+            removed.append(item.root.name)
+        except OSError:
+            pass
+    if isinstance(section, dict) and removed and section.get("previous") in removed:
+        section["previous"] = prev_kept
+    return removed
+
+
 def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     """Install the best engine package for this PC if it is newer than the installed one. See the module docstring."""
     decision, pkg = _choose_engine(feed, ctx, state)
     status = decision["status"]
     result = {"component": "engine", "status": status, "installed_before": decision["installed"], "changed": False}
     if status not in ("install", "available") and not (ctx.force and status in ("failed-before", "skipped")):
+        if status == "current":
+            current_eng, _ = installed_engine(ctx.components, ctx.hardware)
+            section = state.section("engine")
+            pruned = prune_old_engines(ctx.components, active=current_eng, section=section)
+            if pruned:
+                result["removed"] = pruned
+                state.save()
         result["note"] = decision.get("note") or {"current": "The engine is up to date.",
                                                    "none-for-this-pc": "The feed has no engine package for this PC.",
                                                    "not-in-feed": "The feed lists no engines."}.get(status, status)
@@ -1678,8 +1730,9 @@ def _switch_to_installed(ctx: Context, state: State, folder: str, result: dict) 
         # (#5400) asked for again with --force after it could not start the model: still not proven, so a failed first start goes back once more
         section["unproven"] = {"version": chosen.version, "folder": chosen.root.name, "previous": section["previous"],
                                "at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat()}
+    removed = prune_old_engines(ctx.components, active=chosen, section=section) if chosen else []
     result.update({"changed": out.get("changed", False), "status": "updated" if out.get("changed") else "current", "installed_after": _engine_view(chosen),
-                   "previous": state.section("engine").get("previous"), "removed": [], "presets_marked": bool(out.get("presets_marked")), "from_disk": True})
+                   "previous": section.get("previous"), "removed": removed, "presets_marked": bool(out.get("presets_marked")), "from_disk": True})
     state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine", "from": (result.get("installed_before") or {}).get("version"),
                    "to": chosen.version if chosen else None, "ok": True, "detail": "already installed"})
     state.save()
@@ -1772,7 +1825,8 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         section["skipped"] = skipped
         after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
         mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
-        removed: list[str] = []                           # every older engine stays until the person deletes it (Settings > Engine, `strata components remove`)
+        removed = prune_old_engines(root, active=chosen, section=section)
+        previous = section.get("previous")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
                        "from": before_installed.version if before_installed else None, "to": pkg.version, "ok": True,
                        "detail": smoke.get("mode")})
