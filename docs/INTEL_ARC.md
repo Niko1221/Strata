@@ -728,6 +728,22 @@ attempt completing at 39-115 s (prefill 32-71 s, generation 7-44 s at 11-28 tok/
 The client's roughly 60 s timeout explains exactly which attempts passed and which failed; each retry also re-read the
 context cold. Point clients at the proxy, raise their timeout to minutes, cut retries, and restart the engine first.
 
+**Output length dominates a working day, and the conversation cache must fit one snapshot.** A second day of client work
+fell from ~105 tok/s in the morning to 12-19 by the afternoon for three stacked reasons: the client asked for
+`max_tokens: 65536` (turns of 5,824-15,592 tokens, a 15K answer taking 19 minutes at 13 tok/s and blocking the single
+slot); the engine had aged (private 59 GiB, commit 75.6 of 78.3 GiB, prefill down to ~209 tok/s); and the 2 GiB
+conversation cache refused the 2,527 MiB snapshot (`skip parking (snapshot 2527 MiB exceeds available budget)`), with
+128 evictions and `reused_kv_bytes=0`, so turns re-read their context. Restarting with `--conversation-cache-mib 4096`
+(128K context, kv 32768) put commit at 52.1 GiB and a 20K prompt at 16.6 s to first token and 68.7 tok/s. Cap clients
+at 4,096-8,192 output tokens and keep the cache budget above the largest conversation's snapshot.
+
+**Two conversation-cache flags are missing from the SYCL port.** `--conversation-cache-min-tokens` and
+`--conversation-cache-park-gain` exist in the shared `src/` engine and in upstream's docs, but not in this engine, which
+has only `--conversation-cache-mib` (default 0 = off), `--conversation-cache-slots` (default 4) and
+`--conversation-cache-min-free-mib` (default 2560). Passing either missing flag makes the engine print usage and exit.
+Porting them is a small follow-up.
+
+
 
 Measured on the B70, Core i9-9900, 64 GB RAM, Windows 11 25H2 (10.0.26300), driver 32.0.101.8976, engine 0.1.60.1,
 Coder IQ1_M, temperature 0, one slot, `--prefill 2048`, `--vram-reserve-mib 512`. On a 64 GB machine the ceiling for
