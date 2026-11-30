@@ -1622,6 +1622,21 @@ struct InkCudaModel {
             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const : (size_t)e.body_bytes;
         }
 
+        // The adapter-backed cold tier is deliberately limited to single-GPU GGUF_RAW experts.
+        // Build descriptors once; unsupported/repacked experts remain eligible for the bounded RAM tier only.
+        const bool can_adapter_cold = (mf.kind == ModelSourceKind::Gguf) && !ls_active && !ep2_active;
+        std::vector<GgufExpertStreamDesc> gguf_stream_descs;
+        std::vector<uint8_t> gguf_cold_eligible(n_total, 0);
+        if (can_adapter_cold) {
+            gguf_stream_descs.resize(static_cast<size_t>(n_total));
+            for (int di = 0; di < n_total; ++di) {
+                if (need_sf4_repack[di]) continue;
+                std::string stream_err;
+                if (mf.gguf_cold_expert_stream_desc(static_cast<size_t>(di), gguf_stream_descs[di], stream_err))
+                    gguf_cold_eligible[di] = 1;
+            }
+        }
+
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
         if (ls_active) {
             std::vector<size_t> layer_exp_b(man.c.n_phys, 0);
@@ -1883,7 +1898,7 @@ struct InkCudaModel {
         sec1.clear();
         sec1.shrink_to_fit();
 
-        // Determine per-expert target tier: 0=stage/GPU0 VRAM, 1=GPU1 (ep2), 2=Host RAM hybrid, 3=SSD-only (.strata)
+        // Determine per-expert target tier: 0=GPU0 VRAM, 1=GPU1 (ep2), 2=Host RAM, 3=adapter-backed GGUF cold ring
         size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
         INK_CK(ink_cuda_mem_info(&vf0, &vt0, primary_gpu));
         const size_t wddm_floor0 = wddm_safety_floor(vt0);
@@ -1922,7 +1937,8 @@ struct InkCudaModel {
             eff_split = (float)std::max(0.50, std::min(0.625, ratio));
         }
         std::vector<uint8_t> target_tier(n_total, 2);
-        size_t u0 = 0, u1 = 0, uh = 0, max_exp_b = 0;
+        size_t u0 = 0, u1 = 0, uh = 0, max_exp_b = 0, n_ssd_experts = 0;
+        const size_t ram_cap = can_adapter_cold ? safe_host_ram_cap(ram_experts_gb, ssd_experts) : 0u;
         size_t stage_u[kMaxStages] = {};
         size_t stage_bud[kMaxStages] = {};
         const size_t user_vram_cap = (vram_experts_gb >= 0.0)
@@ -2000,9 +2016,22 @@ struct InkCudaModel {
                 } else if (u0 + eb <= cap0) {
                     target_tier[di] = 0; u0 += eb; ++n_vram_experts;
                 } else {
-                    // Preserve lossless native FMT_GGUF_RAW blocks in host RAM (evaluated via strata::quant SIMD & GPU DP4A staging!)
+                    // Keep the GGUF host arena within its configured cap; overflow goes to the bounded adapter ring.
                     const size_t hb = (eff_bytes[di] + 63ull) & ~63ull;
-                    target_tier[di] = 2; uh += hb; ++n_host_experts;
+                    if (can_adapter_cold && (uh > ram_cap || hb > ram_cap - uh)) {
+                        if (gguf_cold_eligible[di]) {
+                            target_tier[di] = 3;
+                            ++n_ssd_experts;
+                        } else {
+                            err = "GGUF expert " + std::to_string(di) +
+                                  " exceeds the host RAM cap and is not eligible for lossless GGUF_RAW cold streaming";
+                            return false;
+                        }
+                    } else {
+                        target_tier[di] = 2;
+                        uh += hb;
+                    }
+                    ++n_host_experts;
                     max_exp_b = std::max(max_exp_b, eff_bytes[di]);
                 }
             }
@@ -2034,11 +2063,13 @@ struct InkCudaModel {
         // every expert then has a host copy. Needs the RAM for the card's share on top of the host share (checked against what is available).
         bool tier_mode = false;
         std::vector<int> tier_key_of_di;
-        if (!ls_active && !ep2_active && n_host_experts > 0 && u0 > 0 && !ssd_experts && InkHybridEngine::tier_enabled_env()) {
+        if (!ls_active && !ep2_active && n_host_experts > 0 && n_ssd_experts == 0 && u0 > 0 &&
+            !ssd_experts && InkHybridEngine::tier_enabled_env()) {
             size_t add = 0;
             for (int di = 0; di < n_total; ++di) if (target_tier[di] == 0) add += (eff_bytes[di] + 63ull) & ~63ull;
             const uint64_t avail_ram = ink_ram_available_bytes();
-            if (avail_ram == 0 || avail_ram > (uint64_t)(uh + add) + (5ull << 30)) tier_mode = true;
+            const bool within_host_cap = !can_adapter_cold || (uh <= ram_cap && add <= ram_cap - uh);
+            if (within_host_cap && (avail_ram == 0 || avail_ram > (uint64_t)(uh + add) + (5ull << 30))) tier_mode = true;
             else std::fprintf(stderr, "[InkTier] off: the host copy of the card's experts (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
                               (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)uh / 1073741824.0);
         }
@@ -2110,15 +2141,82 @@ struct InkCudaModel {
         }
         uint8_t* h_arena_base = nullptr;
         if (uh > 0) {
-            const size_t ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
-            if (ram_cap < uh && !is_strata_fmt) {
-                std::fprintf(stderr, "[InkCUDA] Note: GGUF/HF host spill %.2f GiB exceeds soft RAM cap %.2f GiB (allocating pageable host arena)\n",
-                             (double)uh / 1073741824.0, (double)ram_cap / 1073741824.0);
+            if (can_adapter_cold && uh > ram_cap) {
+                err = "GGUF host expert arena exceeds the configured RAM cap";
+                return false;
+            }
+            if (!can_adapter_cold) {
+                const size_t legacy_ram_cap = safe_host_ram_cap(ram_experts_gb, ssd_experts);
+                if (legacy_ram_cap < uh && !is_strata_fmt) {
+                    std::fprintf(stderr, "[InkCUDA] Note: GGUF/HF host spill %.2f GiB exceeds soft RAM cap %.2f GiB (legacy multi-GPU path)\n",
+                                 (double)uh / 1073741824.0, (double)legacy_ram_cap / 1073741824.0);
+                }
             }
             h_arena_base = hybrid.alloc_host_arena(uh);
             if (!h_arena_base) { err = "cannot allocate host expert arena"; return false; }
+        }
+        if (n_host_experts > 0) {
             hybrid.host_meta.assign((size_t)man.c.n_phys * man.c.n_experts, {});
             hybrid.orig_host_off.assign((size_t)man.c.n_phys * man.c.n_experts, 0);
+        }
+
+        if (n_ssd_experts > 0) {
+            if (!can_adapter_cold || mf.kind != ModelSourceKind::Gguf) {
+                err = "adapter-backed cold experts currently require a single-GPU GGUF model";
+                return false;
+            }
+            std::vector<ink2::InkColdExpertDesc> cdescs(static_cast<size_t>(n_total));
+            size_t max_cold_body = 0;
+            for (int di = 0; di < n_total; ++di) {
+                if (target_tier[di] != 3) continue;
+                if (!gguf_cold_eligible[di]) {
+                    err = "internal error: non-GGUF_RAW expert selected for adapter cold storage";
+                    return false;
+                }
+                const int il = di / man.c.n_experts;
+                const int key = il * man.c.n_experts + dir[di].expert_id;
+                const auto& gd = gguf_stream_descs[static_cast<size_t>(di)];
+                auto& cd = cdescs[static_cast<size_t>(key)];
+                cd.body_bytes = gd.body_bytes;
+                cd.dn_off = gd.dn_offset;
+                cd.gu_code = dir[di].gu_code_id;
+                cd.dn_code = dir[di].dn_code_id;
+                cd.spans = gd.spans;
+                cd.n_spans = 3;
+                cd.prefix = gd.prefix;
+                cd.prefix_bytes = gd.prefix_bytes;
+                max_cold_body = std::max<size_t>(max_cold_body, cd.body_bytes);
+            }
+            if (max_cold_body == 0) {
+                err = "GGUF cold tier selected no valid expert bodies";
+                return false;
+            }
+            const size_t ring_bytes = (ram_experts_gb > 0.0)
+                ? std::min<size_t>(2ull << 30, std::max<size_t>(256ull << 20, ram_cap))
+                : (512ull << 20);
+            hybrid.cold_store = std::make_unique<ink2::InkColdStore>();
+            auto pin_alloc = [](size_t b) -> uint8_t* {
+                uint8_t* p = nullptr;
+                if (cudaHostAlloc(&p, b, cudaHostAllocDefault) == cudaSuccess) return p;
+                return nullptr;
+            };
+            auto pin_free = [](uint8_t* p) { if (p) cudaFreeHost(p); };
+            auto gguf_reader = [&mf](int file_idx, uint64_t off, uint8_t* dst, size_t len) -> bool {
+                return mf.read_gguf_cold_chunk(file_idx, off, dst, len);
+            };
+            if (!hybrid.cold_store->open_source(std::move(cdescs), max_cold_body, ring_bytes, 4,
+                                                err, std::move(gguf_reader), pin_alloc, pin_free)) {
+                return false;
+            }
+            hybrid.ssd_only = true;
+            const size_t copyback_bytes = (max_cold_body + 255ull) & ~255ull;
+            INK_CK(cudaHostAlloc(&hybrid.h_copyback_buf, copyback_bytes, cudaHostAllocDefault));
+            hybrid.h_copyback_bytes = copyback_bytes;
+            std::fprintf(stderr, "[inkling-cuda] GGUF+SSD adapter streaming: %zu RAM, %zu cold experts "
+                                 "(%d-slot pinned mapped-source ring = %.0f MiB)\n",
+                         n_host_experts - n_ssd_experts, n_ssd_experts,
+                         hybrid.cold_store->num_slots(),
+                         (double)hybrid.cold_store->pool_bytes() / 1048576.0);
         }
 
         // Precompute exact destination offsets so we can upload/repack in parallel chunks!
@@ -2133,7 +2231,12 @@ struct InkCudaModel {
                     cs[s] += eff_bytes[di];
                 } else if (target_tier[di] == 0) { dst_off[di] = c0; c0 += eff_bytes[di]; }
                 else if (target_tier[di] == 1)   { dst_off[di] = c1; c1 += eff_bytes[di]; }
-                else                             { dst_off[di] = ch; ch += (eff_bytes[di] + 63ull) & ~63ull; }
+                else if (target_tier[di] == 2) {
+                    dst_off[di] = ch;
+                    ch += (eff_bytes[di] + 63ull) & ~63ull;
+                } else {
+                    dst_off[di] = 0;  // cold experts have no startup host-arena offset
+                }
             }
         }
 
