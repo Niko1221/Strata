@@ -101,6 +101,11 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(hy4_flash_own_rows_test PRIVATE
                              STRATA_FORMAT_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/format-vectors")
   add_test(NAME hy4_flash_own_rows_test COMMAND hy4_flash_own_rows_test)
+  # speed of one expert through CpuExperts and, per tier, through the row kernels (a measuring program, not a test)
+  add_executable(hy4_flash_cpu_expert_bench EXCLUDE_FROM_ALL tests/hy4flash_gguf/cpu_expert_bench.cpp
+                 src/hy4flash_gguf/cpu_experts.cpp)
+  target_link_libraries(hy4_flash_cpu_expert_bench PRIVATE strata_hy4_flash_cpu)
+  target_compile_definitions(hy4_flash_cpu_expert_bench PRIVATE BENCH_OWN_ROWS=1)
   add_executable(hy4_flash_engram_hash_test tests/hy4flash_gguf/engram_hash_test.cpp src/hy4flash_gguf/engram.cpp)
   target_include_directories(hy4_flash_engram_hash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME hy4_flash_engram_hash_test COMMAND hy4_flash_engram_hash_test)
