@@ -67,6 +67,15 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats);
 /// The same from the file (`path`; absent = no ZFS = 0).  Linux only; elsewhere 0.
 uint64_t zfs_arc_reclaimable_bytes(const std::string& path = "/proc/spl/kstat/zfs/arcstats");
 
+/// The RAM in CMA pages, in pages, from a /proc/zoneinfo text: the sum of every zone's `cma` line.  Only movable allocations may
+/// use those pages (free, or holding page cache: MemAvailable counts both), so a long-term pin (cudaHostAlloc, cudaHostRegister)
+/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0 (strata/core/gfx12_chunk.hpp
+/// prefill_pinnable_mib).  0 when no zone has the line (a kernel without CMA) or one is malformed.
+uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo);
+/// The same in bytes from the files: the zones' pages times the page size, or meminfo's CmaTotal when that is larger (absent
+/// files = 0: not Linux).
+uint64_t cma_total_bytes(const std::string& zoneinfo_path = "/proc/zoneinfo", const std::string& meminfo_path = "/proc/meminfo");
+
 /// One group's reclaimable file cache from its memory.stat text (v2 names, or v1's total_* names), each less the dirty
 /// and writeback pages and never more than `current`:
 ///   inactive  inactive_file (the rule outside containers, and the earlier rule everywhere);

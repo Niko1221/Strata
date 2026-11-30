@@ -11273,7 +11273,11 @@ int main(int argc, char** argv) {
         const uint64_t extra_mib = strata::core::prefill_loan_ram_mib(
             ((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20, o.resident_cpu_experts);   // #6687: half without pinned experts
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
-        const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
+        const uint64_t seen_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
+        // what a bigger chunk adds is pinned, and pinned memory cannot use the CMA pages MemAvailable counts (Kexec HandOver's
+        // scratch memory on Ubuntu's 7.0 kernels: gfx12_chunk.hpp prefill_pinnable_mib); without CMA pages, seen_mib
+        const uint64_t cma_mib = strata::core::cma_total_bytes() >> 20;
+        const uint64_t avail_mib = strata::core::prefill_pinnable_mib(seen_mib, hm ? hm->mem_available >> 20 : 0, cma_mib);
         // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
         // has to fit is every expert the cache does not hold plus the 16384 loan (R9700 IQ3_XXS: 23.35 GiB at 16384)
         uint64_t pin_mib = 0;
@@ -11285,16 +11289,21 @@ int main(int argc, char** argv) {
         }
         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
-        if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
+        if (seen_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
             const int64_t next = strata::core::gfx12_chunk_step_down(cand);
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
+            char cma_note[160] = "";
+            if (avail_mib < seen_mib)
+                std::snprintf(cma_note, sizeof cma_note, " (%llu MiB more is in CMA pages, which pinned memory cannot use)",
+                              (unsigned long long) (seen_mib - avail_mib));
             std::fprintf(stderr, "strata generate: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
-                                 "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
+                                 "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available%s for %llu MiB "
                                  "of resident experts plus that and %llu MiB reserve (#2090/#6687; %s=1 or STRATA_PREFILL_RAM_RESERVE_MIB=N overrides)\n",
                          o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots, (unsigned long long) extra_mib,
-                         (unsigned long long) avail_mib, (unsigned long long) pin_mib, (unsigned long long) ram_reserve_mib, chunk_env_name);
+                         (unsigned long long) avail_mib, cma_note, (unsigned long long) pin_mib, (unsigned long long) ram_reserve_mib,
+                         chunk_env_name);
             cand = next;
             continue;
         }
