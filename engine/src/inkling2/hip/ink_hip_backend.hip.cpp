@@ -841,7 +841,10 @@ public:
                         r9700_->cfg.prefill_chunk = std::min(r9700_->cfg.prefill_chunk, 512);
                         guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
                     } else {
-                        const int cap_c = std::min(rcfg.prefill_chunk, 16384);
+                        // One step's scratch is about 0.45 MiB per token (7.5 GiB at 16384 tokens, allocated after the experts took the card): the default is 2048 tokens
+                        // (about 1 GiB), as for 2..15 users. STRATA_INK_R9700_CHUNK set explicitly (up to 16384) is honored, and a failed scratch allocation
+                        // retries in smaller pieces (shrink_cuts_after_oom).
+                        const int cap_c = std::min(rcfg.prefill_chunk, r9700::detail::env_set("STRATA_INK_R9700_CHUNK") ? 16384 : 2048);
                         r9700_->cfg.prefill_chunk = cap_c;
                         guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
                     }
@@ -3152,7 +3155,7 @@ public:
     // this batch span more than swa_span_cap_. Split sub-batches then hold <= swa_span_cap_ tokens, so each slot's
     // span stays within the margin (a slot's positions are consecutive in batch order).
     int batch_token_cap(const StepBatch& batch) const {
-        const int cap = std::max(1, guard_.max_prefill_chunk);
+        const int cap = std::max(1, scratch_cap_limit_ > 0 ? std::min(guard_.max_prefill_chunk, scratch_cap_limit_) : guard_.max_prefill_chunk);
         const bool chunk_swa_safe = (halo_ && halo_->cfg.swa_fused) ||
             (r9700_ && !r9700_->cfg.exact && (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn));
         if (chunk_swa_safe && batch.n_tokens >= 64) {
@@ -3207,14 +3210,14 @@ public:
 
         // Enforce <= 1.0s TDR / MES chunk cap automatically on iGPUs & Windows WDDM, and the SWA ring margin
         const int chunk_cap = batch_token_cap(batch);
-        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0) {
+        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
             const int V = c_.vocab_unpadded;
             const int D = c_.hidden;
             if (taps_out) {
                 for (int k = 0; k < 4; ++k) taps_out->taps[k].resize(static_cast<size_t>(B_tot) * D);
             }
             size_t logit_cursor = 0;
-            const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+            std::vector<int> cuts = batch_cuts(batch, chunk_cap);
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
@@ -3230,7 +3233,11 @@ public:
                 const int sub_want = sub.count_logits();
                 float* sub_logits = (logits_out && sub_want > 0) ? (logits_out + logit_cursor * V) : nullptr;
                 TapCapture sub_taps;
-                if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) return false;
+                scratch_oom_ = false;
+                if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) {
+                    if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }   // ci is a size_t: the loop's ++ci brings it back to this piece
+                    return false;
+                }
                 if (taps_out) {
                     for (int k = 0; k < 4; ++k) {
                         std::memcpy(taps_out->taps[k].data() + static_cast<size_t>(off) * D,
@@ -3267,8 +3274,8 @@ public:
             }
         }
         const int chunk_cap = batch_token_cap(batch);
-        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0) {
-            const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
+            std::vector<int> cuts = batch_cuts(batch, chunk_cap);
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
@@ -3283,7 +3290,11 @@ public:
                 sub.capture_taps = batch.capture_taps;
                 sub.sampled_rows = batch.sampled_rows;
                 CandRows sub_out;
-                if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) return false;
+                scratch_oom_ = false;
+                if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) {
+                    if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }
+                    return false;
+                }
                 if (sub_out.rows > 0) {
                     out.rows += sub_out.rows;
                     out.val.insert(out.val.end(), sub_out.val.begin(), sub_out.val.end());
@@ -3405,17 +3416,34 @@ public:
         return (k > 0 && k < batch.n_tokens) ? k : 0;
     }
     // Start offsets of the sub-batches (plus the end): steps of chunk_cap, with a cut at the FP8 limit.
-    std::vector<int> batch_cuts(const StepBatch& batch, int chunk_cap) const {
+    std::vector<int> batch_cuts(const StepBatch& batch, int chunk_cap, int from = 0) const {
         const int B_tot = batch.n_tokens;
         const int k = r9700_fp8_split(batch);
         std::vector<int> cuts;
-        for (int off = 0; off < B_tot; off += chunk_cap) {
+        for (int off = from; off < B_tot; off += chunk_cap) {
             if (k > 0 && off < k && off + chunk_cap > k) { cuts.push_back(off); cuts.push_back(k); }
             else cuts.push_back(off);
         }
         cuts.push_back(B_tot);
         return cuts;
     }
+
+    // A piece [off, off + sub_n) of a batch failed on a scratch allocation (nothing of its step ran): the cuts from there on become pieces of half the size (never under 256
+    // tokens, never over what the SWA ring allows), and later batches are cut that small from the start. False when the piece is already small or carries image rows.
+    bool shrink_cuts_after_oom(const StepBatch& batch, const StepBatch& sub, int off, std::vector<int>& cuts, size_t ci) {
+        const int sub_n = sub.n_tokens;
+        if (!scratch_oom_ || sub_n <= 256 || batch.img_embeds != nullptr || ci >= cuts.size()) return false;
+        const int cap2 = std::min(std::max(256, sub_n / 2), batch_token_cap(sub));
+        if (cap2 >= sub_n) return false;
+        scratch_cap_limit_ = cap2;
+        std::fprintf(stderr, "[ink-hip] scratch allocation for a step of %d tokens failed (card full): reading in pieces of %d tokens\n", sub_n, cap2);
+        const std::vector<int> tail = batch_cuts(batch, cap2, off);
+        cuts.resize(ci);
+        cuts.insert(cuts.end(), tail.begin(), tail.end());
+        scratch_oom_ = false;
+        return true;
+    }
+    int scratch_cap_limit_ = 0;   // 0: none; else the biggest step a scratch allocation has been shown to allow
 
     // R9700: may this batch use the FP8 trunk / FP8 MoE rows (see hint_prompt_len)? Every row must lie before its slot's FP8 limit (INT32_MAX without a hint).
     bool r9700_fp8_rows_ok(const StepBatch& batch) const {
@@ -3878,6 +3906,12 @@ public:
     }
 
     bool r9700_prepare_fast_scratch(int B_act, int n_scr_rows, bool need_gqa_part, bool need_cand_cap, std::string& err) {
+        const bool ok = r9700_prepare_fast_scratch_impl(B_act, n_scr_rows, need_gqa_part, need_cand_cap, err);
+        if (!ok) scratch_oom_ = true;
+        return ok;
+    }
+
+    bool r9700_prepare_fast_scratch_impl(int B_act, int n_scr_rows, bool need_gqa_part, bool need_cand_cap, std::string& err) {
         if (!r9700_ || r9700_->cfg.exact) return true;
         const bool need_q8 = (r9700_->q8_trunk_ready || r9700_->cfg.kcoal_moe || r9700_->screen_q4_full_vocab > 0);
         const size_t need_rclip = static_cast<size_t>(B_act) * c_.n_head * 16u * sizeof(half_t);
@@ -7141,7 +7175,21 @@ private:
         return true;
     }
 
+    // A scratch allocation that fails leaves part of the buffers freed: scratch_B_ goes back to 0 (the next call allocates again, at whatever size it asks) and the
+    // step reports scratch_oom_, so forward_batch / forward_batch_cand can cut the batch in smaller pieces and go on instead of ending the run (R9700 FAST at --parallel >= 16
+    // reads long prompts in big chunks).
     bool ensure_batch_scratch(int B, std::string& err) {
+        const bool ok = ensure_batch_scratch_impl(B, err);
+        if (!ok) {
+            scratch_oom_ = true;
+            scratch_B_ = 0;
+            invalidate_graph();
+        }
+        return ok;
+    }
+    bool scratch_oom_ = false;   // the last forward_batch_chunk failed on a scratch allocation (nothing of its step ran)
+
+    bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
         if (r9700_ != nullptr && !r9700_->cfg.exact) {
             B = std::max(B, std::min(max_ctx_, 512));
