@@ -358,6 +358,7 @@ struct Ling32Engine::Impl {
 bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& err) {
     destroy();
     opt = o;
+    gpu::g_tc_min_n = o.tc_min_n;
     m_ = &model;
     p_ = new Impl(*this, model);
     if (!p_->init(err)) return false;

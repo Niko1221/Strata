@@ -107,22 +107,25 @@ int main(int argc, char** argv) {
             const int K = 256 * m, rows = nsb_total / m;
             std::vector<float> wdeq(size_t(rows) * K);
             strata::quant::sk::dequant_sk_row(bin.data(), static_cast<SkCode>(code), wdeq.data(), wdeq.size());
-            for (int N : {1, 3, 8, 16, 21}) {
+            for (int N : {1, 3, 8, 16, 21, 70}) {
                 std::vector<float> x(size_t(N) * K);
                 for (auto& v : x) v = nd(rng);
                 float* dx = dev(x);
                 Q8Blk* dq;
-                float *dout, *dout2;
+                float *dout, *dout2, *dout3;
                 CK(cudaMalloc(&dq, size_t(N) * K / 64 * sizeof(Q8Blk)));
                 CK(cudaMalloc(&dout, size_t(N) * rows * 4));
                 CK(cudaMalloc(&dout2, size_t(N) * rows * 4));
+                CK(cudaMalloc(&dout3, size_t(N) * rows * 4));
                 quant_q8(dx, dq, N, K, false, 0);
                 gemv_sk(dW, code, rows, K, dq, true, N, dout, rows, false, 0);
                 gemv_sk(dW, code, rows, K, dx, false, N, dout2, rows, false, 0);
                 gemv_sk(dW, code, rows, K, dx, false, N, dout2, rows, true, 0);  // accumulate: out2 = 2 * float result
+                gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, false, 0);
+                gemm_sk_tc(dW, code, rows, K, dx, N, dout3, rows, true, 0);
                 CK(cudaDeviceSynchronize());
-                auto o1 = host(dout, size_t(N) * rows), o2 = host(dout2, size_t(N) * rows);
-                double e_q8 = 0, e_f = 0, e_acc = 0;
+                auto o1 = host(dout, size_t(N) * rows), o2 = host(dout2, size_t(N) * rows), o3 = host(dout3, size_t(N) * rows);
+                double e_q8 = 0, e_f = 0, e_acc = 0, e_tc = 0;
                 for (int t = 0; t < N; ++t) {
                     std::vector<BlockQ8_1_G64> xq(K / 64);
                     strata::quant::sk::quantize_q8_1_g64(x.data() + size_t(t) * K, xq.data(), K);
@@ -132,12 +135,14 @@ int main(int argc, char** argv) {
                         const float cpu_q8 = strata::quant::sk::dot_sk_q8_1_row(bin.data() + size_t(r) * (K / 256) * sbb, static_cast<SkCode>(code), xq.data(), K);
                         e_q8 = std::fmax(e_q8, std::fabs(o1[size_t(t) * rows + r] - cpu_q8) / (mag + 1e-9));
                         e_f = std::fmax(e_f, std::fabs(o2[size_t(t) * rows + r] / 2 - ref) / (mag + 1e-9));
+                        e_tc = std::fmax(e_tc, std::fabs(o3[size_t(t) * rows + r] / 2 - ref) / (mag + 1e-9));
                         e_acc = std::fmax(e_acc, std::fabs(o2[size_t(t) * rows + r] - 2 * (o2[size_t(t) * rows + r] / 2)));
                     }
                 }
                 check(e_q8 < 2e-5 && e_f < 2e-5,
                       "S" + std::to_string(code) + "_K [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + ": Q8 path vs dot_sk_q8_1_row " + std::to_string(e_q8) + ", float path vs double " + std::to_string(e_f));
-                cudaFree(dx); cudaFree(dq); cudaFree(dout); cudaFree(dout2);
+                check(e_tc < 3e-3, "S" + std::to_string(code) + "_K [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + ": tensor-core GEMM (fp16 tiles) vs double, relative to sum|w*x|: " + std::to_string(e_tc));
+                cudaFree(dx); cudaFree(dq); cudaFree(dout); cudaFree(dout2); cudaFree(dout3);
             }
         }
         cudaFree(dW);

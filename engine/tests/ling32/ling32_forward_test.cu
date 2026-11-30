@@ -50,10 +50,11 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) ids.push_back(std::atoi(t.c_str()));
     }
-    bool q8 = false, e2e = false, trunk_only = false, lat16 = false;
+    bool q8 = false, tc = false, e2e = false, trunk_only = false, lat16 = false;
     int n_layers_test = 0;  // --layers K: only the first K layers (with --trunk-only: the real file on a card too small for the experts)
     for (int i = 4; i < argc; ++i) {
         q8 = q8 || std::string(argv[i]) == "--q8";
+        tc = tc || std::string(argv[i]) == "--tc";
         e2e = e2e || std::string(argv[i]) == "--e2e";
         trunk_only = trunk_only || std::string(argv[i]) == "--trunk-only";
         lat16 = lat16 || std::string(argv[i]) == "--lat16";
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
     Ling32Engine E;
     EngineOptions eo;
     eo.act_q8 = q8;
+    eo.tc_min_n = tc ? 16 : 0;   // --tc: fp16 tensor-core projections (rounding of the activations to fp16: informational like Q8 on this near-tie fixture)
     eo.head_q8 = false;
     eo.max_ctx = 1024;
     eo.latent_fp32 = !lat16;   // --lat16: the fp16 latent cache (looser tolerances)
@@ -80,10 +82,10 @@ int main(int argc, char** argv) {
     eo.lookahead = !trunk_only;
     eo.capture = true;
     if (!E.init(m, eo, err)) { std::printf("init: %s\n", err.c_str()); return 2; }
-    std::printf("activations: %s\n", q8 ? "Q8_1 (native)" : "float32 (accuracy reference)");
+    std::printf("activations: %s\n", q8 ? "Q8_1 (native)" : tc ? "float32 + tensor-core projections" : "float32 (accuracy reference)");
     // float: the MLA latent cache is fp16 (relative 5e-4 per element), so the MLA layers sit at 3e-4 (4e-4..9e-4 with the 512-wide latent); the rest at 1e-6.  Q8 is INFORMATIONAL here:
     // the fixture is a random model, which amplifies the ~0.5% error of 8-bit activations; the real gate is the real file against the golden set.
-    const double tol_layer = q8 ? 1.0 : (lat16 ? 1e-3 : 2e-4), tol_logit = q8 ? 6.0 : (lat16 ? 5e-3 : 2e-4);
+    const double tol_layer = (q8 || tc) ? 1.0 : (lat16 ? 1e-3 : 2e-4), tol_logit = (q8 || tc) ? 6.0 : (lat16 ? 5e-3 : 2e-4);
     const int D = c.D;
     auto ref = [&](const std::string& n) { return load<float>(dir + "/" + n + ".f32"); };
 
@@ -178,7 +180,7 @@ int main(int argc, char** argv) {
             kl /= T;
             char b[200];
             std::snprintf(b, sizeof b, "logits vs the reference: top-1 %d / %d, mean KL %.2e, max |dlogit| %.2e, NaN/Inf: %s", top1, T, kl, maxd, nan ? "YES" : "none");
-            check(!nan && (q8 || (top1 == T && kl < 5e-5)), b);
+            check(!nan && (q8 || tc || (top1 == T && kl < 5e-5)), b);
         }
         // teacher-forced token by token == prompt batch
         if (e2e) { std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail); return g_fail ? 1 : 0; }

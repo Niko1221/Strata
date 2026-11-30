@@ -31,6 +31,9 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 
 // out[t][row] (+)= dot(W_row, act_t) for W an S4_K / S5_K / S6_K / S8_K matrix [rows, K] (K % 256 == 0, row-contiguous superblocks),
 // t < N.  act is Q8Blk [N][K/64] (act_q8) or float [N][K].  code = 4, 5, 6 or 8.
+// Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
+extern int g_tc_min_n;
+void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate,
              cudaStream_t s);
 // out[t][row] = dot(W_row, x_t) for a float32 matrix [rows, K] (routers, b_proj, g_proj).

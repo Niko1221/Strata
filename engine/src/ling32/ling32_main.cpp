@@ -110,6 +110,7 @@ struct RunOpts {
     std::string lookahead_json;
     bool kda_seq = false;               // --kda seq: the sequential recurrence for prompts too
     bool profile = false;               // --profile: GPU time per section
+    int tc_min_n = 0;                   // --tc N (0 = off)
     bool map_experts = false;           // --map-experts: read the slabs from the mapped file (unified memory)
     bool lock_mapped = false;           // --lock-mapped
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
@@ -275,6 +276,7 @@ int cmd_run(const RunOpts& o) {
     eo.lookahead_group_mask = !o.la_nomask;
     eo.kda_chunked = !o.kda_seq;
     eo.profile = o.profile;
+    eo.tc_min_n = o.tc_min_n;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.device = o.device;
@@ -494,6 +496,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;
+        else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--kda") o.kda_seq = nx() == "seq";

@@ -4,6 +4,7 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
+#include <mma.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +146,89 @@ __global__ void embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int
     }
 }
 
+
+// ------------------------------------------------------------------------------------------------ tensor-core GEMM (prefill / verify batches)
+// out[t][r] (+)= sum_k W[r][k] * x[t][k] with the S_K weights decoded to fp16 tiles and the float activations rounded to fp16 (fp32 accumulate).
+// Block: 64 weight rows x 64 tokens, K in groups of 64 (one S_K scale per row and group), 4 warps, each 16 rows x 64 tokens with wmma 16x16x16.
+constexpr int kTcM = 64, kTcN = 64, kTcLd = 72;
+
+template <int CODE>
+__global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride, int accumulate) {
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(16) __half Ws[kTcM * kTcLd];
+    __shared__ __align__(16) __half Xs[kTcN * kTcLd];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int row0 = blockIdx.x * kTcM, tok0 = blockIdx.y * kTcN;
+    const int nsb = K >> 8;
+    const int wr = tid >> 1, half_ = (tid & 1) * 32;        // this thread decodes 32 weights of row row0 + wr
+    const bool row_ok = row0 + wr < rows;
+    const uint8_t* wrow = W + static_cast<size_t>(row_ok ? row0 + wr : 0) * nsb * Sk<CODE>::kBytes;
+    const int xt = tok0 + wr;                                // this thread converts 32 activations of token xt
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wm::fill_fragment(acc[j], 0.0f);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* blk = wrow + static_cast<size_t>(sb) * Sk<CODE>::kBytes;
+        const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+        for (int g = 0; g < 4; ++g) {
+            const float eff = row_ok ? Dh * (static_cast<float>(blk[2 + g]) / 255.0f) : 0.0f;
+            __half* wd = Ws + wr * kTcLd + half_;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint32_t w[2];
+                load_w8<CODE>(blk + 6, g * 64 + half_ + c * 8, w);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+                    const float q = (CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : static_cast<float>(byte) - Sk<CODE>::kHalf;
+                    wd[c * 8 + j] = __float2half_rn(q * eff);
+                }
+            }
+            __half* xd = Xs + wr * kTcLd + half_;
+            if (xt < N) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(xt) * K + sb * 256 + g * 64 + half_);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float4 f = xp[c];
+                    xd[c * 4 + 0] = __float2half_rn(f.x);
+                    xd[c * 4 + 1] = __float2half_rn(f.y);
+                    xd[c * 4 + 2] = __float2half_rn(f.z);
+                    xd[c * 4 + 3] = __float2half_rn(f.w);
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < 32; ++c) xd[c] = __float2half_rn(0.0f);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k16 = 0; k16 < 4; ++k16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
+                wm::load_matrix_sync(a, Ws + warp * 16 * kTcLd + k16 * 16, kTcLd);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                    wm::load_matrix_sync(b, Xs + j * 16 * kTcLd + k16 * 16, kTcLd);
+                    wm::mma_sync(acc[j], a, b, acc[j]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    // epilogue: accumulators -> smem [token][row] (reusing the tiles) -> global, rows contiguous
+    __shared__ float Cb[kTcN * (kTcM + 4)];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wm::store_matrix_sync(Cb + j * 16 * (kTcM + 4) + warp * 16, acc[j], kTcM + 4, wm::mem_col_major);
+    __syncthreads();
+    for (int i = tid; i < kTcN * kTcM; i += 128) {
+        const int t = i / kTcM, r = i % kTcM;
+        if (tok0 + t < N && row0 + r < rows) {
+            float* o = out + static_cast<size_t>(tok0 + t) * out_stride + row0 + r;
+            const float v = Cb[t * (kTcM + 4) + r];
+            *o = accumulate ? *o + v : v;
+        }
+    }
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ host launchers
@@ -160,7 +244,26 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     fwht128_kernel<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);
 }
 
+
+int g_tc_min_n = 0;   // 0: the float / dp4a GEMV always; n > 0: float activations with at least n tokens go through the tensor-core GEMM
+
+template <int CODE>
+static void launch_tc_code(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    gemm_sk_tc_kernel<CODE><<<dim3((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN), 128, 0, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
+}
+
+void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    switch (code) {
+    case 4: launch_tc_code<4>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
+    case 5: launch_tc_code<5>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
+    case 6: launch_tc_code<6>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
+    case 8: launch_tc_code<8>(W, rows, K, x, N, out, out_stride, accumulate, s); break;
+    default: std::fprintf(stderr, "ling32: gemm_sk_tc: unknown S_K code %d\n", code); std::abort();
+    }
+}
+
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if (!act_q8 && g_tc_min_n > 0 && N >= g_tc_min_n && (K & 255) == 0) { gemm_sk_tc(W, code, rows, K, static_cast<const float*>(act), N, out, out_stride, accumulate, s); return; }
     switch (code) {
     case 4: launch_gemv_code<4>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 5: launch_gemv_code<5>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
