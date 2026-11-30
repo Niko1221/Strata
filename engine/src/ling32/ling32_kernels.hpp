@@ -64,11 +64,14 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
 void swiglu(const float* g, int g_stride, const float* u, int u_stride, float lim, bool post_silu, float* out, int out_stride, int N, int I, cudaStream_t s);
 
 // ---- routed experts (pair p = token * top_k + slot).  act: Q8Blk [N][D/64] / float [N][D].
-void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s);
+// slab_ptrs: optional device table indexed by the global expert id (layer_base + idx); entry = the slab's address wherever it lives (VRAM, pinned host memory, a mapped file). nullptr: sec4 + desc.off.
+void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
+            const uint8_t* const* slab_ptrs = nullptr);
 // a = swiglu(gu) / S_xd -> FWHT-128 -> Q8_1 (out Q8Blk [P][I/64]) or float [P][I]
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
-             cudaStream_t s);
-void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s);
+             cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr);
+void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
+            const uint8_t* const* slab_ptrs = nullptr);
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s);  // x[t] += sum_k w[t][k] * ye[t * top_k + k]
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);

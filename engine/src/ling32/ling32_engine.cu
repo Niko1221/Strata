@@ -277,11 +277,12 @@ struct Ling32Engine::Impl {
         mark(L_SHARED);
         // routed experts: FWHT-128 on the input, W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         Act ah = make_act(cur, N, D, true, 1);
+        const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : nullptr;
         const int base = (il - c.first_k_dense) * c.n_exp;
-        gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st);
+        gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
         mark(L_MOE_GU);
-        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st);
-        gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st);
+        gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, o.act_q8, st, slabs);
+        gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, o.act_q8, ye, st, slabs);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st);
         mark(L_MOE_DN);
     }

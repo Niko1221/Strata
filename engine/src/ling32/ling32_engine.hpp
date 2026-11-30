@@ -64,6 +64,14 @@ public:
     void restore();                     // back to the last checkpoint
 
     void set_demand_sink(DemandSink* sink) { sink_ = sink; }
+    // Expert store hook (Mode B / C, tiering). Called in every MoE layer right after the router, on the compute stream, before the routed-expert kernels. The provider returns the
+    // device table of slab addresses (indexed by the global expert id = (il - first_k_dense) * n_exp + e) that the kernels of this layer read; it may enqueue copies or waits on
+    // `stream` first and must keep the entries valid until the layer's kernels are done. nullptr or no provider: the slabs of the resident Section 4 (Mode A, bit-identical).
+    struct ExpertProvider {
+        virtual ~ExpertProvider() = default;
+        virtual const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) = 0;  // stream = the cudaStream_t of the compute stream
+    };
+    void set_expert_provider(ExpertProvider* p) { provider_ = p; }
     const LookaheadStats& lookahead_stats() const { return stats_; }
     const std::vector<LayerCapture>& captures() const { return cap_; }
     const GpuModel& model() const { return *m_; }
@@ -76,6 +84,7 @@ private:
     GpuModel* m_ = nullptr;
     int pos_ = 0, ckpt_pos_ = 0;
     DemandSink* sink_ = nullptr;
+    ExpertProvider* provider_ = nullptr;
     LookaheadStats stats_;
     std::vector<LayerCapture> cap_;
 };

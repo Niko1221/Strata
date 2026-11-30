@@ -495,13 +495,14 @@ __device__ __forceinline__ void rowdot1(const uint8_t* rowp, int K, const void* 
 // pair p = token * top_k + slot; DN = false: gu[p][r] = W_gu(row r) . act[token] (rows 2I, K = D);  DN = true: ye[p][r] = W_dn(row r) . act2[p] (rows D, K = I)
 template <bool DN, bool Q8>
 __global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx,
-                                                       int top_k, int E, int rows, int K, const void* __restrict__ act, float* __restrict__ out) {
+                                                       int top_k, int E, int rows, int K, const void* __restrict__ act, float* __restrict__ out,
+                                                       const uint8_t* const* __restrict__ slab_ptrs) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const int p = blockIdx.y, lane = threadIdx.x & 31;
     const int token = p / top_k;
     const ExpertDesc d = desc[layer_base + idx[p]];
-    const uint8_t* slab = sec4 + d.off;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
     const int code = DN ? d.dn_code : d.gu_code;
     const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
     const uint8_t* rowp = slab + (DN ? d.dn_off : 0) + (DN ? 0 : 2 * (rows / 2)) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row) * (K >> 8) * sbb;
@@ -521,9 +522,9 @@ __global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  grid P, block (I / 128) * 32
 template <bool Q8>
 __global__ void moe_act_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu,
-                               int I, float lim, int post_silu, void* __restrict__ out) {
+                               int I, float lim, int post_silu, void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
     const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
-    const __half* sxd = reinterpret_cast<const __half*>(sec4 + desc[layer_base + idx[p]].off);
+    const __half* sxd = reinterpret_cast<const __half*>(slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off);
     const float* g = gu + static_cast<size_t>(p) * 2 * I;
     float v[4];
 #pragma unroll
@@ -624,22 +625,24 @@ void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post
     swiglu_kernel<<<dim3((I + 255) / 256, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
 }
 
-void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s) {
+void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
+            const uint8_t* const* slab_ptrs) {
     const dim3 grid((2 * I + 3) / 4, N * top_k);
-    if (act_q8) moe_gemv_kernel<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu);
-    else moe_gemv_kernel<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu);
+    if (act_q8) moe_gemv_kernel<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
+    else moe_gemv_kernel<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
-             cudaStream_t s) {
-    if (out_q8) moe_act_kernel<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out);
-    else moe_act_kernel<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out);
+             cudaStream_t s, const uint8_t* const* slab_ptrs) {
+    if (out_q8) moe_act_kernel<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
+    else moe_act_kernel<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
 
-void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s) {
+void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
+            const uint8_t* const* slab_ptrs) {
     const dim3 grid((D + 3) / 4, N * top_k);
-    if (act_q8) moe_gemv_kernel<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye);
-    else moe_gemv_kernel<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye);
+    if (act_q8) moe_gemv_kernel<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
+    else moe_gemv_kernel<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
 }
 
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s) { moe_combine_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D); }
