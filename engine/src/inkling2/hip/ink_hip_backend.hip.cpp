@@ -3152,6 +3152,17 @@ public:
         return true;
     }
 
+    // The MoE w2 kernel for 1..2 rows in the fast kernel set: with ONE user the 128-CTA kernel (owner 11-30; the SPILL lane measured +7.3% decode, the same tokens as the 256-CTA one),
+    // with more users the 256-CTA kernel. STRATA_INK_R9700_W2_128CTA / STRATA_INK_R9700_W2_256CTA set by hand win, 128 first when both are on.
+    bool r9700_w2_128cta_on() const noexcept {
+        static const bool on = r9700::detail::env_set("STRATA_INK_R9700_W2_128CTA") ? r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_128CTA", false) : (max_slots_ == 1);
+        return on;
+    }
+    bool r9700_w2_256cta_on() const noexcept {
+        static const bool on = r9700::detail::env_set("STRATA_INK_R9700_W2_256CTA") ? r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_256CTA", true) : !r9700_w2_128cta_on();
+        return on;
+    }
+
     // R9700: the new fast kernel paths (--fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1, or one of their switches set by hand) may run. False in EXACT and in the 0.2.23 default.
     bool r9700_v2() const noexcept { return r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.v2; }
     bool fast_kernel_set_active() const noexcept override { return r9700_v2(); }
@@ -9644,8 +9655,8 @@ private:
                     }
                     pmark(7);
                     static const bool keep_ypart_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
-                    static const bool w2_128_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_128CTA", false);
-                    static const bool w2_256_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_256CTA", true);
+                    const bool w2_128_on = r9700_w2_128cta_on();
+                    const bool w2_256_on = r9700_w2_256cta_on();
                     if (c_.top_k == 8 && !(visit == 0 && keep_ypart_dbg)) {
                         const bool use_w2_1exp = (r9700_->cfg.w2_1exp && B <= 2 && D == 2304 && c_.inter == 1152);
                         const bool use_256cta_w2 = (!use_w2_1exp && w2_256_on && !r9700_->cfg.mall_pin && B <= 2 && D == 2304 && c_.inter == 1152);
@@ -12169,7 +12180,7 @@ private:
                     }
                     pm(7);
                     static const bool keep_tree_ypart_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
-                    static const bool tree_w2_256_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_256CTA", true);
+                    const bool tree_w2_256_on = r9700_w2_256cta_on();
                     if (c_.top_k == 8 && !(visit == 0 && keep_tree_ypart_dbg)) {
                         if (r9700_->cfg.w2_1exp && B <= 2 && D == 2304 && c_.inter == 1152) {
                             if (nt_tm) {
