@@ -162,7 +162,7 @@ __global__ __launch_bounds__(kBlock) void moe_combine_rows_k(const float* __rest
     }
 }
 
-/// One per thread. `MMQ::Context` holds llama.cpp's stream-k fixup pool, and the pinned word is the only
+/// One per thread. `MMQ::Context` is stateless today (it once held a fixup pool), and the pinned word is the only
 /// thing the host reads back.
 struct PlanStorage {
     void* dev = nullptr;
