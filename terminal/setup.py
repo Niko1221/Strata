@@ -10110,12 +10110,17 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     peer_asym = None
     if multi and len(multi) == 2 and not hip:        # the second-card expert tier (--peer-device): CUDA, two cards only so far
         peer_gpu = next(i for i in multi if i != gpu.get("index", 0))
-        peer_card = gpu_info(peer_gpu)
-        p_link = None if gpu.get("uma") else pcie_link(int(gpu.get("index", 0)))
-        s_link = None if peer_card.get("uma") else pcie_link(int(peer_gpu))
-        peer_asym = asymmetric_dual_gpu_info(gpu, peer_card, p_link, s_link)
+        peer_card = gpu_info(peer_gpu)               # None: the second card could not be queried: nothing is judged (the PR's line crashed here)
+        if peer_card:
+            p_link = None if gpu.get("uma") else pcie_link(int(gpu.get("index", 0)))
+            s_link = None if peer_card.get("uma") else pcie_link(int(peer_gpu))
+            peer_asym = asymmetric_dual_gpu_info(gpu, peer_card, p_link, s_link)
+        else:
+            peer_asym = {"is_asymmetric": False, "reasons": [], "stronger_index": gpu.get("index", 0), "recommended_env": {}, "optional_notes": []}
         if peer_asym["is_asymmetric"] and peer_asym["stronger_index"] == peer_gpu:
-            if not getattr(a, "_roles_explicit", False) and not a.gpus:
+            # the main/second roles change only when the person asked for the asymmetric profile (--peer-asymmetric-tune): by default setup
+            # places the cards as it did before this PR
+            if getattr(a, "peer_asymmetric_tune", False) and not getattr(a, "_roles_explicit", False) and not getattr(a, "gpus", None):
                 gpu, peer_gpu = {**peer_card, "archs": gpu.get("archs", [])}, gpu.get("index", 0)
                 ok(f"asymmetric dual-GPU: placing stronger GPU {gpu['index']} ({gpu['name']}) as primary")
             else:
