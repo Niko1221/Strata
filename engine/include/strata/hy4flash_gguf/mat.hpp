@@ -15,8 +15,8 @@ constexpr int kGemmT = 8;
 /// STRATA_HY4_FLASH_GEMM_T overrides the token-count threshold for GEMM.
 int gemm_t();
 
-/// The GEMM backend for one pass: a `prefill::Gemm` and the FP16 activation images a chunk's projections
-/// read. Opaque because a PUBLIC hy4_flash header must not include `strata/prefill/*` - that library is a
+/// The GEMM backend for one pass: Strata's own dequantise + cuBLAS `pgemm::DenseGemm` and the FP16 activation images a chunk's projections
+/// read. Opaque because a PUBLIC hy4_flash header must not include the private pgemm headers - that library is a
 /// PRIVATE dependency of `strata_hy4_flash`, and a public include would make it everyone's.
 struct MatCtx;
 

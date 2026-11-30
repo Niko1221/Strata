@@ -1,7 +1,7 @@
 // Tests of the own decode kernels (own_decode.hpp): the float64 oracle of FORMAT-SPEC.md plus rule E, golden vectors,
 // synthetic edge blocks, every variant of the matvec family against its single-column / grouped reference bit for bit,
 // the SwiGLU quantisers, the combine, the dequantiser, the BF16 matvec and a graph-capture check.
-// usage: decode_test [format_vectors_dir]      (exit 77: no GPU)
+// usage: decode_test [format-vectors dir]      (exit 77: no GPU)
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -844,7 +844,7 @@ int main(int argc, char** argv) {
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
     ck(cudaStreamCreate(&g_stream));  // a blocking stream: the synchronous cudaMemcpy uploads are ordered before its kernels
-    const std::string vec = argc > 1 ? argv[1] : "format_vectors";
+    const std::string vec = argc > 1 ? argv[1] : "format-vectors";
     test_quantiser();
     test_golden(vec);
     test_dequant_synthetic();
