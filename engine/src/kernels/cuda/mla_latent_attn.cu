@@ -736,7 +736,7 @@ Chosen choose(const MlaLatentArgs& a) {
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0 && a.n_tok >= 8 && !a.bit_exact_per_query) ? 32 : 16;   // 32 heads a block pays off only with many query rows (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
+            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0 && static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 && !a.bit_exact_per_query) ? 32 : 16;   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
@@ -749,7 +749,7 @@ Chosen choose(const MlaLatentArgs& a) {
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else {
         const long target = 2L * d.sm;   // two waves at one block per SM: more chunks cost more merge traffic than they gain (measured against the wave-aware variant)
-        ns = static_cast<int>((target + tiles - 1) / tiles);
+        ns = static_cast<int>(target / tiles);   // floor: never more blocks than the target (a few blocks over one wave cost a whole second wave: seen on the 110-SM sm_120 card)
         if (ns > kMaxSplit) ns = kMaxSplit;
         if (ns > units) ns = units;
     }
