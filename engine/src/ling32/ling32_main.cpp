@@ -172,6 +172,33 @@ uint64_t host_ram_available() {
 
 constexpr double kGiB = 1073741824.0;
 
+// Linux: a "Key: N kB" line of /proc/meminfo or /proc/self/status
+long long proc_kb(const char* path, const char* key) {
+#if defined(__linux__)
+    if (FILE* f = std::fopen(path, "r")) {
+        char line[256];
+        const size_t kl = std::strlen(key);
+        long long kb = -1;
+        while (std::fgets(line, sizeof line, f))
+            if (!std::strncmp(line, key, kl) && line[kl] == ':') { kb = std::atoll(line + kl + 1); break; }
+        std::fclose(f);
+        return kb;
+    }
+#else
+    (void)path; (void)key;
+#endif
+    return -1;
+}
+long long g_cached0_kb = -1;   // page cache (Cached) when the tier store was ready
+std::string host_mem_line() {
+    char b[400];
+    const long long cached = proc_kb("/proc/meminfo", "Cached");
+    std::snprintf(b, sizeof b, "host memory: RSS %.2f GiB (peak %.2f), locked %.2f GiB, page cache (Cached) %.2f GiB%s", proc_kb("/proc/self/status", "VmRSS") / 1048576.0, proc_kb("/proc/self/status", "VmHWM") / 1048576.0,
+                  proc_kb("/proc/self/status", "VmLck") / 1048576.0, cached / 1048576.0,
+                  (g_cached0_kb >= 0 && cached >= 0) ? (std::string(", change since the store was ready ") + std::to_string((cached - g_cached0_kb) / 1024) + " MiB").c_str() : "");
+    return b;
+}
+
 TierRequestOpts make_request(const RunOpts& o) {
     TierRequestOpts rq;
     rq.tier = o.tier == "vram" ? TierRequest::Vram : o.tier == "hybrid" ? TierRequest::Hybrid : o.tier == "nvme" ? TierRequest::Nvme : TierRequest::Auto;
@@ -428,7 +455,8 @@ int cmd_run(const RunOpts& o) {
         so.prefill_budget = o.prefill_budget;
         store = ExpertStore::create(f, M, plan, rt, so, err);
         if (!store) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-        std::printf("tier store ready: %.2f GiB on the card, %.2f GiB pinned, start-up fill %.1f s\n", store->gpu_bytes() / kGiB, store->pinned_bytes() / kGiB, store->stats().load_s);
+        g_cached0_kb = proc_kb("/proc/meminfo", "Cached");
+        std::printf("tier store ready: %.2f GiB on the card, %.2f GiB pinned, start-up fill %.1f s\n%s\n", store->gpu_bytes() / kGiB, store->pinned_bytes() / kGiB, store->stats().load_s, host_mem_line().c_str());
     }
     Ling32Engine E;
     EngineOptions eo;
@@ -510,7 +538,7 @@ int cmd_run(const RunOpts& o) {
                 write_text(std::filesystem::path(outdir) / (id + ".gen.json"), js.str());
                 std::printf("job %-12s prompt %5zu tok: prefill %.2f s (%.1f tok/s), generated %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms = %.2f tok/s)%s\n", id.c_str(), prompt.size(), t_pre,
                             prompt.size() / std::max(1e-9, t_pre), gen_ids.size(), t_gen, gen_ids.size() / std::max(1e-9, t_gen), med, med > 0 ? 1000.0 / med : 0.0, nan ? "  NaN/Inf IN LOGITS" : "");
-                if (store) std::printf("%s\n", store->report().c_str());
+                if (store) std::printf("%s\n%s\n", store->report().c_str(), host_mem_line().c_str());
                 ++n_jobs;
                 continue;
             }
@@ -718,7 +746,7 @@ int cmd_run(const RunOpts& o) {
         std::printf("%s\n", store->report().c_str());
         size_t fr2 = 0, tot2 = 0;
         cudaMemGetInfo(&fr2, &tot2);
-        std::printf("GPU memory in use at the end: %.2f GiB\n", (tot2 - fr2) / kGiB);
+        std::printf("GPU memory in use at the end: %.2f GiB\n%s\n", (tot2 - fr2) / kGiB, host_mem_line().c_str());
     }
     return 0;
 }
