@@ -7,14 +7,14 @@ __global__ void window_publish_k(WindowMailbox* m,const int32_t* ids,int n) {
     if(i==0){const uint32_t e=m->request+1;if(!e)m->error=1;else m->request=e;}
 }
 __global__ void window_plan_k(WindowMailbox* m,int32_t* indices,int n) {
-    if(threadIdx.x==0)while(m->plan_ready<m->request&&!m->error)__nanosleep(128);
+    if(threadIdx.x==0)while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
     __syncthreads();__threadfence_system();
     for(int i=threadIdx.x;i<n;i+=blockDim.x)indices[i]=m->error?-1:((volatile int32_t*)m->index)[i];
 }
 __global__ void window_wait_k(WindowMailbox* m,int ph) {
     if(threadIdx.x==0) {
         const long long t0=clock64();
-        while(m->ready[ph]<m->request&&!m->error)__nanosleep(128);
+        while(m->ready[ph]<m->request&&!m->error)STRATA_HY4_NAP(128);
         m->stall[0]+=(unsigned long long)(clock64()-t0);
     }
     __threadfence_system();
@@ -43,7 +43,7 @@ __global__ void window_cpu_parts_k(WindowMailbox* m,const float* host,float* par
     if(!any)return;
     if(threadIdx.x==0) {
         const long long t0=clock64();
-        while(m->cpu_ready<m->request&&!m->error)__nanosleep(128);
+        while(m->cpu_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
         if(!entry)m->stall[1]+=(unsigned long long)(clock64()-t0);
     }
     __syncthreads();__threadfence_system();
@@ -65,7 +65,7 @@ __global__ void draft_cpu_publish_k(DraftMailbox* m,const int32_t* ids,const flo
     if(!threadIdx.x){const uint32_t e=m->request+1;if(!e)m->error=1;else m->request=e;}
 }
 __global__ void draft_cpu_parts_k(DraftMailbox* m,const float* host,float* parts,int n) {
-    if(!threadIdx.x)while(m->done<m->request&&!m->error)__nanosleep(128);
+    if(!threadIdx.x)while(m->done<m->request&&!m->error)STRATA_HY4_NAP(128);
     __syncthreads();__threadfence_system();
     if(m->error)return;
     for(int i=threadIdx.x;i<n;i+=blockDim.x)parts[i]=host[i];
