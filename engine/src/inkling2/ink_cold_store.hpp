@@ -14,6 +14,7 @@
 #include "strata/platform/direct_file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,11 @@ struct InkColdExpertDesc {
     uint32_t dn_off     = 0;
     uint8_t  gu_code    = 0;
     uint8_t  dn_code    = 0;
+    // Optional adapter-backed source: three GGUF projections copied into canonical body offsets.
+    std::array<strata::core::ExpertProjSpan, 3> spans{};
+    uint8_t n_spans = 0;
+    std::array<uint8_t, 32> prefix{};
+    uint8_t prefix_bytes = 0;
 };
 
 /// Bounded LRU + 2-Priority Late-Binding Chunked O_DIRECT / FILE_FLAG_NO_BUFFERING ColdStore
@@ -58,6 +64,7 @@ class InkColdStore {
 public:
     using AllocFn = std::function<uint8_t*(size_t bytes)>;
     using FreeFn  = std::function<void(uint8_t* ptr)>;
+    using ReadChunkFn = strata::core::TwoPriorityExpertScheduler::ReadChunkFn;
 
     InkColdStore() = default;
     ~InkColdStore() { close(); }
@@ -83,7 +90,8 @@ public:
               int n_readers,
               std::string& err,
               AllocFn alloc_fn = nullptr,
-              FreeFn free_fn = nullptr) {
+              FreeFn free_fn = nullptr,
+              ReadChunkFn source_reader = nullptr) {
         close();
         if (max_expert_bytes == 0) {
             err = "InkColdStore: max_expert_bytes is 0";
@@ -92,7 +100,31 @@ public:
         descs_ = std::move(descs);
         alloc_fn_ = std::move(alloc_fn);
         free_fn_  = std::move(free_fn);
+        source_read_fn_ = std::move(source_reader);
+        for (const auto& d : descs_) {
+            if (d.body_bytes > max_expert_bytes ||
+                (d.n_spans != 0 && d.n_spans != 3) ||
+                d.prefix_bytes > d.prefix.size() ||
+                d.prefix_bytes > d.body_bytes ||
+                (d.n_spans == 3 && !source_read_fn_)) {
+                close();
+                err = "InkColdStore: invalid expert descriptor or missing adapter source reader";
+                return false;
+            }
+            for (int i = 0; i < d.n_spans; ++i) {
+                const auto& sp = d.spans[static_cast<size_t>(i)];
+                if (sp.dst_off > d.body_bytes || sp.bytes > d.body_bytes - sp.dst_off) {
+                    close();
+                    err = "InkColdStore: projection span exceeds expert body bounds";
+                    return false;
+                }
+            }
+        }
 
+        if (source_read_fn_) {
+            direct_ = false;
+            sector_align_ = cold_16k_enabled() ? 16384u : 4096u;
+        } else {
 #ifdef _WIN32
         DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_NO_BUFFERING;
         h_ = CreateFileA(strata_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -142,6 +174,7 @@ public:
 #endif
         }
 #endif
+        }
         // Each slot stores one expert aligned up to `sector_align_` plus one trailing sector for unaligned file offsets!
         const size_t align = std::max<size_t>(4096u, sector_align_);
         const size_t min_slots = 16u;  // Top-8 + prefetch + double-buffering.
@@ -228,7 +261,8 @@ public:
         const int nr = std::max(1, std::min(8, n_readers > 0 ? n_readers : 4));
         sched_.start(
             nr, n_slots_,
-            [this](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+            [this](int file_idx, uint64_t off, uint8_t* dst, size_t len) -> bool {
+                if (source_read_fn_) return source_read_fn_(file_idx, off, dst, len);
                 return read_raw(off, dst, len);
             },
             [this](const strata::core::StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
@@ -249,9 +283,27 @@ public:
         return true;
     }
 
+    /// Open a bounded ring whose source is an adapter callback rather than a physical .strata file.
+    bool open_source(std::vector<InkColdExpertDesc> descs,
+                     size_t max_expert_bytes,
+                     size_t budget_bytes,
+                     int n_readers,
+                     std::string& err,
+                     ReadChunkFn read_fn,
+                     AllocFn alloc_fn = nullptr,
+                     FreeFn free_fn = nullptr) {
+        if (!read_fn) {
+            err = "InkColdStore: adapter source reader is empty";
+            return false;
+        }
+        return open(std::string{}, std::move(descs), max_expert_bytes, budget_bytes,
+                    n_readers, err, std::move(alloc_fn), std::move(free_fn), std::move(read_fn));
+    }
+
     void close() {
         idle_.stop();
         sched_.stop();
+        source_read_fn_ = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
             where_.clear();
@@ -312,10 +364,11 @@ public:
             return nullptr;
         }
         const auto& d = descs_[static_cast<size_t>(key)];
+        const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
-        const uint64_t aligned_off = d.file_off & ~(static_cast<uint64_t>(align) - 1u);
-        const size_t head_pad = static_cast<size_t>(d.file_off - aligned_off);
-        const size_t read_len = ((head_pad + d.body_bytes + align - 1u) / align) * align;
+        const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
+        const size_t head_pad = segmented ? 0u : static_cast<size_t>(d.file_off - aligned_off);
+        const size_t read_len = segmented ? d.body_bytes : ((head_pad + d.body_bytes + align - 1u) / align) * align;
 
         int slot = -1;
         bool need_io = false;
@@ -360,10 +413,18 @@ public:
         out_slot = slot;
         if (need_io) {
             uint8_t* base = pool_ + static_cast<size_t>(slot) * slot_stride_;
-            const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
-            auto req = strata::core::StreamExpertReq::make_contiguous_split(
-                key, layer, gen, slot, base, 0, aligned_off, read_len, dn_split, align);
-            sched_.enqueue_demand(std::move(req));
+            if (segmented) {
+                std::memset(base, 0, d.body_bytes);
+                if (d.prefix_bytes) std::memcpy(base, d.prefix.data(), d.prefix_bytes);
+                auto req = strata::core::StreamExpertReq::make_three_proj(
+                    key, layer, gen, slot, base, d.spans, d.body_bytes);
+                sched_.enqueue_demand(std::move(req));
+            } else {
+                const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
+                auto req = strata::core::StreamExpertReq::make_contiguous_split(
+                    key, layer, gen, slot, base, 0, aligned_off, read_len, dn_split, align);
+                sched_.enqueue_demand(std::move(req));
+            }
         }
         return pool_ + static_cast<size_t>(slot) * slot_stride_ + head_pad;
     }
@@ -410,14 +471,21 @@ public:
             if (where_.find(key) != where_.end()) return;
         }
         const auto& d = descs_[static_cast<size_t>(key)];
+        const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
-        const uint64_t aligned_off = d.file_off & ~(static_cast<uint64_t>(align) - 1u);
-        const size_t head_pad = static_cast<size_t>(d.file_off - aligned_off);
-        const size_t read_len = ((head_pad + d.body_bytes + align - 1u) / align) * align;
-        const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
-        auto req = strata::core::StreamExpertReq::make_contiguous_split(
-            key, layer, gen, -1, nullptr, 0, aligned_off, read_len, dn_split, align);
-        sched_.enqueue_prefetch(std::move(req));
+        const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
+        const size_t head_pad = segmented ? 0u : static_cast<size_t>(d.file_off - aligned_off);
+        const size_t read_len = segmented ? d.body_bytes : ((head_pad + d.body_bytes + align - 1u) / align) * align;
+        if (segmented) {
+            auto req = strata::core::StreamExpertReq::make_three_proj(
+                key, layer, gen, -1, nullptr, d.spans, d.body_bytes);
+            sched_.enqueue_prefetch(std::move(req));
+        } else {
+            const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
+            auto req = strata::core::StreamExpertReq::make_contiguous_split(
+                key, layer, gen, -1, nullptr, 0, aligned_off, read_len, dn_split, align);
+            sched_.enqueue_prefetch(std::move(req));
+        }
     }
 
     /// Insert an expert copied back from VRAM (full-duplex D2H copyback) directly into an unpinned slot!
@@ -510,9 +578,10 @@ private:
         const int key = static_cast<int>(key64);
         if (key < 0 || static_cast<size_t>(key) >= descs_.size()) return false;
         const auto& d = descs_[static_cast<size_t>(key)];
+        const bool segmented = d.n_spans == 3;
         const size_t align = std::max<size_t>(4096u, sector_align_);
-        const uint64_t aligned_off = d.file_off & ~(static_cast<uint64_t>(align) - 1u);
-        const size_t head_pad = static_cast<size_t>(d.file_off - aligned_off);
+        const uint64_t aligned_off = segmented ? 0u : (d.file_off & ~(static_cast<uint64_t>(align) - 1u));
+        const size_t head_pad = segmented ? 0u : static_cast<size_t>(d.file_off - aligned_off);
 
         std::lock_guard<std::mutex> lk(mu_);
         if (where_.find(key) != where_.end()) return false;  // already present
@@ -535,6 +604,10 @@ private:
         where_[key] = slot;
         out_slot = slot;
         out_dst  = pool_ + static_cast<size_t>(slot) * slot_stride_;
+        if (segmented) {
+            std::memset(out_dst, 0, d.body_bytes);
+            if (d.prefix_bytes) std::memcpy(out_dst, d.prefix.data(), d.prefix_bytes);
+        }
         return true;
     }
 
@@ -599,6 +672,7 @@ private:
     bool custom_alloc_ = false;
     AllocFn alloc_fn_;
     FreeFn  free_fn_;
+    ReadChunkFn source_read_fn_;
 
 #ifdef _WIN32
     HANDLE h_ = INVALID_HANDLE_VALUE;
