@@ -450,6 +450,8 @@ static void quick() {
     { Case c; c.name = "n_kv capped by q_pos + 1 (decode-equivalent window)"; c.pos_window = true; c.qcap = true; c.window = 0; c.L = 900; c.T = 6; go(c); }
     { Case c; c.name = "slot bitmask, dense"; c.mask = true; c.L = 1200; c.T = 3; go(c); }
     { Case c; c.name = "slot bitmask + sparse list + window (f16)"; c.type = MlaCacheType::kF16; c.mask = true; c.n_sel = 150; c.pos_window = true; c.L = 1300; c.T = 3; go(c); }
+    { Case c; c.name = "window=40 deep in a long cache (tile skipping)"; c.pos_window = true; c.window = 40; c.L = 3000; c.T = 5; go(c); }
+    { Case c; c.name = "window=40, f16, paged, mask"; c.type = MlaCacheType::kF16; c.pos_window = true; c.window = 40; c.page_size = 32; c.mask = true; c.L = 2500; c.T = 3; go(c); }
     { Case c; c.name = "kv_pos + window=100"; c.pos_window = true; c.L = 1100; c.T = 4; go(c); }
     { Case c; c.name = "n_kv per-query device array"; c.nkv_dev_array = true; c.L = 1000; c.T = 8; go(c); }
     { Case c; c.name = "n_kv device scalar"; c.nkv_dev_scalar = true; c.L = 1000; c.T = 2; go(c); }

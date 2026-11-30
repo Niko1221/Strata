@@ -258,7 +258,7 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
 
 // ---------------------------------------------------------------------------------------------------------------- the fast fp32 kernel
 constexpr size_t fast_smem_bytes(int rm) {
-    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4;
+    return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 8;
 }
 
 template <int RM, int SR, int CT>
@@ -270,6 +270,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     float* Ps = Ss + RM * kBN;                        // [16][RM] probabilities
     float* Corr = Ps + kBN * RM;                      // [RM]
     int* Prow = reinterpret_cast<int*>(Corr + RM);    // [2][16]
+    int* Pany = Prow + 2 * kBN;                       // [2] does the tile have a visible row
     constexpr int RP = RM / 4;                        // rows per thread in the PV phase
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
@@ -304,7 +305,12 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             }
             *reinterpret_cast<float4*>(Qs + r * kW + c * 4) = v;
         }
-        if (tid < kBN) Prow[tid] = resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end);
+        if (tid < 32) {
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end) : -1;
+            if (tid < kBN) Prow[tid] = pr;
+            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+            if (tid == 0) Pany[0] = any != 0u ? 1 : 0;
+        }
         __syncthreads();
     }
     Loader<CT> ld;
@@ -317,10 +323,17 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
         const int jn = tile_start(tau + 1);
         const bool has_next = jn < end;
-        if (tid < kBN && has_next) Prow[(buf ^ 1) * kBN + tid] = resolve_row(a, t, nkv, qpos, jn + tid, end);
+        if (tid < 32 && has_next) {
+            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
+            if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
+            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+            if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+        }
         __syncthreads();  // A: Cs holds this tile, Prow of the next tile is visible
-        if (has_next) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
+        const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
+        if (nxt_valid) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
 
+        if (cur_valid) {
         // ---- scores: warp w -> rows [rgi*SR, +SR) x keys [kgi*4, +4); lanes split the 576-wide dot
         {
             const int rgi = w >> 2, kgi = w & 3;
@@ -436,8 +449,9 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
                 }
             }
         }
+        }
         __syncthreads();  // D
-        if (has_next) ld.commit(Cs, tid);
+        if (nxt_valid) ld.commit(Cs, tid);
     }
 
     // ---- epilogue
