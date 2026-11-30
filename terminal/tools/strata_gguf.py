@@ -1,7 +1,6 @@
 """tools/strata_gguf.py - Strata's own GGUF reader and writer for the preparation tools (replaces llama.cpp's gguf-py in them).
 
-It covers what the tools use, with gguf-py's names so a tool runs on either (see tools/_paths.py gguf_lib(); STRATA_GGUF_PY still selects
-the vendored gguf-py for two releases):
+It covers what the tools use, with gguf-py's names so a tool written for either runs on it (see tools/_paths.py gguf_lib()):
 
     GGMLQuantizationType, GGML_QUANT_SIZES, GGUFValueType, GGUF_MAGIC, GGUF_VERSION, GGUF_DEFAULT_ALIGNMENT
     quant_shape_to_byte_shape / quant_shape_from_byte_shape

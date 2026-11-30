@@ -57,9 +57,10 @@ class ConfigureLine(unittest.TestCase):
         bat = (ROOT.parent / "tools" / "packaging" / "build_vision_windows.bat").read_text(encoding="utf-8")
         self.assertIn('set "ARCHS=%s"' % want, bat)
 
-    def test_extra_arguments_come_last_and_the_override_is_named(self):
-        got = B.configure_args(Path("S"), Path("Bd"), "cuda13", CUDA13, ["-DSTRATA_WINDOW_MAX_T=16"], ggml_dir="C:\\ref\\llama.cpp")
-        self.assertEqual(got[-3:], ["-DSTRATA_GGML_DIR=C:/ref/llama.cpp", "-DSTRATA_KEEP_SYMBOLS=ON", "-DSTRATA_WINDOW_MAX_T=16"])
+    def test_extra_arguments_come_last(self):
+        got = B.configure_args(Path("S"), Path("Bd"), "cuda13", CUDA13, ["-DSTRATA_WINDOW_MAX_T=16"])
+        self.assertEqual(got[-2:], ["-DSTRATA_KEEP_SYMBOLS=ON", "-DSTRATA_WINDOW_MAX_T=16"])
+        self.assertEqual([a for a in got if "GGML" in a], [])   # no ggml option reaches a release configure line
         self.assertEqual([a for a in got if "MMQ" in a], [])   # 0.2.16: no MMQ option exists any more
 
     def test_an_arch_override_keeps_ptx_for_the_last(self):
