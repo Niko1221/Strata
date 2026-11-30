@@ -38,7 +38,7 @@ struct Ling32Engine::Impl {
     GpuModel& m;
     const Cfg& c;
     cudaStream_t st = nullptr, la = nullptr, st2 = nullptr;
-    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr, ev_sh = nullptr;
     float* ysh = nullptr;   // shared expert output when it runs on st2
     int Nmax = 0, D = 0, C = 0, Kmax = 0;
     // activations
@@ -118,6 +118,7 @@ struct Ling32Engine::Impl {
         cu(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking), "stream", err);
         cu(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "event", err);
         cu(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming), "event", err);
+        cu(cudaEventCreateWithFlags(&ev_sh, cudaEventDisableTiming), "event", err);
         Nmax = o.max_tokens;
         D = c.D;
         C = c.kda_channels();
@@ -215,6 +216,8 @@ struct Ling32Engine::Impl {
         if (st2) cudaStreamDestroy(st2);
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
+        if (ev_sh) cudaEventDestroy(ev_sh);
+        ev_sh = nullptr;
         st2 = nullptr; ev_fork = ev_join = nullptr;
         if (h_pos) { cudaFreeHost(h_pos); h_pos = nullptr; }
         for (int r = 0; r < kRing; ++r) { f(snap[r]); if (snap_ready[r]) cudaEventDestroy(snap_ready[r]); if (snap_done[r]) cudaEventDestroy(snap_done[r]); }
@@ -314,8 +317,9 @@ struct Ling32Engine::Impl {
         Act ah{};
         if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
         const cudaStream_t main_st = st;
-        // branch A (st2 when dual): shared expert (S8_K on the plain activation, no FWHT) and the FWHT-128 of the routed experts' input
-        auto branch_a = [&]() {
+        // branch A (st2 when dual): the FWHT-128 of the routed experts' input first (the routed GEMMs wait for it), then the shared expert (S8_K on the plain activation, no FWHT)
+        auto fwht_part = [&]() { ah = make_act(cur, N, D, true, 1, rq8 ? 1 : 0); };
+        auto shared_part = [&]() {
             Act a = make_act(cur, N, D, false, 0);
             if (!fused_gu(M.sh_gate, M.sh_up, a, N, c.shared_limit(il), this->a, c.I_shared)) {
                 gemv(M.sh_gate, a, N, g, c.I_shared, false);
@@ -325,9 +329,15 @@ struct Ling32Engine::Impl {
             Act b = make_act(this->a, N, c.I_shared, false, 0);
             gemv(M.sh_down, b, N, dual ? ysh : x, D, !dual);
             mark(L_SHARED);
-            ah = make_act(cur, N, D, true, 1, rq8 ? 1 : 0);
         };
-        if (dual) { st = st2; branch_a(); st = main_st; cudaEventRecord(ev_join, st2); }
+        if (dual) {
+            st = st2;
+            fwht_part();
+            cudaEventRecord(ev_join, st2);
+            shared_part();
+            cudaEventRecord(ev_sh, st2);
+            st = main_st;
+        }
         // branch B (st): router
         gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
         gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
@@ -337,7 +347,7 @@ struct Ling32Engine::Impl {
         }
         mark(L_ROUTER);
         if (dual) cudaStreamWaitEvent(st, ev_join, 0);
-        else branch_a();
+        else { shared_part(); fwht_part(); }
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
         const int base = (il - c.first_k_dense) * c.n_exp;
@@ -352,6 +362,7 @@ struct Ling32Engine::Impl {
         gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
         if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
         else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
+        if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
         gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
         mark(L_MOE_DN);
     }
