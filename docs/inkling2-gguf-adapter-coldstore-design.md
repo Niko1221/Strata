@@ -4,7 +4,7 @@ Status: implementation design for the follow-up to the CUDA managed-memory work.
 
 ## Scope
 
-Add a bounded cold-expert tier for GGUF-backed Inkling 2 models, initially limited to lossless `GGUF_RAW` expert bodies. The immediate target is the original Inkling 2 Mini GSQ-RCO IQ2_S GGUF. The source GGUF must remain byte-for-byte unchanged.
+Add a bounded cold-expert tier for GGUF-backed Inkling 2 models, initially limited to lossless `GGUF_RAW` expert bodies and the single-GPU CUDA path. The immediate target is the original Inkling 2 Mini GSQ-RCO IQ2_S GGUF. Multi-GPU/EP2/layer-split and NVFP4-repack paths remain on their existing implementations. The source GGUF must remain byte-for-byte unchanged.
 
 Keep this work separate from the CUDA managed-trunk change and from the native `.strata` file-offset reader. Do not change RCO kernels, routing, prefill, decode, or model quantization.
 
@@ -34,9 +34,9 @@ Keep this work separate from the CUDA managed-trunk change and from the native `
 
 - Enforce the host-expert RAM cap rather than logging it as a soft warning and allocating the full `uh` arena anyway.
 - Preserve the existing GPU and peer-GPU placement decisions.
-- For an explicit SSD request, place eligible GGUF_RAW experts that do not fit the permitted host arena in the adapter-backed cold tier. Do not silently allocate an unbounded host arena.
-- Without an enabled cold tier, fail clearly if the host arena requirement exceeds the configured/available cap; do not bypass the guard.
-- The cold ring must satisfy `pool_bytes() <= budget_bytes`. If the budget cannot hold the operational minimum of 16 expert slots, reject initialization with a clear error instead of silently allocating 16 slots beyond budget.
+- With `--ssd-experts`, or when the permitted host arena reaches its RAM cap, place eligible GGUF_RAW experts in the adapter-backed cold tier. Do not silently allocate an unbounded host arena.
+- If an expert cannot use the lossless raw-copy cold path (for example, it requires NVFP4 repacking) and does not fit the host cap, fail clearly; do not bypass the guard.
+- The cold ring must satisfy `pool_bytes() <= budget_bytes`. If the budget cannot hold the operational minimum of 16 expert slots, reject initialization with a clear error instead of silently allocating 16 slots beyond budget. The adapter-backed reader uses a bounded pinned ring and never treats GGUF virtual offsets as physical file offsets.
 - Keep NVFP4-to-SF4 repacking on the existing path until a separately tested streaming transform exists. Do not route transformed NVFP4 bodies through a raw-copy callback.
 
 ## Required tests
