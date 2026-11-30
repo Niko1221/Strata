@@ -63,6 +63,26 @@ struct Layer {
     MoeLayer moe;
 };
 
+// The DFly-L5-B8 drafter (model.dfly.* of Section 1 and the 64K screen head of Section 2).  S4_K matrices stay S4_K on the device (gemv_sk); the small ones are
+// widened to float32, kv_b_proj is split into wk [H, nope, kv_lora] / wv [H, v, kv_lora] (float32, absorbed attention).
+struct DflyLayerW {
+    DevMat cond, q, kva, dense, gate, up, down;
+    const float *ln1 = nullptr, *ln2 = nullptr, *kvln = nullptr;
+    const float* g = nullptr;      // [H, D]
+    const float *wk = nullptr, *wv = nullptr;
+};
+struct DflyWeights {
+    bool loaded = false;
+    static constexpr int kLayers = 5;
+    int n_taps = 5, B = 8, inter = 0, Vs = 0;
+    std::vector<int> taps;         // target layers
+    DevMat fc, eh, hc_gate, hc_up, hc_down, screen;   // fc [D, n_taps*D], eh [D, 2D], hc_* , screen [Vs, D]
+    const float *fc_b = nullptr, *w_fuse = nullptr, *enorm = nullptr, *hnorm = nullptr, *slot = nullptr, *hc_z = nullptr, *hc_e = nullptr, *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
+    const float* cond_norms[kLayers] = {};
+    const int32_t* screen_ids = nullptr;   // [Vs] token ids of the screen head's rows
+    DflyLayerW L[kLayers];
+};
+
 struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
     bool load_dfly = false;            // the 80 model.dfly.* tensors of the drafter (P3)
@@ -95,7 +115,8 @@ public:
     const uint8_t* const* d_slab_ptrs = nullptr;  // device table [(il - first_k) * E + eid] -> slab address (always filled after load when the experts are loaded)
     bool experts_mapped = false;       // the slabs are the file's pages (LoadOptions::map_experts)
     std::vector<uint16_t> rank_to_eid, eid_to_rank;  // Section 2 rank map [n_moe, E]
-    std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // model.dfly.* raw (LoadOptions::load_dfly)
+    std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // (unused since DflyWeights)
+    DflyWeights dfl;                   // the drafter (LoadOptions::load_dfly)
 
     // what load() did
     uint64_t trunk_bytes = 0, expert_bytes = 0, mla_split_bytes = 0, lookahead_bytes = 0, trunk_tensors_loaded = 0, trunk_tensors_skipped = 0;
