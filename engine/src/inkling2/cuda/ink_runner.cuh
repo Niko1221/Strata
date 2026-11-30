@@ -2255,12 +2255,20 @@ struct InkCudaModel {
             bool any_repack = false;
             for (int r = 0; r < E; ++r) {
                 const int di = il * E + r;
+                if (target_tier[di] == 3) {
+                    const auto& e = dir[di];
+                    layer_dn_off[r] = e.dn_offset;
+                    layer_gu_code[r] = e.gu_code_id;
+                    layer_dn_code[r] = e.dn_code_id;
+                    continue;
+                }
                 if (need_sf4_repack[di]) any_repack = true;
             }
             if (any_repack) {
                 std::vector<std::vector<uint8_t>> raw_bodies(E);
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
+                    if (target_tier[di] == 3) continue;
                     if (!mf.read_expert_body(di, raw_bodies[r], err)) return false;
                 }
                 std::atomic<int> next_r{0};
@@ -2277,6 +2285,7 @@ struct InkCudaModel {
                             if (r >= E || !par_ok.load(std::memory_order_relaxed)) break;
                             const int di = il * E + r;
                             const auto& e = dir[di];
+                            if (target_tier[di] == 3) continue;
                             if (need_sf4_repack[di]) {
                                 uint32_t new_dn = 0;
                                 std::string lerr;
@@ -2306,6 +2315,12 @@ struct InkCudaModel {
                 for (int r = 0; r < E; ++r) {
                     const int di = il * E + r;
                     const auto& e = dir[di];
+                    if (target_tier[di] == 3) {
+                        layer_dn_off[r] = e.dn_offset;
+                        layer_gu_code[r] = e.gu_code_id;
+                        layer_dn_code[r] = e.dn_code_id;
+                        continue;
+                    }
                     if (!mf.read_expert_body(di, layer_bodies[r], err)) return false;
                     layer_dn_off[r] = e.dn_offset;
                     layer_gu_code[r] = e.gu_code_id;
@@ -2353,7 +2368,7 @@ struct InkCudaModel {
                     d1.body_off = dst_off[di]; d1.tier = 0;
                     layer_has_peer[il] = true;
                     mark_info(moe_info_peer[il], layer_gu_code[r], layer_dn_code[r]);
-                } else {
+                } else if (target_tier[di] == 2) {
                     uint8_t* hdst = h_arena_base + dst_off[di];
                     std::memcpy(hdst, body.data(), body.size());
                     hybrid.host_meta[key].body       = hdst;
@@ -2374,6 +2389,19 @@ struct InkCudaModel {
                             d0.tier = 0;
                         }
                     }
+                } else {
+                    // The body is supplied on demand by the GGUF adapter-backed ColdStore ring.
+                    hybrid.host_meta[key].body       = nullptr;
+                    hybrid.host_meta[key].body_bytes = gguf_stream_descs[static_cast<size_t>(di)].body_bytes;
+                    hybrid.host_meta[key].dn_off     = layer_dn_off[r];
+                    hybrid.host_meta[key].gu_code    = layer_gu_code[r];
+                    hybrid.host_meta[key].dn_code    = layer_dn_code[r];
+                    hybrid.host_meta[key].cold_ssd   = true;
+                    hybrid.orig_host_off[key]        = 0;
+                    d0.body_off = 0; d0.tier = 2;
+                    d1.body_off = 0; d1.tier = 3;
+                    layer_has_host[il] = true;
+                    mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
                 }
                 h_exp0[key] = d0;
                 h_exp1[key] = d1;
@@ -2381,14 +2409,31 @@ struct InkCudaModel {
             if (moe_info[il].has_gguf) {   // one ggml type pair for the whole layer -> the type-specialised decode kernels
                 uint32_t gt = 0, dt = 0; bool uni = true, first = true;
                 for (int r = 0; r < E; ++r) {
-                    if (layer_gu_code[r] != FMT_GGUF_RAW || layer_bodies[r].size() < sizeof(InkGgufExpertHeader)) { uni = false; break; }
+                    const int di = il * E + r;
+                    if (layer_gu_code[r] != FMT_GGUF_RAW) { uni = false; break; }
                     InkGgufExpertHeader gh{};
-                    std::memcpy(&gh, layer_bodies[r].data(), sizeof(gh));
+                    if (target_tier[di] == 3) {
+                        std::memcpy(&gh, gguf_stream_descs[static_cast<size_t>(di)].prefix.data(), sizeof(gh));
+                    } else {
+                        if (layer_bodies[r].size() < sizeof(InkGgufExpertHeader)) { uni = false; break; }
+                        std::memcpy(&gh, layer_bodies[r].data(), sizeof(gh));
+                    }
                     if (first) { gt = gh.gu_type; dt = gh.dn_type; first = false; }
                     else if (gh.gu_type != gt || gh.dn_type != dt) { uni = false; break; }
                 }
                 if (uni && !first) { moe_info[il].gguf_gu_t = gt; moe_info[il].gguf_dn_t = dt; }
             }
+        }
+        if (hybrid.cold_store) {
+            std::vector<int> preload_keys;
+            preload_keys.reserve(n_ssd_experts);
+            for (uint16_t di : order) {
+                if (target_tier[di] == 3) {
+                    const int il = static_cast<int>(di) / man.c.n_experts;
+                    preload_keys.push_back(il * man.c.n_experts + dir[di].expert_id);
+                }
+            }
+            hybrid.cold_store->start_idle_preloader(std::move(preload_keys));
         }
         INK_CK(cudaSetDevice(primary_gpu));
         if (n_host_experts > 0) {
