@@ -1,4 +1,7 @@
 #include "pgemm/prompt_gemm.hpp"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <set>
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
