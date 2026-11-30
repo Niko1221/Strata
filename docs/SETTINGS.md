@@ -144,10 +144,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_NUMA` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_PREFILL_CAP` | number | NVIDIA and AMD | - |
 | `STRATA_INK_R9700` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
-| `STRATA_INK_R9700_ASYNC_CKPT` | text | AMD | - |
+| `STRATA_INK_R9700_ASYNC_CKPT` | on / off | AMD | - |
 | `STRATA_INK_R9700_BSPEC_K` | text | AMD | - |
-| `STRATA_INK_R9700_CAND` | on / off | AMD | - |
-| `STRATA_INK_R9700_CHUNK` | text | AMD | - |
+| `STRATA_INK_R9700_CAND` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_INK_R9700_CHUNK` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_R9700_CODA_SF4` | text | AMD | - |
 | `STRATA_INK_R9700_DF2_FAST` | on / off | AMD | - |
 | `STRATA_INK_R9700_EXACT` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |

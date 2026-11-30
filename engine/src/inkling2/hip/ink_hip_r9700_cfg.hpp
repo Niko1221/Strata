@@ -1,7 +1,7 @@
 // engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp
 // Configuration & strict per-ordinal hardware gate for AMD Radeon AI PRO R9700 32GB (gfx1201).
-// The master switch STRATA_INK_R9700 is ON by default (kDefaultOn = true): a verified R9700 then runs the 0.2.23 set (FP8 prompt rows, fused RelPos attention, chunk 8192, the
-// shipped DFlash 2 and MoE kernels). The fast kernel set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384) is opt-in:
+// The master switch STRATA_INK_R9700 is ON by default (kDefaultOn = true): a verified R9700 then runs the 0.2.23 set (FP8 prompt rows, fused RelPos attention, chunk 8192 at 1..4 slots and
+// 512 above that (with a VRAM guard), the shipped DFlash 2 and MoE kernels, no candidate rows). The fast kernel set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384) is opt-in:
 // --fast-kernels, STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 written out (the older name); answers differ slightly. STRATA_INK_R9700=0 turns every R9700 kernel off
 // (zero HIP calls, zero behavior change), STRATA_INK_R9700_EXACT=1 is the lossless form. Every other card refuses silently. Each sub-switch has its own default, written in
 // resolve_config(): the second argument of parse_env_truthy is true (on by default), false (opt-in) or F (on in the fast kernel set only). "FAST only" on a field below
@@ -47,7 +47,7 @@ struct Config {
     bool kcoal_moe = false;      // FAST only: hybrid K-coalesced m_e<=8 active-expert MoE + per-32 FP8 WMMA MoE
     bool q4_screen = false;      // FAST only: full-200K Q4_g32 unembed screen (2 candidates per 832-id slice, 512 in all) + S6_K rescore of those. Greedy rows and drafting only: a sampling row takes the exact rows
     bool df2_fast = false;       // FAST only: R9700 DFlash 2 fast path (concat wg/wu, v_perm SF4, Q4 head, C64 batch)
-    int  prefill_chunk = 0;      // FAST prefill chunk: 16384 for one user (was 8192 in 0.2.23), 2048 for --parallel 2.. unless STRATA_INK_R9700_CHUNK is set (then up to 16384 at >= 16). EXACT: 0 = the baseline 512
+    int  prefill_chunk = 0;      // FAST prefill chunk: 16384 for one user (was 8192 in 0.2.23), 2048 for --parallel 2.. unless STRATA_INK_R9700_CHUNK is set (then up to 16384 at >= 16). DEFAULT set: 8192 / 2048 at 1 / 2..4 slots, 512 above 4 (backend rule, VRAM guard after the load). EXACT: 0 = the baseline 512
     int  bspec_k = 2;            // Batched C64 lookahead K in {1, 2}
     bool fast_kernels = false;   // The opt-in fast kernel set was asked for (--fast-kernels / STRATA_INK_FAST_KERNELS=1, or STRATA_INK_R9700=1 as its older name): the six switches below default to ON
     bool v2 = false;             // The new fast code paths (ink_hip_r9700_v2.hip.h) may run: fast_kernels, or one of Q8_TRUNK / GQA4 / KCOAL_MOE / Q4_SCREEN / DF2_FAST / CODA_SF4 set to 1 by hand
@@ -74,8 +74,9 @@ inline int parse_env_int(const char* name, int default_val) noexcept {
 
 // The master switch is on by default for a verified R9700 (gfx1201, >= 28 GiB, name R9700; every other card refuses silently); STRATA_INK_R9700=0 turns it off, STRATA_INK_R9700_EXACT=1 asks
 // for the exact form. What the DEFAULT set contains (the 0.2.23 set): the FP8 trunk and FP8 MoE for prompt rows only (the layers the drafter taps and the drafter's window before the prompt's
-// end stay exact; STRATA_INK_R9700_FP8_TAIL defaults to 2304), the fused RelPos attention, prefill chunk 8192 (512 per step at 16 and more users, 2048 at 2..15), exact verify rows for
-// the drafter. Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in. The FAST KERNEL SET (--fast-kernels, STRATA_INK_FAST_KERNELS=1, STRATA_INK_R9700=1) adds Q8_TRUNK, GQA4,
+// end stay exact; STRATA_INK_R9700_FP8_TAIL defaults to 2304), the fused RelPos attention, prefill chunk 8192 at one slot, 2048 at 2..4, and 512 per step at 5 and more (the backend's rule, which
+// also drops the big chunk to 512 when the free VRAM after start-up is under its extra scratch plus 2 GiB; a written-out STRATA_INK_R9700_CHUNK always wins), exact verify rows for
+// the drafter, no on-GPU candidate rows (CAND: opt-in here, on in the fast set). Everything else (FIXED_SWA, NT_MALL, ASYNC_CKPT, FP8 decode rows) is opt-in. The FAST KERNEL SET (--fast-kernels, STRATA_INK_FAST_KERNELS=1, STRATA_INK_R9700=1) adds Q8_TRUNK, GQA4,
 // KCOAL_MOE, Q4_SCREEN, DF2_FAST and CODA_SF4 (each of them can also be switched on by hand), prefill chunk 16384 (2048 at 2 and more users; STRATA_INK_R9700_CHUNK set explicitly is honored up to
 // 16384) and FP8_TAIL 0 (the drafter's tap window then reads FP8 prompt rows too). STRATA_INK_R9700_FP8_TRUNK does nothing while the Q8 trunk is built (its BF16 weights are freed).
 inline constexpr bool kDefaultOn = true;
@@ -183,7 +184,9 @@ inline Config resolve_config(int dev, bool ep2_active, int peer_dev) noexcept {
     // so it changes tokens. Off in EXACT (measured on p620: EXACT with it differs from off on 3 of 4 prompts, without it on 0 of 4); STRATA_INK_R9700_ASYNC_CKPT=1 forces it.
     // With DFlash 2 it also changed code/prose tokens and lowered code decode by 12% (only-X matrix): off in both modes, STRATA_INK_R9700_ASYNC_CKPT=1 still enables it.
     cfg.async_ckpt     = detail::parse_env_truthy("STRATA_INK_R9700_ASYNC_CKPT", false);
-    cfg.cand_rows      = detail::parse_env_truthy("STRATA_INK_R9700_CAND", true);
+    // On-GPU top-128 candidate rows: ON in the fast kernel set (and in EXACT, unchanged), OFF in the 0.2.23 default set. Measured on p620 (DFlash 2, prompts_many, 3 rounds): with it the default set
+    // decodes 1.6% slower than base 8db8753d5, and the tokens are the same with it on and off (36 of 36). STRATA_INK_R9700_CAND=1 turns it on by hand.
+    cfg.cand_rows      = detail::parse_env_truthy("STRATA_INK_R9700_CAND", F || cfg.exact);
 
     // Lossy features (STRICTLY OFF in EXACT mode, ON by default in FAST mode unless sub-switch=0):
     if (!cfg.exact) {

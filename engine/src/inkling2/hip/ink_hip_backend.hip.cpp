@@ -836,8 +836,31 @@ public:
             if (rcfg.enabled) {
                 r9700_ = std::make_unique<r9700::R9700State>();
                 r9700_->cfg = rcfg;
-                if (opts.parallel >= 16) {
-                    if (r9700_->cfg.exact || !r9700_->cfg.v2) {   // EXACT and the 0.2.23 default (no fast kernel set): 512 per step at 16+ users, as in 0.2.23
+                // The DEFAULT set (the 0.2.23 set: not EXACT, no fast kernel set) has a memory-safe chunk rule (owner 2026-11-30, measured on p620 at 32K prompts):
+                //  - STRATA_INK_R9700_CHUNK written out: honored (up to 16384), no rule, no guard.
+                //  - more than 4 parallel slots (P=8 was not measured, so 5..7 count as high): 512 per step, the 0.2.23 behavior. The big chunk gave no speed there (P=16: 1277 s against 1275 s) and
+                //    cost VRAM (31.81 GiB of a 31.86 GiB card at P=16 in one run).
+                //  - 1..4 slots: the big chunk (8192 at one slot, 2048 at 2..4: prompts read 1.74x faster than 0.2.23), unless the VRAM guard below (after the load) says the card is too full.
+                const bool r9700_default_set = !r9700_->cfg.exact && !r9700_->cfg.v2;
+                const bool r9700_chunk_explicit = r9700::detail::env_set("STRATA_INK_R9700_CHUNK");
+                if (r9700_default_set && rcfg.prefill_chunk > 0) {
+                    if (r9700_chunk_explicit) {
+                        r9700_->cfg.prefill_chunk = rcfg.prefill_chunk;
+                        guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, rcfg.prefill_chunk);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step: STRATA_INK_R9700_CHUNK written out wins over the default rule\n", rcfg.prefill_chunk);
+                    } else if (opts.parallel > 4) {
+                        r9700_->cfg.prefill_chunk = std::min(rcfg.prefill_chunk, 512);
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (default rule: more than 4 parallel slots, as 0.2.23; STRATA_INK_R9700_CHUNK=N written out or --fast-kernels changes it)\n");
+                    } else {
+                        const int big = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
+                        r9700_->cfg.prefill_chunk = big;
+                        guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, big);
+                        if (big > 512) r9700_chunk_pending_ = big;   // the VRAM guard decides after the load, where the free VRAM is known; it logs the mode
+                        else std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule)\n", big);
+                    }
+                } else if (opts.parallel >= 16) {
+                    if (r9700_->cfg.exact || !r9700_->cfg.v2) {   // EXACT: 512 per step at 16+ users, as in 0.2.23
                         r9700_->cfg.prefill_chunk = std::min(r9700_->cfg.prefill_chunk, 512);
                         guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
                     } else {
@@ -2274,7 +2297,29 @@ public:
                                      tight_chunk, post_free / 1048576.0);
                     }
                 }
+                // R9700 default-set VRAM guard: the big prefill chunk needs more scratch than the 512 one (measured 5.66 GiB at chunk 8192, one slot, 32K prompt: peak 26.21 against 20.55 GiB;
+                // about 0.9 GiB at chunk 2048 and 4 slots). Keep it only when the free VRAM after start-up covers that extra scratch (5.7 GiB scaled by the extra tokens) plus 2 GiB.
+                if (r9700_ && r9700_chunk_pending_ > 0) {
+                    const int big = r9700_chunk_pending_;
+                    r9700_chunk_pending_ = 0;
+                    const double free_gib = static_cast<double>(post_free) / 1073741824.0;
+                    const double need_gib = 5.7 * static_cast<double>(big - 512) / (8192.0 - 512.0) + 2.0;
+                    if (free_gib < need_gib) {
+                        r9700_->cfg.prefill_chunk = 512;
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides)\n",
+                                     free_gib, big, need_gib);
+                    } else {
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB)\n",
+                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib);
+                    }
+                }
             }
+        }
+        if (r9700_ && r9700_chunk_pending_ > 0) {   // free VRAM could not be read: keep the big chunk, say so
+            std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, free VRAM not readable)\n",
+                         r9700_chunk_pending_, opts.parallel, opts.parallel == 1 ? "" : "s");
+            r9700_chunk_pending_ = 0;
         }
         const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
 
@@ -14546,6 +14591,7 @@ private:
     uint64_t tctx_graph_gen_[9]{};
     int tctx_graph_B_[9]{};
     std::unique_ptr<r9700::R9700State> r9700_;
+    int r9700_chunk_pending_ = 0;   // default-set big prefill chunk waiting for the VRAM guard after the load (0: decided)
     std::unique_ptr<StrixHaloState> halo_;
 };
 
