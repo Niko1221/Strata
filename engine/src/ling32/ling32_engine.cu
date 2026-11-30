@@ -823,7 +823,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     I.sp = p;
     I.sB = std::min(p.block, m_->dfl.B);
     if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
-    if (opt.lookahead || opt.capture || provider_) { err = "speculative decoding is not combined with lookahead / capture / an expert provider yet"; return false; }
+    if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
     I.tap_at.assign(c.n_layers, -1);
     const int nt = static_cast<int>(m_->dfl.taps.size());
     for (int j = 0; j < nt; ++j) I.tap_at[m_->dfl.taps[j]] = j;
@@ -906,7 +906,9 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
         cudaStreamSynchronize(I.st);
     }
     I.set_pos(pos_);
-    const bool use_graph = opt.cuda_graph;
+    if (provider_) provider_->begin_forward(N);
+    I.la_enabled = opt.lookahead;
+    const bool use_graph = opt.cuda_graph && !opt.lookahead && !provider_;
     bool done = false;
     if (use_graph) {
         const long key = (1L << 40) + static_cast<long>(N) * 64 + Knext;
@@ -930,6 +932,9 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     }
     if (!done) I.enqueue_cycle(N, Knext);
     const cudaError_t e = cudaStreamSynchronize(I.st);
+    I.la_enabled = false;
+    if (opt.lookahead && e == cudaSuccess) I.finish_lookahead(N);
+    if (provider_) provider_->end_forward();
     if (e != cudaSuccess) { err = std::string("spec_cycle: ") + cudaGetErrorString(e); return false; }
     const cudaError_t e2 = cudaGetLastError();
     if (e2 != cudaSuccess) { err = std::string("spec_cycle: ") + cudaGetErrorString(e2); return false; }
