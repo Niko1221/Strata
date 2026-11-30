@@ -8,6 +8,9 @@
 #include <mma.h>
 #endif
 
+#include <algorithm>
+#include <map>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 
@@ -349,6 +352,11 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
     }
 }
 
+#if defined(STRATA_USE_HIP)
+#define W2_SUNROLL 4
+#include "ling32_wmma2.inc"
+#endif
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ host launchers
@@ -376,6 +384,10 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
     static_assert(Stage<CODE>::kStages * Stage<CODE>::kBytes + 3 * kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging + tile area");
 #else
     static_assert(2 * Stage<CODE>::kBytes >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area");
+#endif
+#if defined(STRATA_USE_HIP)
+    static const bool v2 = [] { const char* e = std::getenv("STRATA_L32_WMMA1"); return !(e && e[0] == '1'); }();   // STRATA_L32_WMMA1=1: the LDS-staged version 1
+    if (v2) { launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s); return; }
 #endif
     static bool attr = false;
     if (!attr) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr = true; }
