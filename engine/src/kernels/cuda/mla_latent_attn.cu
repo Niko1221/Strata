@@ -736,7 +736,7 @@ Chosen choose(const MlaLatentArgs& a) {
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0) ? 32 : 16;   // 32 heads a block in the single-plane mode when the head count allows (a function of the head count only: batch-invariant)
+            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0 && a.n_tok >= 8 && !a.bit_exact_per_query) ? 32 : 16;   // 32 heads a block pays off only with many query rows (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
