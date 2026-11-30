@@ -231,6 +231,33 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
             q0[u] = v0; q1[u] = v1; sc[u] = s;
         }
     }
+    __device__ __forceinline__ void commit_half(__half* Cs, int tid) {  // one fp16 plane: value = fp16(int8 * scale)
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    uint4* dst = reinterpret_cast<uint4*>(Cs + key * CS + c * 32);
+                    const float s = sc[u];
+                    const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t x = w[2 * j], y = w[2 * j + 1];
+                        uint4 o;
+                        __half2 h;
+                        h = __floats2half2_rn(q8_at(x, 0, s), q8_at(x, 1, s)); o.x = *reinterpret_cast<uint32_t*>(&h);
+                        h = __floats2half2_rn(q8_at(x, 2, s), q8_at(x, 3, s)); o.y = *reinterpret_cast<uint32_t*>(&h);
+                        h = __floats2half2_rn(q8_at(y, 0, s), q8_at(y, 1, s)); o.z = *reinterpret_cast<uint32_t*>(&h);
+                        h = __floats2half2_rn(q8_at(y, 2, s), q8_at(y, 3, s)); o.w = *reinterpret_cast<uint32_t*>(&h);
+                        dst[j] = o;
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(Cs + key * CS + kR + (c - 16) * 8) = q0[u];   // the rope key is fp16 already
+                }
+            }
+        }
+    }
     __device__ __forceinline__ void commit(float* Cs, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
@@ -689,7 +716,7 @@ Chosen choose(const MlaLatentArgs& a) {
         if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
-        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(a.type == MlaCacheType::kF16))) {
+        if (force == 0 && want_tc && mma_allowed(a) && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
             c.rm = 16;
         }
@@ -752,7 +779,7 @@ cudaError_t launch_fast(const DevArgs& d, MlaCacheType type, dim3 grid, cudaStre
 
 template <int CT, bool SPLIT>
 cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) {
-    const size_t sm = tc_smem_bytes(CT == 1);
+    const size_t sm = tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT));
     set_smem(mla_tc_kernel<CT, SPLIT>, sm);
     return launch_k(mla_tc_kernel<CT, SPLIT>, grid, dim3(kThreads), sm, st, pdl, d);
 }

@@ -49,12 +49,13 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t* a, uint3
 __device__ __forceinline__ int p_slot(int key) { return (key & 8) + ((key & 3) << 1) + ((key >> 2) & 1); }
 
 template <int CS> __device__ __forceinline__ void tc_commit(Loader<1, CS>& l, __half* c, int tid) { l.commit_raw(c, tid); }
+template <int CS> __device__ __forceinline__ void tc_commit(Loader<2, CS>& l, __half* c, int tid) { l.commit_half(c, tid); }
 template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, CS>& l, float* c, int tid) { l.commit(c, tid); }
 
 template <int CT, bool SPLIT>
 __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr bool F16C = (CT == 1);
+    constexpr bool F16C = (CT == 1) || (CT == 2 && !SPLIT);   // the key tile is fp16 in shared memory (an fp16 cache as loaded, or Q8_0 dequantised once into one plane)
     using E = typename CsType<F16C>::type;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     E* Cs = reinterpret_cast<E*>(smem_raw);                                              // [16][kTcCS]
