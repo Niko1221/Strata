@@ -6,11 +6,11 @@ Hakua / Strata は Windows でローカルモデルを使うためのデスク�
 
 ## Windows にインストール・上書きする
 
-Strata をタスクトレイから終了し、普段使っている Windows アカウントで x64 インストーラーを実行します。上書き後も、これまでのモデル保存先、チャット、設定を使えます。オフライン版には同じインストーラーと、標準・Inkling 用の CUDA エンジンが入っています。モデルの重みは別途入手してください。[Windows インストーラー](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) · [チェックサムとオフライン版](https://github.com/zapabob/Strata/releases/tag/v0.8.12) · [導入ガイド](docs/HAKUA_INSTALL.md)
+Strata をタスクトレイから終了し、普段使っている Windows アカウントで x64 インストーラーを実行します。上書き後も、これまでのモデル保存先、チャット、設定を使えます。オフライン版には同じインストーラーと、標準・Inkling 用の CUDA エンジンが入っています。モデルの重みは別途入手してください。[Windows インストーラー](https://github.com/zapabob/Strata/releases/download/v0.8.13/Strata-0.8.13-windows-x64-setup.exe) · [チェックサムとオフライン版](https://github.com/zapabob/Strata/releases/tag/v0.8.13) · [導入ガイド](docs/HAKUA_INSTALL.md)
 
 ## Inkling の CUDA 高速化
 
-公開前の 0.8.13 候補では、GPU 間のデータがシステムメモリを経由するときに一括転送を使います。RTX 5060 Ti と RTX 3080 の単体試験では、1トークン相当の転送時間の中央値が 466 µs から 130 µs に、512トークン相当では 68.10 ms から 59.86 ms になりました。別の実モデル試験では、fqoir 版 Inkling GGUF が両 GPU で Pagoda の実入力8,171トークンから中央のコードを正確に取得しました。入力処理は343、生成は43.67 tokens/s で、HTML は出力上限までに完成しませんでした。[測定条件](docs/HAKUA_RELEASE.md#0813-windows-candidate)
+0.8.13 では、GPU 間のデータがシステムメモリを経由するときに一括転送を使います。RTX 5060 Ti と RTX 3080 の単体試験では、1トークン相当の転送時間の中央値が 521 µs から 128 µs になりました。fqoir 版 Inkling GGUF では、適応型転送が `Evolved GPU 0/1 transfer` を記録し、8,171トークンの Pagoda 入力で最適化なしと同じ出力ハッシュになりました。KV を VRAM に確保した両 GPU では中央のコードを正確に取得し、入力処理 321.79、生成 31.01 tokens/s でした。RTX 5060 Ti 1枚では 506.90 と 47.13 tokens/s です。自動配置は両 GPU を保持し、CUDA Graph は別の KV 構成で捕获しました。HTML は 8,192 トークンの出力上限までに完成しませんでした。[測定条件](docs/HAKUA_RELEASE.md#0813-windows-candidate)
 
 ## モデルと会話コンテキストを選ぶ
 

@@ -6,11 +6,11 @@ Hakua / Strata is a Windows desktop app for running local language models. Use i
 
 ## Install or update on Windows
 
-Close Strata, including its tray icon, and run the Windows x64 installer under your usual Windows account. An update uses your existing model library, chats and settings. The offline bundle includes the installer and the standard and Inkling CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.12/Strata-0.8.12-windows-x64-setup.exe) · [Checksums and offline bundle](https://github.com/zapabob/Strata/releases/tag/v0.8.12) · [Installation guide](docs/HAKUA_INSTALL.md)
+Close Strata, including its tray icon, and run the Windows x64 installer under your usual Windows account. An update uses your existing model library, chats and settings. The offline bundle includes the installer and the standard and Inkling CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.13/Strata-0.8.13-windows-x64-setup.exe) · [Checksums and offline bundle](https://github.com/zapabob/Strata/releases/tag/v0.8.13) · [Installation guide](docs/HAKUA_INSTALL.md)
 
 ## CUDA acceleration for Inkling
 
-The unpublished 0.8.13 candidate groups transfers between split GPUs when they pass through system memory. In an isolated transfer test on an RTX 5060 Ti and RTX 3080, CUDA 13.5 cut the median time from 466 to 130 microseconds for one token's worth of state and from 68.10 to 59.86 milliseconds for 512 tokens' worth. A separate two-GPU run with the fqoir Inkling GGUF recovered the exact midpoint code from an 8,171-token Pagoda input at 343 input and 43.67 output tokens per second. The HTML was incomplete at the output limit. [Measurement conditions](docs/HAKUA_RELEASE.md#0813-windows-candidate)
+0.8.13 groups transfers between split GPUs when they pass through system memory. In an isolated transfer test on an RTX 5060 Ti and RTX 3080, CUDA 13.5 cut the median one-row transfer from 521 to 128 microseconds. With the fqoir Inkling GGUF, adaptive transfer selection logged `Evolved GPU 0/1 transfer` and produced the same output hash as the un-evolved run on an 8,171-token Pagoda input. With K/V reserved in VRAM, the two-GPU run recovered the exact midpoint code at 321.79 input and 31.01 output tokens/s; one RTX 5060 Ti reached 506.90 and 47.13 tokens/s. Automatic placement kept both cards, and CUDA Graph decode captured on a different K/V configuration. HTML was incomplete at the 8,192-token output limit. [Measurement conditions](docs/HAKUA_RELEASE.md#0813-windows-candidate)
 
 ## Choose a model and context
 

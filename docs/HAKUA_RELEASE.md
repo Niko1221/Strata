@@ -19,13 +19,37 @@ The two-GPU CUDA Graph test performs one FP16 Tensor Core matrix multiply on eac
 
 The native GGUF reader recognizes IQ1_S as 50 bytes per 256 weights. This restores the correct offsets for the expert tensors in mixed-quantization Inkling GGUFs. If the reader cannot determine an expert tensor's size, preparation reports the affected layer. The reader regression checks the fused gate and up projection dimensions used by fqoir's model. The model adapter returned the same gate, up and down bytes as the pinned llama.cpp reader for 24 sampled experts. On a separate set of 16 sampled projections, the largest relative L2 difference from the llama.cpp dequantized reference was 1.30% after applying the engine's activation quantization.
 
-An earlier 0.8.13 app build was tested as a per-user overwrite on the system drive. Its installed executable matched the copy extracted from the installer. Three saved settings and state files retained their exact bytes. All 13 installed-app self-test steps passed in an isolated profile. The adaptive engine and host changes below have separate validation pending.
+An earlier 0.8.13 app build was tested as a per-user overwrite on the system drive. Its installed executable matched the copy extracted from the installer. Three saved settings and state files retained their exact bytes. All 13 installed-app self-test steps passed in an isolated profile. The adaptive engine and host changes were validated on this workstation and are reported below.
 
 For an automatic two-card CUDA recommendation, the engine checks free VRAM and the full context's KV budget before placing the model. It keeps just the primary card when the model, KV cache and reserve fit there and the cards cannot transfer directly to one another. An explicit card assignment or split point keeps the requested placement. The native CLI exposes the check as `--auto-gpu-placement` with two candidate cards.
 
 For automatic two-card starts without peer access, the engine can use observed prefill transfers to choose the host-copy mode and number of ranges per group. The search takes three measurements for each of four candidates at the same transfer size and direction. It combines the best measured candidates and keeps the incumbent for differences under five percent. Decode captures use a fixed transfer mode. The setting is per run and writes no profile data. The native CLI enables the search with `STRATA_INK_LS_EVOLVE=1`.
 
-With the pre-adaptive CUDA 13.5 engine, the exact fqoir GGUF ran on both cards at 16,384 context with K8V4, one sequence, chunk 256, drafting off, CUDA Graph decode and a fresh prompt. It answered the arithmetic smoke test correctly. Pagoda's official 1,832-token input reached 354.90 input and 44.78 output tokens/s. The separate 8,171-token test recovered the exact code at position 4,088 at 343.09 input and 43.67 output tokens/s. Both generations reached the 8,192-token output limit with incomplete HTML. These are workload rates for that build. The approximately one-million-token prompt has been sized and remains unrun. See the [handoff](../_docs/2026-11-30_inkling-cuda135-handoff_Codex.md) for the build and test checkpoints.
+With the pre-adaptive CUDA 13.5 engine, the exact fqoir GGUF ran on both cards at 16,384 context with K8V4, one sequence, chunk 256, drafting off, CUDA Graph decode and a fresh prompt. It answered the arithmetic smoke test correctly. Pagoda's official 1,832-token input reached 354.90 input and 44.78 output tokens/s. The separate 8,171-token test recovered the exact code at position 4,088 at 343.09 input and 43.67 output tokens/s. Both generations reached the 8,192-token output limit with incomplete HTML. These are workload rates for that build. The approximately one-million-token stage was sized and subsequently run; the ladder results are reported below. See the [handoff](../_docs/2026-11-30_inkling-cuda135-handoff_Codex.md) for the build and test checkpoints.
+
+The adaptive build from `a58f2b17d` was measured on the same RTX 5060 Ti / RTX 3080 pair. Automatic
+placement logged `Automatic placement: retaining both GPU candidates`. The adaptive transfer search
+logged `Evolved GPU 0/1 transfer` with 9,438,208-byte groups and 16 batched ranges; with and without
+that search, an 8,171-token Pagoda input produced the identical output SHA-256
+`db17fb3fb144d95a38f6476c5036e38e3bad1c68d0669485cab98a9c847a4676`. With K/V reserved in VRAM by
+`STRATA_INK_KV_FIRST=1`, the two-card input rate was 321.79 tokens/s and generation 31.01 tokens/s;
+one RTX 5060 Ti reached 506.90 and 47.13 tokens/s on the same input. CUDA Graph decode captured on a
+different K/V configuration at 301.63 and 43.32 tokens/s. At 32,748 input tokens the two-card run
+reached 338.57 input and 27.56 output tokens/s and reproduced the planted midpoint code. Without
+the K/V reservation, the host K/V path measured 47.76 input and 5.74 output tokens/s; two other
+reserve values stopped with CUDA errors and are not qualified. The installed 0.8.13 executable
+matches the installer payload, and the three preserved settings files kept their exact bytes.
+
+The Pagoda ladder continued with the same GGUF. At 32,748 input tokens the rate was 338.57 input and
+27.56 output tokens/s; at 131,061 input tokens it was 304.65 and 30.81 tokens/s, with the planted code
+recovered at 49.992% of the input. At 262,144 configured tokens the engine reserved 7.26 GiB of K/V but
+still spilled 352,256 tokens to host RAM; the 262,153-token prefill averaged 117.21 tokens/s and the
+output was not completed within the measurement budget, so no code or HTML result is claimed for that
+stage. At 1,000,010 configured tokens the engine reported that the whole context does not fit next to
+at least 1.5 GiB of experts, and the 30-minute bound stopped the run after 384,512 input tokens at an
+average of 240.18 tokens/s. Neither the 262K output nor the 1M stage is presented as a completed result. A separate HTML retry with a 16,384-token output cap at 32K context still returned a placeholder only, with completeHtml=false and no window.__VOXEL__ interface; no complete voxel HTML is claimed.
+
+
 
 ## 0.8.12 Windows release
 
