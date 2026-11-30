@@ -499,8 +499,8 @@ class Ling32Ref:
         out = np.zeros((T, C))
         for t in range(T):
             q = qc[t].reshape(H, hd); k = kc[t].reshape(H, hd); v = vc[t].reshape(H, hd)
-            q = q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-6) * hd ** -0.5
-            k = k / np.maximum(np.linalg.norm(k, axis=-1, keepdims=True), 1e-6)
+            q = q / np.sqrt((q * q).sum(axis=-1, keepdims=True) + 1e-6) * hd ** -0.5   # fla l2norm: x * rsqrt(sum(x^2) + eps)
+            k = k / np.sqrt((k * k).sum(axis=-1, keepdims=True) + 1e-6)
             g = lb * sigmoid(A[:, None] * (fr[t].reshape(H, hd) + dt))
             S = S * np.exp(g)[:, :, None]
             pred = np.einsum("hd,hdv->hv", k, S)
