@@ -7,15 +7,16 @@ Before, it was FP16 below 16 slots and FP8 only when many slots ran or a small c
 | `--kv` | What is stored | Where it exists |
 |---|---|---|
 | `auto` (default) | FP8 where the backend can store it, FP16 where it cannot | all |
-| `fp8` | E4M3, one scale per position and head, half the bytes of FP16 | CUDA, HIP, SYCL; Metal in the M5 Max fast set |
+| `fp8` | E4M3, one scale per position and head, half the bytes of FP16 | CUDA, HIP, SYCL; Metal (the M5 Max fast set picks it by itself, `--kv fp8` gives it on any Metal GPU) |
 | `fp16` | the lossless cache | all |
 | `k8v8` | int8 K and int8 V, per-64 scales; the same bytes as FP8 | CUDA, CPU (HIP, SYCL and Metal refuse it; the launcher turns it into `fp8`) |
 | `k8v4` | int8 K and 4-bit V | CUDA, CPU (opt-in only: its KL is ten times FP8's) |
 
 An explicit `--kv` always wins. `k8v8` and `k8v4` are never chosen by `auto`.
 
-Where `auto` cannot be FP8 it is FP16, and the start-up line says why: Metal outside the M5 Max fast set (the generic Metal path stores FP16 pages; an explicit
-`--kv fp8` there is not honoured, and the line says so). SYCL keeps FP16 by default until the Arc A750 / B70 numbers are in; `--kv fp8` is available there.
+Where `auto` is FP16 the start-up line says why. Metal keeps FP16 by default outside the M5 Max fast set: there FP8 halves the K/V but costs about 10 to 12% decode at 4K to 16K
+context on an M5 Max (unified memory: the saving matters only when memory is tight), so it is a choice (`--kv fp8`), not the default. SYCL also keeps FP16 by default
+until the Arc A750 / B70 numbers are in; `--kv fp8` is available there.
 
 ## The start-up line
 
@@ -24,7 +25,7 @@ The engine prints one line when it picks the type:
 ```
 [kv] cuda: K/V cache fp8 (auto: default)
 [kv] cuda: K/V cache fp16 (--kv given)
-[kv] metal: K/V cache fp16 (auto: Metal stores FP8 K/V only in the M5 Max fast set (STRATA_INK_M5MAX=1))
+[kv] metal: K/V cache fp16 (auto: Metal keeps FP16 K/V by default outside the M5 Max fast set (--kv fp8 halves it, decode -10 to -12% at 4K-16K))
 ```
 
 The launcher writes no `--kv` unless you ask for one (`strata launch --kv fp16` for the lossless cache), so the engine's rule decides. The memory plan

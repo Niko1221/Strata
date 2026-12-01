@@ -1,7 +1,7 @@
 // The ONE K/V-cache type rule of the Inkling 2 Mini engine for `--kv auto` (the default). Every GPU backend calls it with what it can do, so the rule is stated once, is host-only and is
 // unit-tested without a GPU (engine/tests/core/ink_kv_rule_test.cpp).
 //
-//   * FP8 (E4M3, one scale per position and head) on every card and every slot count where the backend can store FP8 K/V (CUDA, HIP, SYCL; Metal only in the M5 Max set).
+//   * FP8 (E4M3, one scale per position and head) on every card and every slot count where the backend can store FP8 K/V (CUDA, HIP, SYCL; Metal only in the M5 Max set, or with --kv fp8).
 //   * FP16 where the backend cannot (Metal outside the M5 Max set).
 //   * K8V8 (int8 K and V, same bytes as FP8) and K8V4 (4-bit V) are never chosen by the rule: they are opt-in (`--kv k8v8`, `--kv k8v4`, CUDA and CPU only).
 //   * An explicit `--kv fp16|fp8|k8v8|k8v4` always wins (the backends do not call this function then).
