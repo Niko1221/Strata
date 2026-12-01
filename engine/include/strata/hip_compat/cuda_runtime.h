@@ -113,6 +113,11 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaSetDevice hipSetDevice
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+#define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#ifndef CUDART_CB
+#define CUDART_CB
+#endif
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamCreate hipStreamCreate

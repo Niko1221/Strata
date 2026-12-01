@@ -63,9 +63,31 @@ struct Layer {
     MoeLayer moe;
 };
 
+// The DFly-L5-B8 drafter (model.dfly.* of Section 1 and the 64K screen head of Section 2).  S4_K matrices stay S4_K on the device (gemv_sk); the small ones are
+// widened to float32, kv_b_proj is split into wk [H, nope, kv_lora] / wv [H, v, kv_lora] (float32, absorbed attention).
+struct DflyLayerW {
+    DevMat cond, q, kva, g, dense, gate, up, down;   // q / kva / g (the head-wise gate, S4_K [H, D]) and gate / up are views into the stacks below
+    DevMat qkg, gu;                // [q; kva; g] rows stacked ([Hq + 576 + H, D]) and [gate; up] ([2 * inter, D]): one GEMV each
+    const float *ln1 = nullptr, *ln2 = nullptr, *kvln = nullptr;
+    const float *wk = nullptr, *wv = nullptr;
+};
+struct DflyWeights {
+    bool loaded = false;
+    static constexpr int kLayers = 5;
+    int n_taps = 5, B = 8, inter = 0, Vs = 0;
+    std::vector<int> taps;         // target layers
+    DevMat hcgu;                   // [hc_gate; hc_up] stacked ([2D, 2D])
+    DevMat fc, eh, hc_gate, hc_up, hc_down, screen;   // fc [D, n_taps*D], eh [D, 2D], hc_* , screen [Vs, D]
+    const float *fc_b = nullptr, *w_fuse = nullptr, *enorm = nullptr, *hnorm = nullptr, *slot = nullptr, *hc_z = nullptr, *hc_e = nullptr, *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
+    const float* cond_norms[kLayers] = {};
+    const int32_t* screen_ids = nullptr;   // [Vs] token ids of the screen head's rows
+    DflyLayerW L[kLayers];
+};
+
 struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
-    bool load_dfly = false;            // the 80 model.dfly.* tensors of the drafter (P3)
+    int lookahead_ks = 3;              // which of the Section 2 predictors to load: bit 0 = k 2, bit 1 = k 4 (51 MiB each)
+    bool load_dfly = false;           // the 80 model.dfly.* tensors of the drafter (P3)
     bool load_experts = true;          // false: the trunk only (tests of the trunk on a card too small for Mode A)
     bool map_experts = false;          // Linux, unified memory (GPU reads pageable host memory): map Section 4 of the file in place and let the kernels read the page cache; no copy, no 77 GiB of VRAM
     bool lock_mapped = false;          // mlock the mapping (needs RLIMIT_MEMLOCK); keeps the kernel from evicting slabs the GPU is reading
@@ -73,6 +95,8 @@ struct LoadOptions {
     bool verify_upload = true;         // compare a checksum of every uploaded tensor with the file's bytes
     int device = 0;
     uint64_t reserve_bytes = 0;        // VRAM to leave free (activations, KV, state)
+    bool segmented_experts = false;    // do not allocate Section 4 as one block: 1 GiB chunks of device memory as far as the driver gives them (a Windows iGPU stops near 62 GiB per process), the rest in pinned host memory the GPU reads at the same speed; the slab table points into the chunks.  Chosen automatically when the single allocation fails.
+    uint64_t host_free_floor = 8ull << 30;   // pinned host chunks only while this much system RAM stays free (Windows)
 };
 
 class GpuModel {
@@ -94,8 +118,11 @@ public:
     ExpertDesc* d_experts = nullptr;   // device copy
     const uint8_t* const* d_slab_ptrs = nullptr;  // device table [(il - first_k) * E + eid] -> slab address (always filled after load when the experts are loaded)
     bool experts_mapped = false;       // the slabs are the file's pages (LoadOptions::map_experts)
+    bool experts_segmented = false;    // the slabs live in chunks (device + pinned host), d_sec4 is null and only the slab table addresses them
+    std::vector<const uint8_t*> seg_tab_host_;
     std::vector<uint16_t> rank_to_eid, eid_to_rank;  // Section 2 rank map [n_moe, E]
-    std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // model.dfly.* raw (LoadOptions::load_dfly)
+    std::unordered_map<std::string, std::pair<const uint8_t*, TensorInfo>> dfly;  // (unused since DflyWeights)
+    DflyWeights dfl;                   // the drafter (LoadOptions::load_dfly)
 
     // what load() did
     uint64_t trunk_bytes = 0, expert_bytes = 0, mla_split_bytes = 0, lookahead_bytes = 0, trunk_tensors_loaded = 0, trunk_tensors_skipped = 0;
@@ -110,6 +137,7 @@ private:
     const uint8_t* sec4_mapped_ = nullptr;
     size_t map_len_ = 0;
     const uint8_t** slab_tab_ = nullptr;
+    std::vector<std::pair<void*, bool>> exp_chunks_;   // segmented experts: (chunk, is pinned host memory)
     friend struct LoaderImpl;
 };
 

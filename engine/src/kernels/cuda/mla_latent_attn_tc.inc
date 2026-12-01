@@ -25,8 +25,9 @@ constexpr float kInv2048 = 1.0f / 2048.0f;
 template <bool F16C> struct CsType { using type = float; };
 template <> struct CsType<true> { using type = __half; };
 
-constexpr size_t tc_smem_bytes(bool f16c) {
-    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * 16 * 16 * 4 + 2 * 16 * kPS * 2 + 16 * 4 + 32 * 4 + 2 * kBN * 4 + 8;
+constexpr size_t tc_smem_bytes(bool f16c, int mt, bool split) {
+    const size_t ro = 16 * mt;
+    return static_cast<size_t>(16) * kTcCS * (f16c ? 2 : 4) + 4 * ro * 16 * 4 + ro * kPS * 2 * (split ? 2 : 1) + ro * 4 + 2 * ro * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
 }
 
 __device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
@@ -49,88 +50,128 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t* a, uint3
 __device__ __forceinline__ int p_slot(int key) { return (key & 8) + ((key & 3) << 1) + ((key >> 2) & 1); }
 
 template <int CS> __device__ __forceinline__ void tc_commit(Loader<1, CS>& l, __half* c, int tid) { l.commit_raw(c, tid); }
+template <int CS> __device__ __forceinline__ void tc_commit(Loader<2, CS>& l, __half* c, int tid) { l.commit_half(c, tid); }
 template <int CT, int CS> __device__ __forceinline__ void tc_commit(Loader<CT, CS>& l, float* c, int tid) { l.commit(c, tid); }
 
-template <int CT, bool SPLIT>
-__global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
+// MT = m-tiles of 16 heads a block take (1 or 2).  MT = 2 (32 heads a block, fast mode only) loads and converts every key tile once for 32 rows instead of 16: the query fragments of both
+// tiles stay in registers, every B fragment feeds two mma.  A row's arithmetic does not depend on MT (the mma rows and the order of the K-slice partial sums are the same).
+template <int CT, bool SPLIT, int MT = 1>
+__global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_kernel(const DevArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr bool F16C = (CT == 1);
+    static_assert(MT == 1 || !SPLIT, "the 32-head tile exists for the single-plane mode only");
+    constexpr bool F16C = (CT == 1) || (CT == 2 && !SPLIT);   // the key tile is fp16 in shared memory (an fp16 cache as loaded, or Q8_0 dequantised once into one plane)
+    constexpr int RO = 16 * MT;                               // rows of the block
     using E = typename CsType<F16C>::type;
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    E* Cs = reinterpret_cast<E*>(smem_raw);                                              // [16][kTcCS]
-    float* Sp = reinterpret_cast<float*>(smem_raw + static_cast<size_t>(16) * kTcCS * sizeof(E));  // [4][16][16]
-    __half* Ph = reinterpret_cast<__half*>(Sp + 4 * 256);                                // [16][kPS]
-    __half* Pl = Ph + 16 * kPS;
-    float* Corr = reinterpret_cast<float*>(Pl + 16 * kPS);                               // [16]
-    float* Fin = Corr + 16;                                                              // [32]
-    int* Prow = reinterpret_cast<int*>(Fin + 32);                                        // [2][16]
-    int* Pany = Prow + 2 * kBN;                                                          // [2] does the tile have a visible row
+    E* Cs = reinterpret_cast<E*>(smem_raw);                                                          // [16][kTcCS]
+    float* Sp = reinterpret_cast<float*>(smem_raw + static_cast<size_t>(16) * kTcCS * sizeof(E));    // [4][RO][16]
+    __half* Ph = reinterpret_cast<__half*>(Sp + 4 * RO * 16);                                        // [RO][kPS]
+    __half* Pl = Ph + RO * kPS;
+    float* Corr = reinterpret_cast<float*>(Pl + (SPLIT ? RO * kPS : 0));                             // [RO]
+    float* Fin = Corr + RO;                                                                          // [2 RO]
+    int* Prow = reinterpret_cast<int*>(Fin + 2 * RO);                                                // [2][16]
+    int* Pany = Prow + 2 * kBN;                                                                      // [2] does the tile have a visible row
+    int* Pnext = Pany + 2;                                                                           // [3] next tile index of the two buffers, [2] the first tile
+    int* PreRow = Pnext + 3;   // [kPreCap] pre-resolved rows of the whole block
 
     pdl_wait();
     const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, kg = w & 3, kh = w >> 2;
-    const int h0 = hb * 16;
+    const int h0 = hb * RO;
     const int nkv = n_kv_of(a, t);
     const int qpos = a.q_pos ? __ldg(a.q_pos + t) : 0;
     const int end = a.sel ? min(a.n_sel, a.max_idx) : min(nkv, a.max_idx);
     auto tile_start = [&](int tau) { return (s + (tau / (kUnit / kBN)) * a.nsplit) * kUnit + (tau % (kUnit / kBN)) * kBN; };
     const bool nonempty = tile_start(0) < end;
+    // rows of every tile of this block, resolved once up front when that needs global loads and the table fits
+    const int units_total = (end + kUnit - 1) / kUnit;
+    const int n_blk_units = units_total > s ? (units_total - s + a.nsplit - 1) / a.nsplit : 0;
+    const bool pre_ok = (a.kv_pos || a.sel || a.sel_mask || a.page_table) && n_blk_units * kUnit <= kPreCap;
+    auto rowv = [&](int idx) -> int {
+        if (idx >= end) return -1;
+        if (!pre_ok) return resolve_row(a, t, nkv, qpos, idx, end);
+        return PreRow[(((idx >> 6) - s) / a.nsplit) * kUnit + (idx & (kUnit - 1))];
+    };
 
-    float acc[8][4];
+    float acc[MT][8][4];
 #pragma unroll
-    for (int n = 0; n < 8; ++n)
+    for (int m = 0; m < MT; ++m)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
-    float m_run = neg_inf(), l_run = 0.0f;
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[m][n][i] = 0.0f;
+    float m_run[MT], l_run[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) { m_run[m] = neg_inf(); l_run[m] = 0.0f; }
 
-    uint32_t qh[9][4], ql[9][4];
+    uint32_t qh[MT][9][4], ql[MT][9][4];
     Loader<CT, kTcCS> ld;
     if (nonempty) {
 #pragma unroll
-        for (int ks = 0; ks < 9; ++ks) {
-            const int k0 = 16 * (9 * kg + ks);
+        for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int part = 0; part < 4; ++part) {
-                const int r = g + ((part & 1) ? 8 : 0), k = k0 + 2 * tq + ((part & 2) ? 8 : 0), h = h0 + r;
-                float2 v = make_float2(0.f, 0.f);
-                if (h < a.H) {
-                    const float* src = k < kR ? a.q_abs + t * a.qa_tok + static_cast<int64_t>(h) * a.qa_head + k
-                                              : a.q_rope + t * a.qr_tok + static_cast<int64_t>(h) * a.qr_head + (k - kR);
-                    v = *reinterpret_cast<const float2*>(src);
+            for (int ks = 0; ks < 9; ++ks) {
+                const int k0 = 16 * (9 * kg + ks);
+#pragma unroll
+                for (int part = 0; part < 4; ++part) {
+                    const int r = g + ((part & 1) ? 8 : 0) + 16 * m, k = k0 + 2 * tq + ((part & 2) ? 8 : 0), h = h0 + r;
+                    float2 v = make_float2(0.f, 0.f);
+                    if (h < a.H) {
+                        const float* src = k < kR ? a.q_abs + t * a.qa_tok + static_cast<int64_t>(h) * a.qa_head + k
+                                                  : a.q_rope + t * a.qr_tok + static_cast<int64_t>(h) * a.qr_head + (k - kR);
+                        v = *reinterpret_cast<const float2*>(src);
+                    }
+                    split_h2(v.x, v.y, qh[m][ks][part], ql[m][ks][part]);
                 }
-                split_h2(v.x, v.y, qh[ks][part], ql[ks][part]);
             }
+        if (pre_ok) {
+            for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
+                PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
+            __syncthreads();
         }
         if (tid < 32) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, tile_start(0) + tid, end) : -1;
+            int tau0 = 0;
+            while ((tau0 & 3) == 0 && tile_start(tau0) < end && !unit_any_f(a, rowv, tile_start(tau0), tid)) tau0 += 4;
+            const int pr = tid < kBN ? rowv(tile_start(tau0) + tid) : -1;
             if (tid < kBN) Prow[tid] = pr;
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[0] = any != 0u ? 1 : 0;
+            if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
         }
         __syncthreads();
         ld.issue(a, Prow, tid);
         tc_commit(ld, Cs, tid);
     }
 
+    const int tau_first = nonempty ? Pnext[2] : 0;
     int buf = 0;
-    for (int tau = 0; tile_start(tau) < end; ++tau, buf ^= 1) {
-        const int jn = tile_start(tau + 1);
-        const bool has_next = jn < end;
-        if (tid < 32 && has_next) {
-            const int pr = tid < kBN ? resolve_row(a, t, nkv, qpos, jn + tid, end) : -1;
-            if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
-            const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
-            if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+    for (int tau = tau_first; tile_start(tau) < end; buf ^= 1) {
+        if (tid < 32) {   // warp 0 finds the next tile that has a visible slot (jumping over invisible units) and resolves its rows
+            int tn = tau + 1;
+            while ((tn & 3) == 0 && tile_start(tn) < end && !unit_any_f(a, rowv, tile_start(tn), tid)) tn += 4;
+            const int jn = tile_start(tn);
+            if (jn < end) {
+                const int pr = tid < kBN ? rowv(jn + tid) : -1;
+                if (tid < kBN) Prow[(buf ^ 1) * kBN + tid] = pr;
+                const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
+                if (tid == 0) Pany[buf ^ 1] = any != 0u ? 1 : 0;
+            }
+            if (tid == 0) Pnext[buf ^ 1] = tn;
         }
         __syncthreads();  // A
+        const int tau_nx = Pnext[buf ^ 1];
+        const bool has_next = tile_start(tau_nx) < end;
         const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
         if (nxt_valid) ld.issue(a, Prow + (buf ^ 1) * kBN, tid);
 
         if (cur_valid) {
         // ---- scores: partial sums over this warp's K-slice for 8 keys
         {
-            float c1[4] = {0.f, 0.f, 0.f, 0.f}, cx[4] = {0.f, 0.f, 0.f, 0.f};
+            float c1[MT][4], cx[MT][4];
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { c1[m][i] = 0.f; cx[m][i] = 0.f; }
             const E* brow = Cs + (8 * kh + g) * kTcCS;
 #pragma unroll
             for (int ks = 0; ks < 9; ++ks) {
@@ -145,60 +186,76 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
                     if (SPLIT) { split_h2(x0.x, x0.y, bh0, bl0); split_h2(x1.x, x1.y, bh1, bl1); }
                     else { bh0 = h2bits(__floats2half2_rn(x0.x, x0.y)); bh1 = h2bits(__floats2half2_rn(x1.x, x1.y)); }
                 }
-                mma16816(c1, qh[ks], bh0, bh1);
-                if (SPLIT) {
-                    if (!F16C) mma16816(cx, qh[ks], bl0, bl1);
-                    mma16816(cx, ql[ks], bh0, bh1);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma16816(c1[m], qh[m][ks], bh0, bh1);
+                    if (SPLIT) {
+                        if (!F16C) mma16816(cx[m], qh[m][ks], bl0, bl1);
+                        mma16816(cx[m], ql[m][ks], bh0, bh1);
+                    }
                 }
             }
-            float* sp = Sp + kg * 256;
-            *reinterpret_cast<float2*>(sp + g * 16 + 8 * kh + 2 * tq) = make_float2(c1[0] + cx[0] * kInv2048, c1[1] + cx[1] * kInv2048);
-            *reinterpret_cast<float2*>(sp + (g + 8) * 16 + 8 * kh + 2 * tq) = make_float2(c1[2] + cx[2] * kInv2048, c1[3] + cx[3] * kInv2048);
+            float* sp = Sp + kg * RO * 16;
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                *reinterpret_cast<float2*>(sp + (g + 16 * m) * 16 + 8 * kh + 2 * tq) = make_float2(c1[m][0] + cx[m][0] * kInv2048, c1[m][1] + cx[m][1] * kInv2048);
+                *reinterpret_cast<float2*>(sp + (g + 8 + 16 * m) * 16 + 8 * kh + 2 * tq) = make_float2(c1[m][2] + cx[m][2] * kInv2048, c1[m][3] + cx[m][3] * kInv2048);
+            }
         }
         __syncthreads();  // B
 
-        // ---- online softmax: thread -> (row, key)
+        // ---- online softmax: thread -> key (tid & 15) of rows (tid >> 4) + 16 j
         {
-            const int row = tid >> 4, key = tid & 15, idx = row * 16 + key;
-            const float ssum = ((Sp[idx] + Sp[256 + idx]) + Sp[512 + idx]) + Sp[768 + idx];
-            const float sv = Prow[buf * kBN + key] >= 0 ? ssum * a.scale : neg_inf();
-            float cm = sv;
+            const int key = tid & 15;
 #pragma unroll
-            for (int mk = 8; mk >= 1; mk >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, mk));
-            const float mn = fmaxf(m_run, cm);
-            float p, corr;
-            if (mn == neg_inf()) { p = 0.0f; corr = 1.0f; }
-            else {
-                p = (sv == neg_inf()) ? 0.0f : expf(sv - mn);
-                corr = (m_run == neg_inf()) ? 0.0f : expf(m_run - mn);
+            for (int j = 0; j < MT; ++j) {
+                const int row = (tid >> 4) + 16 * j, idx = row * 16 + key;
+                const float ssum = ((Sp[idx] + Sp[RO * 16 + idx]) + Sp[2 * RO * 16 + idx]) + Sp[3 * RO * 16 + idx];
+                const float sv = Prow[buf * kBN + key] >= 0 ? ssum * a.scale : neg_inf();
+                float cm = sv;
+#pragma unroll
+                for (int mk = 8; mk >= 1; mk >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, mk));
+                const float mn = fmaxf(m_run[j], cm);
+                float p, corr;
+                if (mn == neg_inf()) { p = 0.0f; corr = 1.0f; }
+                else {
+                    p = (sv == neg_inf()) ? 0.0f : expf(sv - mn);
+                    corr = (m_run[j] == neg_inf()) ? 0.0f : expf(m_run[j] - mn);
+                }
+                float ps = p;
+#pragma unroll
+                for (int mk = 8; mk >= 1; mk >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, mk);
+                l_run[j] = l_run[j] * corr + ps;
+                m_run[j] = mn;
+                const __half ph = __float2half(p);
+                Ph[row * kPS + p_slot(key)] = ph;
+                if (SPLIT) Pl[row * kPS + p_slot(key)] = __float2half((p - __half2float(ph)) * 2048.0f);
+                if (key == 0) Corr[row] = corr;
             }
-            float ps = p;
-#pragma unroll
-            for (int mk = 8; mk >= 1; mk >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, mk);
-            l_run = l_run * corr + ps;
-            m_run = mn;
-            const __half ph = __float2half(p);
-            Ph[row * kPS + p_slot(key)] = ph;
-            if (SPLIT) Pl[row * kPS + p_slot(key)] = __float2half((p - __half2float(ph)) * 2048.0f);
-            if (key == 0) Corr[row] = corr;
         }
         __syncthreads();  // C
 
         // ---- O += P C : warp w, columns [64 w, 64 w + 64)
         {
-            const float c0 = Corr[g], c1v = Corr[g + 8];
 #pragma unroll
-            for (int n = 0; n < 8; ++n) { acc[n][0] *= c0; acc[n][1] *= c0; acc[n][2] *= c1v; acc[n][3] *= c1v; }
-            uint32_t ah[4], al[4];
-            ah[0] = *reinterpret_cast<const uint32_t*>(Ph + g * kPS + 2 * tq);
-            ah[1] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8) * kPS + 2 * tq);
-            ah[2] = *reinterpret_cast<const uint32_t*>(Ph + g * kPS + 2 * tq + 8);
-            ah[3] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8) * kPS + 2 * tq + 8);
-            if (SPLIT) {
-                al[0] = *reinterpret_cast<const uint32_t*>(Pl + g * kPS + 2 * tq);
-                al[1] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8) * kPS + 2 * tq);
-                al[2] = *reinterpret_cast<const uint32_t*>(Pl + g * kPS + 2 * tq + 8);
-                al[3] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8) * kPS + 2 * tq + 8);
+            for (int m = 0; m < MT; ++m) {
+                const float c0 = Corr[g + 16 * m], c1v = Corr[g + 8 + 16 * m];
+#pragma unroll
+                for (int n = 0; n < 8; ++n) { acc[m][n][0] *= c0; acc[m][n][1] *= c0; acc[m][n][2] *= c1v; acc[m][n][3] *= c1v; }
+            }
+            uint32_t ah[MT][4], al[MT][4];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                ah[m][0] = *reinterpret_cast<const uint32_t*>(Ph + (g + 16 * m) * kPS + 2 * tq);
+                ah[m][1] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8 + 16 * m) * kPS + 2 * tq);
+                ah[m][2] = *reinterpret_cast<const uint32_t*>(Ph + (g + 16 * m) * kPS + 2 * tq + 8);
+                ah[m][3] = *reinterpret_cast<const uint32_t*>(Ph + (g + 8 + 16 * m) * kPS + 2 * tq + 8);
+                if (SPLIT) {
+                    al[m][0] = *reinterpret_cast<const uint32_t*>(Pl + (g + 16 * m) * kPS + 2 * tq);
+                    al[m][1] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8 + 16 * m) * kPS + 2 * tq);
+                    al[m][2] = *reinterpret_cast<const uint32_t*>(Pl + (g + 16 * m) * kPS + 2 * tq + 8);
+                    al[m][3] = *reinterpret_cast<const uint32_t*>(Pl + (g + 8 + 16 * m) * kPS + 2 * tq + 8);
+                }
             }
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
@@ -216,44 +273,53 @@ __global__ void __launch_bounds__(kThreads, (SPLIT ? 1 : 2)) mla_tc_kernel(const
                     if (SPLIT) { split_h2(x0, x1, bh0, bl0); split_h2(x2, x3, bh1, bl1); }
                     else { bh0 = h2bits(__floats2half2_rn(x0, x1)); bh1 = h2bits(__floats2half2_rn(x2, x3)); }
                 }
-                mma16816(acc[n], ah, bh0, bh1);
-                if (SPLIT) {
-                    float tmp[4] = {0.f, 0.f, 0.f, 0.f};
-                    if (!F16C) mma16816(tmp, ah, bl0, bl1);
-                    mma16816(tmp, al, bh0, bh1);
-                    acc[n][0] += tmp[0] * kInv2048; acc[n][1] += tmp[1] * kInv2048; acc[n][2] += tmp[2] * kInv2048; acc[n][3] += tmp[3] * kInv2048;
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma16816(acc[m][n], ah[m], bh0, bh1);
+                    if (SPLIT) {
+                        float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+                        if (!F16C) mma16816(tmp, ah[m], bl0, bl1);
+                        mma16816(tmp, al[m], bh0, bh1);
+                        acc[m][n][0] += tmp[0] * kInv2048; acc[m][n][1] += tmp[1] * kInv2048; acc[m][n][2] += tmp[2] * kInv2048; acc[m][n][3] += tmp[3] * kInv2048;
+                    }
                 }
             }
         }
         }
         __syncthreads();  // D
         if (nxt_valid) tc_commit(ld, Cs, tid);
+        tau = tau_nx;
     }
 
     // ---- epilogue
     __syncthreads();
-    if ((tid & 15) == 0) { Fin[tid >> 4] = l_run; Fin[16 + (tid >> 4)] = m_run; }
+    if ((tid & 15) == 0) {
+#pragma unroll
+        for (int j = 0; j < MT; ++j) { Fin[(tid >> 4) + 16 * j] = l_run[j]; Fin[RO + (tid >> 4) + 16 * j] = m_run[j]; }
+    }
     __syncthreads();
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        const int r = g + 8 * rr, h = h0 + r;
-        if (h >= a.H) continue;
-        const float l = Fin[r], m = Fin[16 + r];
-        if (a.direct) {
-            const float mult = final_mult(m, l, a.sinks, h);
-            float* o = a.out + t * a.out_tok + static_cast<int64_t>(h) * a.out_head;
+    for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int n = 0; n < 8; ++n)
-                *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[n][2 * rr] * mult, acc[n][2 * rr + 1] * mult);
-        } else {
-            const int64_t base = (static_cast<int64_t>(h) * a.T + t) * a.nsplit + s;
-            if (nonempty || a.zero_empty) {
-                float* o = a.part + base * kR;
+        for (int rr = 0; rr < 2; ++rr) {
+            const int r = g + 8 * rr + 16 * m, h = h0 + r;
+            if (h >= a.H) continue;
+            const float l = Fin[r], mx = Fin[RO + r];
+            if (a.direct) {
+                const float mult = final_mult(mx, l, a.sinks, h);
+                float* o = a.out + t * a.out_tok + static_cast<int64_t>(h) * a.out_head;
 #pragma unroll
-                for (int n = 0; n < 8; ++n) *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[n][2 * rr], acc[n][2 * rr + 1]);
+                for (int n = 0; n < 8; ++n)
+                    *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[m][n][2 * rr] * mult, acc[m][n][2 * rr + 1] * mult);
+            } else {
+                const int64_t base = (static_cast<int64_t>(h) * a.T + t) * a.nsplit + s;
+                if (nonempty || a.zero_empty) {
+                    float* o = a.part + base * kR;
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) *reinterpret_cast<float2*>(o + 64 * w + 8 * n + 2 * tq) = make_float2(acc[m][n][2 * rr], acc[m][n][2 * rr + 1]);
+                }
+                if (w == 0 && tq == 0) { a.pmd[base * 2] = mx; a.pmd[base * 2 + 1] = l; }
             }
-            if (w == 0 && tq == 0) { a.pmd[base * 2] = m; a.pmd[base * 2 + 1] = l; }
         }
-    }
 #endif
 }

@@ -4,9 +4,14 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
+#if !defined(STRATA_USE_HIP)
 #include <mma.h>
+#endif
 
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 
@@ -153,12 +158,14 @@ __global__ void embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int
 // Block: 64 weight rows x 64 tokens, K in groups of 64 (one S_K scale per row and group), 4 warps, each 16 rows x 64 tokens with wmma 16x16x16.
 constexpr int kTcM = 64, kTcN = 64, kTcLd = 72;
 
+#if !defined(STRATA_USE_HIP)   // the CUDA kernel (PTX mma); AMD uses ling32_wmma2.inc
 template <int CODE, int MODE>
 __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride, int accumulate) {
     extern __shared__ __align__(128) uint8_t smem[];
     constexpr int SB = Stage<CODE>::kBytes;
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+    constexpr int NST = Stage<CODE>::kStages;
+    uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
+    __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTcM * kTcLd;
     __half* Xl = Xh + kTcN * kTcLd;
     __half* Xm = Xl + kTcN * kTcLd;   // third term, MODE & 1 only
@@ -295,7 +302,28 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
     }
 }
 
+#endif   // !STRATA_USE_HIP
+
+#if defined(STRATA_USE_HIP)
+#define W2_SUNROLL 4
+#include "ling32_wmma2.inc"
+#endif
+
 }  // namespace
+
+#if defined(STRATA_USE_HIP)
+const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
+    return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
+}
+void w2_reserve(cudaStream_t s) {
+    std::lock_guard<std::mutex> lk(w2_mu());
+    W2Scratch& sc = w2_map()[s];
+    if (!sc.p) {
+        sc.cap = static_cast<size_t>(1024) * 8192;
+        if (cudaMalloc(reinterpret_cast<void**>(&sc.p), w2_scratch_halves(sc.cap) * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
+    }
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
@@ -317,6 +345,10 @@ int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact f
 
 template <int CODE, int MODE>
 static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
+    return;
+#else
     constexpr size_t smem = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
     static_assert(2 * Stage<CODE>::kBytes >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area");
     static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
@@ -324,6 +356,7 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
     cudaGetDevice(&dev);
     if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr_done.fetch_or(1u << dev); }
     gemm_sk_tc_kernel<CODE, MODE><<<dim3((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN), 128, smem, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
+#endif
 }
 
 template <int CODE>

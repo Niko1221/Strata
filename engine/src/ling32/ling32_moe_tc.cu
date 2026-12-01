@@ -4,10 +4,14 @@
 #include "ling32_dev.cuh"
 
 #include <cuda_fp16.h>
+#if !defined(STRATA_USE_HIP)
 #include <mma.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 
@@ -59,11 +63,13 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
     }
 }
 
+#if !defined(STRATA_USE_HIP)   // the CUDA kernels (PTX mma); AMD uses ling32_wmma2.inc
 template <int CODE, bool DN, int MODE>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
     constexpr int SB = Stage<CODE>::kBytes;
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+    constexpr int NST = Stage<CODE>::kStages;
+    uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
+    __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTm * kLd;
     __half* Xl = Xh + kTn * kLd;
     __half* Xm = Xl + kTn * kLd;
@@ -216,6 +222,13 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
     }
 }
 
+#endif   // !STRATA_USE_HIP
+
+#if defined(STRATA_USE_HIP)
+#define W2_SUNROLL 2
+#include "ling32_wmma2.inc"
+#endif
+
 }  // namespace
 
 static int tiles_for(const MoeTcWork& w, int P) { return std::min(w.max_tiles, (P + kTn - 1) / kTn + w.n_exp); }
@@ -240,11 +253,26 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
 
 template <bool DN, int MODE>
 static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    {
+        size_t dl, dm;
+        const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
+        const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
+#define L32_W2_LAUNCH(C) moe_w2_kernel<DN, MODE, C><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
+        L32_W2_LAUNCH(4);
+        L32_W2_LAUNCH(5);
+        L32_W2_LAUNCH(6);
+        L32_W2_LAUNCH(8);
+#undef L32_W2_LAUNCH
+        return;
+    }
+#else
     static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(moe_tc_kernel<DN, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMoeSmem)); attr_done.fetch_or(1u << dev); }
     moe_tc_kernel<DN, MODE><<<dim3((rows + kTm - 1) / kTm, tiles_for(w, P)), 128, kMoeSmem, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out);
+#endif
 }
 
 template <bool DN>

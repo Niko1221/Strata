@@ -16,6 +16,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace strata::ling32 {
 
@@ -118,6 +121,34 @@ struct LoaderImpl {
         out.rows = rows;
         out.cols = cols;
         if (section == 1) { ++m.trunk_tensors_loaded; m.trunk_bytes += t->bytes; }
+        return true;
+    }
+
+    // S_K matrices of equal codec and width stacked row-wise in one slab; the parts stay addressable as views
+    bool mat_stack2(const std::vector<std::string>& names, const std::vector<int>& rows, int cols, DevMat& whole, const std::vector<DevMat*>& views) {
+        std::vector<const TensorInfo*> ts;
+        size_t total = 0;
+        int code = 0, all_rows = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const TensorInfo* t = find(names[i]);
+            if (!t || !shape_is(*t, {rows[i], cols})) return false;
+            if (!fmt_is_sk(t->fmt) || (code && fmt_sk_code(t->fmt) != code)) { err = "the stacked tensors " + names[i] + " differ in codec or are not S_K"; return false; }
+            code = fmt_sk_code(t->fmt);
+            ts.push_back(t);
+            total += t->bytes;
+            all_rows += rows[i];
+        }
+        const size_t at = slot(total);
+        size_t off = 0;
+        const uint8_t* base = dev(at);
+        for (size_t i = 0; i < ts.size(); ++i) {
+            if (!upload_raw(*ts[i], 1, at + off)) return false;
+            *views[i] = DevMat{base ? base + off : nullptr, code, rows[i], cols};
+            off += ts[i]->bytes;
+            ++m.trunk_tensors_loaded;
+        }
+        m.trunk_bytes += total;
+        whole = DevMat{base, code, all_rows, cols};
         return true;
     }
 
@@ -245,6 +276,7 @@ struct LoaderImpl {
         const Cfg& c = m.cfg;
         for (int il = c.first_k_dense; il < c.n_layers; ++il)
             for (int k = 0; k < 2; ++k) {
+                if (!((opt.lookahead_ks >> k) & 1)) continue;
                 const std::string base = std::string("lookahead_router_k") + (k ? "4" : "2") + ".layers." + std::to_string(il);
                 const uint64_t before = cursor;
                 if (!mat(base + ".weight", c.n_exp, c.D, m.layers[il].moe.look[k], 2) || !f32(base + ".bias", c.n_exp, m.layers[il].moe.look_bias[k], 2)) return false;
@@ -253,14 +285,76 @@ struct LoaderImpl {
         return true;
     }
 
-    bool dfly() {
-        for (const auto& kv : f.man().trunk) {
-            if (kv.first.rfind("model.dfly.", 0) != 0) continue;
-            const TensorInfo& t = kv.second;
-            const size_t at = slot(t.bytes);
-            if (!upload_raw(t, 1, at)) return false;
-            if (!dry) m.dfly[t.name] = {dev(at), t};
+    // kv_b_proj [H*(nope+v), kv_lora] (S4_K, BF16 or F32) -> float32 wk [H, nope, kv_lora] and wv [H, v, kv_lora]
+    bool dfly_kvb(const std::string& name, DflyLayerW& L) {
+        const Cfg& c = m.cfg;
+        const TensorInfo* t = find(name);
+        if (!t || !shape_is(*t, {int64_t(c.H) * (c.nope + c.vhead), c.kv_lora})) return false;
+        const size_t kb = size_t(c.H) * c.nope * c.kv_lora * 4, vb = size_t(c.H) * c.vhead * c.kv_lora * 4;
+        const size_t ak = slot(kb), av = slot(vb);
+        if (!dry) {
+            std::vector<float> src;
+            if (!f.read_float(*t, 1, src, err)) return false;
+            std::vector<float> wk(kb / 4), wv(vb / 4);
+            const size_t rowlen = c.kv_lora, per_head = size_t(c.nope + c.vhead);
+            for (int h = 0; h < c.H; ++h) {
+                std::memcpy(wk.data() + size_t(h) * c.nope * rowlen, src.data() + (h * per_head) * rowlen, size_t(c.nope) * rowlen * 4);
+                std::memcpy(wv.data() + size_t(h) * c.vhead * rowlen, src.data() + (h * per_head + c.nope) * rowlen, size_t(c.vhead) * rowlen * 4);
+            }
+            if (!put_bytes(ak, wk.data(), kb) || !put_bytes(av, wv.data(), vb)) return false;
         }
+        L.wk = reinterpret_cast<const float*>(dev(ak));
+        L.wv = reinterpret_cast<const float*>(dev(av));
+        ++m.trunk_tensors_loaded;
+        return true;
+    }
+
+    bool i32(const std::string& name, int64_t numel, const int32_t*& out, int section) {
+        const TensorInfo* t = find(name, section);
+        if (!t) return false;
+        if (t->fmt != Fmt::I32 || t->numel() != numel) { err = "tensor " + name + " is not I32 [" + std::to_string(numel) + "]"; return false; }
+        const size_t at = slot(t->bytes);
+        if (!upload_raw(*t, section, at)) return false;
+        out = reinterpret_cast<const int32_t*>(dev(at));
+        return true;
+    }
+
+    // The DFly drafter: model.dfly.* (Section 1) and the 64K screen head (Section 2).  Tensor names and shapes: pack doc 05 section 3, checked against the real index.
+    bool dfly() {
+        const Cfg& c = m.cfg;
+        DflyWeights& W = m.dfl;
+        const int D = c.D;
+        const Manifest& man = f.man();
+        if (!man.find("model.dfly.fc_proj.weight") || !man.find2("dfly_screen_head.weight")) { err = "this file has no DFly drafter (model.dfly.* / dfly_screen_head.*)"; return false; }
+        W.taps = man.dfly_taps.empty() ? std::vector<int>{5, 17, 23, 29, 41} : man.dfly_taps;
+        W.n_taps = static_cast<int>(W.taps.size());
+        if (W.n_taps != 5) { err = "the DFly drafter needs 5 tap layers"; return false; }
+        for (int t : W.taps) if (t < 0 || t >= c.n_layers) { err = "DFly tap layer outside the model"; return false; }
+        const TensorInfo* sp = man.find("model.dfly.slot_pos_emb");
+        const TensorInfo* gp = man.find("model.dfly.layers.0.gate_proj.weight");
+        const TensorInfo* sh = man.find2("dfly_screen_head.weight");
+        if (!sp || sp->shape.size() != 2 || !gp || gp->shape.size() != 2 || sh->shape.size() != 2) { err = "DFly tensors have unexpected shapes"; return false; }
+        W.B = static_cast<int>(sp->shape[0]);
+        W.inter = static_cast<int>(gp->shape[0]);
+        W.Vs = static_cast<int>(sh->shape[0]);
+        const std::string p = "model.dfly.";
+        if (!mat(p + "fc_proj.weight", D, W.n_taps * D, W.fc) || !mat(p + "eh_proj.weight", D, 2 * D, W.eh) || !mat_stack2({p + "hc_gate_proj.weight", p + "hc_up_proj.weight"}, {D, D}, 2 * D, W.hcgu, {&W.hc_gate, &W.hc_up}) || !mat(p + "hc_down_proj.weight", D, D, W.hc_down) || !mat("dfly_screen_head.weight", W.Vs, D, W.screen, 2))
+            return false;
+        if (!f32(p + "fc_proj.bias", D, W.fc_b) || !f32(p + "w_fuse", int64_t(DflyWeights::kLayers) * W.n_taps, W.w_fuse) || !f32(p + "enorm.weight", D, W.enorm) || !f32(p + "hnorm.weight", D, W.hnorm) ||
+            !f32(p + "slot_pos_emb", int64_t(W.B) * D, W.slot) || !f32(p + "hc_z_norm.weight", D, W.hc_z) || !f32(p + "hc_e_norm.weight", D, W.hc_e) || !f32(p + "final_norm.weight", D, W.final_norm) ||
+            !f32(p + "conf_proj.weight", D, W.conf_w) || !f32(p + "conf_proj.bias", 1, W.conf_b) || !i32("dfly_screen_head.vocab_ids", W.Vs, W.screen_ids, 2))
+            return false;
+        for (int i = 0; i < DflyWeights::kLayers; ++i) {
+            DflyLayerW& L = W.L[i];
+            const std::string q = p + "layers." + std::to_string(i) + ".";
+            if (!f32(p + "cond_norms." + std::to_string(i) + ".weight", D, W.cond_norms[i])) return false;
+            if (!f32(q + "input_layernorm.weight", D, L.ln1) || !f32(q + "post_attention_layernorm.weight", D, L.ln2) || !f32(q + "kv_a_layernorm.weight", c.kv_lora, L.kvln) ||
+                !mat(q + "cond_proj.weight", D, D, L.cond) ||
+                !mat_stack2({q + "q_proj.weight", q + "kv_a_proj_with_mqa.weight", q + "g_proj.weight"}, {c.mla_q_dim(), c.mla_latent_vals(), c.H}, D, L.qkg, {&L.q, &L.kva, &L.g}) ||
+                !mat(q + "dense.weight", D, c.H * c.vhead, L.dense) || !mat_stack2({q + "gate_proj.weight", q + "up_proj.weight"}, {W.inter, W.inter}, D, L.gu, {&L.gate, &L.up}) || !mat(q + "down_proj.weight", D, W.inter, L.down) || !dfly_kvb(q + "kv_b_proj.weight", L))
+                return false;
+        }
+        W.loaded = true;
         return true;
     }
 
@@ -325,11 +419,151 @@ struct LoaderImpl {
 #endif
     }
 
+    // Section 4 in chunks: device memory while the driver gives it (1 GiB pieces, then 256 MiB, then 64 MiB; the end of it goes back as the engine's reserve), then pinned host memory (1 GiB pieces, the last one
+    // just big enough).  Slabs are packed whole into the chunks in file order; m.slab_tab_ gets each slab's address.  `rd` reads Section 4 bytes (off, n) into a page-aligned staging buffer.
+    template <class Rd>
+    bool upload_segmented(Rd& rd, uint8_t* stage_buf, uint64_t total) {
+        constexpr size_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+        const size_t nexp = m.experts.size();
+        std::vector<uint32_t> ord(nexp);
+        for (size_t k = 0; k < nexp; ++k) ord[k] = static_cast<uint32_t>(k);
+        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return m.experts[a].off < m.experts[b].off; });
+        struct Chunk { uint8_t* dev; uint8_t* host; size_t cap; bool is_host; };
+        std::vector<Chunk> ch;
+        // 1. device chunks, as many as the driver gives
+        {
+            uint64_t got = 0;
+            uint64_t limit = total + 2 * kGiB;   // STRATA_L32_SEG_DEVMAX_MIB=N: stop at N MiB of device chunks (tests of the pinned part)
+            if (const char* dv = std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) limit = std::strtoull(dv, nullptr, 10) * kMiB;
+            for (const size_t piece : {kGiB, 256 * kMiB, 64 * kMiB, 16 * kMiB}) {
+                while (got + (limit < total + 2 * kGiB ? piece : 0) <= limit && got < limit) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, piece) != cudaSuccess) { cudaGetLastError(); break; }
+                    ch.push_back({static_cast<uint8_t*>(p), nullptr, piece, false});
+                    got += piece;
+                }
+            }
+            if (got < total && !std::getenv("STRATA_L32_SEG_DEVMAX_MIB")) {   // the driver ran out: give back the engine's share (activations, KV, state)
+                const uint64_t give = std::max<uint64_t>(opt.reserve_bytes, 1280 * kMiB);
+                uint64_t freed = 0;
+                while (freed < give && !ch.empty()) { freed += ch.back().cap; cudaFree(ch.back().dev); ch.pop_back(); }
+            }
+            for (auto& c : ch) m.exp_chunks_.push_back({c.dev, false});
+        }
+        // 2. pack: device chunks first, then pinned host chunks allocated as needed
+        struct Dest { uint32_t chunk; uint64_t off; };
+        std::vector<Dest> dest(nexp);
+        uint64_t remaining = 0;
+        for (size_t k = 0; k < nexp; ++k) remaining += (static_cast<uint64_t>(m.experts[k].body_bytes) + 255) / 256 * 256;
+        size_t cur = 0, n_dev = ch.size();
+        uint64_t used = 0;
+        bool host_checked = false;
+        for (uint32_t k : ord) {
+            const uint64_t n = (static_cast<uint64_t>(m.experts[k].body_bytes) + 255) / 256 * 256;
+            for (;;) {
+                if (cur < ch.size() && used + n <= ch[cur].cap) break;
+                if (cur < ch.size()) { ++cur; used = 0; }
+                if (cur < ch.size()) continue;
+                // a new pinned host chunk
+                if (!host_checked) {
+                    host_checked = true;
+                    uint64_t avail = ~0ull;
+#if defined(_WIN32)
+                    MEMORYSTATUSEX ms;
+                    ms.dwLength = sizeof ms;
+                    if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
+#endif
+                    std::fprintf(stderr, "ling32: routed experts: %.2f GiB in %zu device chunks, %.2f GiB to pin in host memory (system RAM available %.1f GiB, keeping %.0f GiB free)\n",
+                                 (total - remaining) / 1073741824.0, n_dev, remaining / 1073741824.0, avail == ~0ull ? -1.0 : avail / 1073741824.0, opt.host_free_floor / 1073741824.0);
+                    if (avail != ~0ull && avail < remaining + opt.host_free_floor) {
+                        err = "not enough free system RAM for the pinned part of the routed experts";
+                        return false;
+                    }
+                }
+                size_t cap = static_cast<size_t>(std::min<uint64_t>(kGiB, (remaining + 16 * kMiB + 64 * kMiB - 1) / (64 * kMiB) * (64 * kMiB)));
+                void* h = nullptr;
+#if defined(_WIN32)
+                // hipHostMalloc memory counts against the same ~63 GiB the driver lets a process allocate for the GPU as device memory does; ordinary pages registered with the driver do not
+                h = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!h) { err = "VirtualAlloc failed for a pinned chunk of the routed experts"; return false; }
+                cudaError_t e = cudaHostRegister(h, cap, cudaHostRegisterMapped | cudaHostRegisterPortable);
+                if (e != cudaSuccess) { cudaGetLastError(); VirtualFree(h, 0, MEM_RELEASE); err = cuda_err(e, "cudaHostRegister (pinned chunk of the routed experts)"); return false; }
+#else
+                cudaError_t e = cudaHostAlloc(&h, cap, cudaHostAllocMapped | cudaHostAllocPortable);
+                if (e != cudaSuccess) { cudaGetLastError(); err = cuda_err(e, "cudaHostAlloc (pinned chunk of the routed experts)"); return false; }
+#endif
+                m.exp_chunks_.push_back({h, true});
+                std::fprintf(stderr, "ling32: pinned chunk %zu (%.2f GiB) registered\n", ch.size() - n_dev + 1, cap / 1073741824.0);
+                void* dp = h;
+                if (cudaHostGetDevicePointer(&dp, h, 0) != cudaSuccess) { cudaGetLastError(); dp = h; }
+                ch.push_back({static_cast<uint8_t*>(dp), static_cast<uint8_t*>(h), cap, true});
+                used = 0;
+            }
+            dest[k] = {static_cast<uint32_t>(cur), used};
+            used += n;
+            remaining -= n;
+        }
+        // 3. upload in groups of consecutive slabs that fit the staging buffer
+        std::fprintf(stderr, "ling32: planned %zu chunks, uploading\n", ch.size());
+        const uint64_t sbase = f.section_offset(4);
+        std::vector<const uint8_t*> tab(nexp);
+        size_t i0 = 0;
+        while (i0 < nexp) {
+            const uint64_t first = m.experts[ord[i0]].off;
+            size_t i1 = i0;
+            while (i1 < nexp && m.experts[ord[i1]].off + m.experts[ord[i1]].body_bytes - first <= kStage) ++i1;
+            if (i1 == i0) { err = "a routed-expert slab is larger than the staging buffer"; return false; }
+            const uint64_t span = m.experts[ord[i1 - 1]].off + m.experts[ord[i1 - 1]].body_bytes - first;
+            bool good = true;
+            std::string er;
+            rd(first, static_cast<size_t>(span), stage_buf, good, er);
+            if (!good) { err = er; return false; }
+            for (size_t k = i0; k < i1; ++k) {
+                const ExpertDesc& d = m.experts[ord[k]];
+                const Dest& de = dest[ord[k]];
+                const Chunk& c = ch[de.chunk];
+                if (c.is_host) {
+                    std::memcpy(c.host + de.off, stage_buf + (d.off - first), d.body_bytes);
+                } else {
+                    const cudaError_t e = cudaMemcpy(c.dev + de.off, stage_buf + (d.off - first), d.body_bytes, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
+                }
+                tab[ord[k]] = c.dev + de.off;
+            }
+            i0 = i1;
+            if (((first >> 30) / 4) != ((m.experts[ord[i0 < nexp ? i0 : nexp - 1]].off >> 30) / 4)) std::fprintf(stderr, "ling32: uploaded %.1f GiB\n", (first + span) / 1073741824.0);
+        }
+        m.seg_tab_host_ = std::move(tab);
+        m.experts_segmented = true;
+        if (opt.verify_upload) {
+            std::vector<uint8_t> a, b;
+            for (size_t k = 0; k < nexp; k += std::max<size_t>(1, nexp / 7)) {
+                const ExpertDesc& d = m.experts[k];
+                a.resize(d.body_bytes);
+                b.resize(d.body_bytes);
+                if (!f.reader().read_at(sbase + d.off, a.data(), a.size(), err)) return false;
+                cudaMemcpy(b.data(), m.seg_tab_host_[k], b.size(), cudaMemcpyDefault);
+                if (a != b) ++verify_fail;
+            }
+        }
+        return true;
+    }
+
     bool experts() {
         if (opt.map_experts) return map_experts();
         const uint64_t total = f.section_bytes(4);
-        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
-        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc for the routed experts"); m.sec4_ = nullptr; return false; }
+        bool seg = opt.segmented_experts;
+        if (const char* sv = std::getenv("STRATA_L32_SEGMENTED"); sv && sv[0] == '1') seg = true;
+        cudaError_t e = cudaSuccess;
+        if (!seg) {
+            e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), total);
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                m.sec4_ = nullptr;
+                std::fprintf(stderr, "ling32: one allocation of %.2f GiB failed (%s): routed experts go into chunks (device memory first, then pinned host memory)\n", total / 1073741824.0, cudaGetErrorString(e));
+                seg = true;
+            }
+        }
         uint8_t* pin[2] = {nullptr, nullptr};
         for (auto& p : pin)
             if ((e = cudaMallocHost(reinterpret_cast<void**>(&p), kStage)) != cudaSuccess) { err = cuda_err(e, "cudaMallocHost"); return false; }
@@ -354,9 +588,47 @@ struct LoaderImpl {
             }
             posix_fadvise(fd, static_cast<off_t>(base + off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
         };
+#elif defined(_WIN32)
+        // unbuffered reads (FILE_FLAG_NO_BUFFERING): 81 GB of slabs must not pass through the Windows file cache on a machine with 32 GB of system RAM.  The pinned staging
+        // buffers are page aligned and the section is 16 KiB aligned; anything else falls back to the buffered reader.  STRATA_L32_BUFFERED=1 turns this off.
+        HANDLE wh = INVALID_HANDLE_VALUE;
+        if (const char* bv = std::getenv("STRATA_L32_BUFFERED"); !(bv && bv[0] == '1'))
+            wh = CreateFileA(f.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) {
+            good = true;
+            const uint64_t at = base + off;
+            if (wh == INVALID_HANDLE_VALUE || (at & 4095u) || (reinterpret_cast<uintptr_t>(dst) & 4095u) || n > kStage) { good = f.reader().read_at(at, dst, n, er); return; }
+            const size_t want = (n + 4095u) & ~static_cast<size_t>(4095u);
+            size_t got = 0;
+            while (got < want) {
+                const uint64_t pos = at + got;
+                OVERLAPPED ov = {};
+                ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFu);
+                ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(want - got, 1u << 30));
+                DWORD r = 0;
+                if (!ReadFile(wh, dst + got, chunk, &r, &ov) || r == 0) break;
+                got += r;
+                if (r < chunk) break;
+            }
+            if (got < n) { good = false; er = "unbuffered read failed or short at Section 4 offset " + std::to_string(off + got); }
+        };
 #else
         auto rd = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) { good = f.reader().read_at(base + off, dst, n, er); };
 #endif
+        if (seg) {
+            const bool sok = upload_segmented(rd, pin[0], total);
+            for (auto& p : pin) cudaFreeHost(p);
+#if defined(__linux__)
+            if (fd >= 0) ::close(fd);
+#endif
+#if defined(_WIN32)
+            if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
+#endif
+            if (!sok) return false;
+            m.expert_bytes = total;
+            return true;
+        }
         bool good = true;
         size_t n0 = static_cast<size_t>(std::min<uint64_t>(kStage, total));
         if (n0) rd(0, n0, pin[0], good, rerr);
@@ -381,6 +653,9 @@ struct LoaderImpl {
         for (auto& p : pin) cudaFreeHost(p);
 #if defined(__linux__)
         if (fd >= 0) ::close(fd);
+#endif
+#if defined(_WIN32)
+        if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
 #endif
         if (!ok) return false;
         m.expert_bytes = total;
@@ -477,7 +752,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     d_sec4 = experts_mapped ? sec4_mapped_ : sec4_;
     if (opt.load_experts) {  // the slab table the MoE kernels read (a tiered store replaces it per layer)
         std::vector<const uint8_t*> tab(experts.size());
-        for (size_t k = 0; k < experts.size(); ++k) tab[k] = d_sec4 + experts[k].off;
+        for (size_t k = 0; k < experts.size(); ++k) tab[k] = experts_segmented ? seg_tab_host_[k] : d_sec4 + experts[k].off;
         e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), tab.size() * sizeof(const uint8_t*));
         if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); slab_tab_ = nullptr; return false; }
         cudaMemcpy(slab_tab_, tab.data(), tab.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
@@ -494,6 +769,18 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(slab_tab_);
+    for (auto& c : exp_chunks_) {
+        if (!c.second) { cudaFree(c.first); continue; }
+#if defined(_WIN32)
+        cudaHostUnregister(c.first);
+        VirtualFree(c.first, 0, MEM_RELEASE);
+#else
+        cudaFreeHost(c.first);
+#endif
+    }
+    exp_chunks_.clear();
+    seg_tab_host_.clear();
+    experts_segmented = false;
 #if defined(__linux__)
     if (map_base_) { ::munmap(map_base_, map_len_); }
 #endif
@@ -503,6 +790,7 @@ void GpuModel::release() {
     layers.clear();
     experts.clear();
     dfly.clear();
+    dfl = DflyWeights{};
     embed = head = DevMat{};
     final_norm = nullptr;
 }
@@ -516,3 +804,10 @@ std::string GpuModel::report() const {
 }
 
 }  // namespace strata::ling32
+
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+// the shim routes cudaMemGetInfo through the main engine's WDDM-budget helper (src/core/device.cu); the standalone Ling build uses the runtime's own numbers
+namespace strata::hip_compat {
+hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) { return hipMemGetInfo(free_bytes, total_bytes); }
+}  // namespace strata::hip_compat
+#endif
