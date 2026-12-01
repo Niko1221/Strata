@@ -895,6 +895,10 @@ bool pdl_supported() {
 // launch a kernel of the draft chain, with programmatic dependent launch when the device has it
 template <typename... P, typename... A>
 void launch_k(cudaStream_t st, void (*kern)(P...), dim3 grid, dim3 block, size_t smem, A... args) {
+#if defined(STRATA_USE_HIP)   // no programmatic dependent launch: an ordinary launch
+    kern<<<grid, block, smem, st>>>(static_cast<P>(args)...);
+    return;
+#else
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -906,6 +910,7 @@ void launch_k(cudaStream_t st, void (*kern)(P...), dim3 grid, dim3 block, size_t
     cfg.attrs = at;
     cfg.numAttrs = pdl_supported() ? 1 : 0;
     cudaLaunchKernelEx(&cfg, kern, static_cast<P>(args)...);
+#endif
 }
 
 // Weight-streaming S4_K GEMV for N <= 8 tokens (the draft's backbone projections).  A block has one warp per 256-wide superblock of K (nsb <= 16 warps): every warp keeps ITS activation slice of all
@@ -1566,6 +1571,9 @@ bool DflyDrafter::debug_cache(int layer, int rows, std::vector<float>& out) {
 }  // namespace strata::ling32
 
 // ================================================================================================ device-side cycle steps
+#if defined(STRATA_USE_HIP)
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+#endif
 namespace strata::ling32::gpu {
 namespace {
 
