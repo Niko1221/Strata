@@ -71,10 +71,16 @@ endif()
 
 set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
 
-add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp vit_ref.cpp own_reader.cpp
+add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp
             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
+# the resize weights are double expressions whose last bit can decide a fixed-point rounding: no float contraction in this file
+if(MSVC)
+  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+else()
+  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 if(NOT MSVC)
   # the reference's loops are written for the compiler's vectoriser: -O3, and this machine's instruction set when asked (the unit-test and
   # reference builds on the Linux boxes); the helper's portable build keeps the AVX2 baseline its other code has
