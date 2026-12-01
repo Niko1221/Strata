@@ -567,6 +567,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
 }
 
 #include "mla_latent_attn_tc.inc"
+#include "mla_latent_attn_wmma.inc"
 
 // ---------------------------------------------------------------------------------------------------------------- generic kernel
 __device__ __forceinline__ float ld_lat(const DevArgs& a, int64_t pr, int i) {
@@ -709,7 +710,7 @@ constexpr bool kTcCompiled = false;   // the mma.sync kernels are PTX: not built
 #else
 constexpr bool kTcCompiled = true;
 #endif
-enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5 };
+enum Variant { kVarFast16 = 1, kVarFast8 = 2, kVarGeneric = 3, kVarTcFast = 4, kVarTcSplit = 5, kVarWmma = 6 };
 
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 
@@ -739,6 +740,12 @@ cudaError_t validate(const MlaLatentArgs& a) {
     if (a.n_head <= 0 || a.n_tok <= 0 || a.R <= 0 || a.P < 0 || a.R % 4 || a.R > 1024) return cudaErrorInvalidValue;
     if (!a.q_abs || !a.q_rope || !a.lat) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
+    if (a.type == MlaCacheType::kF16x2) {   // the WMMA kernel: AMD only, R = 512, P = 64, interleaved k_pe, dense visibility, 16 B aligned rows
+#if !defined(STRATA_USE_HIP)
+        return cudaErrorInvalidValue;
+#endif
+        if (a.R != 512 || a.P != 64 || a.pe || a.kv_pos || a.sel || a.sel_mask || a.page_table || a.lat_stride != 1152 || (reinterpret_cast<uintptr_t>(a.lat) & 15u)) return cudaErrorInvalidValue;
+    }
     if (a.page_table && a.page_size <= 0) return cudaErrorInvalidValue;
     if ((a.kv_pos || a.n_kv_cap_by_qpos) && !a.q_pos) return cudaErrorInvalidValue;
     if (a.sel_mask && a.mask_words <= 0) return cudaErrorInvalidValue;
@@ -780,7 +787,8 @@ Chosen choose(const MlaLatentArgs& a) {
     const DevInfo& d = dev_info();
     const Resolved rs = resolve_strides(a);
     Chosen c{kVarGeneric, 1, 1, 16};
-    if (fast_ok(a, rs.lat_stride, rs.pe_stride) && d.cc >= 61) {
+    if (a.type == MlaCacheType::kF16x2) { c.variant = kVarWmma; c.rm = 16; }
+    else if (fast_ok(a, rs.lat_stride, rs.pe_stride) && d.cc >= 61) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
@@ -905,6 +913,10 @@ cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bo
     DevArgs d;
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
     if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(a.n_tok, ceil_div(a.n_head, c.rm), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarWmma) {
+        set_smem(mla_wmma_kernel, mw_smem_bytes());
+        return launch_k(mla_wmma_kernel, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), dim3(kThreads), mw_smem_bytes(), st, a.use_pdl, d);
+    }
     if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), st, a.use_pdl);
     if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 8), c.n_split), st, a.use_pdl);
     const dim3 grid(a.n_head, c.n_split, a.n_tok);

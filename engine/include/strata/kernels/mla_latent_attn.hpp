@@ -27,7 +27,9 @@
 
 namespace strata::kernels {
 
-enum class MlaCacheType : int { kF32 = 0, kF16 = 1, kQ8_0 = 2 };
+// kF16x2 (AMD gfx11 / gfx12 WMMA kernel only): an fp32-class cache stored as two fp16 planes per row, hi = fp16(x) and lo = fp16((x - hi) * 2048), row = [hi[R + P] | lo[R + P]] halves,
+// k_pe interleaved after c_lat, lat_stride in halves (2 * (R + P) = 1152), dense visibility only (no kv_pos / selection / paging); R = 512, P = 64.
+enum class MlaCacheType : int { kF32 = 0, kF16 = 1, kQ8_0 = 2, kF16x2 = 3 };
 
 // Arithmetic of the two products.  kAuto picks the fastest accurate path of the device.
 //   kSimt     : fp32 FMA everywhere (any CUDA GPU, sm_61+).  The reference-quality path.
