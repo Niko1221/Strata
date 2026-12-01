@@ -246,6 +246,25 @@ def test_block_mode_passes_per_start_in_abba_order_and_cold_passes(root):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc and POSIX signals (fake-engine end-to-end)")
+def test_shared_start_runs_arms_of_one_config_in_one_engine_start_and_the_knob_lands_in_its_arm(root):
+    need(root, "--regime-pause")
+    base = config(root, "shared", tune_gain_pct={"spec_min_p=0.35": 10.0}, **LOW_NOISE)
+    out = root / "shared.jsonl"
+    arms = {"base": {}, "p35": {"request_overrides": {"spec_min_p": 0.35}}, "spec3": {"args": {"--spec": "3"}}, "base-late": {}}
+    r = run_abtest(root, spec(root, "shared", base, arms, reps=1, share_start=True), out, "--tier", "screen")
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    recs = records(out)
+    ids = {x["arm"]: x["engine_start_id"] for x in recs}
+    assert ids["base"] == ids["p35"] == ids["base-late"] != ids["spec3"]                 # three arms, one start; the --spec arm has its own
+    assert [x["start_pos"] for x in recs if x["arm"] in ("base", "p35", "base-late")] == [0, 1, 2]
+    gain = (sum(values(recs, "p35", "edit")) / 2) / (sum(values(recs, "base", "edit")) / 2)
+    assert 1.07 < gain < 1.13                                                            # +10% on p35's requests only
+    assert 0.97 < (sum(values(recs, "base-late", "edit")) / 2) / (sum(values(recs, "base", "edit")) / 2) < 1.03   # no cache contamination
+    texts = {x["arm"]: x["texts"] for x in recs}
+    assert texts["p35"] == texts["base"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc and POSIX signals (fake-engine end-to-end)")
 def test_promote_reads_a_block_start_as_one_pair_so_three_starts_per_arm_are_needed(root):
     """promote.py pairs by (arm, rep) and averages the rows of a case inside a record: one pair per start.  Its MIN_PAIRS is 3, abtest's
     default is max(2, ceil(reps / N)) starts per arm, so --block 3 --reps 6 can never PROMOTE (2 pairs): ask for reps >= 3 x N."""

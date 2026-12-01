@@ -20,6 +20,15 @@ python tools/pancake/spec_lint.py [--dir bench/specs] [--quiet] [--require-predi
 python tools/pancake/spec_lint.py --score SPEC.json OBSERVED.json
 ```
 
+Shared start (abtest.py "Shared start", TEST_LEDGER.md T-1860): a spec may carry "share_start": true and, per arm, "request_overrides": {"spec_min_p": 0.35}.
+Arms with the same server config (env, args, drafting, config, exe) then run as consecutive blocks of requests inside ONE engine start; the overrides ride on
+every request of the arm as the body's "strata_tune" and may only name the per-request knobs the server forwards (spec_min_p 0..1, pcie_frac 0..1,
+prefill_pipe 0..262144, aux_cpus 0 or 1: the table SHARE_TUNE below mirrors abtest.SHARE_TUNE; a test keeps them equal).  Engine args (--spec, --draft-conf,
+--draft-cap, the --spec-min-p default) and env keys are not per-request: an arm that changes one gets a start of its own.  Checked here: "share_start" is
+a boolean; every request_overrides key is a forwarded knob with a number in range; an arm does not set the same knob both as an arg (--spec-min-p, --pcie-frac)
+and as an override (the arg would split the start and the override would win); with "share_start" true at least two arms can share a start (else the flag
+saves nothing: say so).  Findings print as SHARE lines and count as problems.
+
 Pre-registered predictions and stop rules (LEADS.md Part O O13; the idea of writing the expected numbers down before the first timed run and scoring them
 afterwards without rescoring; tool only, no document).  A spec may carry two OPTIONAL top-level keys (abtest.py ignores them):
   "predict": [{"arm": "x", "case": "short" (optional), "metric": "pct" (optional, default "pct"), "lo": 1.0, "hi": 4.0, "why": "..." (optional)}, ...]
@@ -227,6 +236,43 @@ def score_predictions(spec: dict, observed: dict) -> list:
     return out
 
 
+SHARE_TUNE = {"spec_min_p": (0.0, 1.0, False), "pcie_frac": (0.0, 1.0, False), "prefill_pipe": (0.0, 262144.0, False), "aux_cpus": (0.0, 1.0, True)}   # = abtest.SHARE_TUNE
+SHARE_ARG = {"spec_min_p": "--spec-min-p", "pcie_frac": "--pcie-frac"}   # the engine arg of a knob the override also sets (the arg is only its default)
+
+
+def share_problems(spec: dict) -> list:
+    """Problems of a spec's shared-start fields (see the module doc); [] for a spec that uses none."""
+    out = []
+    arms = spec.get("arms") if isinstance(spec.get("arms"), dict) else {}
+    flag = spec.get("share_start")
+    if flag is not None and not isinstance(flag, bool):
+        out.append(f'"share_start" must be true or false, got {flag!r}')
+    keys = {}
+    for name, arm in arms.items():
+        if not isinstance(arm, dict):
+            continue
+        ov = arm.get("request_overrides")
+        if ov is not None:
+            if not isinstance(ov, dict):
+                out.append(f"arm {name}: request_overrides must be an object")
+                ov = {}
+            for k, v in ov.items():
+                if k not in SHARE_TUNE:
+                    out.append(f"arm {name}: request_overrides.{k} is not a per-request knob the server forwards ({', '.join(sorted(SHARE_TUNE))})")
+                elif isinstance(v, bool) or not isinstance(v, (int, float)):
+                    out.append(f"arm {name}: request_overrides.{k}={v!r} must be a number")
+                else:
+                    lo, hi, whole = SHARE_TUNE[k]
+                    if not lo <= float(v) <= hi or (whole and float(v) not in (0.0, 1.0)):
+                        out.append(f"arm {name}: request_overrides.{k}={v!r} is outside {lo:g}..{hi:g}")
+                if k in SHARE_ARG and SHARE_ARG[k] in (arm.get("args") or {}):
+                    out.append(f"arm {name}: sets {SHARE_ARG[k]} and request_overrides.{k}: the arg splits the engine start and the override wins; use one")
+        keys.setdefault(json.dumps({k: arm.get(k) for k in ("env", "args", "drafting", "config", "exe")}, sort_keys=True), []).append(name)
+    if flag is True and arms and all(len(v) < 2 for v in keys.values()):
+        out.append('"share_start" is true but no two arms have the same env / args / drafting / config / exe: every arm gets its own start anyway')
+    return out
+
+
 def spec_number(name: str):
     m = re.match(r"(\d+)-", name)
     return int(m.group(1)) if m else None
@@ -314,6 +360,9 @@ def main(argv: list[str] | None = None) -> int:
         for pm in probs:
             pbad += 1
             print(f"PREDICT      {sf.name}: {pm}")
+        for sm in share_problems(sd):
+            pbad += 1
+            print(f"SHARE        {sf.name}: {sm}")
     missing += pbad
     presets: dict = {}
     for spec_file, arm, body in walk_specs(spec_dir):

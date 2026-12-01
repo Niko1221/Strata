@@ -83,6 +83,26 @@ capped.sh's "capped: tier=..." guess; guess: capped.sh's rule on keep_gib and bi
 (the STRATA_RAM_KEEP_GIB the engine used), "big_free_gib_start" and "opts" (the abtest options), so that promote.py can
 refuse mixed-tier or mixed-option comparisons.  select() decides which attempts and requests a summary uses (tools/pancake/
 abtest_replay.py feeds recorded jsonl files through it).
+Shared start ("share_start": true in the spec; LEADS.md / TEST_LEDGER.md T-1860): arms that differ ONLY in per-request knobs run as consecutive
+blocks of requests inside ONE engine start instead of one start per arm (an engine start is ~160 s, 35 s of it the pack load).  An arm carries
+  "request_overrides": {"spec_min_p": 0.35}
+and nothing else that differs from the other arms of its start.  Arms whose rendered server config (env, args, drafting, config, exe: the
+make_config output) is identical share a start; an arm with another engine config gets a start of its own (engine args like --spec, --draft-conf,
+--draft-cap and every env key are NOT per-request: the engine reads them once).  The per-request knobs the server forwards (request body
+"strata_tune", terminal/serve/server.py sampling_keys; engine request keys in generate.cpp: spec_min_p, pcie_frac, pipe, aux_cpus):
+  spec_min_p (0..1), pcie_frac (0..1), prefill_pipe (0..262144), aux_cpus (0 or 1).
+Each start: the arms in a position-balanced order (even rounds A B C ..., odd rounds reversed; "warmup" always first, "base-late" always last, so
+the drift guard measures the order effect inside the start), ABTEST_SHARE_IDLE_S (default 10) of idle between arms, then per arm one probe
+request per short / edit case with the plain prompt (the same prompt in every arm: its text hash is the exactness check, the row is dropped from the
+measurements, it doubles as the arm's warm-up after the knob changed), then the arm's cases as in any start.  Every measured prompt of a start is
+UNIQUE (short / edit carry "[pass n]" with n never reused in the start, long* their run line): no arm reads a conversation another arm left in the
+cache.  Rows, records and the summary are as in any run (one record per arm and round), plus "engine_start_id" (the same string for every arm of a
+start), "start_pos" (its position in the start) and "share_group" (the arms of the start in run order).  The noise proxies never repeat a shared
+start (an arm's "clean" is only recorded); the regime canary (--regime-pause) judges the start and redoes the whole start.  What is NOT reset between arms
+(the engine has no per-request reset for it): the engine's learned state - expert cache contents, SwapBudget / AcceptCtl controllers, adaptive tier -
+carries over from arm to arm; the balanced order, the idle and the early / late base are the countermeasures, and a knob that acts through such state
+(STRATA_SPEC_ADAPT, swap budgets) belongs in separate starts.
+
 Safety (other sessions share this machine and its one GPU): abtest stops only the servers IT started (the Popen it created and the engine
 below it, never found by name), so a second abtest's, another session's or a crashed run's leftover server is not touched.  It refuses to
 start (exit 3, naming the processes) while another real abtest / restore_check / engine runs - the same anchored test as tools/pancake/
@@ -495,6 +515,29 @@ def stop_servers(wait=120):
         print(f"  WARNING: engine pid {pid} of this abtest's server still running {wait} s after it", flush=True)
 
 
+SHARE_TUNE = {   # the "strata_tune" keys of a request (server.py sampling_keys): name -> (low, high, integer only)
+    "spec_min_p": (0.0, 1.0, False), "pcie_frac": (0.0, 1.0, False), "prefill_pipe": (0.0, 262144.0, False), "aux_cpus": (0.0, 1.0, True)}
+TUNE = {}   # the strata_tune object every request of the arm being run carries (empty: none)
+
+
+def validate_overrides(ov):
+    """[error] for an arm's "request_overrides": a dict of SHARE_TUNE keys with numbers inside their range (what the server forwards; anything
+    else would be dropped silently by it and the arm would measure the base)."""
+    if not isinstance(ov, dict):
+        return [f"request_overrides must be an object, got {type(ov).__name__}"]
+    bad = []
+    for k, v in ov.items():
+        if k not in SHARE_TUNE:
+            bad.append(f"request_overrides.{k}: not a per-request knob the server forwards (one of {', '.join(sorted(SHARE_TUNE))})")
+        elif isinstance(v, bool) or not isinstance(v, (int, float)):
+            bad.append(f"request_overrides.{k}={v!r}: a number is expected")
+        else:
+            lo, hi, whole = SHARE_TUNE[k]
+            if not lo <= float(v) <= hi or (whole and float(v) not in (0.0, 1.0)):
+                bad.append(f"request_overrides.{k}={v!r}: outside {lo:g}..{hi:g}" + (" (0 or 1)" if whole else ""))
+    return bad
+
+
 SAMPLING = {"temperature": 0}   # the spec's "temperature" / "top_p" / "seed" keys replace it (see main)
 
 
@@ -534,6 +577,8 @@ def request(url, text, max_tokens=512, clock=time.time, sleep=time.sleep, up=Non
     after it exited): the error goes on as before."""
     body = {"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, **SAMPLING,
             "chat_template_kwargs": {"enable_thinking": False}}
+    if TUNE:
+        body["strata_tune"] = dict(TUNE)   # a shared start: this arm's per-request knobs
     t0, last = clock(), None
     while True:
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -1241,6 +1286,216 @@ def _run_arm(name, cfg_path, cfg, cases, P, log_out, port, per_run=1, passes=1, 
     return res, None
 
 
+SHARE_IDLE_S = 10.0   # ABTEST_SHARE_IDLE_S: idle between two arms inside a shared start
+
+
+def share_idle_s():
+    try:
+        return max(0.0, float(os.environ.get("ABTEST_SHARE_IDLE_S", SHARE_IDLE_S)))
+    except ValueError:
+        return SHARE_IDLE_S
+
+
+def share_groups(base, spec, arms, work):
+    """[[arms]] in order of first appearance: the arms whose rendered server config is identical (make_config's output; request_overrides are not
+    part of it) share an engine start.  Also checks the overrides; a bad one raises SystemExit naming the arm."""
+    keys, groups = {}, []
+    for arm in arms:
+        a = spec["arms"][arm]
+        errs = validate_overrides(a.get("request_overrides") or {})
+        if errs:
+            raise SystemExit(f"abtest: arm {arm!r}: " + "; ".join(errs))
+        cfg = make_config(base, a, str(work / f"_key-{len(keys)}.json"))
+        cfg.pop("log", None)
+        key = json.dumps(cfg, sort_keys=True)
+        if key not in keys:
+            keys[key] = len(groups)
+            groups.append([])
+        groups[keys[key]].append(arm)
+    for p in work.glob("_key-*.json"):
+        p.unlink()
+    return groups
+
+
+def share_order(group, r):
+    """The arms of one shared start in run order: the warm-up arm first, the closing base last, the others A B C ... in even rounds and reversed in odd
+    ones (position balance across the rounds)."""
+    first = [x for x in group if x == WARM_ARM]
+    last = [x for x in group if x == DRIFT_ARM]
+    mid = [x for x in group if x not in (WARM_ARM, DRIFT_ARM)]
+    return first + (mid if r % 2 == 0 else mid[::-1]) + last
+
+
+def run_group(order, arm_specs, cfg_path, cfg, cases, P, log_out, port, per_run=1, passes=1, warmup=0, idle=0.0, sleep=time.sleep):
+    """One engine start for the arms in `order`: ({arm: result in _run_arm's shape}, None), or (None, error).  See the module doc ("Shared start")."""
+    log = cfg.get("log")
+    s0, big0 = len(log_lines(log)), big_free_gib()
+    engine_log = Path(log_out).with_suffix(".engine.log")
+    srv, err = start_server(cfg_path, log_out, port)
+    if err:
+        save_engine_log(log, s0, engine_log)
+        if err.startswith("slow load"):
+            stop_servers()
+        return None, err
+    url = f"http://127.0.0.1:{port}"
+    TUNE.clear()
+    if not warmup:
+        request(url, P["short"])   # the start's warm-up, not counted
+    token_check(url, P, cases)
+    lines = log_lines(log)
+    n0 = len(lines)
+    start_text = "\n".join(lines[s0 if s0 <= n0 else 0:])
+    plain = [c for c in cases if not is_long(c)]
+    entries, texts, noise = [], {}, {}
+    tag = 0   # the "[pass n]" number: never reused in this start, so no arm reads another arm's cached conversation
+    for pos, arm in enumerate(order):
+        TUNE.clear()
+        TUNE.update(arm_specs[arm].get("request_overrides") or {})
+        if pos:
+            sleep(idle)
+        texts[arm] = {}
+        for c in plain:   # the probe: the plain prompt, the same in every arm (text hash = exactness), its row is dropped
+            t = request(url, case_text(P, c, 0), MAXTOK.get(c, 512))
+            entries.append((arm, "probe", c, 0))
+            texts[arm][c] = hashlib.sha1(t.encode()).hexdigest()[:16]
+        plan = [(k, c) for k in range(warmup + passes) for c in cases for _ in range(n_requests(c, per_run))]
+        nwarm = sum(1 for k, _ in plan if k < warmup)
+        for k, c in plan[:nwarm]:
+            tag += 1
+            request(url, case_text(P, c, tag), MAXTOK.get(c, 512))
+            entries.append((arm, "warm", c, k))
+        mon = NoiseMonitor([srv.pid])
+        mon.start()
+        for k, c in plan[nwarm:]:
+            tag += 1
+            request(url, case_text(P, c, tag), MAXTOK.get(c, 512))
+            entries.append((arm, "meas", c, k))
+        noise[arm] = mon.result() + (round(mon.reclaim, 2), mon.gpu_summary())
+    TUNE.clear()
+    save_engine_log(log, s0, engine_log)
+    rows = []
+    for line in log_lines(log)[n0:]:
+        m = LINE.search(line)
+        if m and ("strata serve: prompt" in line or "strata serve: session" in line):
+            acc = int(m[5]) / int(m[6]) if m[5] and int(m[6]) > 0 else None
+            rows.append({"prompt": int(m[1]), "prompt_tps": float(m[2]), "gen": int(m[3]), "decode_tps": float(m[4]), "accept": acc})
+    stop_servers()
+    if len(rows) > len(entries):
+        rows = rows[-len(entries):]
+    if len(rows) != len(entries):
+        return None, f"expected {len(entries)} engine lines, got {len(rows)}"
+    start_text += "\n" + Path(log_out).read_text(errors="replace")
+    keep = keep_gib(start_text, cfg.get("env") or {})
+    tier, source = tier_of(start_text, keep, big0)
+    out = {}
+    for pos, arm in enumerate(order):
+        mine = [(e, r) for e, r in zip(entries, rows) if e[0] == arm]
+        meas, warm = [], []
+        for (_, kind, c, k), r in mine:
+            if kind == "probe":
+                continue
+            r["case"] = c
+            if passes > 1 or warmup:
+                r["pass"], r["warm"] = k, k > 0
+            if is_long(c) and LONG_TARGET.get(c) and abs(r["prompt"] / LONG_TARGET[c] - 1) > 0.08:
+                print(f"  WARNING {arm} {c}: the engine read {r['prompt']} prompt tokens, target {LONG_TARGET[c]} (more than 8% off: adjust LONG_CPT)", flush=True)
+            (warm if kind == "warm" else meas).append(r)
+        nz, top, recl, gpu = noise[arm]
+        res = {"rows": meas, "texts": texts[arm], "noise": nz, "noise_top": top, "reclaim": recl, "gpu": gpu, "big_free_gib": round(big_free_gib(), 1)}
+        if warmup:
+            res["warmup_rows"] = warm
+        res.update(tier=tier, tier_source=source, keep_gib=keep, big_free_gib_start=round(big0, 1))
+        out[arm] = res
+    return out, None
+
+
+def run_shared(a, spec, arms, cases, reps, per_run, base, work, P, opts, out, soft_over, deff, bar_stop, robust):
+    """The shared-start loop of main(): ([records kept for the summary], exit code or None).  One engine start per (round, engine config) - see run_group."""
+    groups = share_groups(base, spec, arms, work)
+    rounds, passes = (reps, 1) if a.block <= 0 else (max(2, -(-reps // a.block)), a.block)
+    opts["passes"], opts["share_start"] = passes, True
+    print(f"shared start: {len(arms)} arms in {len(groups)} engine start(s) a round, {rounds} round(s): "
+          + " | ".join(" ".join(g) for g in groups), flush=True)
+    records, kept, deaths, n_start = [], [], 0, 0
+    idle = share_idle_s()
+    for r in range(rounds):
+        if (not a.no_early_stop and a.tier == "confirm" and r >= 2 and r % 2 == 0
+                and (decided_bar(select(kept)[0], arms, cases, bar_stop, least=ROBUST_MIN if robust else 2, deff=deff) if bar_stop is not None else
+                     decided(select(kept)[0], arms, cases, least=ROBUST_MIN if robust else 2, deff=deff))):
+            print(f"early stop after {r} rounds of shared starts", flush=True)
+            break
+        for gi, group in enumerate(groups):
+            if soft_over():
+                print(f"SOFT-STOP: no new shared start (ABTEST_SOFT_STOP_S) for round {r} group {gi}", flush=True)
+                return kept, None
+            order = share_order(group, r)
+            regime_on = bool(a.regime_pause) and (a.regime_all or any(x in (WARM_ARM, "updated", DRIFT_ARM) or x.startswith("base-m") for x in group))
+            regime_max = a.regime_retries if a.regime_all else 1
+            regime_n, slow_n = 0, 0
+            for attempt in range(a.retries + 1 + (regime_max if regime_on else 0) + 1):
+                cfg_path = str(work / f"share{gi}.json")
+                cfg = make_config(base, spec["arms"][order[0]], cfg_path)
+                settle_after_long(lambda s: print(s, flush=True))
+                preread_for_config(cfg)
+                quiet_gate(a.max_load, a.foreign_cpu, [], a.max_wait)
+                ROT[1] = r
+                n_start += 1
+                sid = f"{work.name}-s{n_start}"
+                log_out = str(work / f"share{gi}-r{r}-a{attempt}.out")
+                try:
+                    res, err = run_group(order, spec["arms"], cfg_path, cfg, cases, P, log_out, a.port, per_run, passes, a.warmup, idle)
+                except SlowLoad as e:
+                    res, err = None, f"slow load: {e}"
+                except Exception as e:   # noqa: BLE001  a traceback never kills the batch: this start is invalid
+                    note = http_error_note(e) if isinstance(e, urllib.error.HTTPError) else ""
+                    res, err = None, f"start crashed ({type(e).__name__}: {e}{': ' + note if note else ''})"
+                    TUNE.clear()
+                if err:
+                    print(f"round {r} start {sid} ({' '.join(order)}): FAILED ({err})", flush=True)
+                    TUNE.clear()
+                    if err.startswith(("slow load", "start crashed")):
+                        print(f"START-FAILED {sid} {err}", flush=True)
+                        stop_servers()
+                    if err.startswith("slow load") and slow_n < 1:
+                        slow_n += 1
+                        regime_pause(a.regime_pause, a.regime_preread or [])
+                        continue
+                    if "died" in err and not err.startswith("start crashed"):
+                        deaths += 1
+                        if deaths >= 2:
+                            print(f"ABORT: the server died twice before ready (free RAM in 2 MiB blocks: {big_free_gib():.0f} GiB). Partial results below.", flush=True)
+                            return kept, 2
+                        continue
+                    break
+                recs = []
+                for pos, arm in enumerate(order):
+                    rs = res[arm]
+                    clean = rs["noise"] <= a.foreign_cpu and rs["reclaim"] <= RECLAIM_MAX
+                    nxt = max((x["attempt"] for x in records if x["arm"] == arm and x["rep"] == r), default=-1) + 1
+                    recs.append({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "rep": r, "arm": arm, "attempt": nxt, "clean": clean, **rs, "opts": opts,
+                                 "engine_start_id": sid, "start_pos": pos, "share_group": order})
+                slow, pf, lr = False, None, None
+                if regime_on:
+                    slow, pf, lr = regime_of({"rows": [x for rr in recs for x in rr["rows"]]}, log_out, a.regime_prefill_min, a.regime_load_min)
+                    for rr in recs:
+                        rr["regime"] = {"slow": bool(slow), "prefill": pf, "load": lr, "discarded": bool(slow and regime_n < regime_max)}
+                for rr in recs:
+                    records.append(rr)
+                    out.write(json.dumps(rr) + "\n")
+                    out.flush()
+                    desc = " ".join(f"{x['case']} {x['decode_tps']:.1f}" + (f"/{x['prompt_tps']:.0f}p {x['prompt']}t" if is_long(x["case"]) else "") for x in rr["rows"])
+                    print(f"round {r} {rr['arm']:20s} [{sid} pos {rr['start_pos']}] {desc}  foreign CPU {rr['noise']:.0f}% {rr['noise_top']}"
+                          f"{'' if rr['clean'] else '  noisy by the proxies: kept (a shared start is not repeated for noise)'}", flush=True)
+                if regime_on and slow and regime_n < regime_max:
+                    regime_n += 1
+                    print(f"REGIME-PAUSE {sid}: SLOW box state (cold 64K prefill {pf}, pack load {lr} GiB/s): idle {a.regime_pause:g} s, then this start runs again", flush=True)
+                    regime_pause(a.regime_pause, a.regime_preread or [])
+                    continue
+                kept.extend(recs)
+                break
+    return kept, None
+
+
 def ci(xs):
     n = len(xs)
     m = sum(xs) / n
@@ -1695,6 +1950,13 @@ def main():
     def next_attempt(rep, arm):   # (a death is not recorded but used its number: the files are named by it)
         return max((x["attempt"] for x in records if x["arm"] == arm and x["rep"] == rep), default=-1) + 1
 
+    for arm_name, arm_spec in spec["arms"].items():   # request_overrides are checked for every arm, shared start or not
+        errs = validate_overrides(arm_spec.get("request_overrides") or {})
+        if errs:
+            raise SystemExit(f"abtest: arm {arm_name!r}: " + "; ".join(errs))
+    shared = bool(spec.get("share_start"))
+    if shared and a.tier == "screen":
+        opts["share_start"] = True
     begun, i = set(), 0   # rounds begun: early stop is judged when a new even round begins
     t_begin = time.time()
     soft_stop = [False]
@@ -1706,6 +1968,13 @@ def main():
             lim = 0.0
         return lim > 0 and time.time() - t_begin > lim
 
+    if shared:   # "share_start": arms that differ only in request_overrides run as blocks inside one engine start
+        kept, rc = run_shared(a, spec, arms, cases, reps, per_run, base, work, P, opts, out, soft_over, deff, bar_stop, robust)
+        records.extend(kept)
+        if rc:
+            summary(select(records)[0], [x for x in arms if x != WARM_ARM], cases, deff)
+            return rc
+        order = []   # nothing left for the one-start-per-arm loop below
     while i < len(order):   # (robust: a slow start's slot is put back into the order, see below)
         r, arm = order[i]
         i += 1
@@ -1747,6 +2016,8 @@ def main():
             preread_for_config(cfg)   # T-1006: BEFORE the quiet gate, so its CPU / IO is not sampled as foreign noise
             quiet_gate(a.max_load, a.foreign_cpu, [], a.max_wait)
             ROT[1] = r
+            TUNE.clear()
+            TUNE.update(spec["arms"][arm].get("request_overrides") or {})   # one start per arm: the arm's knob rides on every request of its start
             try:
                 res, err = run_arm(arm, cfg_path, cfg, cases, P, str(work / f"{arm}-r{r}-a{attempt}.out"), a.port, per_run,
                                    passes, a.warmup)
@@ -1755,6 +2026,7 @@ def main():
             except Exception as e:   # noqa: BLE001  T-1022: a traceback never kills the block (it must end with its summary): this start is invalid, the next arm goes on
                 note = http_error_note(e) if isinstance(e, urllib.error.HTTPError) else ""
                 res, err = None, f"start crashed ({type(e).__name__}: {e}{': ' + note if note else ''})"
+            TUNE.clear()
             if err:
                 print(f"rep {r} {arm}: FAILED ({err})", flush=True)
                 if err.startswith(("slow load", "start crashed")):
