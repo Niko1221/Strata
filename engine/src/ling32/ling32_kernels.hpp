@@ -81,6 +81,9 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 
 // out[t][row] (+)= dot(W_row, act_t) for W an S4_K / S5_K / S6_K / S8_K matrix [rows, K] (K % 256 == 0, row-contiguous superblocks),
 // t < N.  act is Q8Blk [N][K/64] (act_q8) or float [N][K].  code = 4, 5, 6 or 8.
+// Packed S8_K for decode: repack_s8 turns the superblock layout into q int8 [rows][K] + fp32 group scales [rows][K / 64]; gemv_s8p is the GEMV over it (float activations, N < tensor-core threshold)
+void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s);
+void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
 // Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
 extern int g_tc_min_n;
 extern int g_tc_mode;   // precision of the tensor-core paths: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA
@@ -103,10 +106,13 @@ void kda_prep(const float* proj, int ps, const float* qconv, const float* kconv,
 // S [H, hd, hd] is read and updated in place; out [N, H*hd] is the gated, normed head output (before o_proj).
 // kda_prep + kda_step + the history update in one kernel (the sequential recurrence only: decode and verify batches)
 void kda_step_fused(float* S, const float* proj, int proj_stride, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias,
-                    const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s, float* snap = nullptr, float* hist_ext = nullptr, int ext_len = 0);
+                    const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s, float* snap = nullptr, float* hist_ext = nullptr, int ext_len = 0,
+                    const float* b_proj = nullptr, const float* hvec = nullptr, int Dm = 0);   // b_proj != nullptr (N == 1): beta_raw is computed inside (row h of b_proj . hvec), bit-identical to gemv_f32
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
               const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s,
-              float* snap = nullptr);
+              float* snap = nullptr, float* scratch = nullptr, size_t scratch_floats = 0);
+// scratch (chunk-parallel form, N > 1, no snap): the state-independent part of every chunk is computed by one block per (head, chunk) into it (kda_chunk_scratch_floats(N, H, hd) floats), then a sequential kernel walks the chunks; same numbers as the one-kernel form (nullptr)
+size_t kda_chunk_scratch_floats(int N, int H, int hd);
 // snap (speculative verify, N > 1, sequential recurrence only): [N - 1][H*hd*hd] receives S after token t for t = 0 .. N - 2 (S itself ends after token N - 1)
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 
@@ -130,6 +136,11 @@ void mla_attn_fast(const float* qabs, const float* q, const void* cache, const i
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.
+// Fused decode router (N = 1): rmsnorm + fp32 gate GEMV + ALF-LB top-8 in one launch, bit-identical to the three kernels. router_fused_ok: the shapes it supports (Ling-3.2-Air).
+bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group);
+void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
+                  float* out_w, int N, cudaStream_t s);   // N <= 16 tokens: token t uses row t of x / cur / the outputs; the counter array needs N entries
+extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests); 0 (default): the one-block-per-token kernel with the same results
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
 
@@ -160,6 +171,8 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
 void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k]   (ysh optional: the shared expert's output when it ran on a second stream)
+// moe_combine followed by the next layer's input rmsnorm (gamma, eps) into hout: bit-identical to the two kernels; D <= 4096
+void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout);
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh = nullptr);
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);

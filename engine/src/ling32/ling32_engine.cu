@@ -50,6 +50,10 @@ struct Ling32Engine::StageCtx {
     float *g = nullptr, *u = nullptr, *a = nullptr;
     float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
     int* ridx = nullptr;
+    bool h_ready = false;           // the previous MoE layer's combine kernel already wrote this layer's input rmsnorm into h
+    float* kscr = nullptr;          // chunk-parallel KDA: the state-independent per-chunk tiles (kda_chunk_scratch_floats(Nmax))
+    size_t kscr_floats = 0;
+    unsigned int* rcnt = nullptr;   // fused router: blocks-done counter (self-resetting)
     int* ids = nullptr;
     void* actp = nullptr;                       // routed-expert hidden: Q8Blk or float
     gpu::Q8Blk* q8[2] = {nullptr, nullptr};     // activation slots
@@ -199,6 +203,12 @@ struct Ling32Engine::StageCtx {
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
                   alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
+        if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
+            kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(Nmax), c.H, c.hd);
+            if (!cu(cudaMalloc(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float)), "cudaMalloc (KDA chunk scratch)", err)) return false;
+        }
+        ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
+        if (!ok) return false;
         ok = cu(cudaMalloc(&actp, N * c.top_k * c.I_moe * sizeof(float)), "cudaMalloc", err);
         for (int s = 0; ok && s < 2; ++s) {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
@@ -206,6 +216,7 @@ struct Ling32Engine::StageCtx {
         if (!ok) return false;
         if (o.mla_kernel > 0) {
             mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_kernel);
+            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_prefill_kernel));
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
         if (!alloc(ysh, N * D, err) || !alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
@@ -282,7 +293,7 @@ struct Ling32Engine::StageCtx {
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
-        f(ridx); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
+        f(ridx); f(rcnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
@@ -335,7 +346,8 @@ struct Ling32Engine::StageCtx {
         const int H = c.H, hd = c.hd;
         Act a = make_act(h, N, D, false, 0);
         gemv(K.qkvfg, a, N, proj, 5 * C, false);
-        gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
+        const bool fbeta = N <= 16 && E.opt.fuse_router && E.opt.fuse_kda && !(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && (hd == 128 || hd == 64);   // the beta logit is computed inside the step kernel
+        if (!fbeta) gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
         mark(L_KDA_PROJ);
         float *sn = nullptr, *he = nullptr;
         if (snap_active && N > 1) {   // speculative verify: per-token snapshots (the sequential recurrence, the one a single decode step runs)
@@ -344,10 +356,10 @@ struct Ling32Engine::StageCtx {
             he = snapH + k * 3 * C * ext_len;
         }
         if (!(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && E.opt.fuse_kda) {
-            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len);
+            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len, fbeta ? K.b_proj : nullptr, h, D);
         } else {
             gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st, he, ext_len);
-            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn);
+            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn, kscr, kscr_floats);
         }
         mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);
@@ -368,7 +380,7 @@ struct Ling32Engine::StageCtx {
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
             gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, E.opt.max_ctx,
-                               E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
+                               (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
         else
             gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
         mark(L_MLA_ATT);
@@ -398,13 +410,14 @@ struct Ling32Engine::StageCtx {
         mark(L_DENSE);
     }
 
-    void moe_ffn(int il, int N) {
+    void moe_ffn(int il, int N, bool fr = false) {
         const MoeLayer& M = m.layers[il].moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
         const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_;   // the grouped tensor-core path does not know the tiers' passes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
+        if (fr) gpu::router_fused(x, m.layers[il].post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
         if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
         const cudaStream_t main_st = st;
         // branch A (st2 when dual): the FWHT-128 of the routed experts' input first (the routed GEMMs wait for it), then the shared expert (S8_K on the plain activation, no FWHT)
@@ -429,8 +442,10 @@ struct Ling32Engine::StageCtx {
             st = main_st;
         }
         // branch B (st): router
-        gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
-        gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
+        if (!fr) {
+            gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
+            gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
+        }
         if (uniq_on && N > 1) gpu::count_unique(ridx, N * c.top_k, c.n_exp, d_uniq + il, st);
         if (h_ridx[il]) {
             cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
@@ -469,7 +484,12 @@ struct Ling32Engine::StageCtx {
         }
         if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
-        gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
+        if (E.opt.fuse_router && il + 1 < layer_last && D <= 4096) {   // the next layer's input rmsnorm rides on the combine (same numbers)
+            gpu::moe_combine_norm(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr, m.layers[il + 1].in_ln, c.eps, h);
+            h_ready = true;
+        } else {
+            gpu::moe_combine(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr);
+        }
         mark(L_MOE_DN);
     }
 
@@ -505,6 +525,7 @@ struct Ling32Engine::StageCtx {
 
     // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
     void enqueue_body(int N, int n_logits, int pos0) {
+        h_ready = false;
         mark(L_EMBED);
         if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
         if (has_embed && mm_embed_on) gpu::embed_override(x, mm_emb, mm_flag, N, c.D, st);
@@ -552,10 +573,12 @@ struct Ling32Engine::StageCtx {
         const Layer& L = m.layers[il];
         if (E.opt.lookahead && la_enabled) lookahead_at(il, N);
         if (E.opt.lookahead_k1 && la_enabled && L.is_moe) k1_at(il, N);
-        gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
+        if (!h_ready) gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
+        h_ready = false;
         if (L.is_mla) mla_layer(il, N, pos0); else kda_layer(il, N);
-        gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
-        if (L.is_moe) moe_ffn(il, N); else dense_ffn(il, N);
+        const bool fr = L.is_moe && N <= 16 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);   // decode: post_ln rmsnorm + gate + routing in one kernel
+        if (!fr) gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
+        if (L.is_moe) moe_ffn(il, N, fr); else dense_ffn(il, N);
     }
 
     void capture_in(int il, int N) {
@@ -740,7 +763,9 @@ bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float
     const Cfg& c = m_->cfg;
     I.set_pos(pos0);
     cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
+    I.h_ready = false;   // a single layer on its own input: no pending input norm of a previous layer
     I.layer(il, N, pos0);
+    I.h_ready = false;
     x_out.resize(static_cast<size_t>(N) * c.D);
     cudaMemcpyAsync(x_out.data(), I.x, x_out.size() * 4, cudaMemcpyDeviceToHost, I.st);
     const cudaError_t e = cudaStreamSynchronize(I.st);

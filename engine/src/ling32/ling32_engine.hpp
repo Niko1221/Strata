@@ -35,8 +35,11 @@ struct EngineOptions {
     int graph_max_n = 16;
     bool moe_q8 = false;           // routed experts of small batches (below tc_moe_min_n) on FWHT-128 + Q8_1 activations and dp4a (the Hadamard rotation flattens the outliers); the trunk stays float
     bool fuse_gu = true;           // shared experts / dense MLP: gate, up and swiglu in one kernel for small float batches (same arithmetic as the three kernels, bit-identical)
+    int mla_prefill_kernel = 0;    // > 0: batches of more than kda_seq_max_n tokens (prefill chunks) use this MLA kernel kind (2 = tensor cores, hi/lo split about fp32) while decode and verify steps keep mla_kernel
     int mla_kernel = 0;            // 0: the original per-head attention kernel; 1: Strata's multi-head latent-attention kernel (scalar fp32); 2: tensor cores, hi/lo split (about fp32); 3: tensor cores, fp16 operands (lossy)
     int tc_mode = 0;               // tensor-core precision: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA (see gpu::g_tc_mode)
+    bool kda_par = true;           // chunk-parallel KDA (N > kda_seq_max_n): the state-independent part of every chunk in a parallel kernel, then the sequential walk (same numbers)
+    bool fuse_router = true;       // decode (N = 1) MoE layers: post_ln rmsnorm, the fp32 gate GEMV and the ALF-LB routing in one kernel (bit-identical)
     bool fuse_kda = true;          // N <= kda_seq_max_n: causal conv, L2 norm, the recurrence and the conv-history update in one kernel (same arithmetic)
     bool dual_stream = true;       // MoE layers: the shared expert and the routed experts' FWHT run on a second stream beside the router (fork / join with events, also inside a captured graph); same numbers; off while profiling
     bool profile = false;          // GPU time per section (events between sections: adds a few % and no sync); profile_report()

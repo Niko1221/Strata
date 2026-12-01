@@ -261,6 +261,38 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
 }
 #endif
 // 8 weights (two words of 4 bytes, see load_w8) -> 8 exact integers as fp16
+#if !defined(STRATA_USE_HIP) && !defined(L32_SLOW_DECODE)
+// Two weights per half2 without float conversions: a byte b placed under the high byte 0x64 is the half 1024 + b (exact), so (b | 0x6400) - 1024 = b; S8_K: (b ^ 0x80) is q + 128, minus 1152 gives
+// the signed q; S4/5/6_K: q2 = 2 b - c in one half2 fma.  Every value is a small integer, the same fp16 numbers as the float path.
+template <int CODE>
+__device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
+    const uint32_t k1024 = 0x64006400u;
+    uint32_t out[4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t x = (CODE == 8) ? (w[i] ^ 0x80808080u) : w[i];
+        const uint32_t lo = __byte_perm(x, 0x64646464u, 0x5140), hi = __byte_perm(x, 0x64646464u, 0x5342);   // half2 (1024 + b0, 1024 + b1), (1024 + b2, 1024 + b3)
+        uint32_t r[2];
+        if (CODE == 8) {
+            const uint32_t k1152 = 0x64806480u;   // 1152 = 1024 + 128
+            const __half2 a0 = __hsub2(*reinterpret_cast<const __half2*>(&lo), *reinterpret_cast<const __half2*>(&k1152));
+            const __half2 a1 = __hsub2(*reinterpret_cast<const __half2*>(&hi), *reinterpret_cast<const __half2*>(&k1152));
+            r[0] = *reinterpret_cast<const uint32_t*>(&a0);
+            r[1] = *reinterpret_cast<const uint32_t*>(&a1);
+        } else {
+            const __half2 two = __floats2half2_rn(2.0f, 2.0f), negc = __floats2half2_rn(CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f, CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f);
+            const __half2 u0 = __hsub2(*reinterpret_cast<const __half2*>(&lo), *reinterpret_cast<const __half2*>(&k1024));
+            const __half2 u1 = __hsub2(*reinterpret_cast<const __half2*>(&hi), *reinterpret_cast<const __half2*>(&k1024));
+            const __half2 a0 = __hfma2(u0, two, negc), a1 = __hfma2(u1, two, negc);
+            r[0] = *reinterpret_cast<const uint32_t*>(&a0);
+            r[1] = *reinterpret_cast<const uint32_t*>(&a1);
+        }
+        out[2 * i] = r[0];
+        out[2 * i + 1] = r[1];
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
+#else
 template <int CODE>
 __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
     float q[8];
@@ -271,6 +303,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
     }
     return make_uint4(pack_h2(q[0], q[1]), pack_h2(q[2], q[3]), pack_h2(q[4], q[5]), pack_h2(q[6], q[7]));
 }
+#endif
 
 template <int CODE>
 __device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g) {

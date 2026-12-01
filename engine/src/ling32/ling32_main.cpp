@@ -130,7 +130,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
     bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
-    int gen = 0, ctx = 8192, chunk = 1024, device = 0, topk = 64;
+    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (4096 from 70 GiB, 2048 from 30 GiB, else 1024)
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
     int top_k = 0;
@@ -142,6 +142,8 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
+    bool fuse_router = true;            // --no-fuse-router
+    bool kda_par = true;                // --no-kda-par
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
@@ -159,6 +161,7 @@ struct RunOpts {
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
+    int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     bool latent_f16 = false;           // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -202,6 +205,34 @@ std::vector<int> parse_ids(const std::string& s) {
 }
 
 // ------------------------------------------------------------------------------------------------ the memory-tier plan
+// ---- device defaults (the same rule for every backend; each flag stays an override)
+// MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
+int default_mla_prefill_kernel(int device) {
+#if defined(STRATA_USE_HIP)
+    (void)device;
+    return 1;
+#else
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaGetLastError();
+    return major >= 8 ? 2 : 1;
+#endif
+}
+// Prefill chunk (tokens per forward): by the card's memory as before (the grouped-expert tiles fill better the more tokens a chunk holds, the activations cost ~0.6 MB per token), but never
+// more than the scratch of the AMD WMMA kernels is sized for (1024 tokens, ling32_wmma2.inc / w2_reserve) and, on a Windows integrated GPU, never more than the real allocatable memory
+// allows: the runtime reports 108 GiB there while a process can allocate about 63 (the planner probes the cap; here the visible size is not trusted).
+int default_prefill_chunk(int device) {
+    cudaDeviceProp dp{};
+    double gib = 24.0;
+    if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
+    cudaGetLastError();
+    int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;
+#if defined(STRATA_USE_HIP)
+    chunk = std::min(chunk, 1024);
+#endif
+    return chunk;
+}
+
 uint64_t host_ram_available() {
 #if defined(_WIN32)
     MEMORYSTATUSEX ms;
@@ -618,12 +649,15 @@ int cmd_run(const RunOpts& o) {
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
     eo.dual_stream = !o.no_dual;
+    eo.fuse_router = o.fuse_router;
+    eo.kda_par = o.kda_par;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.mla_kernel = o.mla_kernel;
+    eo.mla_prefill_kernel = o.mla_prefill_kernel;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     if (store) {
@@ -1344,8 +1378,10 @@ int main(int argc, char** argv) {
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
+        else if (a == "--no-fuse-router") o.fuse_router = false;
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--no-kda-par") o.kda_par = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1391,6 +1427,7 @@ int main(int argc, char** argv) {
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
+        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") o.spec = nx() == "dfly";
@@ -1421,6 +1458,8 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
+    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
@@ -1430,6 +1469,6 @@ int main(int argc, char** argv) {
                      "       strata-ling32 --model FILE --jobs jobs.jsonl --out DIR [--topk 64] [--lookahead --lookahead-json F]\n");
         return 2;
     }
-    if (o.chunk < 1 || o.chunk > 1024) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..1024\n"); return 2; }
+    if (o.chunk < 1 || o.chunk > 4096) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..4096\n"); return 2; }
     return cmd_run(o);
 }
