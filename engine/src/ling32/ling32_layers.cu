@@ -618,21 +618,24 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
             for (int t = 0; t < CH; ++t) { accd[t] = 0.0f; O[t] = 0.0f; }
 #pragma unroll
-            for (int d = 0; d < HH; d += 4) {
+            for (int tg = 0; tg < CH; tg += 2) {   // two rows at a time: fewer live tile registers (the chains of different rows are independent, so the order of every sum is unchanged)
 #pragma unroll
-                for (int t = 0; t < CH; ++t) {
-                    const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + d]);
-                    const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + d]);
-                    accd[t] += ke.x * s[d];
-                    accd[t] += ke.y * s[d + 1];
-                    accd[t] += ke.z * s[d + 2];
-                    accd[t] += ke.w * s[d + 3];
-                    O[t] += qe.x * s[d];
-                    O[t] += qe.y * s[d + 1];
-                    O[t] += qe.z * s[d + 2];
-                    O[t] += qe.w * s[d + 3];
+                for (int d = 0; d < HH; d += 4) {
+#pragma unroll
+                    for (int t = tg; t < tg + 2; ++t) {
+                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + d]);
+                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + d]);
+                        accd[t] += ke.x * s[d];
+                        accd[t] += ke.y * s[d + 1];
+                        accd[t] += ke.z * s[d + 2];
+                        accd[t] += ke.w * s[d + 3];
+                        O[t] += qe.x * s[d];
+                        O[t] += qe.y * s[d + 1];
+                        O[t] += qe.z * s[d + 2];
+                        O[t] += qe.w * s[d + 3];
+                    }
                 }
-                asm volatile("" ::: "memory");   // the tile reads of the next 4 columns stay behind this point (the scheduler otherwise hoists them all and spills)
+                asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
@@ -643,21 +646,24 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
             for (int t = 0; t < CH; ++t) { accd[t] = pacc[t * HD + v]; O[t] = pO[t * HD + v]; }
 #pragma unroll
-            for (int d = 0; d < HH; d += 4) {
+            for (int tg = 0; tg < CH; tg += 2) {   // two rows at a time: fewer live tile registers (the chains of different rows are independent, so the order of every sum is unchanged)
 #pragma unroll
-                for (int t = 0; t < CH; ++t) {
-                    const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + d]);
-                    const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + HH + d]);
-                    accd[t] += ke.x * s[d];
-                    accd[t] += ke.y * s[d + 1];
-                    accd[t] += ke.z * s[d + 2];
-                    accd[t] += ke.w * s[d + 3];
-                    O[t] += qe.x * s[d];
-                    O[t] += qe.y * s[d + 1];
-                    O[t] += qe.z * s[d + 2];
-                    O[t] += qe.w * s[d + 3];
+                for (int d = 0; d < HH; d += 4) {
+#pragma unroll
+                    for (int t = tg; t < tg + 2; ++t) {
+                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + d]);
+                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + HH + d]);
+                        accd[t] += ke.x * s[d];
+                        accd[t] += ke.y * s[d + 1];
+                        accd[t] += ke.z * s[d + 2];
+                        accd[t] += ke.w * s[d + 3];
+                        O[t] += qe.x * s[d];
+                        O[t] += qe.y * s[d + 1];
+                        O[t] += qe.z * s[d + 2];
+                        O[t] += qe.w * s[d + 3];
+                    }
                 }
-                asm volatile("" ::: "memory");   // the tile reads of the next 4 columns stay behind this point (the scheduler otherwise hoists them all and spills)
+                asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
