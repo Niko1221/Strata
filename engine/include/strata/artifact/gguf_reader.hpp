@@ -698,7 +698,8 @@ inline bool meta_is_int_type(MetaType t) {
 /// a positive entry, requires all non-zero entries to agree, and never blindly reads entry 0.
 /// Returns "" on success (writing `out`), or a precise error message.
 inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, int64_t block_count,
-                                            int64_t n_mtp_layers, int64_t full_attn_interval, int64_t& out) {
+                                            int64_t n_mtp_layers, int64_t full_attn_interval, int64_t& out,
+                                            const char* arch = "qwen35moe") {
     const MetaValue* v = g.get(key);
     if (!v) return std::string("missing ") + key;
     if (v->is_num()) {
@@ -712,7 +713,7 @@ inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, 
     if (!meta_is_int_type(v->elem)) return std::string(key) + " array elements must be integers";
     if (block_count <= 0 || v->count != (uint64_t) block_count || v->items.size() != v->count) {
         return std::string(key) + " array length is " + std::to_string(v->count) + ", expected " +
-               std::to_string(block_count) + " (qwen35moe.block_count)";
+               std::to_string(block_count) + " (" + std::string(arch) + ".block_count)";
     }
     const int64_t n_trunk = block_count - n_mtp_layers;
     int64_t common = 0;
@@ -840,6 +841,43 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
         if (layer.u >= blocks - mtp)
             return "hy_v4_flash.ple.layers names block " + std::to_string(layer.u) + ", past the " +
                    std::to_string(blocks - mtp) + " trunk blocks";
+    return {};
+}
+
+/// Dense Qwen3.5 / Qwen3.8 (`qwen35`) architecture guard: validates required scalar keys, optional `nextn_predict_layers`,
+/// and scalar or per-layer array `attention.head_count` / `attention.head_count_kv`.
+inline std::string check_architecture_qwen35(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "qwen35.block_count", "qwen35.embedding_length",
+        "qwen35.attention.key_length", "qwen35.attention.value_length",
+        "qwen35.feed_forward_length", "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size",
+        "qwen35.ssm.group_count", "qwen35.ssm.time_step_rank", "qwen35.ssm.inner_size",
+        "qwen35.full_attention_interval",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    const MetaValue* nl = g.get("qwen35.block_count");
+    const int64_t block_count = (int64_t) nl->u;
+    if (block_count <= 0) return "qwen35.block_count must be positive";
+    if ((int64_t) g.get("qwen35.feed_forward_length")->u <= 0) return "qwen35.feed_forward_length must be positive";
+    int64_t n_mtp = 0;
+    if (const MetaValue* mtp = g.get("qwen35.nextn_predict_layers")) {
+        if (!mtp->is_num() || !meta_is_int_type(mtp->type)) return "qwen35.nextn_predict_layers is not an integer";
+        if ((int64_t) mtp->u < 0 || mtp->u >= nl->u)
+            return "qwen35.nextn_predict_layers is not smaller than qwen35.block_count";
+        n_mtp = (int64_t) mtp->u;
+    }
+    const int64_t interval = (int64_t) g.get("qwen35.full_attention_interval")->u;
+    if (interval < 2)
+        return "qwen35.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+    int64_t hc = 0, hkv = 0;
+    std::string err = read_qwen35moe_layer_int(g, "qwen35.attention.head_count", block_count, n_mtp, interval, hc, "qwen35");
+    if (!err.empty()) return err;
+    err = read_qwen35moe_layer_int(g, "qwen35.attention.head_count_kv", block_count, n_mtp, interval, hkv, "qwen35");
+    if (!err.empty()) return err;
     return {};
 }
 
@@ -1030,6 +1068,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);

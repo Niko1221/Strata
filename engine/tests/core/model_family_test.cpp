@@ -51,12 +51,15 @@ struct Dims {
 };
 // Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
+const Dims kQwen38Dense = {65, 5120, 24, 4, 256, 0, 0, 17408, 17408, 4, 128, 16, 48, 6144, 4, 1, 0, 0, 0, 0};
 const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
+const Dims kTiny35Dense = {5, 64, 2, 1, 16, 0, 0, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
+const Dims kTiny35NoMtp = {4, 64, 2, 1, 16, 0, 0, 32, 32, 4, 8, 2, 4, 32, 4, 0, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
 
-std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
+std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab, bool include_nextn = true) {
     const std::string p = std::string(arch) + ".";
     std::vector<Kv> kv = {fixture::str("general.architecture", arch),
                           fixture::u32(p + "block_count", d.block_count),
@@ -65,19 +68,24 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "attention.head_count_kv", d.heads_kv),
                           fixture::u32(p + "attention.key_length", d.key_len),
                           fixture::u32(p + "attention.value_length", d.key_len),
-                          fixture::u32(p + "expert_count", d.experts),
-                          fixture::u32(p + "expert_used_count", d.used),
-                          fixture::u32(p + "expert_feed_forward_length", d.ff),
-                          fixture::u32(p + "expert_shared_feed_forward_length", d.ff_sh),
                           fixture::u32(p + "ssm.conv_kernel", d.conv),
                           fixture::u32(p + "ssm.state_size", d.state),
                           fixture::u32(p + "ssm.group_count", d.groups),
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
+    if (std::string(arch) == "qwen35") {
+        kv.push_back(fixture::u32(p + "feed_forward_length", d.ff));
+        if (include_nextn) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
+    } else {
+        kv.push_back(fixture::u32(p + "expert_count", d.experts));
+        kv.push_back(fixture::u32(p + "expert_used_count", d.used));
+        kv.push_back(fixture::u32(p + "expert_feed_forward_length", d.ff));
+        kv.push_back(fixture::u32(p + "expert_shared_feed_forward_length", d.ff_sh));
+    }
     if (std::string(arch) == "qwen35moe") {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
+    } else if (std::string(arch) != "qwen35") {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -115,7 +123,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
-    if (std::string(arch) == "qwen35moe") {
+    if (std::string(arch) == "qwen35moe" || std::string(arch) == "qwen35") {
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
@@ -216,6 +224,27 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+        const fs::path q38 = d.path / "q38.gguf", q38_no_nextn = d.path / "q38_nonextn.gguf";
+        fixture::write(q38, metadata("qwen35", kQwen38Dense, 8), {});
+        fixture::write(q38_no_nextn, metadata("qwen35", kTiny35NoMtp, 8, false), {});
+        const strata::GgufFile d38(q38.string()), d35(q38_no_nextn.string());
+        check(strata::model_family(d38) == strata::ModelFamily::Qwen35 && strata::model_family_dense_ffn(strata::ModelFamily::Qwen35) &&
+                  !strata::model_family_dense_ffn(strata::ModelFamily::Qwen35Moe),
+              "model_family: qwen35 is dense_ffn, qwen35moe is not");
+        check(strata::check_architecture(d38).empty() && strata::check_architecture(d35).empty(),
+              "the architecture guard accepts dense qwen35 with or without nextn_predict_layers");
+        std::vector<Kv> kv_arr = metadata("qwen35", kTiny35NoMtp, 8, false);
+        for (auto& item : kv_arr)
+            if (item.key == "qwen35.attention.head_count_kv") item = fixture::u32s("qwen35.attention.head_count_kv", {0, 0, 0, 1});
+        const fs::path q35_arr = d.path / "q35_arr.gguf";
+        fixture::write(q35_arr, kv_arr, {});
+        strata::core::ModelGeometry garr;
+        int64_t karr = -1;
+        std::string earr;
+        check(strata::check_architecture(strata::GgufFile(q35_arr.string())).empty() &&
+                  geometry_of(q35_arr, garr, karr, earr) && garr.n_head_kv == 1 && garr.n_mtp_layers == 0 &&
+                  garr.n_expert == 0 && karr == 0,
+              "qwen35 per-layer head_count_kv array [0,0,0,1] and absent nextn_predict_layers accepted");
     }
     {
         // Test architecture recognition separately from engine availability.
@@ -267,6 +296,15 @@ int main(int argc, char** argv) {
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
+        const fs::path q38g = d.path / "q38g.gguf";
+        fixture::write(q38g, metadata("qwen35", kQwen38Dense, 248320), {});
+        strata::core::ModelGeometry g38;
+        int64_t k38 = -1;
+        check(geometry_of(q38g, g38, k38, err) && g38.family == strata::ModelFamily::Qwen35 && g38.n_layers == 64 &&
+                  g38.n_mtp_layers == 1 && g38.n_embd == 5120 && g38.n_ff == 17408 && g38.n_ff_shexp == 17408 &&
+                  g38.n_expert == 0 && k38 == 0 && g38.n_head == 24 && g38.n_head_kv == 4 && g38.ssm_k_heads == 16 &&
+                  g38.ssm_v_heads == 48 && !g38.has_indexer() && !g38.has_hyper_connections(),
+              "Qwen3.8-27B dense geometry: 64 + 1 MTP layers, hidden 5120, FF 17408, 0 experts, 24/4 attn, 16/48 GDN");
     }
     {
         // the layout tables
@@ -296,6 +334,18 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+        check(layout_error(d.path, "qwen35", kTiny35Dense, 16, nullptr).empty(),
+              "a complete dense qwen35 file passes its layout (incl. dense ffn_{gate,up,down} on trunk and MTP)");
+        e = layout_error(d.path, "qwen35", kTiny35Dense, 16, [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "output.weight") { ts.erase(it); break; }
+        });
+        check(e.empty(), "dense qwen35 allows tied embeddings (output.weight absent)");
+        e = layout_error(d.path, "qwen35", kTiny35Dense, 16, [](std::vector<Tensor>& ts) {
+            ts.push_back({"blk.0.ffn_gate_inp.weight", {64, 4}, F32, 99});
+        });
+        check(e.find("blk.0.ffn_gate_inp.weight") != std::string::npos && e.find("not in the") != std::string::npos,
+              "dense qwen35 refuses an unnamed MoE tensor");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
