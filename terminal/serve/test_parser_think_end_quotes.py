@@ -2,6 +2,7 @@
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the tag is in: the thinking ends there
   (the answer was kept as reasoning, so it came back empty).
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break, tag, line break, backtick) is quoted.
+- a quoted string the thinking opened on its line quotes the tag however far the opening quote sits (a quoted test string); a backtick alone is no such sign.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes; `plan</think>answer` and a tag followed by a line break end it.
 
     python -m unittest serve.test_parser_think_end_quotes
@@ -50,6 +51,24 @@ class ThinkEndQuotes(unittest.TestCase):
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+
+    def test_a_tag_far_from_the_quote_that_opened_its_line_is_a_mention(self):
+        # a thinking that works on the parser writes quoted test strings: the tag inside one is the model writing about
+        # it, however far the opening quote sits; the real end is the tag on a line with no quote open
+        quoted = ('Test B2b earlier: "plan\\n<tool_call>\\nand then write the name\\n' + END +
+                  '\\n\\nanswer" -> in Strata, output resumed at the close, so yes, held.\n\n')
+        self.check(quoted + "the real end follows\n" + END + "\n\nanswer",
+                   quoted + "the real end follows\n", "answer")
+
+    def test_a_quote_closed_on_its_line_is_still_a_real_end(self):
+        # the quotes pair up on the line, so the tag is the thinking's own end
+        self.check('he said "yes" then' + END + "\n\nanswer", 'he said "yes" then', "answer")
+
+    def test_a_backtick_alone_is_no_such_sign(self):
+        # a real close often follows a stray backtick, and a line of only backticks is a fence: only a quote of a
+        # quoted string holds the tag
+        self.check("the flag `\n" + END + "\n\nanswer", "the flag `\n", "answer")
+        self.check("a fence:\n" + "`" * 3 + END + "\n\nanswer", "a fence:\n" + "`" * 3, "answer")
 
 
 if __name__ == "__main__":
