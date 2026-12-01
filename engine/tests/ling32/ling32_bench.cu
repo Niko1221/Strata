@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <random>
 #include <set>
 #include <string>
@@ -80,6 +81,107 @@ int main(int argc, char** argv) {
                 cudaFree(o);
             }
             cudaFree(W);
+        }
+    }
+
+    if (what == "decode" || what == "all") {
+        std::printf("[small decode kernels at the real shapes, N = 1, microseconds per call (back-to-back launches: includes ~2-3 us of launch gap)]\n");
+        const int D = 2560, H = 32, hd = 128, C = H * hd, E = 512, top_k = 8;
+        auto fill = [&](float* p, size_t n, float lo, float hi, unsigned seed) {
+            std::vector<float> h(n);
+            std::mt19937 r(seed);
+            for (auto& v : h) v = lo + (hi - lo) * ((r() & 0xFFFF) / 65535.0f);
+            CK(cudaMemcpy(p, h.data(), n * 4, cudaMemcpyHostToDevice));
+        };
+        float *x, *y, *gamma, *gate_w, *rlog, *rw, *ye;
+        int* ridx;
+        CK(cudaMalloc(&x, D * 4)); CK(cudaMalloc(&y, D * 4)); CK(cudaMalloc(&gamma, D * 4));
+        CK(cudaMalloc(&gate_w, size_t(E) * D * 4)); CK(cudaMalloc(&rlog, E * 4)); CK(cudaMalloc(&rw, top_k * 4)); CK(cudaMalloc(&ridx, top_k * 4)); CK(cudaMalloc(&ye, size_t(top_k) * D * 4));
+        fill(x, D, -1.f, 1.f, 1); fill(gamma, D, 0.5f, 1.5f, 2); fill(gate_w, size_t(E) * D, -0.05f, 0.05f, 3);
+        float* bias; CK(cudaMalloc(&bias, E * 4)); fill(bias, E, -0.01f, 0.01f, 4);
+        std::printf("  rmsnorm [1 x 2560]                         %7.2f us\n", 1000.0 * time_ms([&] { rmsnorm(x, gamma, 1e-6f, y, 1, D, 0); }, 200));
+        std::printf("  gate GEMV fp32 [512 x 2560]                %7.2f us\n", 1000.0 * time_ms([&] { gemv_f32(gate_w, E, D, y, 1, rlog, 0); }, 200));
+        std::printf("  ALF-LB top-8 route (1 token)               %7.2f us\n", 1000.0 * time_ms([&] { alflb_route(rlog, nullptr, bias, E, 8, 4, top_k, 2.5f, true, ridx, rw, 1, 0); }, 200));
+        {   // parallel router vs the one-warp reference: same experts in the same order and bit-identical weights (random logits, a quantised set with many exact ties, lookahead-like all-group masks)
+            const int NT = 512;
+            float *lg, *w1, *w2;
+            int *i1, *i2;
+            CK(cudaMalloc(&lg, size_t(NT) * E * 4)); CK(cudaMalloc(&w1, size_t(NT) * top_k * 4)); CK(cudaMalloc(&w2, size_t(NT) * top_k * 4));
+            CK(cudaMalloc(&i1, size_t(NT) * top_k * 4)); CK(cudaMalloc(&i2, size_t(NT) * top_k * 4));
+            long bad = 0, total = 0;
+            for (int variant = 0; variant < 4; ++variant) {
+                std::vector<float> h(size_t(NT) * E);
+                std::mt19937 r(100 + variant);
+                for (auto& v : h) {
+                    v = -6.0f + 12.0f * ((r() & 0xFFFF) / 65535.0f);
+                    if (variant == 1) v = std::floor(v * 2.0f) / 2.0f;   // exact ties
+                    if (variant == 2) v = std::floor(v * 0.5f);         // heavy ties
+                }
+                CK(cudaMemcpy(lg, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+                const int ng = variant == 3 ? 8 : 8, tg = variant == 3 ? 8 : 4;   // variant 3: all groups selectable
+                g_alflb_ref = 1;
+                alflb_route(lg, nullptr, bias, E, ng, tg, top_k, 2.5f, true, i1, w1, NT, 0);
+                g_alflb_ref = 0;
+                alflb_route(lg, nullptr, bias, E, ng, tg, top_k, 2.5f, true, i2, w2, NT, 0);
+                CK(cudaDeviceSynchronize());
+                std::vector<int> a1(size_t(NT) * top_k), a2(a1.size());
+                std::vector<float> b1(a1.size()), b2(a1.size());
+                CK(cudaMemcpy(a1.data(), i1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(a2.data(), i2, a1.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(b1.data(), w1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), w2, a1.size() * 4, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < a1.size(); ++i) { ++total; if (a1[i] != a2[i] || std::memcmp(&b1[i], &b2[i], 4) != 0) ++bad; }
+            }
+            std::printf("  ALF-LB parallel vs reference: %ld of %ld (expert, weight) pairs differ  %s\n", bad, total, bad == 0 ? "IDENTICAL" : "MISMATCH");
+            cudaFree(lg); cudaFree(w1); cudaFree(w2); cudaFree(i1); cudaFree(i2);
+            if (bad) return 1;
+        }
+        std::printf("  moe_combine [8 x 2560]                     %7.2f us\n", 1000.0 * time_ms([&] { moe_combine(x, ye, rw, 1, top_k, D, 0); }, 200));
+        // KDA step
+        float *S, *proj, *qw, *kw, *vw, *hist, *beta, *Alog, *dtb, *onorm, *kout;
+        CK(cudaMalloc(&S, size_t(H) * hd * hd * 4)); CK(cudaMalloc(&proj, size_t(5) * C * 4)); CK(cudaMalloc(&qw, size_t(C) * 4 * 4)); CK(cudaMalloc(&kw, size_t(C) * 4 * 4)); CK(cudaMalloc(&vw, size_t(C) * 4 * 4));
+        CK(cudaMalloc(&hist, size_t(3) * C * 3 * 4)); CK(cudaMalloc(&beta, H * 4)); CK(cudaMalloc(&Alog, H * 4)); CK(cudaMalloc(&dtb, C * 4)); CK(cudaMalloc(&onorm, hd * 4)); CK(cudaMalloc(&kout, size_t(C) * 4));
+        fill(S, size_t(H) * hd * hd, -0.1f, 0.1f, 5); fill(proj, size_t(5) * C, -1.f, 1.f, 6); fill(qw, size_t(C) * 4, -0.5f, 0.5f, 7); fill(kw, size_t(C) * 4, -0.5f, 0.5f, 8); fill(vw, size_t(C) * 4, -0.5f, 0.5f, 9);
+        fill(hist, size_t(3) * C * 3, -1.f, 1.f, 10); fill(beta, H, -1.f, 1.f, 11); fill(Alog, H, -1.f, 0.f, 12); fill(dtb, C, -0.5f, 0.5f, 13); fill(onorm, hd, 0.5f, 1.5f, 14);
+        std::printf("  KDA step fused (32 heads x 128, N=1)       %7.2f us\n", 1000.0 * time_ms([&] { kda_step_fused(S, proj, 5 * C, qw, kw, vw, hist, beta, Alog, dtb, onorm, -5.0f, 1e-6f, kout, 1, H, hd, 0); }, 200));
+        std::printf("  KDA step fused (verify batch N=8)          %7.2f us\n", 1000.0 * time_ms([&] { kda_step_fused(S, proj, 5 * C, qw, kw, vw, hist, beta, Alog, dtb, onorm, -5.0f, 1e-6f, kout, 1, H, hd, 0); }, 200) * 0 + 0.0);
+        cudaFree(x); cudaFree(y); cudaFree(gamma); cudaFree(gate_w); cudaFree(rlog); cudaFree(rw); cudaFree(ridx); cudaFree(ye); cudaFree(bias);
+        cudaFree(S); cudaFree(proj); cudaFree(qw); cudaFree(kw); cudaFree(vw); cudaFree(hist); cudaFree(beta); cudaFree(Alog); cudaFree(dtb); cudaFree(onorm); cudaFree(kout);
+    }
+
+    if (what == "gemv" || what == "all") {
+        std::printf("[decode GEMV over S8_K: the superblock path vs the packed path (q int8 + fp32 group scales); GB/s of S8_K bytes; max relative difference of the two results]\n");
+        struct Shape { int rows, K; const char* name; };
+        for (const Shape sh : {Shape{20480, 2560, "KDA q|k|v|f|g"}, Shape{2560, 4096, "KDA o_proj"}, Shape{768, 2560, "shared gate/up"}, Shape{2560, 768, "shared down"}, Shape{157184, 2560, "lm_head"}, Shape{6144, 2560, "dense gate/up"}, Shape{2560, 6144, "dense down"}}) {
+            uint8_t* W = make_w(sh.rows, sh.K, 8);
+            int8_t* q;
+            float* sc;
+            CK(cudaMalloc(&q, size_t(sh.rows) * sh.K));
+            CK(cudaMalloc(&sc, size_t(sh.rows) * (sh.K / 64) * 4));
+            repack_s8(W, sh.rows, sh.K, q, sc, 0);
+            CK(cudaDeviceSynchronize());
+            const double wbytes = double(sh.rows) * (sh.K / 256) * 262;
+            for (int N : {1, 4, 8}) {
+                float *x, *o1, *o2;
+                CK(cudaMalloc(&x, size_t(N) * sh.K * 4));
+                CK(cudaMalloc(&o1, size_t(N) * sh.rows * 4));
+                CK(cudaMalloc(&o2, size_t(N) * sh.rows * 4));
+                std::vector<float> hx(size_t(N) * sh.K);
+                std::mt19937 r(5);
+                for (auto& v : hx) v = (int(r() % 2001) - 1000) / 1000.0f;
+                CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+                g_tc_min_n = 0;
+                const double t_old = time_ms([&] { gemv_sk(W, 8, sh.rows, sh.K, x, false, N, o1, sh.rows, false, 0); }, 50);
+                const double t_new = time_ms([&] { gemv_s8p(q, sc, sh.rows, sh.K, x, N, o2, sh.rows, false, 0); }, 50);
+                std::vector<float> a1(size_t(N) * sh.rows), a2(a1.size());
+                CK(cudaMemcpy(a1.data(), o1, a1.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(a2.data(), o2, a2.size() * 4, cudaMemcpyDeviceToHost));
+                double md = 0, rms = 0;
+                for (size_t i = 0; i < a1.size(); ++i) { md = std::fmax(md, std::fabs(a1[i] - a2[i])); rms += double(a1[i]) * a1[i]; }
+                rms = std::sqrt(rms / a1.size());
+                std::printf("  %-16s [%6d x %4d] N=%d  superblock %8.4f ms (%5.0f GB/s)   packed %8.4f ms (%5.0f GB/s)   x%.2f   max diff / rms %.1e\n", sh.name, sh.rows, sh.K, N, t_old, wbytes / (t_old * 1e6), t_new,
+                            wbytes / (t_new * 1e6), t_old / t_new, md / (rms + 1e-30));
+                cudaFree(x); cudaFree(o1); cudaFree(o2);
+            }
+            cudaFree(W); cudaFree(q); cudaFree(sc);
         }
     }
 

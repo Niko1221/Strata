@@ -488,6 +488,77 @@ __global__ void mla_out_kernel(const float* __restrict__ ctx, const uint16_t* __
 // One warp per token.  score = sigmoid(logit [+ add_bias]) + sel_bias; group score = sum of the top 2 scores of its group; the top `topk_group` groups
 // stay; the `top_n` best masked scores are returned best first (ties: lower id first).  The weights (do_w) are the UNBIASED sigmoid of the chosen
 // ones, / (sum + 1e-20) * scale.  top_n = top_k for the router, a longer list for the lookahead ranking.
+// The same routing as alflb_kernel (same arithmetic, same tie-breaking: higher score first, then the lower expert id), one block of 256 threads per token instead of one warp:
+// the group scores in parallel (a warp per group), the selected groups' experts compacted, and the top-n by RANK (an expert's rank = how many candidates beat it) instead of n argmax rounds.
+__global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
+                                                        int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarp = blockDim.x >> 5;
+    extern __shared__ float sh[];
+    float* sig = sh;                    // [E]
+    float* sc = sh + E;                 // [E]
+    float* scc = sh + 2 * E;            // [ncand] scores of the candidates
+    int* eid = reinterpret_cast<int*>(sh + 3 * E);   // [ncand] their expert ids
+    __shared__ float gscore[16];
+    __shared__ int gkeep[16], glist[16];
+    __shared__ int chosen[64];
+    const float* lg = logits + static_cast<size_t>(t) * E;
+    for (int e = tid; e < E; e += blockDim.x) {
+        const float z = lg[e] + (add_bias ? add_bias[e] : 0.0f);
+        sig[e] = sigmoidf(z);
+        sc[e] = sig[e] + sel_bias[e];
+    }
+    __syncthreads();
+    const int per = E / n_group;
+    for (int g = warp; g < n_group; g += nwarp) {
+        float m1 = -FLT_MAX, m2 = -FLT_MAX;
+        for (int i = lane; i < per; i += 32) {
+            const float v = sc[g * per + i];
+            if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) m2 = v;
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float b1 = __shfl_xor_sync(0xFFFFFFFFu, m1, o), b2 = __shfl_xor_sync(0xFFFFFFFFu, m2, o);
+            const float n1 = fmaxf(m1, b1);
+            m2 = fmaxf(fminf(m1, b1), fmaxf(m2, b2));
+            m1 = n1;
+        }
+        if (lane == 0) gscore[g] = m1 + m2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int g = 0; g < n_group; ++g) gkeep[g] = 0;
+        for (int k = 0; k < topk_group; ++k) {
+            int best = -1;
+            for (int g = 0; g < n_group; ++g)
+                if (!gkeep[g] && (best < 0 || gscore[g] > gscore[best])) best = g;
+            gkeep[best] = 1;
+            glist[k] = best;
+        }
+    }
+    __syncthreads();
+    const int ncand = topk_group * per;
+    for (int c = tid; c < ncand; c += blockDim.x) {
+        const int e = glist[c / per] * per + c % per;
+        eid[c] = e;
+        scc[c] = sc[e];
+    }
+    __syncthreads();
+    for (int c = tid; c < ncand; c += blockDim.x) {
+        const float v = scc[c];
+        const int e = eid[c];
+        int r = 0;
+        for (int f = 0; f < ncand; ++f) r += (scc[f] > v || (scc[f] == v && eid[f] < e)) ? 1 : 0;
+        if (r < top_n) chosen[r] = e;
+    }
+    __syncthreads();
+    if (tid < top_n) out_idx[static_cast<size_t>(t) * top_n + tid] = chosen[tid];
+    if (do_w && tid < top_n) {
+        float tot = 0.0f;
+        for (int i = 0; i < top_n; ++i) tot += sig[chosen[i]];
+        out_w[static_cast<size_t>(t) * top_n + tid] = sig[chosen[tid]] * (scale / (tot + 1e-20f));
+    }
+}
+
 __global__ void alflb_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
                              int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
     const int t = blockIdx.x, lane = threadIdx.x;
@@ -783,8 +854,15 @@ void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, fl
     mla_out_kernel<<<dim3(N, H), 128, kv_lora * sizeof(float), s>>>(ctx, wv_b, gate_logit, out, H, vhead, kv_lora);
 }
 
+int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
+
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s) {
+    const int ncand = topk_group * (E / n_group);
+    if (n_group <= 16 && top_n <= 64 && ncand >= top_n && ncand <= 1024 && !g_alflb_ref) {
+        alflb_par_kernel<<<N, 256, (3 * E + ncand) * sizeof(float), s>>>(logits, add_bias, sel_bias, E, n_group, topk_group, top_n, scale, weights ? 1 : 0, out_idx, out_w);
+        return;
+    }
     alflb_kernel<<<N, 32, (2 * E) * sizeof(float) + E, s>>>(logits, add_bias, sel_bias, E, n_group, topk_group, top_n, scale, weights ? 1 : 0, out_idx, out_w);
 }
 

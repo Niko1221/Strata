@@ -304,6 +304,70 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
 
 #endif   // !STRATA_USE_HIP
 
+
+// ------------------------------------------------------------------------------------------------ packed S8_K (decode GEMV)
+// A S8_K matrix repacked at load: q int8 [rows][K] (16-byte aligned rows) and the group scales eff = D * (u / 255) as fp32 [rows][K / 64] (the exact value the superblock path computes).
+// One warp per row, 16 weights per lane and step in one 16-byte load, the group scale shared by 4 lanes.
+__global__ void repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
+    const int nsb = K >> 8;
+    const size_t total = static_cast<size_t>(rows) * nsb * 4;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t g = i & 3, sbi = i >> 2;               // group within the superblock, superblock index (row * nsb + sb)
+        const uint8_t* blk = W + sbi * 262;
+        const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
+        const size_t row = sbi / nsb, sb = sbi % nsb;
+        sc[row * (K >> 6) + sb * 4 + g] = Dh * (static_cast<float>(blk[2 + g]) / 255.0f);
+        int8_t* dst = q + row * K + sb * 256 + g * 64;
+        for (int j = 0; j < 64; ++j) dst[j] = static_cast<int8_t>(blk[6 + g * 64 + j]);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(128) gemv_s8p_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride,
+                                                       int accumulate) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT, nch = K >> 4;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    const uint4* qr = reinterpret_cast<const uint4*>(q + static_cast<size_t>(row) * K);
+    const float* sr = sc + static_cast<size_t>(row) * (K >> 6);
+    for (int c = lane; c < nch; c += 32) {
+        const uint4 w = qr[c];
+        const float s = sr[c >> 2];
+        const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t0 + t >= N) break;
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + static_cast<size_t>(c) * 16);
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 xv = xp[j];
+                d += static_cast<float>(static_cast<int8_t>(ww[j] & 0xFFu)) * xv.x;
+                d += static_cast<float>(static_cast<int8_t>((ww[j] >> 8) & 0xFFu)) * xv.y;
+                d += static_cast<float>(static_cast<int8_t>((ww[j] >> 16) & 0xFFu)) * xv.z;
+                d += static_cast<float>(static_cast<int8_t>((ww[j] >> 24) & 0xFFu)) * xv.w;
+            }
+            acc[t] += s * d;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (t0 + t < N) {
+                float* o = out + static_cast<size_t>(t0 + t) * out_stride + row;
+                *o = accumulate ? *o + acc[t] : acc[t];
+            }
+    }
+}
+
 #if defined(STRATA_USE_HIP)
 #define W2_SUNROLL 4
 #include "ling32_wmma2.inc"
@@ -338,6 +402,16 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     fwht128_kernel<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);
 }
 
+
+
+void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) {
+    repack_s8_kernel<<<4096, 256, 0, s>>>(W, rows, K, q, sc);
+}
+
+void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if (N <= 1) gemv_s8p_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(q, sc, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
+    else gemv_s8p_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(q, sc, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
+}
 
 int g_tc_min_n = 0;   // 0: the float / dp4a GEMV always; n > 0: float activations with at least n tokens go through the tensor-core GEMM
 

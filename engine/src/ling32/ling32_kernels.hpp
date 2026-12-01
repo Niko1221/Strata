@@ -45,6 +45,9 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 
 // out[t][row] (+)= dot(W_row, act_t) for W an S4_K / S5_K / S6_K / S8_K matrix [rows, K] (K % 256 == 0, row-contiguous superblocks),
 // t < N.  act is Q8Blk [N][K/64] (act_q8) or float [N][K].  code = 4, 5, 6 or 8.
+// Packed S8_K for decode: repack_s8 turns the superblock layout into q int8 [rows][K] + fp32 group scales [rows][K / 64]; gemv_s8p is the GEMV over it (float activations, N < tensor-core threshold)
+void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s);
+void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
 // Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
 extern int g_tc_min_n;
 extern int g_tc_mode;   // precision of the tensor-core paths: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA
@@ -88,6 +91,7 @@ void mla_attn_fast(const float* qabs, const float* q, const void* cache, const i
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.
+extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests); 0 (default): the one-block-per-token kernel with the same results
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
 
