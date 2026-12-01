@@ -31282,6 +31282,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MSG_CKPT_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 604,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "off unless N > 0 (LEADS.md Part X X8, Xananthium f86b18302c, MIT): a prompt read also checkpoints in front of its last message (the <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every layout (a layer split too), as an ordinary checkpoint; unset = STRATA_CACHE_MESSAGE_BOUNDARY exactly as before; exact (cache placement only). [engine/include/strata/program/message_boundary.hpp]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",

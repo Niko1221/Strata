@@ -584,6 +584,17 @@ bool slot_copy_batchsync_env() {
     }();
     return on;
 }
+// STRATA_MSG_CKPT_TAIL=N (read once; off by default): a prompt read also checkpoints in front of its last message (the
+// <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every
+// layout (a layer split too) and as an ordinary checkpoint, not the evict-first tail kind of
+// STRATA_CACHE_MESSAGE_BOUNDARY.  An agent that appends a transient user message each turn (a reminder, its environment)
+// and drops it from the next request parts from the last request right there, before its turn checkpoint; the next
+// turn resumes from this one instead of the last periodic checkpoint.  Text and image requests alike: the checkpoint is
+// the main session's, with the pictures below it (message_boundary.hpp message_cut)
+int64_t msg_ckpt_tail_env() {
+    static const int64_t n = strata::program::msg_ckpt_tail_parse(std::getenv("STRATA_MSG_CKPT_TAIL"));
+    return n;
+}
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
 // A file-backed arena on AMD (STRATA_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
@@ -15167,6 +15178,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
             }
         }
+        if (msg_ckpt_tail_env() > 0)
+            std::fprintf(stderr, "strata serve: STRATA_MSG_CKPT_TAIL=%lld: a prompt read also checkpoints in front of a "
+                                 "last message of up to %lld tokens (a prefix of 8192 or more)%s\n",
+                         (long long) msg_ckpt_tail_env(), (long long) msg_ckpt_tail_env(),
+                         o.prompt_cache > 0 ? "" : "; off: --prompt-cache 0");
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
@@ -21659,8 +21675,11 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
-                ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
+            // STRATA_MSG_CKPT_TAIL (LEADS.md Part X X8, Xananthium f86b18302c, MIT): on a layer split too, as an ordinary
+            // checkpoint (message_cut); unset, message_cut is the expression that was here
+            const strata::program::MessageCut msg_cut = strata::program::message_cut(
+                ids, resume, turn_at, o.turn_token, o.prompt_cache > 0, message_checkpoint, multi_gpu, msg_ckpt_tail_env());
+            const int64_t message_at = msg_cut.at;
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
@@ -21773,7 +21792,8 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                    !checkpoint_at(to, nullptr, msg_cut.as_tail && to == message_at && to != turn_at && to != root_at &&
+                                                    to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
