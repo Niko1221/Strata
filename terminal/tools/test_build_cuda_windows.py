@@ -34,6 +34,7 @@ class ConfigureLine(unittest.TestCase):
         got = B.configure_args(Path("S"), Path("Bd"), "cuda13", CUDA13, [])
         self.assertEqual(got, ["-G", "Ninja", "-S", "S", "-B", "Bd", "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF",
                                "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON",
+                               "-DSTRATA_BUILD_HY4_FLASH=ON",     # 0.2.24: the NVIDIA release builds carry the Hy4-Flash GGUF engine
                                "-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;89-real;120-real;120-virtual",
                                "-DCMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0/bin/nvcc.exe",
                                "-DCUDAToolkit_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0",
