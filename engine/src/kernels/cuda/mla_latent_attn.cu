@@ -257,7 +257,6 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
                     uint4* dst = reinterpret_cast<uint4*>(Cs + key * CS + c * 32);
                     const float s = sc[u];
                     const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
-#pragma unroll
                     const __half2 s2 = __half2half2(__float2half_rn(s)), bias = __float2half2_rn(1152.0f);
                     auto dq2 = [&](uint32_t u, uint32_t sel) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
                         const uint32_t hb = __byte_perm(u, 0x64646464u, sel);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
