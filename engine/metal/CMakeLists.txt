@@ -143,6 +143,7 @@ target_include_directories(hy4_quant_gpu_test PRIVATE src/hy4flash_gguf src/hy4f
 target_compile_definitions(hy4_quant_gpu_test PRIVATE
   HY4_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_format_vectors"
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_quant_gpu_test PRIVATE mtl_rt_core)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
