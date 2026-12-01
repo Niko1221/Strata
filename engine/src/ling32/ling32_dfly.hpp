@@ -41,6 +41,7 @@ struct SpecParams {
     int tier = 0;                  // 0 = Mode A (all experts resident), 1 = Mode B (card + pinned RAM), 2 = Mode C (NVMe)
     int experts_per_layer = 512;   // routed experts per layer that stay on the card (the tier-aware bypass reads it)
     bool turbo_ssd = false;
+    bool fuse = true;              // one kernel for the whole attention of a draft layer
     bool split = true;             // split-K S4_K GEMV for the drafter's few-token projections (the generic kernel is latency bound there)
     bool q8 = false;               // Q8_1 activations + dp4a for the backbone's 8-row projections (drafts only)
     bool tc = false;                // tensor-core GEMM for the backbone's 8-row projections (drafts only: the verify is exact either way)
@@ -96,6 +97,9 @@ void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, i
 
 namespace strata::ling32 {
 
+// random-matrix test of the N = 4..8 GEMV kernels (r4 / weight-streaming) against the row-per-warp reference; returns the failure count, the report has one line per case
+int dfly_gemv_selftest(std::string& report);
+
 class DflyDrafter {
 public:
     ~DflyDrafter() { destroy(); }
@@ -107,6 +111,7 @@ public:
     // The cache length does not move until commit() (a speculative verify keeps only the first nacc rows).
     void update(const float* taps, int rows);
     void commit();                                    // len += nacc
+    void set_sampling(float temp, float top_p, int top_k, uint64_t seed);   // per request: the sampling of the draft and of the accept kernel (temp <= 0: greedy)
     void set_nacc(int nacc, int hrow, int grow);      // enqueue: the kept rows and the anchor rows (prefill chunks: nacc = rows, hrow 0, grow rows - 1)
     // enqueue: draft a block.  hfin: the final-normed hidden rows of the target (row *hrow is the anchor position's); ids[0] is the anchor token x_c.
     // Writes ids[1..block], conf, the q records and dnext.

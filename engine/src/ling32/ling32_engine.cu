@@ -926,6 +926,16 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     return true;
 }
 
+bool Ling32Engine::spec_set_sampling(float temp, float top_p, int top_k, uint64_t seed, std::string& err) {
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    StageCtx& I = *p_->stages.front();
+    if (temp > 0.0f && (top_k < 1 || top_k > 64)) { err = "speculative sampling needs 1 <= top_k <= 64"; return false; }
+    I.Kt = temp > 0.0f ? top_k : 1;
+    I.sp.temp = temp; I.sp.top_p = top_p; I.sp.top_k = top_k; I.sp.seed = seed;
+    I.dfly.set_sampling(temp, top_p, top_k, seed);
+    return true;
+}
+
 bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err) {
     StageCtx& I = *p_->stages.front();
     const Cfg& c = m_->cfg;
@@ -993,7 +1003,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     const bool use_graph = opt.cuda_graph && !opt.lookahead && !provider_;
     bool done = false;
     if (use_graph) {
-        const long key = (1L << 40) + static_cast<long>(N) * 64 + Knext;
+        const long key = (1L << 40) + (static_cast<long>(I.Kt) << 24) + static_cast<long>(N) * 64 + Knext;
         auto it = I.graphs.find(key);
         if (it == I.graphs.end() && I.graph_seen.count(key)) {
             cudaGraph_t g = nullptr;

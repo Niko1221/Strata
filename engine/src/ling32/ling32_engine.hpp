@@ -97,6 +97,8 @@ public:
     // the committed tokens (accepted drafts then the bonus token).  Output tokens: first token, then the cycles' tokens in order.
     bool spec_init(const SpecParams& p, std::string& err);
     bool spec_active() const { return spec_on_; }
+    // per request (serve): the target sampling the draft / accept kernels use; temp <= 0 is greedy; top_k 1..64 when temp > 0.  The cycle graphs are keyed by it.
+    bool spec_set_sampling(float temp, float top_p, int top_k, uint64_t seed, std::string& err);
     // diagnostics: run `ids` through the target (chunks, taps on) and return the tap rows [n][n_taps][D] and the final-normed hidden rows [n][D]
     bool debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err);
     double debug_time_draft(int K, int reps);   // ms per draft() rolling out K slots (needs a started spec run)
