@@ -13,11 +13,13 @@
 //       prompt + the first `tf` of cont_ids (decode steps one token at a time) and the greedy continuation, written to DIR/<id>.tf.bin / <id>.gen.json.
 #include "strata/ling32/ling32_file.hpp"
 #include "strata/ling32/ling32_selfcheck.hpp"
+#include "strata/ling32/ling32_vision.hpp"
 #include "strata/ling32/ling32_tier_planner.hpp"
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
 #include "ling32_serve.hpp"
+#include "ling32_vision_run.hpp"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -44,6 +46,8 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <memory>
+#include <thread>
 
 using namespace strata::ling32;
 
@@ -83,7 +87,7 @@ int cmd_info_kv(const std::string& file) {
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=0 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
     return 0;
 }
 
@@ -160,6 +164,10 @@ struct RunOpts {
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
     std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
+    VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-idle S --vision-threads N --newline-id N (pictures: the prompt's <|image_pad|> placeholders)
+    double vision_hold = 0;  // --vision-hold S: after generating, wait S seconds and report the GPU memory (shows the idle unload of the GPU encoder)
+    std::string vision_dump; // --vision-dump FILE: the picture embeddings (float32 [rows][2560], all pictures) are written there
+    std::string mm_runs;     // --mm-runs FILE: many prompts (with or without pictures) in one process, see run_mm_batch
     // speculative decoding with the DFly drafter
     bool spec = false;                  // --spec dfly
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
@@ -168,6 +176,7 @@ struct RunOpts {
     bool spec_rerank = true;            // --spec-rerank 0|1
     int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
     bool spec_diag = false;             // --spec-diag (with --spec dfly --ids ...): the checklist of the maker's guide
+    bool spec_fuse = true;              // --spec-fuse 0|1: one kernel for the drafter attention
     bool spec_split = true;             // --spec-split 0|1: split-K GEMV for the drafter
     bool spec_q8 = false;               // --spec-q8 0|1: Q8_1 activations for the drafter backbone
     bool spec_tc = false;                // --spec-tc 0|1: tensor-core GEMM for the drafter backbone
@@ -177,6 +186,7 @@ struct RunOpts {
     std::string spec_sweep;            // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
     std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
     float spec_oracle_err = 0.3f;
+    std::string dump_jobs;              // --dump-taps-jobs FILE --out DIR (with --spec dfly): for every {"id","prompt_ids"} line (the whole token sequence) write DIR/<id>.taps.f32 [n][5][D], .hfin.f32 [n][D], .ids.i32
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
@@ -533,6 +543,8 @@ int cmd_run(const RunOpts& o) {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
+        if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
+            fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
@@ -569,6 +581,8 @@ int cmd_run(const RunOpts& o) {
     lo.load_dfly = o.spec;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
+    if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
+        lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
@@ -622,6 +636,52 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
+    if (!o.mm_runs.empty()) {
+        VisionRunOpts vo = o.vis;
+        vo.device = o.device;
+        const int rc = run_mm_batch(E, o.mm_runs, vo, o.chunk, f.cfg().D, err);
+        if (rc) std::fprintf(stderr, "strata-ling32: %s\n", err.c_str());
+        return rc;
+    }
+    // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
+    auto spec_params = [&](const std::string& entry, std::string& label) {
+        SpecParams sp;
+        sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
+        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse;
+        if (tiered) { sp.tier = plan.mode == TierMode::B ? 1 : 2; sp.experts_per_layer = plan.vram_ranks; sp.turbo_ssd = plan.turbo_ssd; }   // the controller's tier-aware bypass
+        std::stringstream es(entry);
+        std::string kv;
+        label.clear();
+        while (std::getline(es, kv, ',')) {
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "tap") sp.tap_after = v == "in" ? 0 : 1;
+            else if (k == "ctx") sp.ctx_window = std::atoi(v.c_str());
+            else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
+            else if (k == "block") sp.block = std::atoi(v.c_str());
+            else if (k == "tc") sp.tc = std::atoi(v.c_str()) != 0;
+            else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
+            else if (k == "fuse") sp.fuse = std::atoi(v.c_str()) != 0;
+            else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
+            else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
+            else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
+            else if (k == "label") label = v;
+        }
+        if (label.empty()) { label = entry; for (char& ch : label) if (ch == ',' || ch == '=') ch = '_'; }
+        return sp;
+    };
+    auto init_spec = [&](const SpecParams& sp) -> bool {
+        if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
+        std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
+                    sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
+        return true;
+    };
+    if (o.spec && o.jobs.empty() && o.genjobs.empty()) {
+        std::string lbl;
+        if (!init_spec(spec_params("", lbl))) return 1;
+    }
     if (o.serve) {   // the line protocol of serve (Python): INFO / READY, then GEN / STOP / QUIT
         ServeCfg sc;
         sc.max_ctx = o.ctx;
@@ -657,45 +717,60 @@ int cmd_run(const RunOpts& o) {
             };
         }
 #endif
+        std::unique_ptr<VisionRun> serve_vr;   // pictures in requests (image=<path> keys): the encoder lives as long as the server (idle unload of the GPU weights)
+        if (!o.vis.file.empty()) {
+            VisionRunOpts vo = o.vis;
+            vo.device = o.device;
+            vo.images.clear();
+            serve_vr.reset(new VisionRun(vo));
+            if (!serve_vr->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            std::fprintf(stderr, "[vision] picture encoder: %s (idle unload %.0f s)\n", serve_vr->backend().c_str(), vo.idle_s);
+            sc.vision = serve_vr.get();
+            sc.vopts = vo;
+        }
+        if (E.spec_active()) {   // speculative generation through the engine's cycle loop (no prefix reuse): spec=dfly in INFO
+            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err) {
+                (void)limit;
+                if (!E.spec_set_sampling(temp, top_p, top_k, seed ? seed : static_cast<uint64_t>(std::random_device{}()) + 1, err)) return false;
+                E.spec_reset_stats();
+                int first = 0;
+                if (!E.spec_start(ids.data(), static_cast<int>(ids.size()), o.chunk, first, err)) return false;
+                bool go = emit(first);
+                std::vector<int> com;
+                while (go) {
+                    if (!E.spec_cycle(com, err)) return false;
+                    for (int t : com) if (!(go = emit(t))) break;
+                }
+                const SpecStats& ss = E.spec_stats();
+                res.drafted = ss.drafted;
+                res.accepted = ss.accepted;
+                res.cycles = ss.cycles;
+                res.tokens_per_verify = ss.tokens_per_verify();
+                return true;
+            };
+        }
         return ling32_serve(E, sc);
     }
-    // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
-    auto spec_params = [&](const std::string& entry, std::string& label) {
-        SpecParams sp;
-        sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
-        if (tiered) { sp.tier = plan.mode == TierMode::B ? 1 : 2; sp.experts_per_layer = plan.vram_ranks; sp.turbo_ssd = plan.turbo_ssd; }   // the controller's tier-aware bypass
-        std::stringstream es(entry);
-        std::string kv;
-        label.clear();
-        while (std::getline(es, kv, ',')) {
-            const size_t eq = kv.find('=');
-            if (eq == std::string::npos) continue;
-            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-            if (k == "tap") sp.tap_after = v == "in" ? 0 : 1;
-            else if (k == "ctx") sp.ctx_window = std::atoi(v.c_str());
-            else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
-            else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
-            else if (k == "block") sp.block = std::atoi(v.c_str());
-            else if (k == "tc") sp.tc = std::atoi(v.c_str()) != 0;
-            else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
-            else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
-            else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
-            else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
-            else if (k == "label") label = v;
+    if (!o.dump_jobs.empty()) {   // the taps and final hidden rows of whole token sequences (offline drafter simulations)
+        if (!E.spec_active()) { std::fprintf(stderr, "strata-ling32: --dump-taps-jobs needs --spec dfly\n"); return 2; }
+        std::filesystem::create_directories(o.out);
+        std::ifstream jf(o.dump_jobs);
+        std::string line2;
+        while (std::getline(jf, line2)) {
+            if (line2.find('{') == std::string::npos) continue;
+            const json::JVal j = json::json_parse(line2);
+            const std::string id = j.at("id").str();
+            std::vector<int> seq;
+            for (const auto& v : j.at("prompt_ids").a) seq.push_back(static_cast<int>(v.i()));
+            std::vector<float> tp, hf;
+            if (!E.debug_taps(seq.data(), static_cast<int>(seq.size()), tp, hf, err)) { std::fprintf(stderr, "dump %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const std::string base2 = o.out + "/" + id;
+            std::ofstream(base2 + ".taps.f32", std::ios::binary).write(reinterpret_cast<const char*>(tp.data()), static_cast<std::streamsize>(tp.size() * 4));
+            std::ofstream(base2 + ".hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
+            std::ofstream(base2 + ".ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(seq.data()), static_cast<std::streamsize>(seq.size() * 4));
+            std::printf("dumped %s: %zu positions\n", id.c_str(), seq.size());
         }
-        if (label.empty()) { label = entry; for (char& ch : label) if (ch == ',' || ch == '=') ch = '_'; }
-        return sp;
-    };
-    auto init_spec = [&](const SpecParams& sp) -> bool {
-        if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
-        std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
-                    sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
-        return true;
-    };
-    if (o.spec && o.jobs.empty() && o.genjobs.empty()) {
-        std::string lbl;
-        if (!init_spec(spec_params("", lbl))) return 1;
+        return 0;
     }
     if (!o.genjobs.empty()) {   // continuation only, spec on or off: {"id","prompt_ids","gen"} per line -> DIR/<id>.gen.json (one directory per --spec-sweep entry)
         std::vector<std::string> sweep;
@@ -978,6 +1053,25 @@ int cmd_run(const RunOpts& o) {
         ids = parse_ids(ss.str());
     }
     if (ids.empty()) { std::fprintf(stderr, "strata-ling32: no token ids (--ids or --tokens)\n"); return 2; }
+    const bool mm_run = !o.vis.images.empty();
+    std::unique_ptr<VisionRun> vrun;
+    MmPrompt mmp;
+    if (mm_run) {
+        if (o.invariance > 0) { std::fprintf(stderr, "strata-ling32: --invariance does not take pictures\n"); return 2; }
+        VisionRunOpts vo = o.vis;
+        vo.device = o.device;
+        vrun.reset(new VisionRun(vo));
+        if (!vrun->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("pictures: %zu, encoder: %s (%s)\n", vo.images.size(), vrun->backend().c_str(), vo.backend.c_str());
+        const double tv = now_s();
+        if (!build_mm_prompt(*vrun, vo, ids, f.cfg().D, mmp, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("prompt with pictures: %zu tokens (%zu picture rows), rope delta %d, pictures ready in %.2f s\n", mmp.ids.size(), mmp.emb.size() / static_cast<size_t>(f.cfg().D), mmp.pos.delta, now_s() - tv);
+        if (!o.vision_dump.empty()) {
+            std::ofstream df(o.vision_dump, std::ios::binary);
+            df.write(reinterpret_cast<const char*>(mmp.emb.data()), static_cast<std::streamsize>(mmp.emb.size() * 4));
+        }
+        ids = mmp.ids;
+    }
     if (o.invariance > 0) {
         const int K = o.invariance, T = static_cast<int>(ids.size());
         if (T <= K) { std::fprintf(stderr, "strata-ling32: --invariance K needs more than K ids\n"); return 2; }
@@ -1023,7 +1117,7 @@ int cmd_run(const RunOpts& o) {
         for (int K : {1, 2, 3, 8}) {
             SpecParams sp;
             sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split;
+            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse;
             if (!E.spec_init(sp, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
             E.spec_diag(true);
             std::vector<int> out;
@@ -1105,7 +1199,7 @@ int cmd_run(const RunOpts& o) {
     E.reset();
     std::vector<float> last;
     const double tp = now_s();
-    if (!prefill(E, o, ids, nullptr, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (!(mm_run ? prefill_mm(E, o.chunk, mmp, &last, err) : prefill(E, o, ids, nullptr, &last, err))) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const double t_pre = now_s() - tp;
     std::printf("prefill: %zu tokens in %.2f s (%.0f tok/s)\n", ids.size(), t_pre, ids.size() / std::max(1e-9, t_pre));
     if (!o.layer_out.empty()) {   // the residual after each layer at the last prompt position (the last chunk's captures)
@@ -1131,6 +1225,17 @@ int cmd_run(const RunOpts& o) {
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
     if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+    if (mm_run && o.vision_hold > 0 && vrun->gpu()) {   // memory behaviour of the GPU encoder: its weights are freed after the idle time
+        size_t f0 = 0, t0m = 0;
+        cudaMemGetInfo(&f0, &t0m);
+        std::printf("vision hold: GPU encoder %s, %.0f MiB held by it, free %.0f MiB\n", vrun->gpu()->loaded() ? "loaded" : "unloaded", vrun->gpu()->device_bytes() / 1048576.0, f0 / 1048576.0);
+        const double th = now_s();
+        while (now_s() - th < o.vision_hold && vrun->gpu()->loaded()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        size_t f1 = 0;
+        cudaMemGetInfo(&f1, &t0m);
+        std::printf("vision hold: after %.1f s the GPU encoder is %s (unload count %d), free %.0f MiB (%+.0f MiB)\n", now_s() - th, vrun->gpu()->loaded() ? "still loaded" : "unloaded", vrun->gpu()->unload_count(),
+                    f1 / 1048576.0, (static_cast<double>(f1) - static_cast<double>(f0)) / 1048576.0);
+    }
     if (store) {
         std::printf("%s\n", store->report().c_str());
         size_t fr2 = 0, tot2 = 0;
@@ -1147,10 +1252,63 @@ int cmd_run(const RunOpts&) {
 }
 #endif
 
+// strata-ling32 --vision-encode VISION.strata IMAGE [IMAGE ...] [--vision-device auto|cpu|gpu] [--device N] [--vision-threads N] [--out FILE] : picture -> embeddings, no language model loaded
+int cmd_vision_encode(int argc, char** argv) {
+    VisionRunOpts vo;
+    vo.file = argv[2];
+    std::string out;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--vision-device") vo.backend = nx();
+        else if (a == "--device") vo.device = std::atoi(nx().c_str());
+        else if (a == "--vision-threads") vo.threads = std::atoi(nx().c_str());
+        else if (a == "--out") out = nx();
+        else vo.images.push_back(a);
+    }
+    std::string err;
+    std::ofstream of;
+    if (!out.empty()) of.open(out, std::ios::binary);
+#ifdef LING32_HAVE_CUDA
+    VisionRun vr(vo);
+    if (!vr.init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("encoder: %s\n", vr.backend().c_str());
+    const VisionCfg c = vr.cfg();
+#else
+    if (vo.backend == "gpu") { std::fprintf(stderr, "strata-ling32: this build has no CUDA\n"); return 1; }
+    VisionWeights W;
+    if (!W.load(vo.file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    const VisionCfg c = W.c;
+    std::printf("encoder: cpu\n");
+#endif
+    for (const std::string& img : vo.images) {
+        PreparedImage im;
+        if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::vector<float> e;
+        const double t0 = now_s();
+#ifdef LING32_HAVE_CUDA
+        if (!vr.encode(im, e, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+#else
+        if (!vision_encode_cpu(W, im, e, err, vo.threads)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+#endif
+        double ss = 0;
+        size_t bad = 0;
+        for (float v : e) { ss += static_cast<double>(v) * v; bad += !std::isfinite(v); }
+        std::printf("%s: %dx%d -> grid %dx%d, %d embeddings x %d, rms %.5f, non-finite %zu, %.0f ms\n", img.c_str(), im.w, im.h, im.gh, im.gw, im.tokens(), c.out_dim, std::sqrt(ss / std::max<size_t>(1, e.size())), bad,
+                    (now_s() - t0) * 1000.0);
+#ifdef LING32_HAVE_CUDA
+        if (vr.gpu()) std::printf("   gpu memory: weights %.0f MiB resident, activations of this picture %.0f MiB (allocated for the call, freed after it)\n", vr.gpu_stats().weight_bytes / 1048576.0, vr.gpu_stats().scratch_bytes / 1048576.0);
+#endif
+        if (of) of.write(reinterpret_cast<const char*>(e.data()), static_cast<std::streamsize>(e.size() * 4));
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
+    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 0.2.24\n"); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
         const uint64_t cap = probe_gpu_alloc_cap(0);
@@ -1162,6 +1320,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
+    if (argc >= 4 && !std::strcmp(argv[1], "--vision-encode")) return cmd_vision_encode(argc, argv);
     RunOpts o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1185,6 +1344,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
+        else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
         else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
@@ -1218,6 +1378,16 @@ int main(int argc, char** argv) {
         else if (a == "--hw-ram-gib") o.hw_ram_gib = std::atof(nx().c_str());
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
+        else if (a == "--vision") o.vis.file = nx();
+        else if (a == "--image") o.vis.images.push_back(nx());
+        else if (a == "--vision-device") o.vis.backend = nx();
+        else if (a == "--vision-idle") o.vis.idle_s = std::atof(nx().c_str());
+        else if (a == "--vision-threads") o.vis.threads = std::atoi(nx().c_str());
+        else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") o.vis.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--vision-hold") o.vision_hold = std::atof(nx().c_str());
+        else if (a == "--vision-dump") o.vision_dump = nx();
+        else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
@@ -1230,6 +1400,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-rerank") o.spec_rerank = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
         else if (a == "--genjobs") o.genjobs = nx();
+        else if (a == "--dump-taps-jobs") o.dump_jobs = nx();
         else if (a == "--spec-oracle") o.spec_oracle = nx();
         else if (a == "--spec-sweep") o.spec_sweep = nx();
         else if (a == "--dump-taps") o.dump_taps = nx();
@@ -1239,6 +1410,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tc") o.spec_tc = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-q8") o.spec_q8 = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-split") o.spec_split = std::atoi(nx().c_str()) != 0;
+        else if (a == "--spec-fuse") o.spec_fuse = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
@@ -1251,7 +1423,7 @@ int main(int argc, char** argv) {
     }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && !o.serve)) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"

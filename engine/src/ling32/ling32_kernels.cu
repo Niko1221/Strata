@@ -354,7 +354,7 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
     static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
     int dev = 0;
     cudaGetDevice(&dev);
-    if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(gemm_sk_tc_kernel<CODE, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)); attr_done.fetch_or(1u << dev); }
+    if (!(attr_done.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE>, smem, 0, "gemm_sk_tc_kernel"); attr_done.fetch_or(1u << dev); }
     gemm_sk_tc_kernel<CODE, MODE><<<dim3((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN), 128, smem, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
 #endif
 }

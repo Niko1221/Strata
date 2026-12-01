@@ -5,7 +5,12 @@
 //
 //   stdout, at start:      INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=... layers=42 vocab=157184 chunk=N session_reuse=1 tier=A|B|C vram_ranks=N ram_ranks=N
 //                          ssd_ranks=N dyn_slots=N lookahead_k=N prefetch=0|1 turbo_ssd=0|1 spec=off|dfly images=0     then exactly one     READY <max_context> stop
-//   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N seed=N] id,id,...
+//   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N seed=N] [image=<path> ...] id,id,...
+//                          pictures (needs --vision FILE.strata, INFO images=1): one image=<path> key per <|image_pad|> placeholder of the ids, in prompt order (the chat template writes
+//                          <|vision_start|><|image_pad|><|vision_end|>); a path ends at the next space: %20 is a space, %25 a percent sign (any %XX is decoded).  The engine decodes and
+//                          resizes the pictures, encodes them, expands every placeholder to its run (<|vision_start|> + N x <|image_pad|> + <|vision_end|> + "\n", like the model's processor;
+//                          ids that already carry the full runs are taken as they are) and answers  IMG <i> <n_tokens>  per picture before the first PP line; PP / DONE count the expanded prompt.
+//                          Picture requests never reuse the resident prefix and leave nothing to reuse; they are refused with --spec (ERR image: ...).
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=<0..1> h2d_mb_per_tok=<x> ssd_mb_per_tok=<x> decode_tps=<x> prefill_tps=<x> [spec_accept=<x> tok_per_verify=<x>]
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <drafts_accepted> <drafts_offered> <reused> <hits> <lookups>
@@ -21,6 +26,7 @@
 #pragma once
 
 #include "ling32_engine.hpp"
+#include "ling32_vision_run.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -68,6 +74,9 @@ struct ServeCfg {
     // speculative generation (null: off): runs a whole request, calling emit(token) for every generated token (false = stop); the request's first token included
     using SpecRun = std::function<bool(const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err)>;
     SpecRun spec_run;
+    // pictures (null: refused with ERR image): the encoder object (CPU or GPU, idle unload of the GPU weights), its options (picture budget, newline token)
+    VisionRun* vision = nullptr;
+    VisionRunOpts vopts;
 };
 
 namespace serve_detail {
@@ -139,7 +148,21 @@ struct GenReq {
     int top_k = 64;
     uint64_t seed = 0;
     std::vector<int> ids;
+    std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
 };
+
+inline std::string pct_decode(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() + 0 && std::isxdigit(static_cast<unsigned char>(s[i + 1])) && std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else {
+            o += s[i];
+        }
+    }
+    return o;
+}
 
 // "GEN <max_new> [k=v ...] <ids>"
 inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
@@ -171,7 +194,8 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         }
         const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
         const double d = std::atof(val.c_str());
-        if (key == "temperature") r.temperature = static_cast<float>(d);
+        if (key == "image") r.images.push_back(pct_decode(val));
+        else if (key == "temperature") r.temperature = static_cast<float>(d);
         else if (key == "top_p") r.top_p = static_cast<float>(d);
         else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
         else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
@@ -241,9 +265,9 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
     proto("INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d ram_ranks=%d ssd_ranks=%d dyn_slots=%d lookahead_k=%d "
-          "prefetch=%d turbo_ssd=%d spec=%s images=0",
+          "prefetch=%d turbo_ssd=%d spec=%s images=%d%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.ram_ranks, cfg.ssd_ranks, cfg.dyn_slots, cfg.lookahead_k, cfg.prefetch ? 1 : 0, cfg.turbo_ssd ? 1 : 0,
-          cfg.spec_run ? "dfly" : "off");
+          cfg.spec_run ? "dfly" : "off", cfg.vision ? 1 : 0, cfg.vision ? (" vision=" + cfg.vision->backend()).c_str() : "");
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -263,6 +287,34 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
             continue;
         }
         in.stop.store(false);
+        // ---- pictures: encode, expand the placeholders, rope positions (no prefix reuse for such a request)
+        const bool has_images = !q.images.empty();
+        MmPrompt mp;
+        double t_pics = 0;
+        {
+            const int pads = static_cast<int>(std::count(q.ids.begin(), q.ids.end(), cfg.vision ? cfg.vision->cfg().image_token : 157157));
+            if (has_images || pads > 0) {
+                if (!has_images) { proto("ERR image: 0 files for %d image placeholders", pads); continue; }
+                if (!cfg.vision) { proto("ERR image: this engine was started without the Vision shard (--vision Ling-3.2-Air-Vision.strata)"); continue; }
+                if (cfg.spec_run) { proto("ERR image: speculative decoding does not take pictures (start the engine without --spec for picture requests)"); continue; }
+                {   // one file per placeholder run (a prompt that already carries the full runs has one run per picture too)
+                    const int img_tok = cfg.vision->cfg().image_token;
+                    int runs = 0;
+                    for (size_t i = 0; i < q.ids.size(); ++i)
+                        if (q.ids[i] == img_tok && (i == 0 || q.ids[i - 1] != img_tok)) ++runs;
+                    if (runs != static_cast<int>(q.images.size())) { proto("ERR image: %zu files for %d image placeholders", q.images.size(), runs); continue; }
+                }
+                VisionRunOpts vo = cfg.vopts;
+                vo.images = q.images;
+                std::string ierr;
+                const double tp = now_s();
+                if (!build_mm_prompt(*cfg.vision, vo, q.ids, cfg.vision->cfg().out_dim, mp, ierr, false)) { proto("ERR image: %s", ierr.c_str()); continue; }
+                t_pics = now_s() - tp;
+                for (size_t i = 0; i < mp.tokens.size(); ++i) proto("IMG %zu %d", i + 1, mp.tokens[i]);
+                std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s)\n", mp.tokens.size(), mp.emb.size() / static_cast<size_t>(mp.D), t_pics, cfg.vision->backend().c_str());
+                q.ids = mp.ids;
+            }
+        }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); continue; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
@@ -309,7 +361,7 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
         }
         int start = 0;
         bool rewound = false;
-        if (fed > 0 && E.pos() == fed) {
+        if (!has_images && fed > 0 && E.pos() == fed) {
             if (common >= fed && fed < T0) start = fed;                              // the resident state is a prefix of this prompt
             else if (ck_pos > 0 && common >= ck_pos && ck_pos < T0) { start = ck_pos; rewound = true; }   // same tokens up to the checkpoint
         }
@@ -326,10 +378,27 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
         if (start > 0) proto("RESUME %d", start);
 
         // ---- prefill, in chunks (the checkpoint goes in front of the last one)
-        const double t0 = now_s();
+        const double t0 = has_images ? t_req : now_s();   // the prompt time of a picture request includes the picture encoding
         int done = start;
         bool cancelled = false;
         lg.clear();
+        if (has_images) {   // forward_mm with the picture rows and the M-RoPE positions; the rope delta of the text that follows is set at the end
+            bool stopped = false;
+            std::vector<float> last_row;
+            if (!prefill_mm(E, cfg.chunk, mp, &last_row, err, [&](int d, int total) {
+                    done = d;
+                    fed = d;
+                    const double ms = (now_s() - t0) * 1000.0;
+                    proto("PP %d %d %.0f %.1f", d, total, ms, d / std::max(1e-9, ms / 1000.0));
+                    return !(d < total && in.stop.load());
+                }, &stopped)) {
+                proto("ERR forward: %s", err.c_str());
+                return 1;
+            }
+            cancelled = stopped;
+            lg = last_row;
+            done = T0;   // the plain loop below is skipped
+        }
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
@@ -349,6 +418,7 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
+            if (has_images) { tok.clear(); fed = 0; ck_pos = -1; }
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
@@ -381,6 +451,7 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
               made ? (c1.ssd_bytes - c0.ssd_bytes) / 1048576.0 / made : 0.0, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d %llu %llu", made, T0, prompt_ms, decode_ms, finish, start, static_cast<unsigned long long>(c1.hits - c0.hits), static_cast<unsigned long long>(c1.lookups - c0.lookups));
+        if (has_images) { tok.clear(); fed = 0; ck_pos = -1; }   // nothing of a picture request is reused (the rope delta belongs to it; the next request resets the engine)
     }
     return 0;
 }

@@ -47,7 +47,8 @@ add_library(ling32_core STATIC
   ${engine_root}/src/platform/direct_file.cpp
   ling32_file.cpp
   ling32_selfcheck.cpp
-  ling32_cpu_expert.cpp)
+  ling32_cpu_expert.cpp
+  ling32_vision.cpp)
 target_include_directories(ling32_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(ling32_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
@@ -78,6 +79,11 @@ endfunction()
 
 ling32_cpu_test(ling32_reader_test ${_fixture})
 ling32_cpu_test(ling32_codec_test ${_tests_dir}/data ${_fixture} ${CMAKE_BINARY_DIR}/codec_vectors)
+# picture path: needs Ling-3.2-Air-Vision.strata and the golden set of phaseA-tests/ling32/vision, so it is not a ctest entry; run it by hand (see the test's header)
+add_executable(ling32_vision_cpu_test ${_tests_dir}/ling32_vision_cpu_test.cpp)
+target_link_libraries(ling32_vision_cpu_test PRIVATE ling32_core)
+target_include_directories(ling32_vision_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 ling32_cpu_test(ling32_tier_planner_test ${_fixture})
 if(Python3_FOUND)
   set_tests_properties(ling32_reader_test ling32_tier_planner_test PROPERTIES FIXTURES_REQUIRED ling32_fixture)
@@ -85,7 +91,7 @@ if(Python3_FOUND)
 endif()
 
 if(LING32_CUDA OR LING32_HIP)
-  set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_model.cu ling32_dfly.cu ling32_engine.cu ling32_tier_store.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
+  set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_model.cu ling32_dfly.cu ling32_engine.cu ling32_tier_store.cu ling32_vision_gpu.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
   if(LING32_HIP)
     set(CMAKE_HIP_STANDARD 17)
     enable_language(HIP)
@@ -139,6 +145,12 @@ if(LING32_CUDA OR LING32_HIP)
   target_link_libraries(ling32_model_test PRIVATE ling32_gpu)
   set_target_properties(ling32_model_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME ling32_model_test COMMAND ling32_model_test ${_fixture})
+  add_executable(ling32_vision_gpu_test ${_tests_dir}/ling32_vision_gpu_test.cu)
+  target_link_libraries(ling32_vision_gpu_test PRIVATE ling32_gpu)
+  set_target_properties(ling32_vision_gpu_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_executable(ling32_mm_test ${_tests_dir}/ling32_mm_test.cu)
+  target_link_libraries(ling32_mm_test PRIVATE ling32_gpu)
+  set_target_properties(ling32_mm_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_executable(ling32_dfly_test ${_tests_dir}/ling32_dfly_test.cu)
   target_link_libraries(ling32_dfly_test PRIVATE ling32_gpu)
   set_target_properties(ling32_dfly_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
