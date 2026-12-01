@@ -165,11 +165,17 @@ ids2 = P_LONG + gen_long + [11, 12, 13, 14, 15]
 r = e.gen(ids2, 30)
 check(r["resume"] == len(P_LONG) + len(gen_long) - 1, f"extension of prompt + generated: RESUME {r['resume']} (the resident positions {len(P_LONG) + len(gen_long) - 1})")
 check(r["tokens"] == batch_tokens(ids2, 30), "tokens after the reused prefix equal a fresh batch run")
+if MTP:   # the speculative request keeps a checkpoint 16 tokens before the end of its prompt (the 150-token request: 134); a re-rendered conversation resumes there
+    P_RERENDER = P_LONG[:-6] + [201, 202, 203, 204, 205, 206, 207, 208]   # same conversation up to 6 tokens before the end of the first prompt, then different template tokens
+    r = e.gen(P_RERENDER, 25)
+    check(r["resume"] == len(P_LONG) - 16 and r["tokens"] == batch_tokens(P_RERENDER, 25), f"MTP: a re-rendered turn resumes at the checkpoint {len(P_LONG) - 16}, tokens exact: RESUME {r['resume']}")
 # the same prompt again: rewinds to the checkpoint at the start of the last chunk
 r = e.gen(ids2, 30)
 ck_prev = len(P_LONG) + len(gen_long) - 1     # the previous request read ids2 from there: its last (only) chunk started at that position
 check(r["resume"] == ck_prev, f"same prompt again: RESUME {r['resume']} (the start of the last prefill chunk of the previous request, {ck_prev})")
 check(r["tokens"] == batch_tokens(ids2, 30), "tokens after the rewind equal a fresh batch run")
+if MTP:
+    check(r["resume"] == len(P_LONG) - 16, f"MTP: the same prompt again resumes at the older checkpoint {len(P_LONG) - 16}: RESUME {r['resume']}")
 # a fresh 150-token prompt twice: the second time rewinds to the start of the last chunk (128)
 P5 = [(13 * i + 7) % 500 + 1 for i in range(150)]
 e.gen(P5, 10)

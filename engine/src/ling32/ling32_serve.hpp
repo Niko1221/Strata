@@ -335,11 +335,19 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
             double t_first = 0;
             // MTP: the previous request was a speculative one that left its state resident (spec_ok): resume after the common prefix instead of prefilling the whole history again
             int resume = 0;
-            if (spec_ok && fed > 0 && E.pos() == fed && fed < T0) {
+            if (spec_ok && fed > 0 && !has_images) {
                 int common2 = 0;
                 const int m2 = std::min<int>(static_cast<int>(tok.size()), T0);
                 while (common2 < m2 && tok[common2] == q.ids[common2]) ++common2;
-                if (common2 > fed) resume = fed;   // the token after the last fed position must be the one the MTP row was computed with
+                if (E.pos() == fed && fed < T0 && common2 > fed) resume = fed;   // the token after the last fed position must be the one the MTP row was computed with
+                else {   // a re-rendered conversation: rewind to the checkpoint 16 tokens before the previous prompt's end when this prompt still shares the tokens up to it
+                    const int cpk = E.checkpoint_pos();
+                    if (cpk > 0 && cpk < T0 && common2 > cpk) {
+                        E.restore();
+                        if (E.pos() == cpk) resume = cpk;
+                        else { tok.clear(); fed = 0; }
+                    }
+                }
             }
             if (resume > 0) proto("RESUME %d", resume);
             std::vector<int> gen_toks;
