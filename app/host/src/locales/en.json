@@ -3635,5 +3635,6 @@
   "portReservedTitle": "Port {0} is reserved by the system",
   "portReservedBody": "Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Chats and settings saved on port {0} are not shown here.",
   "s9160": "No longer offered",
-  "s9161": "Update available"
+  "s9161": "Update available",
+  "s9162": "Staged to GPU {0} MB/s{1}"
 }
