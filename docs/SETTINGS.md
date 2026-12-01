@@ -594,7 +594,7 @@ version made it the default.
 | `STRATA_WDDM_SHARED_RESERVE_MIB` | number | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 
-## Ling-3.2-Air options (22)
+## Ling-3.2-Air options (21)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the thinking default (off) and the memory tier (chosen for your computer when you say `auto`).
@@ -610,7 +610,6 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--tier / --vram-budget-gib / --ram-budget-gib / --turbo-ssd / --cpu-coexec / --thinking` | the same options for setup.py (the first install writes them into the run config) | setup-flag | opt-in |
 | `--tier vram/hybrid/nvme` | the engine's own words for tiers A / B / C (strata-ling32 --tier); passed only when the person chose one | engine-flag | default |
 | `--vram-budget-gib / --ram-budget-gib / --turbo-ssd / --cpu-coexec` | passed to strata-ling32 only when given | engine-flag | opt-in |
-| `--spec dfly` | speculative decoding (DFly): hidden and off, P3 measured 0.60-1.08x with the shipped drafter; only by hand (--set spec=dfly) | engine-flag | research |
 | `--map-experts` | maps the model file in place on a unified-memory PC that holds all of it (DGX Spark, Strix Halo): later starts take seconds | engine-flag | default |
 | `--tc 16 --tc-moe 128 --graph --mla-kernel simt` | the fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C | engine-flag | default |
 | `STRATA_LING32_SOURCE` | a base URL that holds the Ling-3.2-Air files (the model is not published; nothing is built in) | env | opt-in |
@@ -619,8 +618,8 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--vision FILE` | the Vision shard the engine reads pictures with; setup writes it, serve takes it out when the engine does not say images=1 | engine-flag | default |
 | `--vision-device auto/cpu/gpu` | where the picture encoder runs (auto: the card from 24 GiB of device memory, the processor below); written only when --vision gpu/cpu is given | engine-flag | opt-in |
 | `--probe-cap` | asked once by setup on a Windows integrated GPU (Strix Halo): the engine allocates 1 GiB pieces until the driver refuses and frees them (a few seconds); the answer, gpu_alloc_cap_gib, is the cap the plan follows (card budget = min(free, cap - 4 GiB), RAM tier = available RAM - 9.5 GiB) | engine-flag | default |
-| `--mtp on/off` | the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, MIT, next to the model): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 percent faster in tier A (DGX Spark, adaptive), break-even in tier B (the verify pass streams the experts of several words over PCIe: 1.8-3.2 times a step). The rule once the default is switched on: nothing said = ON only when the plan is tier A, OFF in tier B and C; `--mtp on` forces it in any tier. Today's family default is off (DEFAULT_MTP), it flips when the owner says go | launcher-flag | opt-in |
+| `--mtp on/off` | the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, in the default download set, MIT): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 to 41 percent faster in tier A (DGX Spark, PRO 6000, adaptive), break-even in tier B (the verify pass streams the experts of several words over PCIe, 1.8 to 3.2 times a step). On by default only when the plan with the sidecar is tier A; `--mtp on` forces it in any tier, `--mtp off` always turns it off | launcher-flag | default |
 | `ling32_mtp (run config key)` | the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer | launcher-flag | default |
 | `ling32_spec_block (run config key)` | a ceiling for the adaptive K (the engine's default, the one measured, is 4) | launcher-flag | opt-in |
-| `--mtp FILE --spec mtp --spec-adaptive [--spec-block K]` | the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k | engine-flag | opt-in |
+| `--mtp FILE --spec mtp --spec-adaptive [--spec-block K]` | the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k | engine-flag | default |
 

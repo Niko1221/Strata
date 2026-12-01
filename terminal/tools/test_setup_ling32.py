@@ -124,6 +124,42 @@ class Fetch(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_the_mtp_sidecar_is_downloaded_with_the_set_and_a_cut_off_copy_is_replaced(self):
+        blob = (b"mtp!" * 5000)[:7777]
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MTP_FILE: pin}), mock.patch.dict(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: pin}):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / ling32_family.MTP_FILE).write_bytes(blob)
+            folder = Path(d) / "models"
+            folder.mkdir()
+            (folder / ling32_family.MTP_FILE).write_bytes(blob[:100])                  # a cut-off copy is not the file
+            self.assertIsNone(ling32_family.find_mtp(folder / ling32_family.MODEL_FILE))
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    got = setup.ling32_fetch_mtp(ns(), folder, False, folder / ling32_family.MODEL_FILE)
+                self.assertEqual(got.read_bytes(), blob)
+                with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "download", side_effect=AssertionError("downloaded twice")):
+                    self.assertEqual(setup.ling32_fetch_mtp(ns(), folder, False, folder / ling32_family.MODEL_FILE), got)
+            finally:
+                srv.shutdown()
+
+    def test_a_missing_sidecar_that_cannot_be_fetched_is_a_warning_and_mtp_off(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)), mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), False, Path(d) / ling32_family.MODEL_FILE))
+            self.assertIn("MTP is off", warn.call_args[0][0])
+            with mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), True, Path(d) / "Mine.strata"))        # the person's own file: nothing is downloaded for it
+            self.assertIn("not beside your file", warn.call_args[0][0])
+
     def test_a_wrong_hash_is_refused(self):
         blob = b"x" * 999
         with tempfile.TemporaryDirectory() as d, self.tiny(blob):
@@ -160,6 +196,11 @@ class EngineArgs(unittest.TestCase):
 
 class Install(unittest.TestCase):
     """install_ling32_air steps 2-7 end to end with the outside world replaced (engine fetch, pip, the config writer): the config it writes is what serve and the launcher read."""
+
+    def setUp(self):                                                       # the test sidecars are a few bytes: no pin to check them against
+        patcher = mock.patch.dict(ling32_family.MTP_PINS, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def run_install(self, **kw):
         with tempfile.TemporaryDirectory() as d:
@@ -235,10 +276,13 @@ class Install(unittest.TestCase):
         self.assertNotIn("--vision", w["cfg"]["args"])
         self.assertTrue(any(s.startswith("warn") and "pictures are off" in s for s in says))
 
-    def test_the_mtp_sidecar_is_optional_off_by_default_and_a_config_key(self):
-        _, w, says, _ = self.run_install()
+    def test_the_mtp_sidecar_is_a_config_key_on_by_default_in_tier_a(self):
+        _, w, says, _ = self.run_install()                                           # 24 GB card, 64 GB RAM: tier C, where it only breaks even: off
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s == "ok MTP: off" for s in says))
+        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # tier A: on by default
+        self.assertEqual(w["cfg"][ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
+        self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
         _, w, says, mine = self.run_install(mtp="on", mtp_beside=True)
         cfg = w["cfg"]
         self.assertEqual(cfg[ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
@@ -251,19 +295,19 @@ class Install(unittest.TestCase):
 
     def test_with_the_default_on_nothing_said_means_tier_a_only(self):
         """The rule the owner can switch on (DEFAULT_MTP stays False until he says go): MTP in tier A, not in B or C; --mtp on forces it, --mtp off wins."""
-        self.assertIs(ling32_family.DEFAULT_MTP, False)
+        self.assertIs(ling32_family.DEFAULT_MTP, True)
         key = ling32_family.MTP_CONFIG_KEY
-        with mock.patch.object(ling32_family, "DEFAULT_MTP", True):
-            for vram, ram, tier, want in ((96.0, 128, "A", True), (24.0, 128, "B", False), (24.0, 16, "C", False)):
-                _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
-                self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
-                self.assertEqual(key in w["cfg"], want, tier)
-                _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
-                self.assertIn(key, w["cfg"])                                                # forced in every tier
-                _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
-                self.assertNotIn(key, w["cfg"])
-        _, w, _, _ = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)
-        self.assertNotIn(key, w["cfg"])                                                     # today's default: off, also in tier A
+        for vram, ram, tier, want in ((96.0, 128, "A", True), (24.0, 128, "B", False), (24.0, 16, "C", False)):
+            _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
+            self.assertEqual(key in w["cfg"], want, tier)
+            _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertIn(key, w["cfg"])                                                    # forced in every tier
+            _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertNotIn(key, w["cfg"])                                                 # --mtp off always turns it off
+        with mock.patch.object(ling32_family, "DEFAULT_MTP", False):
+            _, w, _, _ = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)
+            self.assertNotIn(key, w["cfg"])                                                 # the constant is the one switch
 
     def test_mtp_on_without_the_file_warns_and_goes_on(self):
         rc, w, says, _ = self.run_install(mtp="on")
@@ -317,7 +361,7 @@ class ConfigAndCatalog(unittest.TestCase):
             self.assertTrue(fams["ling-3.2-air"]["ling32"])
             self.assertIn("SQ-96", s.own_size_names())
             size = s.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 87.7)                # the model and the Vision shard
+            self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
             self.assertGreater(size["footprint_gb"], 82.0)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("STRATA_LING32_SHOW", None)

@@ -5,7 +5,7 @@ key is an ERR), records every GEN line it got in --record FILE, and replays the 
 the last one repeating).  --delay S waits between tokens (cancel tests), --ctx N (or --max-context N) is the READY value.
 
     ling32_mock_engine.py --serve --model F.strata --ctx 8192 --tier hybrid --script ids.json --record gens.txt
-    ling32_mock_engine.py --info F.strata --kv            -> arch=ling32 layers=42 vocab=157184 drafter=none images=0 tiers=A,B,C   (LING32_MOCK_CAPS="drafter=dfly images=1" changes it)
+    ling32_mock_engine.py --info F.strata --kv            -> arch=ling32 layers=42 vocab=157184 drafter=none images=0 tiers=A,B,C   (LING32_MOCK_CAPS="mtp=1 images=1" changes it: the real engine prints mtp=1 and images=1)
 
 Pictures (the form agreed with L32-VISION, serve/ling32_kind.py): with `--vision FILE` and LING32_MOCK_CAPS "images=1" the INFO line says `images=1 vision=cpu|gpu` and a GEN line may carry one
 `image=<path>` key per picture (%20 / %25 decoded) with one placeholder id (LING32_MOCK_PAD_ID, default 157157) per picture in the ids: the mock checks the files, answers
@@ -60,7 +60,7 @@ def parse_args(argv):
 
 
 def caps_of(env) -> dict:
-    """What this mock says it can do: LING32_MOCK_CAPS="drafter=dfly" (default: no drafter, no images)."""
+    """What this mock says it can do: LING32_MOCK_CAPS="mtp=1 images=1" (default: no MTP, no images)."""
     return dict(p.split("=", 1) for p in str(env.get("LING32_MOCK_CAPS") or "").split() if "=" in p)
 
 
@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     if args[:1] == ["--info"]:                                  # `exe --info FILE --kv`: the facts serve reads before a start
         caps = caps_of(os.environ)
         if "--kv" in args:
-            say(f"arch=ling32 layers=42 vocab=157184 drafter={caps.get('drafter', 'none')} images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else ""))
+            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else ""))
         else:
             say("arch=ling32 model=Ling-3.2-Air layers=42 kda=35 mla=7 dense=2 moe=40 hidden=2560 vocab=157184 experts=512 top_k=8 ctx_max=262144")
         return 0
@@ -105,7 +105,7 @@ def main(argv=None) -> int:
     if opts.get("--spec") == "mtp" and ("--mtp" not in opts or not os.path.isfile(str(opts.get("--mtp")))):
         say("ERR --spec mtp needs --mtp FILE (the sidecar)")
         return 2
-    spec_word = "mtp" if opts.get("--spec") == "mtp" else "dfly" if opts.get("--spec") == "dfly" else "off"
+    spec_word = "mtp" if opts.get("--spec") == "mtp" else "off"
     has_vision = "--vision" in opts and caps.get("images") == "1"
     device = str(opts.get("--vision-device") or "cpu")
     images_info = f"images=1 vision={'cpu' if device == 'auto' else device}" if has_vision else "images=0"

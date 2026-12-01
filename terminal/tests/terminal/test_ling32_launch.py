@@ -231,6 +231,11 @@ class Mtp(unittest.TestCase):
     """`--mtp on|off` for Ling-3.2-Air: the sidecar's path is the run config's key `ling32_mtp` (serve makes `--mtp FILE --spec mtp --spec-adaptive` from it); the flags never sit in the arguments,
     where Control would read `--mtp <folder>` as Flash-Next's draft layer."""
 
+    def setUp(self):                                                       # the test sidecars are a few bytes: no pin to check them against
+        patcher = mock.patch.dict(ling32_family.MTP_PINS, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def with_sidecar(self, td: str):
         m = Path(td) / "Ling-3.2-Air-SQ-96.strata"
         m.write_bytes(b"x")
@@ -286,19 +291,13 @@ class Mtp(unittest.TestCase):
         other = S.check_ling32(S.LaunchSettings(family="qwen", mtp="on"), vram_gb=24, ram_gb=64)
         self.assertEqual(other, [])                                                    # --mtp on is the Qwen draft layer's flag too: it says nothing about Ling there
 
-    def test_the_tier_rule_in_the_launcher_notice(self):
-        """With the family default switched on, nothing said = a notice (and the plan with the sidecar) in tier A only; --mtp on in every tier; today's default says nothing."""
-        mtp_text = lambda: " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=96, ram_gb=128) if "multi-token" in n.text)
-        with mock.patch.object(ling32_family, "DEFAULT_MTP", True):
-            self.assertTrue(mtp_text())                                                      # tier A
-            for vram, ram in ((24, 128), (24, 16)):                                          # tiers B and C
-                none = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=vram, ram_gb=ram))
-                self.assertNotIn("multi-token", none)
-                forced = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=vram, ram_gb=ram))
-                self.assertIn("multi-token", forced)
-            off = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="off"), vram_gb=96, ram_gb=128))
-            self.assertNotIn("multi-token", off)
-        self.assertFalse(mtp_text())                                                         # the default today: off
+    def test_the_launcher_says_nothing_extra_for_the_default_and_the_story_when_asked_for(self):
+        """On by default (tier A): part of the plan, no extra notice.  Asked for by hand with --mtp on: what it is and the licence, in every tier.  --mtp off: nothing."""
+        text = lambda vram, ram, **kw: " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", **kw), vram_gb=vram, ram_gb=ram))
+        for vram, ram in ((96, 128), (24, 128), (24, 16)):
+            self.assertNotIn("multi-token", text(vram, ram))
+            self.assertIn("multi-token", text(vram, ram, mtp="on"))
+            self.assertNotIn("multi-token", text(vram, ram, mtp="off"))
 
     def test_the_planner_counts_it_from_the_settings(self):
         with_mtp = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=24, ram_gb=64)
@@ -415,7 +414,7 @@ class CatalogAndRows(unittest.TestCase):
             self.assertIn("ling-3.2-air", families)
             self.assertTrue(families["ling-3.2-air"].get("ling32"))
             size = cat.strata.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 87.7)                # the model and the Vision shard
+            self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
             self.assertTrue(size["vision"])
             row = cat.strata.ling32_fit_row("SQ-96", 16.0, [{"vram_gb": 8.0}])
             self.assertEqual(row["tier"], "C")
@@ -428,20 +427,26 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.size_of("Ling-3.2-Air-SQ-96.strata"), 86_845_456_384)
         self.assertEqual(ling32_family.size_of("Ling-3.2-Air-Vision.strata"), 869_351_424)
         self.assertEqual(ling32_family.sha256_of("Ling-3.2-Air-SQ-96.strata"), "856c29768eda280d7a2b29e593e8c74188d6e4b34aab73bc698a47e14fb06be1")
-        self.assertEqual(ling32_family.files_of(), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata"])      # pictures are on by default
-        self.assertEqual(ling32_family.files_of(vision=False), ["Ling-3.2-Air-SQ-96.strata"])
-        self.assertEqual(ling32_family.files_of("SQ-96", True), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata"])
+        self.assertEqual(ling32_family.size_of("Ling-3.2-Air-MTP.strata"), 990_724_096)
+        self.assertEqual(ling32_family.sha256_of("Ling-3.2-Air-MTP.strata"), "049a033704ea10716521759387fafca84527fb1157e19cff478a3f7d5a34089d")
+        self.assertEqual(ling32_family.files_of(), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata", "Ling-3.2-Air-MTP.strata"])      # pictures and MTP are on by default
+        self.assertEqual(ling32_family.files_of(vision=False, mtp=False), ["Ling-3.2-Air-SQ-96.strata"])
+        self.assertEqual(ling32_family.files_of(mtp=False), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata"])
+        self.assertEqual(ling32_family.files_of("SQ-96", True, True), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata", "Ling-3.2-Air-MTP.strata"])
         self.assertEqual(ling32_family.model_key(), "ling-3.2-air-sq-96")
         self.assertEqual(ling32_family.build_of_model_name("ling-3.2-air"), "SQ-96")
         self.assertIsNone(ling32_family.build_of_model_name("hy4-flash-sq-96"))
 
     def test_the_mtp_sidecar_data(self):
-        self.assertEqual((ling32_family.MTP_FILE, ling32_family.MTP_S4_FILE), ("Ling-3.2-Air-MTP.strata", "Ling-3.2-Air-MTP-S4.strata"))
-        self.assertIs(ling32_family.DEFAULT_MTP, False)                                  # flips to True when L32-MTP's sampling gate has passed and chats keep their prefix
-        self.assertEqual(ling32_family.MTP_PINS, {})                                     # sizes and hashes are not pinned until L32-MTP sends the final ones
-        self.assertIsNone(ling32_family.mtp_pin(ling32_family.MTP_FILE))
-        self.assertNotIn(ling32_family.MTP_FILE, ling32_family.FILES)                    # never downloaded, never an "official" model file
-        self.assertEqual(ling32_family.files_of(vision=False), [ling32_family.MODEL_FILE])
+        self.assertEqual(ling32_family.MTP_FILE, "Ling-3.2-Air-MTP.strata")
+        self.assertFalse(hasattr(ling32_family, "MTP_S4_FILE"))                          # no S4 variant ships (L32-MTP: +0.66 GB for 0.6 points of acceptance)
+        self.assertIs(ling32_family.DEFAULT_MTP, True)                                   # the owner's decision (2026-12-01): on by default, in tier A; --mtp off turns it off
+        self.assertFalse(hasattr(ling32_family, "DEFAULT_DRAFTER") or hasattr(ling32_family, "DRAFTERS"))      # no DFly for Ling
+        self.assertEqual(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: (990_724_096, "049a033704ea10716521759387fafca84527fb1157e19cff478a3f7d5a34089d")})
+        self.assertEqual(ling32_family.mtp_pin(ling32_family.MTP_FILE), (990_724_096, "049a033704ea10716521759387fafca84527fb1157e19cff478a3f7d5a34089d"))
+        self.assertEqual(ling32_fit.MTP_SIDECAR_BYTES, 990_724_096)
+        self.assertEqual(ling32_family.FILES[ling32_family.MTP_FILE], ling32_family.MTP_PINS[ling32_family.MTP_FILE])      # in the download set, the one pin
+        self.assertEqual(ling32_family.files_of(vision=False, mtp=False), [ling32_family.MODEL_FILE])
         lic = ling32_family.mtp_license(None)
         self.assertEqual(lic["spdx"], "MIT")
         self.assertIn("inclusionAI/Ling-3.2-air", lic["attribution"])
@@ -454,17 +459,17 @@ class FamilyData(unittest.TestCase):
             f.write_bytes(b"not a strata file")
             self.assertEqual(ling32_family.mtp_license(f), ling32_family.mtp_license(None))
 
-    def test_find_mtp_takes_the_default_then_the_s4_and_checks_a_pinned_size(self):
+    def test_find_mtp_takes_only_the_pinned_size(self):
         with tempfile.TemporaryDirectory() as d:
             model = Path(d) / ling32_family.MODEL_FILE
             self.assertIsNone(ling32_family.find_mtp(model))
-            (Path(d) / ling32_family.MTP_S4_FILE).write_bytes(b"s4")
-            self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_S4_FILE)
-            (Path(d) / ling32_family.MTP_FILE).write_bytes(b"default")
-            self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_FILE)
-            with mock.patch.dict(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: (999, "0" * 64)}):
-                self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_S4_FILE)       # the default is the wrong size: not that one
-            self.assertEqual(ling32_family.find_mtp(None, [d]).name, ling32_family.MTP_FILE)
+            (Path(d) / ling32_family.MTP_FILE).write_bytes(b"a part of it")
+            self.assertIsNone(ling32_family.find_mtp(model))                              # not the pinned size: a cut-off copy is not used
+            with mock.patch.dict(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: (12, "0" * 64)}):
+                self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_FILE)
+                self.assertEqual(ling32_family.find_mtp(None, [d]).name, ling32_family.MTP_FILE)
+            with mock.patch.dict(ling32_family.MTP_PINS, {}, clear=True):               # nothing pinned: used where it is
+                self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_FILE)
 
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])

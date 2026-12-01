@@ -1945,7 +1945,7 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
         if family in (getattr(S, "LING32_FAMILIES", None) or {}):       # Ling-3.2-Air: the one file in one folder (the Vision shard only when wanted)
             from strata_control import ling32_family
             folder = Path(models_dir) / ling32_family.FAMILY
-            for name in ling32_family.files_of(vision=bool(vision)):
+            for name in ling32_family.files_of(vision=bool(vision), mtp=False):      # the MTP sidecar is not a file every install must have (tier B / C and `--mtp off` leave it out): not checked here
                 out.append({"path": str(folder / name), "bytes": ling32_family.size_of(name), "role": "vision" if name == ling32_family.VISION_FILE else "model"})
             return out
         if family in (getattr(S, "INKLING_FAMILIES", None) or {}):      # Inkling-2-Mini: the build + optional Vision shard + the DFlash 2 file (the one drafter) in one folder

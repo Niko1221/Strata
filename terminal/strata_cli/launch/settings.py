@@ -390,7 +390,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     elif adv["tier"] not in (None, "A"):
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
-    if mtp_on:
+    if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default in tier A it is part of the plan and says nothing more)
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
         from strata_control import ling32_family
         out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))

@@ -8,7 +8,7 @@ it took before.
 
 The protocol is Hy4's (engine/src/hy4flash/run/hy4_serve.hip.h) plus what a tiered engine adds:
     INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=F layers=42 vocab=157184 chunk=N session_reuse=1 tier=A|B|C vram_ranks=N ram_ranks=N ssd_ranks=N dyn_slots=N
-         lookahead_k=N prefetch=0|1 turbo_ssd=0|1 spec=off|dfly images=0
+         lookahead_k=N prefetch=0|1 turbo_ssd=0|1 spec=off|mtp images=0
     READY <max_ctx> stop
     per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  T <id> ...  STAT prefetch_hit=<0..1> h2d_mb_per_tok=<x> ssd_mb_per_tok=<x> decode_tps=<x> prefill_tps=<x> [spec_accept=<x> tok_per_verify=<x>]
                   DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <drafts_accepted> <drafts_offered> <reused> <hits> <lookups>
@@ -125,7 +125,6 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     return _PROBES[key]
 
 
-NO_SPEC_NOTE = "Ling-3.2-Air: this engine has no drafter (DFly), so it starts without --spec"
 NO_MTP_NOTE = "Ling-3.2-Air: this engine does not take the MTP sidecar (no `mtp` in its --info --kv line), so it starts without it"
 NO_MTP_FILE_NOTE = "Ling-3.2-Air: the MTP sidecar {path} is not there, so it starts without it"
 NO_IMAGES_NOTE = "Ling-3.2-Air: this engine does not read pictures yet, so it starts without the Vision shard"
@@ -164,23 +163,9 @@ def _vision_args(args: list, exe, cfg, announce: bool) -> list:
     return out
 
 
-def _spec_args(args: list, exe, cfg, announce: bool) -> list:
-    """`--spec dfly` stays hidden: it is only in the arguments when the person (or the config) wrote it, and only when the engine says it has the drafter."""
-    if "--spec" not in args:
-        return args
-    info = probe(exe, args, cfg) if exe else None
-    if info is not None and info.get("drafter") != "dfly":
-        at = args.index("--spec")
-        del args[at:at + 2]
-        if announce:
-            print(f"[strata] {NO_SPEC_NOTE}", flush=True)
-    return args
-
-
 def has_mtp(info: dict | None) -> bool:
-    """Does the engine say it takes the MTP sidecar: `mtp=1` in its `--info FILE --kv` line, or `mtp` among its drafters (`drafter=dfly,mtp`)."""
-    info = info or {}
-    return str(info.get("mtp")) == "1" or "mtp" in str(info.get("drafter") or "").split(",")
+    """Does the engine say it takes the MTP sidecar: `mtp=1` in its `--info FILE --kv` line."""
+    return str((info or {}).get("mtp")) == "1"
 
 
 def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
@@ -234,7 +219,6 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
     args = _vision_args(args, exe, cfg, announce)
-    args = _spec_args(args, exe, cfg, announce)
     return _mtp_args(args, exe, cfg, announce)
 
 

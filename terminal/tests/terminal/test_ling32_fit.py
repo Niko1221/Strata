@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from strata_control import ling32_family
 from strata_control import ling32_fit as F
 
 CASES = json.loads((Path(__file__).resolve().parents[1] / "data" / "ling32_fit_cases.json").read_text(encoding="utf-8"))
@@ -157,8 +158,8 @@ def test_advise_words_and_flags():
 def test_tier_args_defaults_are_empty_and_aliases_map():
     assert F.tier_args() == []
     assert F.tier_args(tier="A") == ["--tier", "vram"] and F.tier_args(tier="B") == ["--tier", "hybrid"] and F.tier_args(tier="C") == ["--tier", "nvme"]
-    got = F.tier_args(tier="C", vram_budget_gib=10, ram_budget_gib=16, turbo_ssd=True, cpu_coexec=4, spec=True, map_experts=True)
-    assert got == ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4", "--spec", "dfly", "--map-experts"]
+    got = F.tier_args(tier="C", vram_budget_gib=10, ram_budget_gib=16, turbo_ssd=True, cpu_coexec=4, map_experts=True)
+    assert got == ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4", "--map-experts"]
     with pytest.raises(ValueError):
         F.plan(24, 64, tier="D")
 
@@ -286,7 +287,8 @@ def test_mtp_bytes_are_the_file_plus_its_cache_ring_and_buffers():
     got = F.mtp_bytes(32768, 4)
     assert got == 990_724_096 + 32768 * 2304 + 4 * 70 * 2 ** 20 + 45_000_000
     assert F.mtp_bytes(131072, 4) - F.mtp_bytes(32768, 4) == (131072 - 32768) * 2304
-    assert F.mtp_bytes(32768, 2) < got and F.mtp_bytes(32768, 4, F.MTP_S4_SIDECAR_BYTES) - got == F.MTP_S4_SIDECAR_BYTES - F.MTP_SIDECAR_BYTES
+    assert F.mtp_bytes(32768, 2) < got
+    assert F.MTP_SIDECAR_BYTES == ling32_family.MTP_PINS[ling32_family.MTP_FILE][0]            # the planner's file size is the pinned one
     assert 1.3e9 < got < 1.5e9                                      # about 1.4 GB with the 32K context and the ceiling of 4
 
 
@@ -309,11 +311,10 @@ def test_the_plan_with_mtp_costs_the_card_some_ranks_in_every_tier_and_the_pin_d
 
 def test_advise_says_what_mtp_is_and_counts_its_download():
     a = F.advise(96, 128, mtp=True)
-    assert F.MTP_NOTE in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)
+    assert F.MTP_NOTE not in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)      # tier A: the default, part of the plan, no warning
     assert F.MTP_NOTE_TIERED in F.advise(24, 64, mtp=True)["warnings"]
     assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "1.0 GB" in F.MTP_NOTE      # the measured gain and the cost
     assert not any("MTP" in w for w in F.advise(96, 128)["warnings"])
-    assert F.advise(96, 128, mtp=True, mtp_variant="s4")["download_gb"] == round(F.disk_gb() + 1.65, 2)
 
 
 def test_advise_defaults_to_pictures_on():
@@ -345,6 +346,10 @@ def test_mtp_wanted_decides_by_the_plan_with_the_sidecar_and_the_forced_tier():
     assert F.mtp_wanted(None, 8, 16, default_on=True, tier="A", **KW) is False                         # an impossible forced tier is not a tier-A plan
 
 
-def test_the_family_default_is_still_off():
-    from strata_control import ling32_family
-    assert ling32_family.DEFAULT_MTP is False
+def test_the_family_default_is_on_and_means_tier_a_only():
+    """The owner's decision (2026-12-01): MTP is the default.  Nothing said: ON when the plan with the sidecar is tier A, off in B and C; --mtp on forces, --mtp off turns it off."""
+    assert ling32_family.DEFAULT_MTP is True
+    for vram, ram, want in ((96, 128, True), (24, 128, False), (24, 16, False)):
+        assert F.mtp_wanted(None, vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is want
+        assert F.mtp_wanted("on", vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is True
+        assert F.mtp_wanted("off", vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is False

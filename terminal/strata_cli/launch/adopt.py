@@ -257,7 +257,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         args = ["--model", str(native), "--ctx", str(context), "--chunk", str(chunk), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
         cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": ling32_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
-               "drafting": ling32_family.DEFAULT_DRAFTER, "thinking": ling32_family.DEFAULT_THINKING}
+               "drafting": "off", "thinking": ling32_family.DEFAULT_THINKING}
         if backend:
             cfg["backend"] = backend
         return cfg, []

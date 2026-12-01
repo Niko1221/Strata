@@ -10697,32 +10697,26 @@ def ling32_mtp_choice(a) -> str | None:
 
 
 def ling32_mtp_wanted(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None) -> bool:
-    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (off until the owner says go) and then ON only when the plan is tier A."""
+    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (on) and then ON only when the plan is tier A."""
     return ling32_fit.mtp_wanted(ling32_mtp_choice(a), vram_gib, ram_gib, default_on=ling32_family.DEFAULT_MTP, unified=unified, tier=getattr(a, "tier", None) or "auto",
                                  vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0, ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
                                  ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib)
 
 
 def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extra_dirs=()) -> Path | None:
-    """The MTP sidecar: beside the model or in the data folder's family folder, else downloaded from a configured source when its size and hash are pinned.  None (with one warning, MTP off) when it
-    is nowhere: a missing optional file never stops the install."""
+    """The MTP sidecar (in the model's download set): beside the model or in the data folder's family folder, else downloaded from a configured source like the other files, size and hash checked.
+    None (with one warning, MTP off) when it is nowhere and cannot be fetched: a missing sidecar never stops the model's install."""
     found = ling32_family.find_mtp(model, [folder, *extra_dirs])
-    if found is not None:
+    if found is not None and (own or ling32_have(a, found) or ling32_family.mtp_pin(found.name) is None):
         return found
     name = ling32_family.MTP_FILE
-    if own or ling32_family.mtp_pin(name) is None or not ling32_family.sources():
-        warn(f"{name} is not on this computer and cannot be downloaded yet (it is not published): MTP is off; put it beside the model to use it")
+    if own:
+        warn(f"{name} is not beside your file: MTP is off (put it in {folder} to use it)")
         return None
     try:
-        saved = dict(ling32_family.FILES)
-        ling32_family.FILES[name] = ling32_family.mtp_pin(name)         # the one place the sidecar's pin joins the table setup downloads and checks against
-        try:
-            return ling32_fetch(a, name, folder, False)
-        finally:
-            ling32_family.FILES.clear()
-            ling32_family.FILES.update(saved)
+        return ling32_fetch(a, name, folder, False)
     except SystemExit:
-        warn(f"{name} could not be fetched: MTP is off (run this again when a source has it)")
+        warn(f"{name} could not be fetched: MTP is off (run this again when a source has it, or put the file in {folder})")
         return None
 
 
@@ -10773,9 +10767,10 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     if own and getattr(a, "gguf_dir", None) and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in ling32_family.FILES:
         local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
         own_strata_check(local_native)
-    files = ling32_family.files_of(vision=False)             # the model first; the Vision shard is fetched on its own below (its absence never stops the install)
+    files = ling32_family.files_of(vision=False, mtp=False)             # the model first; the Vision shard and the MTP sidecar are fetched on their own below (their absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
+    mtp_on = ling32_mtp_wanted(a, vram_gib, ram_gib, unified, ctx, vision, vision_device)       # the MTP sidecar: ON by default in tier A (--mtp off / on win); in the download set when it is wanted
     left = 0.0
     for n in files:
         if local_native is not None and n == local_native.name:
@@ -10785,11 +10780,14 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
             part = p.with_name(p.name + ".part")
             left += (ling32_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    if mtp_on and not own:
+        pm = folder / ling32_family.MTP_FILE
+        if not ling32_have(a, pm) and not ling32_family.find_mtp(None, [folder]):
+            left += (ling32_family.FILES[ling32_family.MTP_FILE][0] - (pm.with_name(pm.name + ".part").stat().st_size if pm.with_name(pm.name + ".part").is_file() else 0)) / 1e9
     if vision and not own:
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    mtp_on = ling32_mtp_wanted(a, vram_gib, ram_gib, unified, ctx, vision, vision_device)       # the MTP sidecar: optional; nothing said = the family default, and then only in tier A
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on)
     say()
     say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
@@ -10866,7 +10864,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     else:
         ok("MTP: off")
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": ling32_family.model_key(model), "arch": fam["arch"],
-           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": ling32_family.DEFAULT_DRAFTER,
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            "thinking": getattr(a, "thinking", None) or ling32_family.DEFAULT_THINKING}
     if mtp_path is not None:
         cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_path)

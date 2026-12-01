@@ -40,7 +40,7 @@ def mtp_harness(td, **kw):
 
 class ServeWithMtp(unittest.TestCase):
     def test_the_sidecar_makes_the_engine_start_with_spec_mtp(self):
-        with tempfile.TemporaryDirectory() as td, mtp_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mtp_harness(td) as h:
             st = get_json(h.base + "/v1/status")["ling32"]
             self.assertEqual(st["spec"], "mtp")
             self.assertTrue(st["mtp"]["on"])
@@ -48,7 +48,7 @@ class ServeWithMtp(unittest.TestCase):
             self.assertEqual(r["choices"][0]["message"]["content"], "Hello there.")
 
     def test_acceptance_tokens_per_verify_and_k_are_in_the_stats(self):
-        with tempfile.TemporaryDirectory() as td, mtp_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mtp_harness(td) as h:
             for _ in range(2):
                 post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 32, "messages": [{"role": "user", "content": "Say hi"}]})
             for view in (get_json(h.base + "/v1/status")["ling32"], get_json(h.base + "/metrics")["engine"]["ling32"]):
@@ -61,18 +61,18 @@ class ServeWithMtp(unittest.TestCase):
 
     def test_the_prometheus_counters_carry_the_drafts(self):
         import urllib.request
-        with tempfile.TemporaryDirectory() as td, mtp_harness(td) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mtp_harness(td) as h:
             post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 32, "messages": [{"role": "user", "content": "x"}]})
             with urllib.request.urlopen(h.base + "/metrics/prometheus", timeout=10) as r:
                 text = r.read().decode("utf-8")
             self.assertIn("strata:drafts_accepted_total 30", text.replace("{}", ""))
 
     def test_the_spec_block_ceiling_of_the_config_reaches_the_engine(self):
-        with tempfile.TemporaryDirectory() as td, mtp_harness(td, cfg_extra={"ling32_spec_block": 2}) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mtp_harness(td, cfg_extra={"ling32_spec_block": 2}) as h:
             self.assertEqual(get_json(h.base + "/v1/status")["ling32"]["spec"], "mtp")
 
     def test_without_the_config_key_there_is_no_mtp(self):
-        with tempfile.TemporaryDirectory() as td, Harness(Path(td), [REPLY], env=MTP_ENV) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [REPLY], env=MTP_ENV) as h:
             st = get_json(h.base + "/v1/status")["ling32"]
             self.assertEqual(st["spec"], "off")
             self.assertFalse(st["mtp"]["on"])
@@ -81,14 +81,14 @@ class ServeWithMtp(unittest.TestCase):
 
 class WithoutThePieces(unittest.TestCase):
     def test_an_engine_that_cannot_take_the_sidecar_starts_without_it(self):
-        with tempfile.TemporaryDirectory() as td, mtp_harness(td, env={"LING32_MOCK_CAPS": ""}) as h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mtp_harness(td, env={"LING32_MOCK_CAPS": ""}) as h:
             st = get_json(h.base + "/v1/status")["ling32"]
             self.assertEqual(st["spec"], "off")
             r = post_json(f"{h.base}/v1/chat/completions", {"max_tokens": 32, "messages": [{"role": "user", "content": "x"}]})
             self.assertEqual(r["choices"][0]["message"]["content"], "Hello there.")
 
     def test_a_missing_file_starts_without_it(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             h = mtp_harness(td, cfg_extra={"ling32_mtp": str(Path(td) / "gone" / "Ling-3.2-Air-MTP.strata")})
             with h:
                 self.assertEqual(get_json(h.base + "/v1/status")["ling32"]["spec"], "off")
@@ -123,7 +123,7 @@ class EngineArgs(unittest.TestCase):
 
     def test_the_flags_are_made_from_the_config_key_in_a_fixed_order(self):
         import os
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             os.environ["LING32_MOCK_CAPS"] = "mtp=1"
             cfg = self.cfg(Path(td), ling32_spec_block=3)
             args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
@@ -132,18 +132,18 @@ class EngineArgs(unittest.TestCase):
             self.assertEqual(args[:6], cfg["args"])                                              # the person's and the launcher's arguments first, untouched
             self.assertNotIn("--mtp", cfg["args"])                                               # and the config itself never holds the flag
 
-    def test_drafter_list_form_of_the_capability(self):
+    def test_the_capability_is_mtp_1_in_the_info_line(self):
         self.assertTrue(ling32_kind.has_mtp({"mtp": "1"}))
-        self.assertTrue(ling32_kind.has_mtp({"drafter": "dfly,mtp"}))
-        self.assertFalse(ling32_kind.has_mtp({"drafter": "dfly"}))
+        self.assertFalse(ling32_kind.has_mtp({"drafter": "none"}))
+        self.assertFalse(ling32_kind.has_mtp({"mtp": "0"}))
         self.assertFalse(ling32_kind.has_mtp(None))
 
     def test_a_spec_the_person_wrote_is_theirs(self):
         import os
-        with tempfile.TemporaryDirectory() as td:
-            os.environ["LING32_MOCK_CAPS"] = "mtp=1 drafter=dfly"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1"
             cfg = self.cfg(Path(td))
-            cfg["args"] += ["--spec", "dfly"]
+            cfg["args"] += ["--spec", "mtp"]
             args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
             self.assertEqual(args.count("--spec"), 1)
             self.assertNotIn("--mtp", args)

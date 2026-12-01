@@ -61,8 +61,7 @@ LATENT_BYTES_PER_TOKEN = 7 * 576 * 4     # 7 MLA layers, float32 latent cache
 VOCAB = 157184
 DEFAULT_IO_QD = 16
 # ---- the MTP sidecar (L32-MTP, MTP-RESULTS.md and their answer of 2026-12-01): resident on the card (or in unified memory) in EVERY tier, never through the tier store ----
-MTP_SIDECAR_BYTES = 990_724_096            # the default file today (S2 experts + S6 non-expert + S2 draft head); the final build may differ by a few MB (L32-MTP sends it with the sampling gate)
-MTP_S4_SIDECAR_BYTES = 1_647_345_664       # the larger variant (S4 experts + S8 non-expert, exact head)
+MTP_SIDECAR_BYTES = 990_724_096            # the final file (S2 experts + S6 non-expert + S2 draft head), the pinned size in ling32_family.MTP_PINS
 MTP_CACHE_BYTES_PER_TOKEN = 576 * 4        # the MTP layer's own MLA latent cache: one trunk MLA layer's worth, float32
 MTP_SNAPSHOT_BYTES_PER_K = 35 * 2 * MIB    # the KDA snapshot ring a speculative run needs: 35 layers x 2 MiB per verify row (70 MiB a K)
 MTP_ACT_BYTES = 45 * 10 ** 6               # its activation buffers at chunk 1024 (42 MB) + the logits row
@@ -289,7 +288,7 @@ def mtp_wanted(word: str | None, vram_gib: float | None, ram_gib: float, *, defa
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
          turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
-         gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, mtp_variant: str = "default", spec_block: int | None = None) -> dict:
+         gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, spec_block: int | None = None) -> dict:
     """The tier plan for a PC.  `mtp`: the sidecar is in the start (`mtp_bytes`: the file, its cache for `ctx`, the snapshot ring for `spec_block`, default 4), counted on the card in every tier.  `gpu_cap_gib` (a Windows iGPU such as Strix Halo, L32-HIP's measurements; `probe_cap(engine)` gets it: `strata-ling32 --probe-cap`): the most one process can
     allocate for the GPU in all (about 63 GiB on a 96 GiB carve-out; what DXGI and hipMemGetInfo say is wrong).  The rule of the engine's `--tier auto` on such a GPU: the card budget is
     `min(free, cap - 4 GiB)` (the engine keeps 4 GiB), the RAM tier is the available RAM less 8 GiB (the floor, `ram_floor_gib`) less 1.5 GiB, and the RAM tier is NOT counted against the
@@ -299,7 +298,7 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
     enc = vision_encoder(vram_gib, unified=unified, pool_gib=ram_gib, device=vision_device) if vision else None
     ev, eh = (enc["vram_bytes"], enc["host_bytes"]) if enc else (0, 0)
-    mv = mtp_bytes(n, spec_block or MTP_DEFAULT_BLOCK, MTP_S4_SIDECAR_BYTES if mtp_variant == "s4" else MTP_SIDECAR_BYTES) if mtp else 0
+    mv = mtp_bytes(n, spec_block or MTP_DEFAULT_BLOCK) if mtp else 0
     engine_tier = TIER_FLAG.get(tier, tier)
     if engine_tier not in ("auto", "vram", "hybrid", "nvme"):
         raise ValueError(f"tier must be auto, A, B or C (got {tier!r})")
@@ -343,14 +342,14 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
         top = engine_chunk(ram_gib if unified else vram_gib)
         for big in [c for c in (top, 2048) if got["chunk"] < c <= top]:                  # the engine's own, else half of it: the largest that still keeps every expert on the card
             again = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=big,
-                         prefetch=prefetch, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, mtp=mtp, mtp_variant=mtp_variant,
+                         prefetch=prefetch, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, mtp=mtp,
                          spec_block=spec_block)
             if again["ok"] and again["mode"] == "A":
                 return again
     return got
 
 
-def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, cpu_coexec: int = 0, spec: bool = False,
+def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, cpu_coexec: int = 0,
               map_experts: bool = False) -> list[str]:
     """The engine flags for the person's choices, and nothing for the defaults (the engine plans by itself, with the rules above)."""
     out: list[str] = []
@@ -365,8 +364,6 @@ def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gi
         out += ["--turbo-ssd"]
     if cpu_coexec and cpu_coexec > 0:
         out += ["--cpu-coexec", str(int(cpu_coexec))]
-    if spec:
-        out += ["--spec", "dfly"]
     if map_experts:
         out += ["--map-experts"]
     return out
@@ -416,12 +413,12 @@ def disk_gb(vision: bool = True) -> float:
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, disk_free_gb: float | None = None, ssd_gbps: float | None = None, tier: str = "auto",
            vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = True, vision_device: str = "auto", backend: str = "cuda",
-           gpu_cap_gib: float | None = None, mtp: bool = False, mtp_variant: str = "default") -> dict:
+           gpu_cap_gib: float | None = None, mtp: bool = False) -> dict:
     """What the launcher shows for a PC: the plan, the speed class, the engine flags the choices need and the warnings (never a refusal).  `vision` (on by default, like the download
     set): the picture encoder's memory is in the plan (GPU encoder: 829 MiB of weights + activations on a card of 24 GiB or more; CPU encoder: about 1 GiB of host memory) and the
     Vision shard is in the disk need.  Returns {"plan", "tier", "speed", "args", "warnings", "fits", "download_gb"}."""
     p = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, vision=vision,
-             vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, mtp_variant=mtp_variant)
+             vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp)
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
@@ -437,9 +434,9 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
         warns.append(f"{p['ram_gb']:.0f} GB of the experts sit in RAM and cross the PCIe link while it answers: {SPEED_CLASS['B']}")
     if turbo_ssd:
         warns.append(TURBO_SSD_NOTE if p["mode"] == "C" else "--turbo-ssd only acts in tier C; this plan is not tier C, so it changes nothing")
-    if mtp:
-        warns.append(MTP_NOTE if p["mode"] == "A" else MTP_NOTE_TIERED)
-    need = round(disk_gb(vision) + (round((MTP_S4_SIDECAR_BYTES if mtp_variant == "s4" else MTP_SIDECAR_BYTES) / 1e9, 2) if mtp else 0.0), 2)
+    if mtp and p["mode"] != "A":                          # in tier A it is the default and part of the plan; in B / C the person asked for it (`--mtp on`) and hears what it costs there
+        warns.append(MTP_NOTE_TIERED)
+    need = round(disk_gb(vision) + (round(MTP_SIDECAR_BYTES / 1e9, 2) if mtp else 0.0), 2)
     if disk_free_gb is not None and disk_free_gb < need + DISK_MARGIN_GB:
         warns.append(f"the files take {need:.0f} GB and {disk_free_gb:.0f} GB are free: free {need + DISK_MARGIN_GB - disk_free_gb:.0f} GB more or pick another folder")
     return {"plan": p, "tier": p["tier"], "speed": SPEED_CLASS[p["tier"]] if p["tier"] else "cannot run with these choices", "args": tier_args(tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd),

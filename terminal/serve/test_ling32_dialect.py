@@ -274,8 +274,8 @@ class KindTest(unittest.TestCase):
             info = K.probe(str(exe), ["--model", str(Path(td) / "m.strata")])
             self.assertEqual(info["arch"], "ling32")
             self.assertEqual(info["drafter"], "none")
-            # `--spec dfly` is dropped, with a line, when the engine says it has no drafter; kept when it has one
-            args = K.engine_args({"args": ["--model", str(Path(td) / "m.strata"), "--spec", "dfly", "--tier", "hybrid"]}, str(exe), announce=False)
+            self.assertFalse(K.has_mtp(info))                                        # this mock says no MTP unless LING32_MOCK_CAPS says mtp=1
+            args = K.engine_args({"args": ["--model", str(Path(td) / "m.strata"), "--tier", "hybrid"]}, str(exe), announce=False)
             self.assertEqual(args, ["--model", str(Path(td) / "m.strata"), "--tier", "hybrid"])
 
 

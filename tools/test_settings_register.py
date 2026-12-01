@@ -80,9 +80,10 @@ class LaunchSettings(unittest.TestCase):
 
     def test_ling_options_are_all_there(self):
         names = {e["name"] for e in sr.launch_settings() if e.get("family") == "ling-3.2-air"}
-        for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--spec dfly", "--map-experts",
+        for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--mtp on/off", "--map-experts",
                      "STRATA_LING32_SOURCE", "STRATA_LING32_SHOW"):
             self.assertIn(want, names)
+        self.assertFalse([n for n in names if "dfly" in n.lower()])                       # no DFly for Ling
 
     def test_every_ling_flag_of_the_launcher_is_registered(self):
         import re

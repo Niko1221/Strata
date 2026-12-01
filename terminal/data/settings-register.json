@@ -58461,18 +58461,6 @@
    }
   },
   {
-   "name": "--spec dfly",
-   "kind": "engine-flag",
-   "family": "ling-3.2-air",
-   "status": "research",
-   "default": "off",
-   "note": "speculative decoding (DFly): hidden and off, P3 measured 0.60-1.08x with the shipped drafter; only by hand (--set spec=dfly)",
-   "where": {
-    "terminal/strata_control/ling32_fit.py": "\"dfly\"",
-    "terminal/strata_control/ling32_family.py": "DEFAULT_DRAFTER = \"off\""
-   }
-  },
-  {
    "name": "--map-experts",
    "kind": "engine-flag",
    "family": "ling-3.2-air",
@@ -58569,12 +58557,12 @@
    "name": "--mtp on/off",
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
-   "status": "opt-in",
-   "default": "off",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, MIT, next to the model): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 percent faster in tier A (DGX Spark, adaptive), break-even in tier B (the verify pass streams the experts of several words over PCIe: 1.8-3.2 times a step). The rule once the default is switched on: nothing said = ON only when the plan is tier A, OFF in tier B and C; `--mtp on` forces it in any tier. Today's family default is off (DEFAULT_MTP), it flips when the owner says go",
+   "status": "default",
+   "default": "on in tier A, off in tier B and C",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, in the default download set, MIT): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 to 41 percent faster in tier A (DGX Spark, PRO 6000, adaptive), break-even in tier B (the verify pass streams the experts of several words over PCIe, 1.8 to 3.2 times a step). On by default only when the plan with the sidecar is tier A; `--mtp on` forces it in any tier, `--mtp off` always turns it off",
    "where": {
-    "terminal/strata_cli/launch/cmd.py": "Ling-3.2-Air: on starts with its MTP sidecar",
-    "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = False"
+    "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
+    "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
    }
   },
   {
@@ -58582,7 +58570,7 @@
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "unset",
+   "default": "the sidecar's path when MTP is on",
    "note": "the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
    "where": {
     "terminal/strata_control/ling32_family.py": "MTP_CONFIG_KEY = \"ling32_mtp\"",
@@ -58605,8 +58593,8 @@
    "name": "--mtp FILE --spec mtp --spec-adaptive [--spec-block K]",
    "kind": "engine-flag",
    "family": "ling-3.2-air",
-   "status": "opt-in",
-   "default": "off",
+   "status": "default",
+   "default": "on in tier A",
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
     "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""

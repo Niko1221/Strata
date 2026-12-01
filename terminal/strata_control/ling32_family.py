@@ -37,24 +37,21 @@ MAX_CONTEXT = ling32_fit.MAX_CONTEXT
 #: of the start, and a request can still ask the other way (enable_thinking / reasoning_effort).
 THINKING = ("off", "on")
 DEFAULT_THINKING = "off"
-#: Speculative decoding (DFly) is OFF and hidden: P3 measured no consistent gain (0.60-1.08x) with the shipped drafter.  The word exists for `--spec dfly` by hand only.
-DEFAULT_DRAFTER = "off"
-DRAFTERS = ("off", "dfly")
 #: The MTP sidecar (L32-MTP): the upstream model's own multi-token-prediction layer (layer 42), re-encoded with Strata's codecs, as a second small `.strata` file next to the model.  The
 #: engine drafts with it (`--mtp FILE --spec mtp --spec-adaptive`, INFO `spec=mtp`) and verifies in one batch: greedy output is identical to a plain run (16 of 16 golden prompts, K = 1..4
-#: and adaptive); +36 % decode (adaptive, S2 / S6 + S2 draft head) on a DGX Spark in Mode A.  Optional download.  OFF by default: the sampling gate has not passed (L32-MTP will say) and the gain was measured in tier A only
-#: (prefix reuse with MTP is in L32-MTP's branch, not yet in the integration tree), so the family default flips to ON when they say so (`DEFAULT_MTP`, one line).
+#: and adaptive); +36 % decode on a DGX Spark and +41 % on a PRO 6000 (adaptive, tier A), the sampling gate passed (3,000 samples, KL <= 2.6e-4 against the 0.002 bar).  ON by default (the owner, 2026-12-01),
+#: in the default download set; `--mtp off` turns it off.  Tier B is break-even (the verify pass streams the experts of several words over PCIe, 1.8-3.2 times a step), so the default is ON only when the
+#: plan is tier A (`ling32_fit.mtp_wanted`); `--mtp on` forces it in any tier.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
-MTP_S4_FILE = "Ling-3.2-Air-MTP-S4.strata"      # the larger one: S4 experts + S8 non-expert, exact head, 1.65 GB
-DEFAULT_MTP = False                             # the family default; stays False until the owner says go.  When True it still means "ON in tier A only" (ling32_fit.mtp_wanted): `--mtp on` forces it in any tier
+DEFAULT_MTP = True                              # the family default: nothing said = ON, but only when the plan is tier A (ling32_fit.mtp_wanted); `--mtp on` forces it in any tier, `--mtp off` always turns it off
 MTP_MODES = ("on", "off")
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.
 MTP_CONFIG_KEY = "ling32_mtp"
 MTP_SPEC_BLOCK_KEY = "ling32_spec_block"         # an optional ceiling for the adaptive K (the engine's default is 4, the one measured)
-#: Sizes and hashes are NOT pinned yet: L32-MTP re-encodes the default file with an error-aware 2-bit encoder and sends the final ones with the sampling gate.  Until then the sidecar is used
-#: where it is already on the disk and is never downloaded: {file name: (bytes, sha256)}.
-MTP_PINS: dict[str, tuple[int, str]] = {}
+#: The final sidecar (L32-MTP): {file name: (bytes, sha256)}; it joins `FILES` below, the download set.  There is no larger S4 variant (+0.66 GB for 0.6 points of acceptance and a slower draft step).
+#: Where it is hosted is not decided: with no source (`sources()`) it is used where it is on the disk.
+MTP_PINS: dict[str, tuple[int, str]] = {"Ling-3.2-Air-MTP.strata": (990_724_096, "049a033704ea10716521759387fafca84527fb1157e19cff478a3f7d5a34089d")}
 MTP_LICENSE = {"spdx": "MIT",
                "attribution": ("Derived from the MTP (multi-token prediction) layer of inclusionAI/Ling-3.2-air (Hugging Face revision ff099487f6f57165e6fa9386ad61fddfafc78b76), licensed MIT "
                                "as declared in the model card; re-encoded with Strata's codecs.")}
@@ -78,9 +75,10 @@ BACKENDS = ("cuda",)                  # engine backends that exist today; the ot
 FILES = {
     MODEL_FILE: (86_845_456_384, "856c29768eda280d7a2b29e593e8c74188d6e4b34aab73bc698a47e14fb06be1"),
     VISION_FILE: (869_351_424, "e09f3f9e259f23ef19c2f3a9a0043b19eade26eb491baebd623d02588fe02709"),
+    MTP_FILE: MTP_PINS[MTP_FILE],
 }
 BUILD_ABOUT = {BUILD: "the one build, reads pictures too: runs on any PC with an NVIDIA card; how fast depends on how much of it fits your video memory and RAM (the rest is read from the SSD)"}
-LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air); the optional MTP sidecar is MIT, derived from that model's own MTP layer (revision ff099487)"
+LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air); the MTP sidecar (in the default download set) is MIT, derived from that model's own MTP layer (revision ff099487)"
 
 
 def build_file(build: str = BUILD) -> str:
@@ -89,11 +87,11 @@ def build_file(build: str = BUILD) -> str:
     return MODEL_FILE
 
 
-def files_of(build: str | None = None, vision: bool = DEFAULT_VISION) -> list[str]:
-    """The files one choice needs, in download order: the model, the Vision shard when wanted.  (`build` is there so the call reads like the other families' files_of(build, vision).)"""
+def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP) -> list[str]:
+    """The files one choice needs, in download order: the model, the Vision shard and the MTP sidecar when wanted.  (`build` is there so the call reads like the other families' files_of(build, vision).)"""
     if build not in (None, BUILD):
         raise KeyError(build)
-    return [MODEL_FILE] + ([VISION_FILE] if vision else [])
+    return [MODEL_FILE] + ([VISION_FILE] if vision else []) + ([MTP_FILE] if mtp else [])
 
 
 def size_of(name: str) -> int | None:
@@ -170,7 +168,7 @@ def urls_for(name: str, source: dict) -> list[str]:
 
 
 def mtp_pin(name: str) -> tuple[int, str] | None:
-    """The pinned (bytes, sha256) of a sidecar file, or None while it is not pinned (it is then used where it is, never downloaded)."""
+    """The pinned (bytes, sha256) of a sidecar file, or None when it is not pinned (then any size is taken)."""
     return MTP_PINS.get(name)
 
 
@@ -195,9 +193,9 @@ def mtp_license(path: str | os.PathLike | None = None) -> dict:
 
 
 def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
-    """The sidecar next to the model (or in one of `extra_dirs`): `Ling-3.2-Air-MTP.strata`, else the S4 one.  A file whose size is pinned is taken only at its pinned size."""
+    """The sidecar next to the model (or in one of `extra_dirs`): `Ling-3.2-Air-MTP.strata`.  A file whose size is pinned is taken only at its pinned size."""
     dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
-    for name in (MTP_FILE, MTP_S4_FILE):
+    for name in (MTP_FILE,):
         for d in dirs:
             p = d / name
             try:
