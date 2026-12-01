@@ -324,14 +324,9 @@ struct Up {
             uint8_t* hp = nullptr;
             uint8_t* dp = nullptr;
             if (cold) {
-                // The shared cold cache copies full padded slots. A trailing
-                // zero region makes its wider reads of the last expert safe;
-                // bytes past this matrix are ignored by its quantized kernel.
-                const size_t padding = (size_t) 4 * FF_CARD_MAX * N;
-                ck(cudaHostAlloc((void**) &hp, cold * stride + padding, cudaHostAllocMapped), "static experts: cold host copy");
-                std::memset(hp + cold * stride, 0, padding);
+                ck(cudaHostAlloc((void**) &hp, cold * stride, cudaHostAllocMapped), "static experts: cold host copy");
                 ck(cudaHostGetDevicePointer((void**) &dp, hp, 0), "static experts: mapped pointer");
-                c.host_bytes += cold * stride + padding;
+                c.host_bytes += cold * stride;
             }
             std::vector<uint8_t> packed(hot * stride);
             size_t ih = 0, ic = 0;
@@ -362,6 +357,7 @@ struct Up {
     void static_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu,
                       const std::vector<const char*>& hdn) {
         ExpertCache& ec = c.ec;
+        ec.fixed_residency = true;
         ec.n_pools = 1;
         ec.n_slots = ec.n[0] = EXPERT_WINDOW_SLOTS;
         size_t gu_max = 0, dn_max = 0;

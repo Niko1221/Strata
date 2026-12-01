@@ -1836,6 +1836,14 @@ void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
 }
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
     const int p = ec.pool_of[layer];
+#if FNX_SM75_MEMORY
+    // Fixed placement shares a pool across layer shapes. Copy just this
+    // layer's two matrices into their respective portions of the slot.
+    if (ec.fixed_residency) {
+        if (gu_stride > ec.dn_off[p] || dn_stride > ec.slot_bytes[p] - ec.dn_off[p])
+            throw std::runtime_error("moe_cache: expert exceeds the fixed cache slot");
+    } else
+#endif
     if (gu_stride != ec.dn_off[p] || ec.dn_off[p] + dn_stride != ec.slot_bytes[p])
         throw std::runtime_error("moe_cache: the layer's experts are not its pool's size");
     if (jobs) k_cache_plan<<<1, 32, 0, (cudaStream_t) st>>>(jobs, njobs, layer, ec, list);

@@ -95,6 +95,9 @@ struct DW {
 // follow. All device memory; the same steps on every card.
 constexpr int EC_POOLS = 4;
 struct ExpertCache {
+#if FNX_SM75_MEMORY
+    bool fixed_residency = false;
+#endif
     int n_slots = 0;                     // all pools'
     int n_pools = 0;
     int pool_of[NL] = {};                // each layer's pool

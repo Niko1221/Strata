@@ -1474,6 +1474,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     const int s = p.slot_h[i];
+#if FNX_SM75_MEMORY
+                    if (ec.fixed_residency && s >= ec.n_slots) {
+                        p.ep_hgu[i] = w.ec_host_gu[i];
+                        p.ep_hdn[i] = w.ec_host_dn[i];
+                        continue;
+                    }
+#endif
                     if (s >= 0) {
                         const int q = ec.pool_of[l];
                         const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
