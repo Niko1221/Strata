@@ -795,6 +795,7 @@ bool GpuModel::build_mla_expanded(std::string& err) {
 bool GpuModel::load_mtp(const std::string& path, std::string& err) {
     for (void* p : mtp_bufs_) cudaFree(p);
     mtp_bufs_.clear();
+    drop_mtp_host();
     mtp = MtpWeights{};
     if (layers.empty()) { err = "load_mtp: load the trunk first"; return false; }
     const Cfg& c = cfg;
@@ -906,31 +907,47 @@ bool GpuModel::load_mtp(const std::string& path, std::string& err) {
         if (!sk_superblock_bytes(d.gu_code_id) || !sk_superblock_bytes(d.dn_code_id)) { err = "MTP sidecar: expert " + std::to_string(i) + " uses a code this engine has no GPU kernel for (S" + std::to_string(std::max<int>(d.gu_code_id, d.dn_code_id)) + ")"; return false; }
     }
     uint8_t* dsec4 = nullptr;
-    cudaError_t ce = cudaMalloc(reinterpret_cast<void**>(&dsec4), static_cast<size_t>(sec4_bytes));
-    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc (MTP experts)"); return false; }
-    mtp_bufs_.push_back(dsec4);
-    {
-        std::vector<uint8_t> stg(kStage);
+    cudaError_t ce = cudaSuccess;
+    if (mtp_pool) {   // the experts go to pinned RAM; the tier store serves them from there (LRU slots on the card, evictable like the trunk's experts)
+        uint8_t* hs = nullptr;
+        ce = cudaHostAlloc(reinterpret_cast<void**>(&hs), static_cast<size_t>(sec4_bytes), cudaHostAllocPortable);
+        if (ce != cudaSuccess) { err = cuda_err(ce, "cudaHostAlloc (MTP experts)"); return false; }
+        mtp.h_sec4 = hs;
+        mtp.sec4_bytes = sec4_bytes;
+        mtp.h_desc = desc;
         for (uint64_t done = 0; done < sec4_bytes; done += kStage) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, sec4_bytes - done));
-            if (!rd.read_at(sec4_off + done, stg.data(), n, err)) return false;
-            ce = cudaMemcpy(dsec4 + done, stg.data(), n, cudaMemcpyHostToDevice);
-            if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy (MTP experts)"); return false; }
+            if (!rd.read_at(sec4_off + done, hs + done, n, err)) return false;
         }
+    } else {
+        ce = cudaMalloc(reinterpret_cast<void**>(&dsec4), static_cast<size_t>(sec4_bytes));
+        if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc (MTP experts)"); return false; }
+        mtp_bufs_.push_back(dsec4);
+        {
+            std::vector<uint8_t> stg(kStage);
+            for (uint64_t done = 0; done < sec4_bytes; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, sec4_bytes - done));
+                if (!rd.read_at(sec4_off + done, stg.data(), n, err)) return false;
+                ce = cudaMemcpy(dsec4 + done, stg.data(), n, cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy (MTP experts)"); return false; }
+            }
+        }
+        mtp.bytes += sec4_bytes;
     }
-    mtp.bytes += sec4_bytes;
     ExpertDesc* dd = nullptr;
     ce = cudaMalloc(reinterpret_cast<void**>(&dd), desc.size() * sizeof(ExpertDesc));
     if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
     mtp_bufs_.push_back(dd);
     cudaMemcpy(dd, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
-    std::vector<const uint8_t*> tabp(desc.size());
-    for (size_t i = 0; i < desc.size(); ++i) tabp[i] = dsec4 + desc[i].off;
     const uint8_t** dt = nullptr;
-    ce = cudaMalloc(reinterpret_cast<void**>(&dt), tabp.size() * sizeof(const uint8_t*));
-    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
-    mtp_bufs_.push_back(dt);
-    cudaMemcpy(dt, tabp.data(), tabp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
+    if (!mtp_pool) {
+        std::vector<const uint8_t*> tabp(desc.size());
+        for (size_t i = 0; i < desc.size(); ++i) tabp[i] = dsec4 + desc[i].off;
+        ce = cudaMalloc(reinterpret_cast<void**>(&dt), tabp.size() * sizeof(const uint8_t*));
+        if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
+        mtp_bufs_.push_back(dt);
+        cudaMemcpy(dt, tabp.data(), tabp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
+    }
     mtp.d_sec4 = dsec4;
     mtp.d_experts = dd;
     mtp.d_slab_ptrs = dt;
@@ -939,9 +956,14 @@ bool GpuModel::load_mtp(const std::string& path, std::string& err) {
     return true;
 }
 
+void GpuModel::drop_mtp_host() {
+    if (mtp.h_sec4) { cudaFreeHost(mtp.h_sec4); mtp.h_sec4 = nullptr; }
+}
+
 void GpuModel::release() {
     for (void* p : mtp_bufs_) cudaFree(p);
     mtp_bufs_.clear();
+    drop_mtp_host();
     mtp = MtpWeights{};
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();

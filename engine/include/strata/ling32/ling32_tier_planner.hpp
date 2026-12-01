@@ -101,6 +101,8 @@ struct TierRequestOpts {
     int io_qd = 16;                // O_DIRECT reads in flight (8-16)
     uint64_t mtp_bytes = 0;        // the MTP sidecar (--mtp FILE) that will sit on the card next to the pool
     uint64_t pool_auto_max = (32ull << 30) + (512ull << 20);   // --tier-pool auto: pool mode for cards whose budget is at most this. 32.5 GiB covers a 32 GB card: RTX 5090 (tier B, ids identical): plain 36-42 -> 54-73 tok/s, MTP 39-48 -> 60-76; R9700: +27 % plain, +46 % MTP (L32-HIP); 12-24 GB cards: x1.3-1.6. Bigger cards (48 GB and up) are not measured: static prefix as before.
+    uint64_t mtp_expert_bytes = 0; // of it: Section 4 (the 512 experts), which the store serves as pool slots (mtp_in_pool) instead of keeping them on the card
+    bool mtp_in_pool = false;
     int pool = -1;                 // --tier-pool on|off|auto (-1): the card holds ONE LRU pool of expert slots, preloaded with the best-ranked experts, instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
 };
 
@@ -187,6 +189,7 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     if (ram_explicit && rq.ram_budget > hw.ram_bytes) { ram_cap = hw.ram_bytes; p.notes.push_back("--ram-budget-gib is above the available RAM; using the available RAM"); }
     p.ram_budget = ram_cap;
     p.host_fixed = 1536 * MiB;     // process, CUDA context, the manifest, pinned staging for the loads and the pointer tables
+    if (pool_wanted && rq.mtp_in_pool) p.host_fixed += rq.mtp_expert_bytes;   // the sidecar's experts sit in the pinned block of the store
     const uint64_t ram_free_for_experts = ram_cap > p.host_fixed ? ram_cap - p.host_fixed : 0;
 
     // ---- Mode A?
@@ -213,7 +216,8 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     uint64_t pool_free = vram_free_for_experts;
     if (pool_mode) {
         // the MTP sidecar's resident bytes (and its buffers) come out of the pool's memory
-        const uint64_t mtp_cost = rq.mtp_bytes ? rq.mtp_bytes + 200 * MiB : 0;
+        const uint64_t mtp_resident = (rq.mtp_in_pool && rq.mtp_bytes > rq.mtp_expert_bytes) ? rq.mtp_bytes - rq.mtp_expert_bytes : rq.mtp_bytes;
+        const uint64_t mtp_cost = rq.mtp_bytes ? mtp_resident + 200 * MiB : 0;
         pool_free = pool_free > mtp_cost ? pool_free - mtp_cost : 0;
         slots = static_cast<int>(pool_free / std::max<uint64_t>(1, rt.max_slab));
         slots = std::max(24, std::min(slots, 8192));

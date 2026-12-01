@@ -687,13 +687,14 @@ struct Ling32Engine::StageCtx {
         else { shared_part(); fwht_part(); }
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         const bool mt = il >= c.n_layers;   // the MTP layer: its experts are resident in the sidecar block, never through the tier store
+        const bool mtp_pool = mt && E.provider_ && E.provider_->serves_mtp();   // the sidecar's experts are LRU slots of the tier store (pinned RAM -> card), not a resident block
+        const int base = (mt && !mtp_pool) ? 0 : (il - c.first_k_dense) * c.n_exp;   // pooled MTP layer: table index n_gi .. n_gi + E - 1 (il = n_layers)
         const uint8_t* sec4p = mt ? m.mtp.d_sec4 : m.d_sec4;
-        const ExpertDesc* edesc = mt ? m.mtp.d_experts : m.d_experts;
+        const ExpertDesc* edesc = mt ? (mtp_pool ? m.mtp.d_experts - base : m.mtp.d_experts) : m.d_experts;   // the kernels read edesc[base + e] and slab_ptrs[base + e]
         if (E.provider_ && !mt) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
-        const uint8_t* const* slabs = mt ? m.mtp.d_slab_ptrs : (E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs);
+        const uint8_t* const* slabs = (mt && !mtp_pool) ? m.mtp.d_slab_ptrs : (E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs);
         if (span_n && span_first && E.provider_ && !mt) E.provider_->layer_hint(il + 1, span_n);   // the staging of this layer is enqueued: the next layer's experts may travel while it computes
         if (!pend.empty() && !mt && E.sink_) flush_predictions();   // prepare() has synchronized the stream: the predictions enqueued before this layer are on the host
-        const int base = mt ? 0 : (il - c.first_k_dense) * c.n_exp;
         // CPU co-execution of cold misses (tiers): float activations and the plain kernels only
         const bool cpux = !mt && E.provider_ && E.provider_->cpu_pending();
         if (cpux) {
@@ -701,13 +702,13 @@ struct Ling32Engine::StageCtx {
             E.provider_->cpu_begin(il, N, static_cast<const float*>(ah.p), gu, static_cast<float*>(actp), ye, st);
         }
         // single token, all experts resident, float activations: gate/up + act + down in one kernel
-        const bool fused_exp = o.fuse_experts && N == 1 && !grouped && !ah.q8 && !rq8 && (!E.provider_ || mt) && !cpux && gpu::moe_experts_fused_ok(c.top_k, D, c.I_moe);
+        const bool fused_exp = o.fuse_experts && N == 1 && !grouped && !ah.q8 && !rq8 && (!E.provider_ || (mt && !mtp_pool)) && !cpux && gpu::moe_experts_fused_ok(c.top_k, D, c.I_moe);
         if (fused_exp) {
             gpu::moe_experts_fused(sec4p, edesc, base, ridx, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), c.routed_limit(il), o.clamp_after_silu, gu, ye, ecnt, slabs, st);
             mark(L_MOE_GU);
         }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
-        const int passes = fused_exp ? 0 : ((E.provider_ && !mt) ? E.provider_->passes() : 1);
+        const int passes = fused_exp ? 0 : ((E.provider_ && (!mt || mtp_pool)) ? E.provider_->passes() : 1);
         for (int pj = 0; pj < passes; ++pj) {
             if (pj) slabs = E.provider_->next_pass(pj, st);
             if (grouped) {

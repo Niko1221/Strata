@@ -313,7 +313,16 @@ TierRequestOpts make_request(const RunOpts& o) {
     rq.prefetch_width = o.prefetch_width;
     rq.io_qd = o.io_qd;
     rq.pool = o.tier_pool;
-    if (!o.mtp_file.empty()) { std::error_code ec; const auto sz = std::filesystem::file_size(o.mtp_file, ec); if (!ec) rq.mtp_bytes = static_cast<uint64_t>(sz); }
+    if (!o.mtp_file.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(o.mtp_file, ec);
+        if (!ec) rq.mtp_bytes = static_cast<uint64_t>(sz);
+        const char* mp = std::getenv("STRATA_L32_MTP_POOL");   // =0: the sidecar's experts stay a resident block on the card
+        rq.mtp_in_pool = !(mp && mp[0] == '0');
+        strata::artifact::StrataFileReader rd;
+        std::string e2;
+        if (rq.mtp_bytes && rd.open(o.mtp_file, e2)) rq.mtp_expert_bytes = rd.header().sections[4].byte_length;
+    }
     return rq;
 }
 
@@ -681,6 +690,10 @@ int cmd_run(const RunOpts& o) {
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
+    {   // the sidecar's experts become slots of the pool (pinned RAM -> card on demand) when the plan is a pool plan; otherwise they stay a resident block
+        const char* mp = std::getenv("STRATA_L32_MTP_POOL");
+        M.mtp_pool = tiered && plan.pool_mode && !(mp && mp[0] == '0');
+    }
     if (!o.mtp_file.empty() && !M.load_mtp(o.mtp_file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     if (o.spec_mtp && !M.mtp.loaded) { std::fprintf(stderr, "strata-ling32: --spec mtp needs --mtp FILE (the Ling-3.2-Air-MTP.strata sidecar)\n"); return 2; }
     std::unique_ptr<ExpertStore> store;
@@ -699,6 +712,8 @@ int cmd_run(const RunOpts& o) {
         if (o.cpu_coexec > 0 && (o.act_q8 || o.moe_q8)) { std::fprintf(stderr, "strata-ling32: --cpu-coexec needs float activations (no --act q8, no --moe-q8)\n"); return 2; }
         store = ExpertStore::create(f, M, plan, rt, so, err);
         if (!store) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        M.drop_mtp_host();   // the store holds its own copy of the sidecar's experts
+        if (store->serves_mtp()) std::printf("tier store: the MTP layer's 512 experts are slots of the pool (%.2f GiB pinned in RAM)\n", M.mtp.sec4_bytes / kGiB);
         g_cached0_kb = proc_kb("/proc/meminfo", "Cached");
         std::printf("tier store ready: %.2f GiB on the card, %.2f GiB pinned, start-up fill %.1f s\n%s\n", store->gpu_bytes() / kGiB, store->pinned_bytes() / kGiB, store->stats().load_s, host_mem_line().c_str());
     }
