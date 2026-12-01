@@ -163,6 +163,8 @@ struct RunOpts {
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
+    bool mla_expanded = false;          // --mla-prefill expanded (CUDA)
+    int mla_exp_slab = 2048;            // --mla-exp-slab N
     int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     bool latent_f16 = false;           // --latent f16 (default f32)
@@ -657,6 +659,8 @@ int cmd_run(const RunOpts& o) {
     eo.latent_fp32 = !o.latent_f16;
     eo.mla_kernel = o.mla_kernel;
     eo.mla_prefill_kernel = o.mla_prefill_kernel;
+    eo.mla_expanded = o.mla_expanded;
+    eo.mla_exp_slab = o.mla_exp_slab;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     if (store) {
@@ -1330,7 +1334,7 @@ int main(int argc, char** argv) {
         else if (a == "--fuse-experts") o.fuse_experts = true;
         else if (a == "--pdl") o.pdl = true;
         else if (a == "--no-s8-packed") o.s8_packed = false;
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.mla_expanded = false; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1376,7 +1380,8 @@ int main(int argc, char** argv) {
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
-        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
+        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : (v == "tc" || v == "expanded") ? 2 : v == "tcfast" ? 3 : 0; o.mla_expanded = v == "expanded"; }
+        else if (a == "--mla-exp-slab") o.mla_exp_slab = std::atoi(nx().c_str());
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }

@@ -87,6 +87,8 @@ struct Ling32Engine::StageCtx {
     std::set<long> graph_seen;                // keys that ran once eagerly (static kernel attributes are set then)
     void* mla_ws = nullptr;     // scratch of the split-K latent attention (mla_kernel > 0)
     size_t mla_ws_bytes = 0;
+    void* mla_exp_ws = nullptr;   // workspace of the expanded-form MLA prefill (mla_expanded)
+    size_t mla_exp_ws_bytes = 0;
     int* d_pos = nullptr;      // device copy of the position of the first token of the running call
     int* h_pos = nullptr;       // pinned source of that copy
     void set_pos(int pos) { *h_pos = pos; cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st); }
@@ -303,6 +305,12 @@ struct Ling32Engine::StageCtx {
             if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_prefill_kernel));
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
+#if !defined(STRATA_USE_HIP)
+        if (o.mla_expanded && o.latent_fp32 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+            mla_exp_ws_bytes = gpu::mla_exp_workspace_bytes(static_cast<int>(N), c.H, o.mla_exp_slab);
+            if (!cu(cudaMalloc(&mla_exp_ws, mla_exp_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
+        }
+#endif
         if (!alloc(ysh, N * D, err) || !alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
         cudaMemset(d_rdelta, 0, sizeof(int));
         if (o.tc_moe_min_n > 0 && !gpu::moe_tc_alloc(tcw, static_cast<int>(N) * c.top_k, c.n_exp)) { err = "cudaMalloc (grouped MoE work)"; return false; }
@@ -381,7 +389,7 @@ struct Ling32Engine::StageCtx {
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
-        f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
+        f(mla_exp_ws); f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
@@ -467,6 +475,17 @@ struct Ling32Engine::StageCtx {
         mark(L_MLA_PROJ);
         gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st,
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
+#if !defined(STRATA_USE_HIP)
+        if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n) {   // the expanded form: replaces qabs, the attention kernel and mla_out
+            gpu::mla_exp_prefill(q, static_cast<const float*>(cache[il]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
+                                 E.opt.mla_exp_slab, st);
+            mark(L_MLA_ATT);
+            Act o = make_act(av, N, H * c.vhead, false, 0);
+            gemv(M.dense, o, N, x, D, true);
+            mark(L_MLA_OUT);
+            return;
+        }
+#endif
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
             gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, E.opt.max_ctx,
@@ -745,6 +764,10 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         int ccmaj = 0;
         cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, o.device);
         gpu::g_pdl_on = opt.pdl && ccmaj >= 9;
+    }
+    if (opt.mla_expanded) {   // fp16 x 256 copies of wk_b / wv_b for the expanded-form MLA prefill
+        gpu::DeviceGuard dg(o.device);
+        if (!model.build_mla_expanded(err)) return false;
     }
     if (opt.s8_packed) {   // packed S8_K copies for single-token decode, if 2 GiB stay free after them
         gpu::DeviceGuard dg(o.device);

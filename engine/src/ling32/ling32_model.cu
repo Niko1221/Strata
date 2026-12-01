@@ -762,6 +762,36 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_mla_expanded(std::string& err) {
+#if defined(STRATA_USE_HIP)
+    err = "the expanded-form MLA prefill is CUDA only for now";
+    return false;
+#else
+    for (auto& L : layers) {
+        MlaLayer& M = L.mla;
+        if (!M.wk_b || !M.wv_b || M.wk16) continue;
+        const size_t nk = static_cast<size_t>(cfg.H) * cfg.nope * cfg.kv_lora, nv = static_cast<size_t>(cfg.H) * cfg.vhead * cfg.kv_lora;
+        uint16_t *k16 = nullptr, *v16 = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&k16), nk * 2) != cudaSuccess || cudaMalloc(reinterpret_cast<void**>(&v16), nv * 2) != cudaSuccess) {
+            cudaGetLastError();
+            if (k16) cudaFree(k16);
+            err = "cudaMalloc (fp16 MLA projection weights)";
+            return false;
+        }
+        gpu::mla_exp_convert_weights(M.wk_b, nk, k16, 0);
+        gpu::mla_exp_convert_weights(M.wv_b, nv, v16, 0);
+        M.wk16 = k16;
+        M.wv16 = v16;
+        mla_exp_bufs_.push_back(k16);
+        mla_exp_bufs_.push_back(v16);
+        mla_exp_bytes += (nk + nv) * 2;
+    }
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = std::string("mla_exp_convert_weights: ") + cudaGetErrorString(e); return false; }
+    return true;
+#endif
+}
+
 bool GpuModel::load_mtp(const std::string& path, std::string& err) {
     for (void* p : mtp_bufs_) cudaFree(p);
     mtp_bufs_.clear();
@@ -915,6 +945,9 @@ void GpuModel::release() {
     mtp = MtpWeights{};
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
+    for (void* p : mla_exp_bufs_) cudaFree(p);
+    mla_exp_bufs_.clear();
+    mla_exp_bytes = 0;
     packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);

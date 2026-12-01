@@ -44,6 +44,7 @@ struct MlaLayer {
     const float *g_proj = nullptr;     // [H, D]  head-wise sigmoid gate
     const uint16_t *wk_b = nullptr;    // BF16 [H, nope, kv_lora]
     const uint16_t *wv_b = nullptr;    // BF16 [H, v, kv_lora]
+    const uint16_t *wk16 = nullptr, *wv16 = nullptr;   // fp16 x 256 copies of wk_b / wv_b for the expanded-form prefill (build_mla_expanded)
 };
 
 struct DenseMlp { DevMat gate, up, down; };
@@ -112,6 +113,9 @@ public:
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
     std::vector<void*> packed_bufs_;
+    bool build_mla_expanded(std::string& err);   // fp16 x 256 copies of wk_b / wv_b of every MLA layer (expanded-form prefill, CUDA)
+    uint64_t mla_exp_bytes = 0;
+    std::vector<void*> mla_exp_bufs_;
     void release();
 
     Cfg cfg;
