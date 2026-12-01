@@ -1092,7 +1092,7 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int e = warp * 128 + lane * 4 + i;
-                    vv[i] = swiglu1(__ldcg(g + e), __ldcg(g + I + e), lim, post_silu) / __half2float(sxd[e]);
+                    vv[i] = swiglu1(L32_LDCG(g + e), L32_LDCG(g + I + e), lim, post_silu) / __half2float(sxd[e]);
                 }
                 fwht128_warp(vv, lane);
                 *reinterpret_cast<float4*>(act_s + warp * 128 + lane * 4) = make_float4(vv[0], vv[1], vv[2], vv[3]);
