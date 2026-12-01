@@ -141,6 +141,7 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
+    bool tier_grouped = false;          // --tier-tc-moe: grouped tensor-core experts also in tier B / C (L32-PREFILL)
     bool fuse_router = true;            // --no-fuse-router
     bool kda_par = true;                // --no-kda-par
     bool pdl = false;                   // --pdl
@@ -653,6 +654,7 @@ int cmd_run(const RunOpts& o) {
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
+    eo.tier_grouped = o.tier_grouped || std::getenv("STRATA_L32_TIER_GROUPED") != nullptr;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.mla_kernel = o.mla_kernel;
@@ -900,6 +902,10 @@ int cmd_run(const RunOpts& o) {
                 const double tp = now_s();
                 if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
                 const double t_pre = now_s() - tp;
+                if (std::getenv("STRATA_L32_DUMP_LAST")) {   // the logits of the last prompt position (bit-identity gates: compare the files)
+                    std::ofstream lf(std::filesystem::path(outdir) / (id + ".last.f32"), std::ios::binary);
+                    lf.write(reinterpret_cast<const char*>(last.data()), static_cast<std::streamsize>(last.size() * 4));
+                }
                 std::vector<int> gen_ids;
                 std::vector<double> step_ms;
                 bool nan = false;
@@ -1039,6 +1045,7 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
+                else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
                 else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i' || part[0] == 'l') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
@@ -1339,6 +1346,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-q8") o.moe_q8 = true;
         else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
+        else if (a == "--tier-tc-moe") o.tier_grouped = true;
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--fast-jobs") o.fast_jobs = true;

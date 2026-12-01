@@ -504,7 +504,7 @@ struct Ling32Engine::StageCtx {
         const MoeLayer& M = LY(il).moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_ && !(il >= c.n_layers && m.mtp.min_code < 4);   // the grouped tensor-core path does not know the tiers' passes, nor the 2 / 3-bit codes
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && (!E.provider_ || o.tier_grouped) && !(il >= c.n_layers && m.mtp.min_code < 4);   // the grouped kernels skip a null table entry, so the tiers' passes work with them (o.tier_grouped); not the 2 / 3-bit codes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch

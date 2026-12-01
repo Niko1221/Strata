@@ -33,7 +33,8 @@ struct EngineOptions {
     int tc_moe_min_n = 0;          // routed experts of batches with at least this many tokens (float activations): grouped by expert, tensor-core tiles; 0 = per-pair kernels
     bool cuda_graph = false;       // batches of 1..graph_max_n tokens run as one captured CUDA graph per (N, n_logits) (not with lookahead, capture, profile or an ExpertProvider)
     int graph_max_n = 16;
-    bool moe_q8 = false;           // routed experts of small batches (below tc_moe_min_n) on FWHT-128 + Q8_1 activations and dp4a (the Hadamard rotation flattens the outliers); the trunk stays float
+    bool tier_grouped = false;     // L32-PREFILL: the grouped tensor-core experts (tc_moe_min_n) also with an ExpertProvider (tiers B / C): each pass runs the grouped kernels on its table (null entries are skipped)
+    bool moe_q8 = false;          // routed experts of small batches (below tc_moe_min_n) on FWHT-128 + Q8_1 activations and dp4a (the Hadamard rotation flattens the outliers); the trunk stays float
     bool fuse_gu = true;           // shared experts / dense MLP: gate, up and swiglu in one kernel for small float batches (same arithmetic as the three kernels, bit-identical)
     int mla_prefill_kernel = 0;    // > 0: batches of more than kda_seq_max_n tokens (prefill chunks) use this MLA kernel kind (2 = tensor cores, hi/lo split about fp32) while decode and verify steps keep mla_kernel
     int mla_kernel = 0;            // 0: the original per-head attention kernel; 1: Strata's multi-head latent-attention kernel (scalar fp32); 2: tensor cores, hi/lo split (about fp32); 3: tensor cores, fp16 operands (lossy)
