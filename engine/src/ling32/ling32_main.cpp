@@ -130,7 +130,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
     bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
-    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (4096 from 70 GiB, 2048 from 30 GiB, else 1024)
+    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (2048 from 30 GiB, else 1024; AMD: at most 1024)
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
     int top_k = 0;
@@ -226,7 +226,7 @@ int default_prefill_chunk(int device) {
     double gib = 24.0;
     if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
     cudaGetLastError();
-    int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;
+    int chunk = gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000 (L32-CUDA): 2048 is as fast as 4096 at half the activation memory
 #if defined(STRATA_USE_HIP)
     chunk = std::min(chunk, 1024);
 #endif
