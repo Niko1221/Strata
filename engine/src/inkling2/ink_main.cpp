@@ -937,6 +937,7 @@ int main(int argc, char** argv) {
     bool vision_reader_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
+    bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
     float cli_temp = 0.0f;
@@ -984,6 +985,8 @@ int main(int argc, char** argv) {
             turbo_preset = "turbo";
         } else if (a == "--turbo-max") {
             turbo_preset = "turbo-max";
+        } else if (a == "--fast-kernels") {
+            fast_kernels_flag = true;
         } else if (a == "--tail-calib") {
             tkl_calib = next();
         } else if (a == "--tail-only") {
@@ -1114,6 +1117,7 @@ int main(int argc, char** argv) {
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
+                   "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
@@ -1165,6 +1169,15 @@ int main(int argc, char** argv) {
             setenv("STRATA_INK_TAIL_SKIP", turbo_preset.c_str(), 1);
 #endif
         }
+    }
+
+    // --fast-kernels: the card's opt-in fast kernel set, through the same environment switch as STRATA_INK_FAST_KERNELS=1 (a value the person set wins)
+    if (fast_kernels_flag && !(std::getenv("STRATA_INK_FAST_KERNELS") && std::getenv("STRATA_INK_FAST_KERNELS")[0])) {
+#ifdef _WIN32
+        _putenv_s("STRATA_INK_FAST_KERNELS", "1");
+#else
+        setenv("STRATA_INK_FAST_KERNELS", "1", 1);
+#endif
     }
 
     // Auto-select FP8_E4M3 KV when parallel >= 16 unless user explicitly forced a format
@@ -1258,6 +1271,11 @@ int main(int argc, char** argv) {
         if (mode_serve) proto("ERR init: %s", err.c_str());
         else fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
+    }
+
+    if (const char* fk = std::getenv("STRATA_INK_FAST_KERNELS");
+        fk && (fk[0] == '1' || fk[0] == 't' || fk[0] == 'T' || fk[0] == 'y' || fk[0] == 'Y') && !backend->fast_kernel_set_active()) {
+        fprintf(stderr, "[inkling] --fast-kernels: no fast kernel set for this GPU\n");
     }
 
     if (const char* ts = std::getenv("STRATA_INK_TAIL_SKIP"); ts && ts[0] && std::string(ts) != "off" && std::string(ts) != "0") {

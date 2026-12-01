@@ -1013,9 +1013,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:714",
-    "docs/AMD_HIP.md:717",
-    "docs/AMD_HIP.md:732"
+    "docs/AMD_HIP.md:724",
+    "docs/AMD_HIP.md:727",
+    "docs/AMD_HIP.md:742"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1323,7 +1323,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:478",
+    "docs/AMD_HIP.md:488",
     "docs/BATCHING.md:393",
     "docs/DETAILS.md:295",
     "docs/DETAILS.md:298",
@@ -3872,7 +3872,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:409"
+    "docs/AMD_HIP.md:419"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5115,7 +5115,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:516",
+    "docs/AMD_HIP.md:526",
     "docs/INTEL.md:468",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
@@ -5374,7 +5374,7 @@
     }
    ],
    "doc_mentions": [
-    "docs/AMD_HIP.md:537",
+    "docs/AMD_HIP.md:547",
     "docs/BATCHING.md:496",
     "docs/BATCHING.md:498",
     "docs/DETAILS.md:1215",
@@ -9041,7 +9041,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:602",
+    "docs/AMD_HIP.md:612",
     "docs/OLDER_GPUS.md:228",
     "docs/OLDER_GPUS.md:252",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
@@ -9086,7 +9086,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:516",
+    "docs/AMD_HIP.md:526",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:80",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:43"
    ],
@@ -9205,7 +9205,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:521"
+    "docs/AMD_HIP.md:531"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11917,7 +11917,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:578",
+    "docs/AMD_HIP.md:588",
     "docs/bench-results/2026-10-08-gfx906-qsa-query-swizzle/README.md:17"
    ],
    "first_commit": "4058aa782b",
@@ -11986,7 +11986,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:578"
+    "docs/AMD_HIP.md:588"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12476,7 +12476,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:606",
+    "docs/AMD_HIP.md:616",
     "docs/OLDER_GPUS.md:260",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:11"
    ],
@@ -13039,7 +13039,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:607"
+    "docs/AMD_HIP.md:617"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13532,7 +13532,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "752526d0ec",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -13734,8 +13734,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:287",
-    "docs/AMD_HIP.md:520",
-    "docs/AMD_HIP.md:811",
+    "docs/AMD_HIP.md:530",
+    "docs/AMD_HIP.md:821",
     "docs/bench-results/README.md:157",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:1",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:57",
@@ -13817,7 +13817,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:307",
-    "docs/AMD_HIP.md:739",
+    "docs/AMD_HIP.md:749",
     "docs/MAC.md:145",
     "docs/MAC.md:280",
     "docs/QUANTS.md:166",
@@ -14168,7 +14168,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:459",
+    "docs/AMD_HIP.md:469",
     "docs/DETAILS.md:1313",
     "docs/DETAILS.md:1724",
     "docs/DGX_SPARK_LINUX.md:115",
@@ -14488,7 +14488,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 939,
+     "line": 991,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14521,7 +14521,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 946,
+     "line": 998,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14619,9 +14619,9 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:90",
     "docs/AMD_HIP.md:203",
-    "docs/AMD_HIP.md:565",
-    "docs/AMD_HIP.md:642",
-    "docs/AMD_HIP.md:659",
+    "docs/AMD_HIP.md:575",
+    "docs/AMD_HIP.md:652",
+    "docs/AMD_HIP.md:669",
     "docs/AMD_HIP_PERFORMANCE.md:20",
     "docs/RADEON_780M.md:56",
     "docs/STRIX_HALO.md:94",
@@ -14705,7 +14705,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:644",
+    "docs/AMD_HIP.md:654",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:150",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:218",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:67",
@@ -14811,6 +14811,63 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_DBG_HASH",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 8718,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 8920,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 9825,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 11915,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 12350,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "HIP debug switch: prints a hash of intermediate buffers for A/B identity checks; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_DSPARK_PROF",
    "backends": [
     "hip"
@@ -14818,13 +14875,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2959,
+     "line": 3631,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2959,
+     "line": 3631,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15002,13 +15059,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 878,
+     "line": 930,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 878,
+     "line": 930,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15024,7 +15081,7 @@
    "doc_mentions": [],
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "51a605564a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -15081,7 +15138,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 952,
+     "line": 1004,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15114,13 +15171,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5672,
+     "line": 3837,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5672,
+     "line": 3837,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 7890,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 7890,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15137,8 +15206,8 @@
    "first_commit": "145dc302ec",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
-   "last_commit": "720ec73cac",
-   "last_date": "2026-11-22",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "diagnostic per-op HIP timing profiler in engine/src/inkling2/hip/ink_hip_backend.hip.cpp:3030",
@@ -15175,13 +15244,13 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:287",
-    "docs/AMD_HIP.md:516",
-    "docs/AMD_HIP.md:517",
-    "docs/AMD_HIP.md:563",
-    "docs/AMD_HIP.md:723",
-    "docs/AMD_HIP.md:730",
-    "docs/AMD_HIP.md:796",
-    "docs/AMD_HIP.md:807",
+    "docs/AMD_HIP.md:526",
+    "docs/AMD_HIP.md:527",
+    "docs/AMD_HIP.md:573",
+    "docs/AMD_HIP.md:733",
+    "docs/AMD_HIP.md:740",
+    "docs/AMD_HIP.md:806",
+    "docs/AMD_HIP.md:817",
     "docs/RADEON_780M.md:98",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:7",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:37",
@@ -15277,7 +15346,7 @@
    "doc_mentions": [],
    "first_commit": "1853290f02",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1853290f02",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -15316,7 +15385,7 @@
    "doc_mentions": [],
    "first_commit": "1853290f02",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "d04d40bd60",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -15455,37 +15524,49 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3219,
+     "line": 3838,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3219,
+     "line": 3838,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7658,
+     "line": 5195,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7658,
+     "line": 5195,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8595,
+     "line": 11290,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8595,
+     "line": 11290,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 13026,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 13026,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15502,8 +15583,8 @@
    "first_commit": "a6adfb9d98",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
-   "last_commit": "e4fdcef21e",
-   "last_date": "2026-11-26",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "diagnostic DSpark tree verify HIP profiler in engine/src/inkling2/hip/ink_hip_backend.hip.cpp:1685,4443",
@@ -15625,7 +15706,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:159",
     "docs/AMD_HIP.md:303",
-    "docs/AMD_HIP.md:455",
+    "docs/AMD_HIP.md:465",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:108",
     "docs/release-notes-0.2.0.md:56",
@@ -16463,7 +16544,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:462"
+    "docs/AMD_HIP.md:472"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -16498,7 +16579,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:461",
+    "docs/AMD_HIP.md:471",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:93",
     "docs/release-notes-0.2.1.md:41",
@@ -16686,7 +16767,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -16729,10 +16810,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "628baab32d",
+   "first_commit": "d6d0e90f1c",
    "first_date": "2026-11-27",
    "since": null,
-   "last_commit": "628baab32d",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "rollback",
    "owner": "gpu-5090-draftpolicy",
@@ -16768,10 +16849,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "628baab32d",
+   "first_commit": "d6d0e90f1c",
    "first_date": "2026-11-27",
    "since": null,
-   "last_commit": "628baab32d",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "gpu-5090-draftpolicy",
@@ -16801,6 +16882,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "90577e65a5",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "90577e65a5",
+   "last_date": "2026-11-28",
    "status": "rollback",
    "owner": "gpu-5090-draftpolicy",
    "note": "1 restores the atomic float summation of the MoE output in prefill steps of 1024 rows and more (RTX 5090 family): faster, but the rounding order, and so the tokens of a long prompt, change from start to start; the default is the non-atomic reduction",
@@ -16835,6 +16921,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e473dc980a",
+   "first_date": "2026-11-27",
+   "since": null,
+   "last_commit": "e473dc980a",
+   "last_date": "2026-11-27",
    "status": "",
    "owner": "",
    "note": "",
@@ -16865,7 +16956,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -16898,7 +16989,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -16931,7 +17022,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -16964,7 +17055,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -16997,7 +17088,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -17030,7 +17121,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -17063,7 +17154,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -17214,7 +17305,7 @@
    "doc_mentions": [],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17238,7 +17329,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1173,
+     "line": 2259,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17254,7 +17345,7 @@
    "doc_mentions": [],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "60aedcda99",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17300,7 +17391,7 @@
    "doc_mentions": [],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17333,7 +17424,7 @@
    "doc_mentions": [],
    "first_commit": "a35a0c1505",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a35a0c1505",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17366,7 +17457,7 @@
    "doc_mentions": [],
    "first_commit": "3886fe60a8",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "3886fe60a8",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17383,13 +17474,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2892,
+     "line": 3564,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2892,
+     "line": 3564,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4773,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4773,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17405,9 +17508,9 @@
    "doc_mentions": [],
    "first_commit": "b94ec1fdd1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "b94ec1fdd1",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "AMD-RDNA32 (RDNA2 / RDNA3 DFlash 2 HIP port and IQ decode): tuning / A/B switch for the HIP backend.",
@@ -17438,7 +17541,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17462,7 +17565,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1275,
+     "line": 1738,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17480,7 +17583,7 @@
    ],
    "first_commit": "08536e7d61",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "402cd017e4",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -17497,13 +17600,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1496,
+     "line": 2672,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1496,
+     "line": 2672,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17519,7 +17622,7 @@
    "doc_mentions": [],
    "first_commit": "1f6c0ab809",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1f6c0ab809",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17536,7 +17639,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1556,
+     "line": 2909,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17552,7 +17655,7 @@
    "doc_mentions": [],
    "first_commit": "45b66d971a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a0a2ba5cf9",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17569,7 +17672,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2854,
+     "line": 3526,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 5083,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17585,9 +17694,9 @@
    "doc_mentions": [],
    "first_commit": "28666d64d7",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "28666d64d7",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "AMD-RDNA32 (RDNA2 / RDNA3 DFlash 2 HIP port and IQ decode): tuning / A/B switch for the HIP backend.",
@@ -17602,7 +17711,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9986,
+     "line": 14559,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17618,7 +17727,7 @@
    "doc_mentions": [],
    "first_commit": "6d71afe55e",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "6d71afe55e",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17635,7 +17744,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5767,
+     "line": 8012,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17651,7 +17760,7 @@
    "doc_mentions": [],
    "first_commit": "7d52febf87",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "7d52febf87",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17684,7 +17793,7 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17701,7 +17810,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2770,
+     "line": 3426,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17717,7 +17826,7 @@
    "doc_mentions": [],
    "first_commit": "45b66d971a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a0a2ba5cf9",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17740,14 +17849,26 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 999,
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 3839,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 3839,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1553,
+     "line": 2062,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
+     "line": 2906,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17763,9 +17884,9 @@
    "doc_mentions": [],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "45b66d971a",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "DFlash 2 drafter tuning / format switches (weights format, slots, codebook, confidence exponent, profile, dump).",
@@ -17780,7 +17901,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2767,
+     "line": 3423,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17796,7 +17917,7 @@
    "doc_mentions": [],
    "first_commit": "60aedcda99",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "550d0e14fa",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17829,7 +17950,7 @@
    "doc_mentions": [],
    "first_commit": "3886fe60a8",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "3886fe60a8",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17846,13 +17967,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1082,
+     "line": 2145,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1082,
+     "line": 2145,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17868,7 +17989,7 @@
    "doc_mentions": [],
    "first_commit": "9e8e44f9de",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9e8e44f9de",
    "last_date": "2026-11-27",
    "status": "research",
@@ -17901,7 +18022,7 @@
    "doc_mentions": [],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "d9d285068f",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17918,7 +18039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9987,
+     "line": 14560,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17934,7 +18055,7 @@
    "doc_mentions": [],
    "first_commit": "0eda064fcd",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "0eda064fcd",
    "last_date": "2026-11-26",
    "status": "research",
@@ -17965,7 +18086,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1073,
+     "line": 2136,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17981,8 +18102,8 @@
    "doc_mentions": [],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "research",
    "owner": "inkling2/cuda",
@@ -18018,7 +18139,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_df2.hip.h",
-     "line": 1073,
+     "line": 2136,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18034,8 +18155,8 @@
    "doc_mentions": [],
    "first_commit": "7a0d50b15f",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "research",
    "owner": "inkling2/cuda",
@@ -18110,7 +18231,7 @@
    "doc_mentions": [],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1d17f60ee6",
    "last_date": "2026-11-27",
    "status": "default",
@@ -18145,7 +18266,7 @@
    ],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -18228,7 +18349,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 930,
+     "line": 982,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18254,6 +18375,69 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_FAST_KERNELS",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1276,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 96,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1177
+    },
+    {
+     "file": "engine/src/inkling2/ink_main.cpp",
+     "line": 1179
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:395"
+   ],
+   "first_commit": "318ff6b8b0",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "7f7055c96d",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Opt-in fast kernel set of the card (--fast-kernels; Terminal: strata launch --fast-kernels). On a verified Radeon AI PRO R9700 it turns on the whole R9700 fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384); answers differ slightly. Never the default. Any other GPU: one line, nothing changes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_GGUF_CHUNK256",
    "backends": [
     "cuda-hip",
@@ -18274,13 +18458,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1237,
+     "line": 1698,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1237,
+     "line": 1698,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18296,7 +18480,7 @@
    "doc_mentions": [],
    "first_commit": "15de6e915c",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "839b358f18",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18329,7 +18513,7 @@
    "doc_mentions": [],
    "first_commit": "4c90917e51",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "b3916be11d",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18395,7 +18579,7 @@
    "doc_mentions": [],
    "first_commit": "9773f0d4e8",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9773f0d4e8",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18419,7 +18603,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 931,
+     "line": 983,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18501,7 +18685,7 @@
    "doc_mentions": [],
    "first_commit": "45785bda0c",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "45785bda0c",
    "last_date": "2026-11-26",
    "status": "default",
@@ -18534,7 +18718,7 @@
    "doc_mentions": [],
    "first_commit": "45785bda0c",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "45785bda0c",
    "last_date": "2026-11-26",
    "status": "default",
@@ -18567,8 +18751,8 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
-   "last_commit": "066537ef07",
+   "since": "v0.2.23",
+   "last_commit": "cd5fec5d36",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-intelarc",
@@ -18600,7 +18784,7 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -18633,7 +18817,7 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "research",
@@ -18666,7 +18850,7 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "research",
@@ -18699,7 +18883,7 @@
    "doc_mentions": [],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "066537ef07",
    "last_date": "2026-11-27",
    "status": "research",
@@ -18732,7 +18916,7 @@
    "doc_mentions": [],
    "first_commit": "072280ddbb",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "072280ddbb",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18765,7 +18949,7 @@
    "doc_mentions": [],
    "first_commit": "4401b38739",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4401b38739",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18798,7 +18982,7 @@
    "doc_mentions": [],
    "first_commit": "2af00e5341",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "2af00e5341",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -18829,6 +19013,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "93e5e3932a",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "93e5e3932a",
+   "last_date": "2026-11-28",
    "status": "",
    "owner": "",
    "note": "",
@@ -18898,7 +19087,7 @@
    "doc_mentions": [],
    "first_commit": "ea67668361",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "ea67668361",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -18931,7 +19120,7 @@
    "doc_mentions": [],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4fca9fd414",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -18964,7 +19153,7 @@
    "doc_mentions": [],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4fca9fd414",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -18997,7 +19186,7 @@
    "doc_mentions": [],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -19030,7 +19219,7 @@
    "doc_mentions": [],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4fca9fd414",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19063,8 +19252,8 @@
    "doc_mentions": [],
    "first_commit": "dc80279754",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "inkling2/cuda",
@@ -19096,7 +19285,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -19129,7 +19318,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19162,7 +19351,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -19201,7 +19390,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19234,7 +19423,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19273,7 +19462,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19306,7 +19495,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19339,7 +19528,7 @@
    "doc_mentions": [],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9bdc12b26c",
    "last_date": "2026-11-27",
    "status": "research",
@@ -19543,7 +19732,7 @@
    "doc_mentions": [],
    "first_commit": "9a0b4653db",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a5aa58b1ba",
    "last_date": "2026-11-26",
    "status": "default",
@@ -19576,7 +19765,7 @@
    "doc_mentions": [],
    "first_commit": "9a0b4653db",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9a0b4653db",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19609,7 +19798,7 @@
    "doc_mentions": [],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "c649756156",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19642,7 +19831,7 @@
    "doc_mentions": [],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "c649756156",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19675,7 +19864,7 @@
    "doc_mentions": [],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "c649756156",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19708,7 +19897,7 @@
    "doc_mentions": [],
    "first_commit": "9a0b4653db",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a5aa58b1ba",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19741,7 +19930,7 @@
    "doc_mentions": [],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "c649756156",
    "last_date": "2026-11-26",
    "status": "research",
@@ -19871,6 +20060,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e473dc980a",
+   "first_date": "2026-11-27",
+   "since": null,
+   "last_commit": "e473dc980a",
+   "last_date": "2026-11-27",
    "status": "",
    "owner": "",
    "note": "",
@@ -19885,7 +20079,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 1401,
+     "line": 1404,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -19990,7 +20184,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1191,
+     "line": 1204,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20023,13 +20217,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 60,
+     "line": 85,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 64,
+     "line": 89,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 96,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 96,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20042,15 +20248,18 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:395",
+    "docs/AMD_HIP.md:398"
+   ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "0b9cdc1b27",
-   "last_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "7f7055c96d",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows from 2 slots up, prefill step 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and 512 at one slot when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20062,7 +20271,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 152,
+     "line": 186,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20078,12 +20287,78 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a3808c6448",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). In the default (0.2.23) set it is off at one slot (it cost 1.6 percent of DFlash 2 decode with identical tokens) and on at 2 and more slots (the batched drafter step needs it; it is worth 9 percent at 64 users); on in the fast kernel set (--fast-kernels); =1 or =0 written out always wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_BSPEC_C0_MIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 6549,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.36",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_BSPEC_DF2_MAX",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 6545,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20095,7 +20370,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 180,
+     "line": 234,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -20111,12 +20386,45 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_BSPEC_K2_THR",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 6553,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.44",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20127,8 +20435,162 @@
    ],
    "reads": [
     {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 851,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 153,
+     "line": 190,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:399"
+   ],
+   "first_commit": "23aaa0fdc1",
+   "first_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "7f7055c96d",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 847,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 883,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 216,
+     "backend": "hip",
+     "fn": "parse_env_int"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:402"
+   ],
+   "first_commit": "23aaa0fdc1",
+   "first_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "ccefbe96ed",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Prefill chunk of the R9700 kernels. Default set (as 0.2.23): 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and at one slot 512 when the free VRAM after start-up is under the big step's extra scratch (5.7 GiB) plus 2 GiB; the engine logs the choice once. Fast kernel set: 16384 for one slot, 2048 for 2 and more. A value written out always wins, up to 16384.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_CODA_SF4",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 211,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_DMS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4748,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1.80",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_FAST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 215,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20142,47 +20604,212 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "23aaa0fdc1",
-   "first_date": "2026-11-26",
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_INK_R9700_CHUNK",
+   "name": "STRATA_INK_R9700_DF2_GPOW",
    "backends": [
     "hip"
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 165,
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4711,
      "backend": "hip",
-     "fn": "parse_env_int"
+     "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "float",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0.46",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "23aaa0fdc1",
-   "first_date": "2026-11-26",
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
    "since": null,
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
-   "status": "opt-in",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_LPOW",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4715,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.85",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_PLAIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4756,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_PLD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4808,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_SLOPE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4752,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_DF2_TREE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 4804,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20194,7 +20821,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 69,
+     "line": 101,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20207,15 +20834,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:399"
+   ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "0b9cdc1b27",
-   "last_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "1ec1a4124c",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20227,18 +20856,24 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 172,
+     "line": 224,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 173,
+     "line": 226,
+     "backend": "hip",
+     "fn": "env_set"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 226,
      "backend": "hip",
      "fn": "parse_env_int"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -20249,12 +20884,12 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "79c7bbb4a0",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20266,19 +20901,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 159,
+     "line": 196,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 175,
+     "line": 229,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 176,
+     "line": 229,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20294,12 +20929,12 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "ee31112947",
-   "last_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "556bbf938b",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20311,7 +20946,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_state.hpp",
-     "line": 60,
+     "line": 61,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20327,12 +20962,12 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20344,12 +20979,12 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 163,
+     "line": 200,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -20360,12 +20995,12 @@
    "doc_mentions": [],
    "first_commit": "ec4e201c05",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "ec4e201c05",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20377,7 +21012,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 161,
+     "line": 198,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20393,12 +21028,12 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20410,14 +21045,14 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2812,
+     "line": 3466,
      "backend": "hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "2304",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -20426,12 +21061,12 @@
    "doc_mentions": [],
    "first_commit": "8999231052",
    "first_date": "2026-11-27",
-   "since": null,
-   "last_commit": "8999231052",
-   "last_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "3d0668197c",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20443,14 +21078,20 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9778,
+     "line": 14345,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 14351,
      "backend": "hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "-1",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -20459,12 +21100,12 @@
    "doc_mentions": [],
    "first_commit": "19ee92a519",
    "first_date": "2026-11-27",
-   "since": null,
-   "last_commit": "19ee92a519",
-   "last_date": "2026-11-27",
+   "since": "v0.2.23",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20476,7 +21117,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 160,
+     "line": 197,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20492,24 +21133,24 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "1ec1a4124c",
+   "last_date": "2026-11-30",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_INK_R9700_FUSED_ATTN",
+   "name": "STRATA_INK_R9700_FUSED_1SPLIT",
    "backends": [
     "hip"
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 164,
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 8921,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20523,14 +21164,113 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_FUSED_ATTN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 201,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_GQA4",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 212,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_GRAPH_WARM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 7897,
+     "backend": "hip",
+     "fn": "parse_env_int"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20542,7 +21282,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1928,
+     "line": 2494,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20558,12 +21298,78 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "23aaa0fdc1",
-   "last_date": "2026-11-26",
+   "since": "v0.2.23",
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_KCOAL_MOE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 213,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_MALL_PIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 207,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20575,7 +21381,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 147,
+     "line": 181,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20591,12 +21397,342 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "a3808c6448",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_PREWARM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 3836,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q4_GATEA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 210,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q4_GVWO",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 209,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q4_SCREEN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 214,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q5_TRUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 204,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q5_WO",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 205,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q6_TAPS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1395,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q6_TRUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 203,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_Q8_TRUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 202,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "318ff6b8b0",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_SF4_TRUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 208,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20608,7 +21744,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 148,
+     "line": 182,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20624,12 +21760,45 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_TGRAPH_WARM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 11325,
+     "backend": "hip",
+     "fn": "parse_env_int"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "opt-in",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20641,7 +21810,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
-     "line": 162,
+     "line": 199,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -20657,12 +21826,117 @@
    "doc_mentions": [],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "23aaa0fdc1",
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "HIP opt-in for the Radeon AI PRO R9700 (gfx1201), off by default; the master switch also checks the real card (arch, memory, name) and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_W2_128CTA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 9826,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "63cf9f9f38",
+   "last_date": "2026-11-30",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 fast kernel set: the 128-CTA MoE w2 kernel for 1..2 rows. Off by default (the 256-CTA kernel runs); W2_128CTA=1 with W2_256CTA=0 turns it on. Not faster than the 256-CTA kernel at one user and it changes answers slightly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_W2_1EXP",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_r9700_cfg.hpp",
+     "line": 206,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "15955de8c7",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_R9700_W2_256CTA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 9827,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 12351,
+     "backend": "hip",
+     "fn": "parse_env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "15955de8c7",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "63cf9f9f38",
+   "last_date": "2026-11-30",
+   "status": "research",
+   "owner": "owner-hip",
+   "note": "R9700 fast kernel set: the 256-CTA MoE w2 kernel for 1..2 rows. Default on in the fast kernel set; =0 turns it off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20690,7 +21964,7 @@
    "doc_mentions": [],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4fca9fd414",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -20726,7 +22000,7 @@
    ],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "dccdac2320",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -20761,7 +22035,7 @@
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "dccdac2320",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -20797,7 +22071,7 @@
    ],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "dccdac2320",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -20832,7 +22106,7 @@
    ],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "dccdac2320",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -20871,8 +22145,8 @@
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "default",
    "owner": "inkling2/cuda",
@@ -20904,7 +22178,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -20937,7 +22211,7 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1a8b39f39a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -20970,7 +22244,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21003,7 +22277,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21042,8 +22316,8 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "inkling2/cuda",
@@ -21075,7 +22349,7 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1a8b39f39a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21114,7 +22388,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21149,8 +22423,8 @@
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "inkling2/cuda",
@@ -21182,8 +22456,8 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "inkling2/cuda",
@@ -21221,7 +22495,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21254,7 +22528,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21289,7 +22563,7 @@
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21322,7 +22596,7 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "1a8b39f39a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21355,7 +22629,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21454,7 +22728,7 @@
    "doc_mentions": [],
    "first_commit": "8c758f80db",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9faad3a300",
    "last_date": "2026-11-26",
    "status": "rollback",
@@ -21526,8 +22800,8 @@
    "doc_mentions": [],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
-   "since": null,
-   "last_commit": "628baab32d",
+   "since": "v0.2.23",
+   "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "inkling2/cuda",
@@ -21559,7 +22833,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21595,7 +22869,7 @@
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "6f9b779ef9",
    "last_date": "2026-11-27",
    "status": "research",
@@ -21628,7 +22902,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21661,7 +22935,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21694,7 +22968,7 @@
    "doc_mentions": [],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "22f73e018a",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -21851,8 +23125,8 @@
    "first_commit": "e0ab3e241f",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "628baab32d",
-   "last_date": "2026-11-27",
+   "last_commit": "6cbe48e05b",
+   "last_date": "2026-11-28",
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA drafter (0221 DSPARK): prints the drafter's window decisions; diagnostic.",
@@ -22000,7 +23274,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "71292910c1",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22033,7 +23307,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22066,7 +23340,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22099,7 +23373,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22132,7 +23406,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22171,7 +23445,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "f79ffc8cbc",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22204,7 +23478,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "71292910c1",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22237,7 +23511,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22270,7 +23544,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "752526d0ec",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22303,7 +23577,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22336,7 +23610,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22369,7 +23643,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22402,7 +23676,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22435,7 +23709,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22468,7 +23742,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22501,7 +23775,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22534,7 +23808,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22551,7 +23825,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9768,
+     "line": 14335,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22567,7 +23841,7 @@
    "doc_mentions": [],
    "first_commit": "4b164947c1",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "4b164947c1",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22600,7 +23874,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22639,7 +23913,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "71292910c1",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22672,7 +23946,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22705,7 +23979,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "752526d0ec",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -22738,7 +24012,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22771,7 +24045,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22804,7 +24078,7 @@
    "doc_mentions": [],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e4fdcef21e",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22821,7 +24095,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 907,
+     "line": 959,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22854,13 +24128,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1159,
+     "line": 1163,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1263,
+     "line": 1281,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22877,11 +24151,11 @@
    "engine_sets": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1163
+     "line": 1167
     },
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1165
+     "line": 1169
     }
    ],
    "engine_defaults": [],
@@ -22897,7 +24171,7 @@
    ],
    "first_commit": "fa48f00d34",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "29575b8250",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -22914,7 +24188,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 685,
+     "line": 695,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22965,7 +24239,7 @@
    ],
    "first_commit": "6ad0c00004",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "6ad0c00004",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -23000,7 +24274,7 @@
    ],
    "first_commit": "6ad0c00004",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "6ad0c00004",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -23033,7 +24307,7 @@
    "doc_mentions": [],
    "first_commit": "ea67668361",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "ea67668361",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -23297,7 +24571,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -23330,7 +24604,7 @@
    "doc_mentions": [],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "835a4618e0",
    "last_date": "2026-11-26",
    "status": "opt-in",
@@ -23347,7 +24621,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1180,
+     "line": 1193,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23363,7 +24637,7 @@
    "doc_mentions": [],
    "first_commit": "e62e8448d8",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e62e8448d8",
    "last_date": "2026-11-26",
    "status": "research",
@@ -23380,7 +24654,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_main.cpp",
-     "line": 1177,
+     "line": 1190,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23396,7 +24670,7 @@
    "doc_mentions": [],
    "first_commit": "e62e8448d8",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "e62e8448d8",
    "last_date": "2026-11-26",
    "status": "default",
@@ -23429,7 +24703,7 @@
    "doc_mentions": [],
    "first_commit": "9c313502fa",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "9c313502fa",
    "last_date": "2026-11-26",
    "status": "research",
@@ -30959,7 +32233,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:603"
+    "docs/AMD_HIP.md:613"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -34618,7 +35892,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:457",
+    "docs/AMD_HIP.md:467",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:110",
     "docs/STRIX_HALO.md:135",
@@ -34926,9 +36200,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:428",
-    "docs/AMD_HIP.md:526",
+    "docs/AMD_HIP.md:438",
     "docs/AMD_HIP.md:536",
+    "docs/AMD_HIP.md:546",
     "docs/DETAILS.md:1215",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-14-rdna2-pcie-auto/README.md:3",
@@ -35886,9 +37160,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:304",
-    "docs/AMD_HIP.md:516",
-    "docs/AMD_HIP.md:772",
-    "docs/AMD_HIP.md:800",
+    "docs/AMD_HIP.md:526",
+    "docs/AMD_HIP.md:782",
+    "docs/AMD_HIP.md:810",
     "docs/DETAILS.md:1211",
     "docs/DETAILS.md:1217",
     "docs/DETAILS.md:1357",
@@ -36774,9 +38048,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:309",
-    "docs/AMD_HIP.md:456",
-    "docs/AMD_HIP.md:800",
-    "docs/AMD_HIP.md:813",
+    "docs/AMD_HIP.md:466",
+    "docs/AMD_HIP.md:810",
+    "docs/AMD_HIP.md:823",
     "docs/RADEON_780M.md:85",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:109",
@@ -37528,7 +38802,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:309",
-    "docs/AMD_HIP.md:813",
+    "docs/AMD_HIP.md:823",
     "docs/GDN_CONTRACT.md:42",
     "docs/RADEON_780M.md:85",
     "docs/release-notes-0.2.2.md:16",
@@ -38213,7 +39487,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:801",
+    "docs/AMD_HIP.md:811",
     "docs/STRIX_HALO.md:128",
     "docs/STRIX_HALO.md:138",
     "docs/STRIX_HALO.md:144",
@@ -38256,7 +39530,7 @@
    "doc_mentions": [],
    "first_commit": "fd5fc4aa76",
    "first_date": "2026-11-26",
-   "since": null,
+   "since": "v0.2.23",
    "last_commit": "fd5fc4aa76",
    "last_date": "2026-11-26",
    "status": "research",
@@ -40002,7 +41276,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:313",
-    "docs/AMD_HIP.md:413"
+    "docs/AMD_HIP.md:423"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -46915,8 +48189,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:517",
-    "docs/AMD_HIP.md:808",
+    "docs/AMD_HIP.md:527",
+    "docs/AMD_HIP.md:818",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:59"
    ],
    "first_commit": "4058aa782b",
@@ -47541,10 +48815,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:518",
-    "docs/AMD_HIP.md:697",
-    "docs/AMD_HIP.md:700",
-    "docs/AMD_HIP.md:730",
+    "docs/AMD_HIP.md:528",
+    "docs/AMD_HIP.md:707",
+    "docs/AMD_HIP.md:710",
+    "docs/AMD_HIP.md:740",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:13",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45",
     "docs/bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md:40",
@@ -47597,7 +48871,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:698",
+    "docs/AMD_HIP.md:708",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:45"
    ],
    "first_commit": "4058aa782b",
@@ -47753,7 +49027,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:605"
+    "docs/AMD_HIP.md:615"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48919,9 +50193,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:519",
-    "docs/AMD_HIP.md:725",
-    "docs/AMD_HIP.md:810",
+    "docs/AMD_HIP.md:529",
+    "docs/AMD_HIP.md:735",
+    "docs/AMD_HIP.md:820",
     "docs/DETAILS.md:1357",
     "docs/OLDER_GPUS.md:281",
     "docs/OLDER_GPUS.md:291",
@@ -49165,7 +50439,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:306",
-    "docs/AMD_HIP.md:458",
+    "docs/AMD_HIP.md:468",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:111",
     "docs/STRIX_HALO.md:137",
