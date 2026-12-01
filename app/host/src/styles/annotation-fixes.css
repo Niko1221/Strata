@@ -97,7 +97,8 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .navsession__title { min-width: 0; }
 .navsession__time { width: 64px; margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
 .chat-model-badge { flex: 0 1 auto; max-width: 220px; min-width: 0; border: 1px solid var(--st-line); padding: 4px 7px; border-radius: 6px; color: var(--st-ink-muted); font-size: var(--st-fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.chat-toolbar__conversation h1 { flex: 0 1 auto; }
+.chat-toolbar__conversation h1 { flex: 0 1 auto; min-width: 48px; }
+.chat-toolbar__conversation .chat-model-picker { flex: 0 0 auto; max-width: 210px; }
 .chat-agents-wrap { position: relative; display: inline-flex; align-items: center; }
 .chat-agents[data-working] { color: var(--st-accent-text); border-color: color-mix(in srgb, var(--st-accent-text) 45%, var(--st-line)); background: color-mix(in srgb, var(--st-accent-text) 10%, transparent); }
 .chat-agents[data-working] .chat-agents__count { background: color-mix(in srgb, var(--st-accent-text) 18%, transparent); color: var(--st-accent-text); font-weight: 600; }
@@ -617,8 +618,8 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .chat-toolbar__conversation { container-type:inline-size; container-name:chat-controls; }
 .chat-agents__count { font-size:11px; font-variant-numeric:tabular-nums; }
 .subagents-overview-summary { padding:8px 0 12px; }
-@container chat-controls (max-width:560px) { .chat-agents__label { display:none; } }
-@container chat-controls (max-width:460px) { .chat-toolbar__conversation .chat-model-badge { max-width:112px; } }
+@container chat-controls (max-width:560px) { .chat-agents__label { display:none; } .chat-toolbar__conversation h1 { flex: 1 1 48px; } }
+@container chat-controls (max-width:460px) { .chat-toolbar__conversation .chat-model-badge { max-width:168px; } .chat-folder-pill { display:none; } }
 .chat-toolbar__previews { container-type:inline-size; container-name:preview-toolbar; }
 .preview-file-actions__inline { display:flex; align-items:center; gap:2px; }
 .preview-file-actions__more { display:none; }

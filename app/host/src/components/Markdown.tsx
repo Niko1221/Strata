@@ -65,14 +65,24 @@ interface FileClickHandlers {
 function stripFileLoc(raw: string): string {
     return raw.replace(/(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
 }
+export function compactDirLabel(dir: string, maxLen = 28): string {
+    if (!dir || dir.length <= maxLen) return dir;
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean);
+    if (parts.length <= 2) return dir;
+    const lastTwo = `${parts.at(-2)}${sep}${parts.at(-1)}${sep}`;
+    if (lastTwo.length + 2 <= maxLen) return `…${sep}${lastTwo}`;
+    return `…${sep}${parts.at(-1)}${sep}`;
+}
 function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: string, title?: string, handlers?: FileClickHandlers): ReactNode {
     const cleanPath = stripFileLoc(rawPath || `${info.dir}${info.name}`);
+    const shownDir = compactDirLabel(info.dir);
     const canOpenFolder = !!(info.dir && handlers?.onOpenFolder);
     const canOpenFile = !!handlers?.onOpenFile;
-    return (<code key={key} className="md-code md-code--file" data-badge={info.badge} title={title}>
+    return (<code key={key} className="md-code md-code--file" data-badge={info.badge} title={title || (shownDir !== info.dir ? cleanPath : undefined)}>
       {info.dir ? (canOpenFolder
-        ? <button type="button" className="md-file__dir md-file__dir--btn" title={tr("Show in folder")} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{info.dir}</button>
-        : <span className="md-file__dir">{info.dir}</span>) : null}
+        ? <button type="button" className="md-file__dir md-file__dir--btn" title={`${tr("Show in folder")} (${info.dir})`} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{shownDir}</button>
+        : <span className="md-file__dir" title={info.dir}>{shownDir}</span>) : null}
       {canOpenFile
         ? <button type="button" className="md-file__name md-file__name--btn" title={tr("Open {0} in sidebar", [info.name])} onClick={() => handlers!.onOpenFile!(cleanPath, info.name)}>{info.name}</button>
         : <span className="md-file__name">{info.name}</span>}

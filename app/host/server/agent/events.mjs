@@ -346,10 +346,12 @@ export class TurnProjector {
           this.firstTokenAt ??= Date.now();
           this.#produced(f.attemptId, c.text, out);
           // The count is for the model's current thinking (each model request starts again from zero), not the whole turn.
+          const newAttempt = this.reasoningAttempt !== undefined && this.reasoningAttempt !== null && this.reasoningAttempt !== f.attemptId;
           if (this.reasoningAttempt !== f.attemptId) { this.reasoning = new TokenCount(); this.reasoningAttempt = f.attemptId; }
           this.reasoning.add(c.text);
+          const piece = newAttempt && !/^\s*\n/.test(c.text) ? `\n\n${c.text}` : c.text;
           this.#status({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(this.reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(this.reasoning.tokens)], tokens: this.reasoning.tokens, args: { tokens: this.reasoning.tokens } });
-          out.push({ type: 'reasoning', text: c.text });
+          out.push({ type: 'reasoning', text: piece });
         } else if (c.type === 'tool-call-delta' && c.id) {
           // The model is writing a tool call. For a big file this is the long silent part: nothing else arrives until it is finished.
           const call = this.composing.get(c.id) ?? new ToolDraft(c.id, c.name ?? '');

@@ -577,6 +577,22 @@ export function createVisualBrowserManager({
     return sess.frame;
   }
 
+  async function captureLlmFrame(sess) {
+    if (!sess.cdp || sess.cdp.closed) return sess.frame;
+    try {
+      const vw = Math.max(320, sess.viewport?.width || 1280);
+      const vh = Math.max(320, sess.viewport?.height || 800);
+      const scale = vw > 800 ? Math.round((800 / vw) * 100) / 100 : 1;
+      const shot = await sess.cdp.send('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: 62,
+        clip: { x: 0, y: 0, width: vw, height: vh, scale },
+      }, 6000);
+      if (shot?.data) return `data:image/jpeg;base64,${shot.data}`;
+    } catch { /* fall back to standard frame */ }
+    return sess.frame;
+  }
+
   async function evaluate(sess, expression) {
     const res = await sess.cdp.send('Runtime.evaluate', {
       expression,
@@ -1016,10 +1032,12 @@ export function createVisualBrowserManager({
         : { x: 16, y: 16, width: sess.viewport.width - 32, height: Math.min(80, sess.viewport.height - 32), label: 'Visual audit passed', tone: 'ok' };
 
       await captureFrame(sess);
+      const llmFrame = await captureLlmFrame(sess);
       emit(sess, true);
       return {
         audit,
         frame: sess.frame,
+        llmFrame,
         text: formatDesignAuditForModel(audit, sess.consoleErrors),
       };
     },

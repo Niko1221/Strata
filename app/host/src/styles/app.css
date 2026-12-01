@@ -7417,13 +7417,14 @@ textarea {
 /* a popover with nothing under its title (Subagents, none recorded) is one row: no rule and no space below it */
 .telepop__head:last-child { align-items: center; padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
 
-/* the way back to the newest message or last prompt: compact round arrows floating above the composer */
-.jumplatest-row { position: relative; height: 0; flex: none; z-index: 3; display: flex; justify-content: center; overflow: visible; }
-.jumplatest-group { position: absolute; bottom: 12px; display: inline-flex; align-items: center; gap: 8px; }
+/* the way back to the newest message or last prompt: compact round arrows floating above the right edge of the composer so they never cover response stats */
+.jumplatest-row { position: relative; height: 0; flex: none; z-index: 3; display: flex; justify-content: flex-end; overflow: visible; }
+.jumplatest-group { position: absolute; right: 28px; bottom: 12px; display: inline-flex; align-items: center; gap: 8px; }
 .jumplatest-group .jumplatest { position: static; margin: 0; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
-.jumplatest { position: absolute; bottom: 12px; left: 50%; margin: 0 0 0 -19px; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
+.jumplatest { position: absolute; right: 28px; left: auto; bottom: 12px; margin: 0; width: 38px; height: 38px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
 .jumplatest svg { flex: none; }
 .jumplatest--prompt[data-dir="down"] svg { transform: rotate(180deg); }
+@media (max-width: 767px) { .jumplatest-group, .jumplatest { right: 16px; } }
 
 /* ---- chat statistics: figures that move keep their width ---- */
 .telemetry__chip, .telepop__value { font-variant-numeric: tabular-nums; }
@@ -7533,8 +7534,8 @@ textarea {
 .edited__row:hover:not(:disabled) { background: var(--st-surface-2); }
 .edited__row--all { border-top: 1px solid var(--st-line-soft); color: var(--st-ink-soft); }
 .edited__row:disabled { cursor: default; }
-.act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; color: var(--st-ink-muted); font-size: var(--st-fs-sm); }
-.act__line { display: inline-flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 8px 0; color: var(--st-ink-muted); font-size: var(--st-fs-sm); }
+.act__line { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 200px; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .act__line:disabled { cursor: default; }
 .act__chev { color: var(--st-icon); transition: transform var(--st-t-local) var(--st-ease-standard); }
 .act[data-open] .act__chev { transform: rotate(180deg); }
@@ -7808,4 +7809,9 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 .live-status__speed { flex: none; font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; color: var(--st-accent-text); font-weight: 600; }
 .live-status[data-stalled='true'] .live-status__pulse i { background: var(--st-warn); }
 .live-status[data-stalled='true'] .live-status__verb { color: var(--st-warn-text); }
-@media (prefers-reduced-motion: reduce) { .stage-card__pulse, .stage-card__dot { animation: none; } }
+.chat-folder-pill { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; height: 28px; padding: 0 9px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill); background: var(--st-surface-2); color: var(--st-ink-soft); font: 560 var(--st-fs-xs) var(--st-font); cursor: pointer; transition: background var(--st-t-control) var(--st-ease-standard), border-color var(--st-t-control) var(--st-ease-standard), color var(--st-t-control) var(--st-ease-standard); }
+.chat-folder-pill > svg { flex: none; color: var(--st-icon); }
+.chat-folder-pill > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 18ch; }
+.chat-folder-pill:hover:not(:disabled) { background: var(--st-surface); border-color: var(--st-accent); color: var(--st-ink); }
+.chat-folder-pill:disabled { opacity: .6; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .stage-card__pulse, .stage-card__dot, .chat-folder-pill { animation: none; transition: none; } }

@@ -4662,19 +4662,20 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .md-code--file,
 [data-theme='dark'] .md-code--file {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   gap: 0;
   max-width: 100%;
+  overflow: hidden;
   padding: 1px 6.5px 1.5px;
   border-radius: 6px;
   border: 1px solid var(--st-file-edge);
   background: var(--st-file-bg);
   color: var(--st-file-ink);
-  vertical-align: baseline;
-  overflow-wrap: anywhere;
+  vertical-align: bottom;
 }
 .md-code--file[data-badge]::before {
   content: attr(data-badge);
+  flex: none;
   display: inline-block;
   margin-right: 5px;
   padding: 0 3.5px;
@@ -4685,17 +4686,24 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   font-weight: 700;
   letter-spacing: 0.02em;
   line-height: 1.45;
-  vertical-align: 0.06em;
 }
 .md-file__dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--st-file-dir);
   font-weight: 450;
 }
 .md-file__name {
+  flex: none;
+  white-space: nowrap;
   color: var(--st-file-ink);
   font-weight: 600;
 }
 .md-file__loc {
+  flex: none;
+  white-space: nowrap;
   margin-left: 1px;
   color: var(--st-file-loc);
   font-weight: 560;
@@ -5548,7 +5556,7 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 }
 
 .fcard {
-  max-width: 520px;
+  max-width: min(620px, 100%);
   border-radius: 14px;
   border: 1px solid var(--st-card-edge);
   background: color-mix(in srgb, var(--st-surface) 94%, var(--st-surface-2));
@@ -5678,8 +5686,8 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 
 /* 4. Compact, Quiet, Unobtrusive Error Notices & Toasts Across the App */
 .st-toasts {
-  top: 58px;
-  right: 16px;
+  top: 72px;
+  right: 20px;
   gap: 8px;
 }
 .st-toast,

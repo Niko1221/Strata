@@ -116,9 +116,12 @@ export function formatTurnElapsed(startedAt: number, now: number): string {
 
 export interface LiveStatusContext {
   stageTitle?: string | null;
+  completedStages?: number;
   enginePhase?: string | null;
   tps?: number | null;
   stalledSec?: number;
+  hasContent?: boolean;
+  hasReasoning?: boolean;
 }
 
 /**
@@ -129,10 +132,15 @@ export function activeStatusWords(frame: StatusFrame, rotation = 0, ctx: LiveSta
   if (ctx.stalledSec && ctx.stalledSec >= 45 && frame.phase === 'waiting') {
     return tr('No activity for {0}s', [ctx.stalledSec]);
   }
+  if ((frame.phase === 'answering' || frame.code === 'answering') && ctx.hasContent === false && ctx.hasReasoning) {
+    return tr('Thinking…');
+  }
   if (frame.phase === 'waiting' && frame.code === 'model-working') {
     if (ctx.enginePhase === 'prompt' || ctx.enginePhase === 'prefill') return tr('Reading context…');
     if (ctx.stageTitle) return `${ctx.stageTitle}…`;
-    if (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable') return tr('Generating next step…');
+    if ((ctx.completedStages && ctx.completedStages > 0) || (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable')) {
+      return tr('Generating next step…');
+    }
   }
   return statusWords(frame, rotation);
 }

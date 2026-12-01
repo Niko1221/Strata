@@ -36,7 +36,7 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   const dir = dirOf(file.path);
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
-    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{fileSize(file.size)}</span></span>
+    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{fileSize(file.size)}{file.lines !== null && (file.added || file.removed) ? <> · <Plusminus added={file.added} removed={file.removed}/></> : null}</span></span>
     {tr(file.kind !== 'other' ? <button type="button" className="fcard__preview" title={tr("Open in sidebar")} aria-label={tr("Open {0} in sidebar", [file.name])} onClick={() => void showOf(file, sessionId, onPreview, file.kind)}><Icon name="panel" size={14}/><span>{tr("Preview")}</span></button> : null)}
     <span className="fcard__split">
       <button type="button" className="fcard__open" disabled={busy} onClick={openInApp}>{tr("Open")}</button>
@@ -111,17 +111,23 @@ export function SkillsUsed({ skills }: { skills: { name: string; description: st
   </div>;
 }
 
-function polishEnglishActivity(text: string): string {
+export function polishEnglishActivity(text: string, uniqueFileCount = 0): string {
   if (currentLanguage() !== 'en' || !text) return text;
-  return text
+  let out = text
     .replace(/\bSearched a search\b/g, 'Searched files')
     .replace(/\bsearched a search\b/g, 'searched files')
-    .replace(/\bSearched (\d+) searches\b/g, 'Searched $1 patterns')
-    .replace(/\bsearched (\d+) searches\b/g, 'searched $1 patterns')
+    .replace(/\bSearched (\d+) searches\b/g, 'Ran $1 file searches')
+    .replace(/\bsearched (\d+) searches\b/g, 'ran $1 file searches')
     .replace(/\bUsed the browser for a browser step\b/g, 'Checked in browser')
     .replace(/\bused the browser for a browser step\b/g, 'checked in browser')
     .replace(/\bUsed the browser for (\d+) browser steps\b/g, 'Checked in browser ($1 steps)')
     .replace(/\bused the browser for (\d+) browser steps\b/g, 'checked in browser ($1 steps)');
+  if (uniqueFileCount === 1) {
+    out = out
+      .replace(/\bEdited (\d+) files\b/g, 'Made $1 edits')
+      .replace(/\bedited (\d+) files\b/g, 'made $1 edits');
+  }
+  return out;
 }
 
 /** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
@@ -155,12 +161,17 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
   const picture = group.files.find(f => f.kind === 'image');
   const isBrowserGroup = /\bbrowser\b/i.test(group.line);
   const browserView = useBrowserView(isBrowserGroup && sessionId ? sessionId : undefined);
-  const browserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
+  const liveBrowserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
+  const pinnedFrameRef = useRef<string | null>(null);
+  if (liveBrowserFrame && (!group.closed || !pinnedFrameRef.current)) {
+    pinnedFrameRef.current = liveBrowserFrame;
+  }
+  const browserFrame = isBrowserGroup ? (group.closed ? (pinnedFrameRef.current ?? liveBrowserFrame) : liveBrowserFrame) : null;
   // The host's sentence may end with the numbers ("… +225 −0"): they are drawn as figures instead.
-  const sentence = polishEnglishActivity(groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')));
+  const sentence = polishEnglishActivity(groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')), group.files.length);
   // While the run is open this is the live step: the host's own words for it when it sends them, else the line it already had.
   const live = !group.closed;
-  const singleFile = !live && group.files.length === 1 ? group.files[0] : null;
+  const singleFile = group.files.length === 1 ? group.files[0] : null;
   return <><div className="act" data-open={(open && !singleFile) || undefined} data-live={live || undefined}>
     <button
       type="button"
@@ -181,7 +192,7 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
       ) : null}
       {live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}
       {group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
-      {group.files.length > 1 || (live && group.files.length > 0) ? <Icon name="chevron" size={14} className="act__chev"/> : null}
+      {group.files.length > 1 ? <Icon name="chevron" size={14} className="act__chev"/> : null}
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
     </button>
     {picture ? <img className="act__thumb" src={rawUrlOf(sessionId, picture.path)} alt="" loading="lazy" onClick={() => void showOf(picture, sessionId, onPreview)}/> : null}

@@ -1292,7 +1292,7 @@ async function api(req, res, path, method, url) {
         });
         return json(res, 200, {
           text: out?.text ?? 'Done.',
-          frame: out?.frame ?? null,
+          frame: out?.llmFrame ?? out?.frame ?? null,
           includeImage: ctx.vision === true && body.name === 'browser_inspect_design',
         });
       } catch (e) {

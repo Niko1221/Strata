@@ -13,12 +13,18 @@ export function StatusLine({
   tokens,
   tps,
   stageTitle,
+  completedStages,
+  hasContent,
+  hasReasoning,
 }: {
   sessionId: string | null;
   startedAt: number;
   tokens?: number;
   tps?: number;
   stageTitle?: string | null;
+  completedStages?: number;
+  hasContent?: boolean;
+  hasReasoning?: boolean;
 }) {
   const frame = useLiveStatus(sessionId);
   const engineSnap = useNative(n => {
@@ -62,15 +68,19 @@ export function StatusLine({
   const shownTps: number | null = !stalled
     ? (typeof tps === 'number' && tps > 0 ? tps : engineSpeed && engineSpeed > 0 ? engineSpeed : null)
     : null;
+  const effectivePhase = (frame.phase === 'answering' && hasContent === false && hasReasoning) ? 'thinking' : frame.phase;
   const label = activeStatusWords(frame, rotation, {
     stageTitle,
+    completedStages,
     enginePhase: enginePhase || null,
     tps: shownTps,
     stalledSec: stalled ? silentSec : 0,
+    hasContent,
+    hasReasoning,
   });
 
   return (
-    <div className="live-status" data-phase={frame.phase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
+    <div className="live-status" data-phase={effectivePhase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
       <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
       <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
       {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
