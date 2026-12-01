@@ -1714,6 +1714,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
+        if (stp.save_anchor_before) {
+            cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs);
+        }
         if (stp.run_workspace_entry) {
             loop_workspace_entry(R_anchor_ + (size_t) tb * HC * N, R_mprev_ + (size_t) tb * HC * N, Rt(tb),
                                  pass - 1, n, cs);

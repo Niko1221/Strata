@@ -47,6 +47,7 @@ struct LoopStep {
     int core_step = -1;                ///< 0..(core_end-core_start-1) on pass >= 1, else -1
     int64_t gdn_slot = -1;             ///< GDN state ordinal (allocated in SessionState::gdn_state)
     int64_t qsa_slot = -1;             ///< QSA state ordinal (allocated in SessionState::qsa_states)
+    bool save_anchor_before = false;   ///< true before core_start on pass 0 when stage starts at core_start
     bool save_anchor_after = false;    ///< true after prelude end (layer == core_start - 1)
     bool save_mprev_after = false;     ///< true after core_end - 1 on every pass
     bool run_workspace_entry = false;  ///< true before core_step == 0 on pass >= 1
@@ -105,6 +106,10 @@ const LoopAdapter& loop_adapter();
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+
+/// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
+/// No-op if unloaded or already present on the current device.
+bool loop_adapter_replicate(std::string& err);
 
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();

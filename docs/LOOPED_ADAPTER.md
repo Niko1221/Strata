@@ -19,26 +19,36 @@ When `--loop-adapter` is omitted, Strata executes the exact stock 48-layer forwa
   - `HCCrossPassMixer`: per-step 4-stream grouped RMSNorm + low-rank cross-pass delta with pre-folded `gamma` and `delta_kappa`.
   - Pre-folded per-pass LoRAs on all core projections (GDN `qkv/z/a/b/out`, QSA `q/k/v/o`, MoE router `gate`, shared expert `gate/up/down`) plus coda LoRAs on layers `32..39`.
   - Adapter VRAM footprint: `~268 MiB` FP32 for `T = 2`.
-- **Both paths covered:** chunked prompt prefill (`Prefill`) and CUDA-graph decode (`Verifier`).
-- **RAM offload & multi-GPU:** works seamlessly with Strata's resident/mmap RAM expert offload, `--ple-io ram|direct`, `--expert-cache`, and optional `--peer-device`.
+- **Both paths covered:** chunked prompt prefill (`Prefill`, cuBLAS-accelerated LoRA/Mixer/WorkspaceEntry GEMMs) and CUDA-graph decode (`Verifier`).
+- **Full Strata stack compatibility:** works seamlessly with Strata's 8-channel resident RAM expert arena, `--ple-io ram|direct`, `--expert-cache auto`, `--kv int8`, `DFlash2` speculative drafting (`--draft dflash2 --spec 4`), and multi-GPU `--layer-split auto` (automatically keeps the recurrent core `[core_start, core_end)` intact on a single GPU stage with zero cross-GPU pass ping-pong).
 
-## Example
+## Example (Single GPU + RAM Expert Arena + DFlash2)
 
 ```bash
+STRATA_HC_Q8=1 STRATA_ROUTE_TAIL_SKIP=0 STRATA_NO_LARGEPAGES=1 \
 ./strata \
   --pack /path/to/packs/ud-iq4_xs \
   --native /path/to/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf \
   --ple-gguf /path/to/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf \
   --expert-profile terminal/data/expert-profile.bin \
-  --expert-cache 5120 \
-  --spec 2 \
-  --prefill 256 \
+  --expert-cache auto \
+  --prefill auto \
+  --max-context 32768 \
+  --kv int8 \
+  --mtp /path/to/mtp/rt \
+  --draft dflash2 \
+  --draft-model /path/to/qwen3.8-flash-next-dflash2.q4_0-selq4.pack \
+  --mtp-draft-vocab /path/to/draft_vocab.bin \
+  --spec 4 \
+  --draft-conf 0.5 \
   --gpu 0 \
   --loop-adapter /path/to/ckpt_final.safetensors \
   --loop-passes 2 \
-  --tokens "248045,846,198,..." \
+  --tokens-file prompt_tokens.txt \
   --max-new 512
 ```
+
+For multi-GPU OpenAI-compatible serving (`--serve` / `serve.server`), add `--gpu 0,1 --layer-split auto` (for 2–4 GPUs, Strata automatically places cuts outside `(core_start, core_end)`, e.g., `K=16` or `K=32` on 2 GPUs, `K=16,32` on 3 GPUs).
 
 ## Credits
 
