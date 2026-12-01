@@ -12,6 +12,13 @@
 #include <cstdio>
 #include <cstdlib>
 
+// AMD only (kda_chunk_seq2_kernel): an empty asm that takes and returns the values, so the instructions that use them cannot be scheduled ahead of it
+#if defined(STRATA_USE_HIP)
+#define L32_DEP_BARRIER(a, b, c, d, e) asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d), "+v"(e))
+#else
+#define L32_DEP_BARRIER(a, b, c, d, e) ((void)0)
+#endif
+
 namespace strata::ling32::gpu {
 namespace {
 
@@ -624,7 +631,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     // the tile address of this step depends (through an empty asm) on the accumulators of the previous step: the reads cannot be hoisted ahead of it, which the scheduler
                     // otherwise does for the whole unrolled loop and spills
                     int dd = d;
-                    asm volatile("" : "+v"(dd), "+v"(accd[tg]), "+v"(accd[tg + 1]), "+v"(O[tg]), "+v"(O[tg + 1]));
+                    L32_DEP_BARRIER(dd, accd[tg], accd[tg + 1], O[tg], O[tg + 1]);
 #pragma unroll
                     for (int t = tg; t < tg + 2; ++t) {
                         const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + dd]);
@@ -655,7 +662,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     // the tile address of this step depends (through an empty asm) on the accumulators of the previous step: the reads cannot be hoisted ahead of it, which the scheduler
                     // otherwise does for the whole unrolled loop and spills
                     int dd = d;
-                    asm volatile("" : "+v"(dd), "+v"(accd[tg]), "+v"(accd[tg + 1]), "+v"(O[tg]), "+v"(O[tg + 1]));
+                    L32_DEP_BARRIER(dd, accd[tg], accd[tg + 1], O[tg], O[tg + 1]);
 #pragma unroll
                     for (int t = tg; t < tg + 2; ++t) {
                         const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + dd]);
