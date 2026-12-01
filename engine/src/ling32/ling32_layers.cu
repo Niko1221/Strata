@@ -564,7 +564,10 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
     constexpr int LD = HD + 1, NW = HD / 32, HH = HD / 2;
     const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
     extern __shared__ float dyn[];
-    float* kE_s = dyn;
+    // blockIdx.y is always 0 (the grid is H x 1); the compiler does not know it, so every shared-memory address below is ONE unknown base plus a constant (immediate ds offsets).  With a constant base it
+    // materialised hundreds of distinct address registers, hoisted them out of the chunk loop and spilled them (3.3 KB of scratch per lane).
+    const int zb = static_cast<int>(blockIdx.y) * 4096;
+    float* kE_s = dyn + zb;
     float* qE_s = kE_s + CH * LD;
     float* k_s = qE_s + CH * LD;
     float* vc_s = k_s + CH * LD;
