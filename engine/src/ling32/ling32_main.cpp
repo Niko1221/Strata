@@ -175,6 +175,7 @@ struct RunOpts {
     int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     bool mla_kernel_set = false;        // --mla-kernel given on the command line (else a reserved context of 64K+ picks the tensor-core split kernel where it exists)
     int mla_kernel = 1;                // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
+    bool latent_set = false;           // --latent given (else gfx11 / gfx12 builds default to the pre-split f16x2 cache and the WMMA kernel)
     LatentFmt latent = LatentFmt::F32; // --latent f32|f16|q8 (default f32, the exact cache; q8 = int8 + fp16 block scales, 672 B per position and layer)
     int age_recent = 0;                // --age-mix N: the newest N positions exact, older ones rounded by --latent-emul (study)
     int emul_lat = 0, emul_pe = 0;     // --latent-emul lat=q8,pe=f16: study rounding of an fp32 cache (ling32_latent.hpp)
@@ -383,7 +384,7 @@ int cmd_plan(const RunOpts& o) {
     for (int r : {1, 23, 50, 71, 125, 178, 256, 512}) std::printf("  prefix of %3d ranks: %7.3f GiB\n", r, rt.bytes_of_ranks(r) / kGiB);
     const TierSizes sz = make_sizes(f, o);
     std::printf("engine sizes: trunk %.2f GiB, latent cache %s %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, latent_name(o.latent), sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
-    for (LatentFmt lf : {LatentFmt::F32, LatentFmt::F16, LatentFmt::Q8}) {   // the cache at every precision (per position of all MLA layers, and at this ctx)
+    for (LatentFmt lf : {LatentFmt::F32, LatentFmt::F16, LatentFmt::Q8, LatentFmt::F16X2}) {   // the cache at every precision (per position of all MLA layers, and at this ctx)
         RunOpts ol = o;
         ol.latent = lf;
         const TierSizes sl = make_sizes(f, ol);
@@ -727,6 +728,17 @@ int cmd_run(const RunOpts& o) {
     eo.tier_grouped = o.tier_grouped || std::getenv("STRATA_L32_TIER_GROUPED") != nullptr;
     eo.capture = !o.layer_out.empty();
     eo.latent = o.latent;
+#if defined(STRATA_USE_HIP)
+    // AMD gfx11 / gfx12: the default MLA cache is the pre-split fp16 hi / lo planes (same bytes as fp32, fp32-class accuracy) read by the WMMA kernel: 1.8x (gfx1151) to 3x (gfx1201) faster
+    // attention than the scalar fp32 kernel at long context, golden-neutral (P8-LONGCTX-RESULTS.md).  --latent f32 selects the scalar kernel, --exact too.
+    if (!o.latent_set && o.latent == LatentFmt::F32 && o.mla_kernel > 0) {
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            eo.latent = LatentFmt::F16X2;
+            std::printf("MLA cache: f16x2 (pre-split fp16 planes, WMMA kernel); --latent f32 for the scalar fp32 kernel\n");
+        }
+    }
+#endif
     eo.emul_lat = o.emul_lat;
     eo.emul_pe = o.emul_pe;
     eo.age_recent = o.age_recent;
@@ -1150,6 +1162,7 @@ int cmd_run(const RunOpts& o) {
                 if (part == "lat32") { e2.latent = LatentFmt::F32; e2.emul_lat = e2.emul_pe = 0; }
                 else if (part == "lat16") e2.latent = LatentFmt::F16;
                 else if (part == "latq8") e2.latent = LatentFmt::Q8;
+                else if (part == "latw") e2.latent = LatentFmt::F16X2;   // pre-split fp16 hi / lo planes (AMD)
                 else if (part.rfind("age", 0) == 0 && part.size() > 3 && std::isdigit(static_cast<unsigned char>(part[3]))) e2.age_recent = std::atoi(part.c_str() + 3);   // age512: the newest 512 positions exact, older ones through the el- / ep- rounding of the same config
                 else if (part == "mlasimt") e2.mla_kernel = 1;   // decode / verify MLA kernel: scalar fp32 (the default) or the tensor-core split (about fp32 accuracy; a different summation order)
                 else if (part == "mlatc") e2.mla_kernel = 2;
@@ -1511,7 +1524,7 @@ int main(int argc, char** argv) {
         else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
-        else if (a == "--latent") { const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8, not '%s'\n", v.c_str()); return 2; } }
+        else if (a == "--latent") { o.latent_set = true; const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8|f16x2, not '%s'\n", v.c_str()); return 2; } }
         else if (a == "--age-mix") o.age_recent = std::atoi(nx().c_str());
         else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) { std::fprintf(stderr, "strata-ling32: --latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '%s'\n", v.c_str()); return 2; } }
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : (v == "tc" || v == "expanded") ? 2 : v == "tcfast" ? 3 : 0; o.mla_expanded = v == "expanded"; }

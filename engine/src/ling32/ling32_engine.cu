@@ -355,7 +355,10 @@ struct Ling32Engine::StageCtx {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
-        if (o.latent == LatentFmt::Q8 && o.mla_kernel <= 0) { err = "the Q8 latent cache needs the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
+        if ((o.latent == LatentFmt::Q8 || o.latent == LatentFmt::F16X2) && o.mla_kernel <= 0) { err = "the Q8 / f16x2 latent caches need the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
+#if !defined(STRATA_USE_HIP)
+        if (o.latent == LatentFmt::F16X2) { err = "--latent f16x2 is the AMD WMMA kernel's cache format (gfx11 / gfx12 builds only)"; return false; }
+#endif
         if (o.mla_kernel > 0) {
             mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_kernel);
             if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA error %s at %d: %s\n", #x, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
@@ -178,7 +179,8 @@ int main(int argc, char** argv) {
     std::printf("%-8s %-4s %6s %-22s %9s %10s %9s\n", "ctx", "fmt", "split", "plan", "ms/call", "cache MB", "GB/s");
     const int maxctx = *std::max_element(ctxs.begin(), ctxs.end());
     for (const std::string& fmt : fmts) {
-        const size_t row_bytes = fmt == "f32" ? W * 4 : fmt == "f16" ? W * 2 : R + (R / 32) * 2 + P * 2;
+        const size_t row_bytes = (fmt == "f32" || fmt == "f16x2") ? W * 4 : fmt == "f16" ? W * 2 : R + (R / 32) * 2 + P * 2;
+        std::mt19937 rng(77);   // the same rows for every format: the f16x2 / f16 / q8 caches are built from the fp32 values of the f32 one
         void* dc = nullptr;
         if (cudaMalloc(&dc, row_bytes * maxctx) != cudaSuccess) { std::printf("%s: %zu MB cache does not fit (free %zu MB)\n", fmt.c_str(), row_bytes * maxctx >> 20, fr >> 20); cudaGetLastError(); continue; }
         // fill with scaled gaussians in chunks of 4096 rows
@@ -188,7 +190,17 @@ int main(int argc, char** argv) {
                 const int n = std::min(4096, maxctx - r0);
                 for (size_t i = 0; i < static_cast<size_t>(n) * W; ++i) rows[i] = nd(rng) * sq;
                 if (fmt == "f32") CK(cudaMemcpy(static_cast<char*>(dc) + static_cast<size_t>(r0) * W * 4, rows.data(), static_cast<size_t>(n) * W * 4, cudaMemcpyHostToDevice));
-                else if (fmt == "f16") {
+                else if (fmt == "f16x2") {   // row = [hi[576] | lo[576]], hi = fp16(x), lo = fp16((x - hi) * 2048)
+                    std::vector<__half> h(static_cast<size_t>(n) * 2 * W);
+                    for (int r = 0; r < n; ++r)
+                        for (int i = 0; i < W; ++i) {
+                            const float x = rows[static_cast<size_t>(r) * W + i];
+                            const __half hi = __float2half_rn(x);
+                            h[static_cast<size_t>(r) * 2 * W + i] = hi;
+                            h[static_cast<size_t>(r) * 2 * W + W + i] = __float2half_rn((x - __half2float(hi)) * 2048.0f);
+                        }
+                    CK(cudaMemcpy(static_cast<char*>(dc) + static_cast<size_t>(r0) * W * 4, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+                } else if (fmt == "f16") {
                     std::vector<__half> h(static_cast<size_t>(n) * W);
                     for (size_t i = 0; i < h.size(); ++i) h[i] = __float2half(rows[i]);
                     CK(cudaMemcpy(static_cast<char*>(dc) + static_cast<size_t>(r0) * W * 2, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
@@ -226,7 +238,7 @@ int main(int argc, char** argv) {
                     a.lat_scales = base + static_cast<size_t>(maxctx) * R; a.scale_stride = R / 32;
                     a.pe = base + static_cast<size_t>(maxctx) * (R + (R / 32) * 2); a.pe_stride = P;
                 } else {
-                    a.lat = dc; a.type = fmt == "f32" ? MlaCacheType::kF32 : MlaCacheType::kF16; a.lat_stride = W;
+                    a.lat = dc; a.type = fmt == "f32" ? MlaCacheType::kF32 : fmt == "f16x2" ? MlaCacheType::kF16x2 : MlaCacheType::kF16; a.lat_stride = fmt == "f16x2" ? 2 * W : W;
                 }
                 a.kv_base_dev = dpos; a.max_kv = ctx; a.bit_exact_per_query = true;
                 a.out = dctx; a.out_tok = static_cast<int64_t>(H) * R; a.out_head = R;
@@ -265,10 +277,24 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < 10; ++r) CK(mla_latent_attn(a, 0));
                 CK(cudaDeviceSynchronize());
                 const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() / 10.0;
-                std::vector<float> hout(static_cast<size_t>(H) * R);
+                std::vector<float> hout(static_cast<size_t>(ntok) * H * R);
                 CK(cudaMemcpy(hout.data(), dctx, hout.size() * 4, cudaMemcpyDeviceToHost));
+                {   // relative L2 error of every token of the call against the f32 cache of the same data (the f32 row of the same ctx / ntok runs first)
+                    static std::vector<std::pair<std::pair<int, int>, std::vector<float>>> refs;
+                    const std::pair<int, int> key(ctx, ntok);
+                    if (fmt == "f32") { refs.erase(std::remove_if(refs.begin(), refs.end(), [&](const auto& e) { return e.first == key; }), refs.end()); refs.push_back({key, hout}); }
+                    else for (const auto& e : refs) if (e.first == key) {
+                        double worst = 0;
+                        for (int tk = 0; tk < ntok; ++tk) {
+                            double n2 = 0, d2 = 0;
+                            for (size_t i = 0; i < static_cast<size_t>(H) * R; ++i) { const double dd = hout[tk * H * R + i] - e.second[tk * H * R + i]; n2 += dd * dd; d2 += static_cast<double>(e.second[tk * H * R + i]) * e.second[tk * H * R + i]; }
+                            worst = std::max(worst, std::sqrt(n2 / std::max(d2, 1e-30)));
+                        }
+                        std::printf("          rel L2 error vs the f32 cache (worst token of %d): %.3e\n", ntok, worst);
+                    }
+                }
                 double chk = 0;
-                for (float v : hout) chk += std::fabs(v);   // a launch that did nothing leaves the zeros memset below: caught here
+                for (size_t i = 0; i < static_cast<size_t>(H) * R; ++i) chk += std::fabs(hout[i]);   // a launch that did nothing leaves the zeros memset below: caught here
                 std::printf("%-8d %-4s %6d %-22s %9.4f %10.1f %9.1f   (mean %.4f ms, host wall of 10 calls %.4f ms = %.1f GB/s)  sum|ctx| %.4f\n", ctx, fmt.c_str(), p.n_split, pl, best, mb, mb / best, sum / reps, wall_ms, mb / wall_ms, chk);
                 cudaEventDestroy(e0); cudaEventDestroy(e1);
             }

@@ -823,6 +823,23 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
         }
         return;
     }
+    if (fmt == 3) {   // pre-split fp16 planes (LatentFmt::F16X2): row = [hi[W] | lo[W]], hi = fp16(x), lo = fp16((x - hi) * 2048)
+        __half* row = static_cast<__half*>(cache) + static_cast<size_t>(pos) * 2 * W;
+        auto put = [&](int i, float v) {
+            const __half hi = __float2half_rn(v);
+            row[i] = hi;
+            row[W + i] = __float2half_rn((v - __half2float(hi)) * 2048.0f);
+        };
+        for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) put(i, cr[i] * r * ln[i]);
+        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+            float c, s;
+            rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
+            const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
+            put(kv_lora + 2 * j, xe * c - xo * s);
+            put(kv_lora + 2 * j + 1, xo * c + xe * s);
+        }
+        return;
+    }
     if (fmt == 0 && emul_lat >= 8) {   // study: Hadamard rotation (blocks of 128 / 512) before the block quantisation; the cache holds the rotated-quantised-unrotated values (the same numbers a rotated query would see)
         __shared__ float rv[512], rsc[16];
         const int n = emul_lat == 8 ? 128 : 512, bs = emul_lat == 10 ? 128 : 32;
@@ -1696,7 +1713,9 @@ static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const flo
     a.n_head = H; a.n_tok = N; a.R = kv_lora; a.P = rope; a.scale = scale;
     a.q_abs = qabs; a.qa_tok = static_cast<int64_t>(H) * kv_lora; a.qa_head = kv_lora;
     a.q_rope = q + nope; a.qr_tok = static_cast<int64_t>(H) * (nope + rope); a.qr_head = nope + rope;
-    if (fmt == LatentFmt::Q8) {   // three planes in one allocation (ling32_latent.hpp): int8 c_lat, fp16 block scales, fp16 k_pe
+    if (fmt == LatentFmt::F16X2) {   // pre-split fp16 planes, AMD WMMA kernel
+        a.lat = cache; a.type = sk::MlaCacheType::kF16x2; a.lat_stride = 2 * (kv_lora + rope);
+    } else if (fmt == LatentFmt::Q8) {   // three planes in one allocation (ling32_latent.hpp): int8 c_lat, fp16 block scales, fp16 k_pe
         const LatentQ8Planes pl = latent_q8_planes(const_cast<void*>(cache), max_ctx, kv_lora, rope);
         a.lat = pl.lat; a.type = sk::MlaCacheType::kQ8_0; a.lat_stride = kv_lora;
         a.lat_scales = pl.scales; a.scale_stride = kv_lora / 32;

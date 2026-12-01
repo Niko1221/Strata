@@ -14,21 +14,23 @@
 
 namespace strata::ling32 {
 
-enum class LatentFmt : int { F32 = 0, F16 = 1, Q8 = 2 };
+enum class LatentFmt : int { F32 = 0, F16 = 1, Q8 = 2, F16X2 = 3 };   // F16X2: fp32-class values as two fp16 planes (hi, lo / 2^-11), same bytes as F32, AMD WMMA kernel only
 
-inline const char* latent_name(LatentFmt f) { return f == LatentFmt::F32 ? "f32" : f == LatentFmt::F16 ? "f16" : "q8"; }
+inline const char* latent_name(LatentFmt f) { return f == LatentFmt::F32 ? "f32" : f == LatentFmt::F16 ? "f16" : f == LatentFmt::F16X2 ? "f16x2" : "q8"; }
 
 inline bool latent_parse(const std::string& s, LatentFmt* out) {
     if (s == "f32" || s == "fp32") { *out = LatentFmt::F32; return true; }
     if (s == "f16" || s == "fp16") { *out = LatentFmt::F16; return true; }
     if (s == "q8" || s == "q8_0") { *out = LatentFmt::Q8; return true; }
+    if (s == "f16x2") { *out = LatentFmt::F16X2; return true; }
     return false;
 }
 
 // bytes of one cached position of one MLA layer
 inline size_t latent_row_bytes(LatentFmt f, int kv_lora = 512, int rope = 64) {
     switch (f) {
-        case LatentFmt::F32: return static_cast<size_t>(kv_lora + rope) * 4;
+        case LatentFmt::F32:
+        case LatentFmt::F16X2: return static_cast<size_t>(kv_lora + rope) * 4;
         case LatentFmt::F16: return static_cast<size_t>(kv_lora + rope) * 2;
         case LatentFmt::Q8: return static_cast<size_t>(kv_lora) + static_cast<size_t>(kv_lora / 32) * 2 + static_cast<size_t>(rope) * 2;
     }
