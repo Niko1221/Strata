@@ -2,7 +2,7 @@
 // H = 32, R = 512, P = 64 (Ling-3.2-Air); one layer's cache of `ctx` positions, position in a device scalar like the engine's graph; the decoded token sits at the last slot, so
 // every cached row is read.  Prints ms per call, the cache bytes it must read, the effective GB/s, and the chunk count / kernel the planner chose.
 //   mla_latent_attn_long [--ctx 4096,16384,...] [--fmt f32,f16,q8] [--split N[,N...]] [--mode simt|tc] [--reps N] [--sinks]
-// --split overrides the chunk count (0 = the planner's own).  The time of one layer; a decode token runs 7 of them (8 with the MTP layer).
+// --ntok N: N tokens per call (a verify batch), bit-exact per-query chunking like the engine; the time is the whole call.  --split overrides the chunk count (0 = the planner's own).  The time of one layer; a decode token runs 7 of them (8 with the MTP layer).
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "ling32/ling32_kernels.hpp"
 
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
     std::vector<int> splits = {0};
     std::vector<std::string> fmts = {"f32", "f16", "q8"};
     bool tc = false;
-    int reps = 50;
+    int reps = 50, ntok = 1;   // --ntok N: a verify batch of N tokens (N <= 16), one block per token and head tile like the engine
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) ctxs = parse_list(argv[++i]);
@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
         else if (a == "--fmt" && i + 1 < argc) { fmts.clear(); std::string s = argv[++i], t; for (char c : s + ",") { if (c == ',') { if (!t.empty()) fmts.push_back(t); t.clear(); } else t += c; } }
         else if (a == "--mode" && i + 1 < argc) tc = std::string(argv[++i]) == "tc";
         else if (a == "--reps" && i + 1 < argc) reps = std::atoi(argv[++i]);
+        else if (a == "--ntok" && i + 1 < argc) ntok = std::max(1, std::min(16, std::atoi(argv[++i])));
     }
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -165,12 +166,12 @@ int main(int argc, char** argv) {
     const float sq = std::sqrt(10.0f / (scale * std::sqrt(static_cast<float>(W))));
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> hq(static_cast<size_t>(H) * QW), hqa(static_cast<size_t>(H) * R);
+    std::vector<float> hq(static_cast<size_t>(16) * H * QW), hqa(static_cast<size_t>(16) * H * R);
     for (auto& v : hq) v = nd(rng) * sq;
     for (auto& v : hqa) v = nd(rng) * sq;
     float *dq, *dqa, *dctx, *dws;
     int* dpos;
-    CK(cudaMalloc(&dq, hq.size() * 4)); CK(cudaMalloc(&dqa, hqa.size() * 4)); CK(cudaMalloc(&dctx, static_cast<size_t>(H) * R * 4));
+    CK(cudaMalloc(&dq, hq.size() * 4)); CK(cudaMalloc(&dqa, hqa.size() * 4)); CK(cudaMalloc(&dctx, static_cast<size_t>(16) * H * R * 4));
     CK(cudaMalloc(&dws, 256u << 20)); CK(cudaMalloc(&dpos, 4));
     CK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dqa, hqa.data(), hqa.size() * 4, cudaMemcpyHostToDevice));
@@ -215,7 +216,7 @@ int main(int argc, char** argv) {
         for (int ctx : ctxs) {
             for (int ns : splits) {
                 MlaLatentArgs a;
-                a.n_head = H; a.n_tok = 1; a.R = R; a.P = P; a.scale = scale;
+                a.n_head = H; a.n_tok = ntok; a.R = R; a.P = P; a.scale = scale;
                 a.q_abs = dqa; a.qa_tok = static_cast<int64_t>(H) * R; a.qa_head = R;
                 a.q_rope = dq + NOPE; a.qr_tok = static_cast<int64_t>(H) * QW; a.qr_head = QW;
                 if (fmt == "q8") {
@@ -234,9 +235,9 @@ int main(int argc, char** argv) {
                 a.workspace = dws; a.workspace_bytes = 256u << 20;
                 MlaLatentPlan p;
                 if (mla_latent_plan(a, &p) != cudaSuccess) { std::printf("%-8d %-4s plan failed\n", ctx, fmt.c_str()); continue; }
-                const int pos0 = ctx - 1;
+                const int pos0 = ctx - ntok;   // the last token of the batch sees all ctx slots
                 CK(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice));
-                CK(cudaMemset(dctx, 0, static_cast<size_t>(H) * R * 4));
+                CK(cudaMemset(dctx, 0, static_cast<size_t>(16) * H * R * 4));
                 cudaEvent_t e0, e1;
                 cudaEventCreate(&e0); cudaEventCreate(&e1);
                 for (int i = 0; i < 3; ++i) CK(mla_latent_attn(a, 0));
