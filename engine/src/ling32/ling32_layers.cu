@@ -713,17 +713,21 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
 }
 
+int g_kda_chunk_force = 0;
+
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
               const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap) {
     if (chunked && N > 1 && !snap) {
-        constexpr int CH = 32;
-        auto launch = [&](auto kern, int HDv) {
-            const size_t smem = (5ull * CH * (HDv + 1) + 2ull * CH * CH + CH + HDv) * sizeof(float);
-            cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+        // chunk length by the device: the 32-token tiles of head dim 128 need ~91 KiB of dynamic shared memory, the 16-token ones ~44 KiB
+        auto smem_for = [&](int CHv, int HDv) { return (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float); };
+        const int ch = g_kda_chunk_force ? g_kda_chunk_force : (smem_for(32, hd) + 256 <= static_cast<size_t>(device_smem_optin()) ? 32 : 16);
+        auto run = [&](auto kern, int HDv, size_t smem) {
+            set_dyn_smem(kern, smem, 160, "kda_chunk_kernel (chunk-parallel KDA)");
             kern<<<H, HDv, smem, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H);
+            check_cuda(cudaGetLastError(), "kda_chunk_kernel launch");
         };
-        if (hd == 128) launch(kda_chunk_kernel<128, CH>, 128);
-        else if (hd == 64) launch(kda_chunk_kernel<64, CH>, 64);
+        if (hd == 128) { if (ch == 32) run(kda_chunk_kernel<128, 32>, 128, smem_for(32, 128)); else run(kda_chunk_kernel<128, 16>, 128, smem_for(16, 128)); }
+        else if (hd == 64) { if (ch == 32) run(kda_chunk_kernel<64, 32>, 64, smem_for(32, 64)); else run(kda_chunk_kernel<64, 16>, 64, smem_for(16, 64)); }
         else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
         return;
     }

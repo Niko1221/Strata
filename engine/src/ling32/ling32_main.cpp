@@ -1307,6 +1307,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
+        else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
         else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());

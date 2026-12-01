@@ -14,7 +14,43 @@ struct ExpertDesc {
 };
 }  // namespace strata::ling32
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 namespace strata::ling32::gpu {
+
+// ---- device limits and loud failures (a sticky error from a failed attribute call used to surface much later as silently wrong results)
+inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
+#if defined(STRATA_USE_HIP)
+    return 64 * 1024;
+#else
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int v = cache[dev & 63].load();
+    if (v > 0) return v;
+    int x = 0;
+    if (cudaDeviceGetAttribute(&x, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || x <= 0) { cudaGetLastError(); x = 48 * 1024; }
+    cache[dev & 63].store(x);
+    return x;
+#endif
+}
+inline void check_cuda(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "ling32: %s failed: %s\n", what, cudaGetErrorString(e));
+        std::abort();
+    }
+}
+// dynamic shared memory above 48 KiB needs an opt-in per kernel; total = dynamic + the kernel's static shared bytes
+template <class F>
+inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const char* what) {
+    if (dyn_bytes + static_bytes > static_cast<size_t>(device_smem_optin())) {
+        std::fprintf(stderr, "ling32: %s needs %zu bytes of shared memory per block, this device allows %d\n", what, dyn_bytes + static_bytes, device_smem_optin());
+        std::abort();
+    }
+    check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
+}
+extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
 // Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
 struct DeviceGuard {

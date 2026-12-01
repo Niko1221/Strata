@@ -235,6 +235,48 @@ int main(int argc, char** argv) {
             cudaFree(dW); cudaFree(di); cudaFree(dx);
         }
     }
+    {   // chunk-parallel KDA (the 32- and the 16-token chunk forms, the latter is what a card with 64 KiB of shared memory runs) against the sequential recurrence; N = 40 is no multiple of either chunk
+        for (int hd : {64, 128}) {
+            const int H = 2, N = 40, C = H * hd;
+            std::mt19937 rng(7 + hd);
+            auto rnd = [&](size_t n, float lo, float hi) {
+                std::vector<float> v(n);
+                for (auto& x : v) x = lo + (hi - lo) * ((rng() & 0xFFFF) / 65535.0f);
+                return v;
+            };
+            const float ks = 1.0f / std::sqrt(static_cast<float>(hd));
+            const auto qn = rnd(size_t(N) * C, -ks, ks), kn = rnd(size_t(N) * C, -ks, ks), vc = rnd(size_t(N) * C, -1.f, 1.f), fr = rnd(size_t(N) * C, -1.f, 1.f), gr = rnd(size_t(N) * C, -1.f, 1.f);
+            const auto br = rnd(size_t(N) * H, -1.f, 1.f), Al = rnd(H, -1.f, 0.f), db = rnd(C, -0.5f, 0.5f), on = rnd(hd, 0.5f, 1.5f), S0 = rnd(size_t(H) * hd * hd, -0.05f, 0.05f);
+            float *dq = dev(qn), *dk = dev(kn), *dv = dev(vc), *df = dev(fr), *dg = dev(gr), *dbeta = dev(br), *dA = dev(Al), *ddb = dev(db), *don = dev(on), *dout, *dS;
+            CK(cudaMalloc(&dout, size_t(N) * C * 4));
+            CK(cudaMalloc(&dS, S0.size() * 4));
+            auto ck = [&](cudaError_t e, const char* what) {
+                if (e != cudaSuccess) check(false, std::string("chunk-parallel KDA test: ") + what + ": " + cudaGetErrorString(e));
+            };
+            auto run = [&](bool chunked, int force, std::vector<float>& o, std::vector<float>& st) {
+                g_kda_chunk_force = force;
+                ck(cudaMemcpy(dS, S0.data(), S0.size() * 4, cudaMemcpyHostToDevice), "upload of the state");
+                kda_step(dS, dq, dk, dv, df, C, dg, C, dbeta, dA, ddb, don, -5.0f, 1e-6f, dout, N, H, hd, chunked, 0, nullptr);
+                ck(cudaDeviceSynchronize(), "kda_step");
+                ck(cudaGetLastError(), "kda_step launch");
+                o = host(dout, size_t(N) * C);
+                st = host(dS, S0.size());
+            };
+            std::vector<float> o_ref, s_ref, o32, s32, o16, s16;
+            run(false, 0, o_ref, s_ref);
+            run(true, 32, o32, s32);
+            run(true, 16, o16, s16);
+            g_kda_chunk_force = 0;
+            auto relerr = [](const std::vector<float>& x, const std::vector<float>& y) {
+                double num = 0, den = 0;
+                for (size_t i = 0; i < x.size(); ++i) { num = std::fmax(num, std::fabs(double(x[i]) - y[i])); den += double(y[i]) * y[i]; }
+                return num / (std::sqrt(den / x.size()) + 1e-30);
+            };
+            const double e32 = std::fmax(relerr(o32, o_ref), relerr(s32, s_ref)), e16 = std::fmax(relerr(o16, o_ref), relerr(s16, s_ref));
+            check(e32 < 2e-4 && e16 < 2e-4, "chunk-parallel KDA hd " + std::to_string(hd) + ", N=40: 32-token chunks max rel error " + std::to_string(e32) + ", 16-token chunks " + std::to_string(e16) + " (outputs and state vs the sequential recurrence)");
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(df); cudaFree(dg); cudaFree(dbeta); cudaFree(dA); cudaFree(ddb); cudaFree(don); cudaFree(dout); cudaFree(dS);
+        }
+    }
     std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
