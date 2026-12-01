@@ -130,7 +130,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
     bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
-    int gen = 0, ctx = 8192, chunk = 1024, device = 0, topk = 64;
+    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (4096 from 70 GiB, 2048 from 30 GiB, else 1024)
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
     int top_k = 0;
@@ -143,6 +143,7 @@ struct RunOpts {
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
     bool fuse_router = true;            // --no-fuse-router
+    bool kda_par = true;                // --no-kda-par
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
@@ -591,6 +592,7 @@ int cmd_run(const RunOpts& o) {
     eo.cuda_graph = o.graph;
     eo.dual_stream = !o.no_dual;
     eo.fuse_router = o.fuse_router;
+    eo.kda_par = o.kda_par;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
@@ -1311,7 +1313,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-fuse-router") o.fuse_router = false;
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--no-kda-par") o.kda_par = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1387,6 +1390,13 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
+    if (o.chunk == 0) {   // prefill chunk by the card: the grouped-expert tiles are filled better the more tokens a chunk holds, the activations cost ~0.6 MB per token
+        cudaDeviceProp dp{};
+        double gib = 24.0;
+        if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
+        cudaGetLastError();
+        o.chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;
+    }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
@@ -1396,6 +1406,6 @@ int main(int argc, char** argv) {
                      "       strata-ling32 --model FILE --jobs jobs.jsonl --out DIR [--topk 64] [--lookahead --lookahead-json F]\n");
         return 2;
     }
-    if (o.chunk < 1 || o.chunk > 1024) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..1024\n"); return 2; }
+    if (o.chunk < 1 || o.chunk > 4096) { std::fprintf(stderr, "strata-ling32: --chunk must be 1..4096\n"); return 2; }
     return cmd_run(o);
 }

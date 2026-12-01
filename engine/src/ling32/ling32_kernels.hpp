@@ -110,7 +110,9 @@ void kda_step_fused(float* S, const float* proj, int proj_stride, const float* q
                     const float* b_proj = nullptr, const float* hvec = nullptr, int Dm = 0);   // b_proj != nullptr (N == 1): beta_raw is computed inside (row h of b_proj . hvec), bit-identical to gemv_f32
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int f_stride, const float* g_raw, int g_stride, const float* beta_raw,
               const float* A_log, const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s,
-              float* snap = nullptr);
+              float* snap = nullptr, float* scratch = nullptr, size_t scratch_floats = 0);
+// scratch (chunk-parallel form, N > 1, no snap): the state-independent part of every chunk is computed by one block per (head, chunk) into it (kda_chunk_scratch_floats(N, H, hd) floats), then a sequential kernel walks the chunks; same numbers as the one-kernel form (nullptr)
+size_t kda_chunk_scratch_floats(int N, int H, int hd);
 // snap (speculative verify, N > 1, sequential recurrence only): [N - 1][H*hd*hd] receives S after token t for t = 0 .. N - 2 (S itself ends after token N - 1)
 // chunked: N > 1 tokens go through the chunk-parallel float32 form (32-token chunks), more accurate than the sequential recurrence on long prompts; N == 1 is always the exact one-step recurrence
 

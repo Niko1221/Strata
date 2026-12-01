@@ -6,6 +6,7 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -349,6 +350,179 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
                 out[tok * C + h * HD + v] = o * r * o_norm[v] * sigmoidf(g_raw[tok * gs + h * HD + v]);
             }
         }
+#pragma unroll
+        for (int d = 0; d < HD; ++d) {
+            float acc = eGl[d] * s[d];
+#pragma unroll
+            for (int i = 0; i < CH; ++i)
+                if (i < c) acc += k_s[i * LD + d] * U[i];
+            s[d] = acc;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
+}
+
+// ------------------------------------------------------------------------------------------------ chunk-parallel KDA in two kernels (same arithmetic as kda_chunk_kernel)
+// Everything of a chunk that does not depend on the state S (the cumulative gate, the A / Aq matrices, the k e^G, q e^G and k e^(Gl - G) tiles, beta, e^Gl) is computed by one block per
+// (head, chunk) and stored in a scratch buffer: 32 heads x (N / CH) blocks instead of 32 blocks.  The second kernel walks the chunks of a head in order: U, the outputs (the 32 row norms
+// reduced together instead of one by one: the same warp_sum / cross-warp sum per row), and the state update.
+template <int HD, int CH>
+constexpr size_t kda_chunk_scr_floats() { return 3ull * CH * HD + 2ull * CH * CH + CH + HD; }
+
+template <int HD, int CH>
+__global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ f_raw, int fs, const float* __restrict__ beta_raw,
+                                                           const float* __restrict__ A_log, const float* __restrict__ dt_bias, float lower_bound, int N, int H, float* __restrict__ scr) {
+    constexpr int LD = HD + 1;
+    const int h = blockIdx.x, ci = blockIdx.y, v = threadIdx.x, C = H * HD;
+    const int s0 = ci * CH, c = min(CH, N - s0);
+    extern __shared__ float dyn[];
+    float* k_s = dyn;
+    float* q_s = k_s + CH * LD;
+    float* G_s = q_s + CH * LD;
+    float* kE_s = G_s + CH * LD;
+    float* qE_s = kE_s + CH * LD;
+    float* A_s = qE_s + CH * LD;
+    float* Aq_s = A_s + CH * CH;
+    float* b_s = Aq_s + CH * CH;
+    float* eGl = b_s + CH;
+    const float a_exp = expf(A_log[h]);
+    float run = 0.0f;
+#pragma unroll
+    for (int t = 0; t < CH; ++t) {
+        if (t < c) {
+            const size_t tok = static_cast<size_t>(s0 + t);
+            k_s[t * LD + v] = kn[tok * C + h * HD + v];
+            q_s[t * LD + v] = qn[tok * C + h * HD + v];
+            run += lower_bound * sigmoidf(a_exp * (f_raw[tok * fs + h * HD + v] + dt_bias[h * HD + v]));
+            G_s[t * LD + v] = run;
+        }
+    }
+    if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
+    __syncthreads();
+    for (int p = v; p < c * c; p += HD) {
+        const int t = p / c, i = p % c;
+        if (i > t) continue;
+        float a = 0.0f, aq = 0.0f;
+        for (int d = 0; d < HD; ++d) {
+            const float kk = k_s[i * LD + d] * expf(G_s[t * LD + d] - G_s[i * LD + d]);
+            a += k_s[t * LD + d] * kk;
+            aq += q_s[t * LD + d] * kk;
+        }
+        A_s[t * CH + i] = (i < t) ? a : 0.0f;
+        Aq_s[t * CH + i] = aq;
+    }
+    __syncthreads();
+    {
+        const float Gl = G_s[(c - 1) * LD + v];
+        eGl[v] = expf(Gl);
+        for (int t = 0; t < c; ++t) {
+            const float e = expf(G_s[t * LD + v]), kv = k_s[t * LD + v];
+            kE_s[t * LD + v] = kv * e;
+            qE_s[t * LD + v] = q_s[t * LD + v] * e;
+            k_s[t * LD + v] = kv * expf(Gl - G_s[t * LD + v]);
+        }
+    }
+    __syncthreads();
+    float* dst = scr + (static_cast<size_t>(ci) * H + h) * kda_chunk_scr_floats<HD, CH>();
+    for (int t = 0; t < c; ++t) {
+        dst[t * HD + v] = kE_s[t * LD + v];
+        dst[CH * HD + t * HD + v] = qE_s[t * LD + v];
+        dst[2 * CH * HD + t * HD + v] = k_s[t * LD + v];
+    }
+    float* dA = dst + 3 * CH * HD;
+    for (int p = v; p < c * CH; p += HD) {   // rows t < c of A and Aq (columns i <= t are the written ones)
+        dA[p] = A_s[p];
+        dA[CH * CH + p] = Aq_s[p];
+    }
+    float* dB = dA + 2 * CH * CH;
+    if (v < c) dB[v] = b_s[v];
+    dB[CH + v] = eGl[v];
+}
+
+template <int HD, int CH>
+__global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S, const float* __restrict__ vc, const float* __restrict__ g_raw, int gs, const float* __restrict__ o_norm, float eps,
+                                                           float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
+    constexpr int LD = HD + 1, NW = HD / 32;
+    const int h = blockIdx.x, v = threadIdx.x, C = H * HD, w = v >> 5, lane = v & 31;
+    extern __shared__ float dyn[];
+    float* kE_s = dyn;
+    float* qE_s = kE_s + CH * LD;
+    float* k_s = qE_s + CH * LD;
+    float* A_s = k_s + CH * LD;
+    float* Aq_s = A_s + CH * CH;
+    float* b_s = Aq_s + CH * CH;
+    float* eGl = b_s + CH;
+    __shared__ float parts[CH * NW], ssv[CH];
+    float s[HD];
+    float* Sh = S + static_cast<size_t>(h) * HD * HD;
+#pragma unroll
+    for (int d = 0; d < HD; ++d) s[d] = Sh[static_cast<size_t>(d) * HD + v];
+    for (int ci = 0, s0 = 0; s0 < N; ++ci, s0 += CH) {
+        const int c = min(CH, N - s0);
+        const float* src = scr + (static_cast<size_t>(ci) * H + h) * kda_chunk_scr_floats<HD, CH>();
+#pragma unroll
+        for (int t = 0; t < CH; ++t)
+            if (t < c) {
+                kE_s[t * LD + v] = src[t * HD + v];
+                qE_s[t * LD + v] = src[CH * HD + t * HD + v];
+                k_s[t * LD + v] = src[2 * CH * HD + t * HD + v];
+            }
+        const float* sA = src + 3 * CH * HD;
+        for (int p = v; p < c * CH; p += HD) {
+            A_s[p] = sA[p];
+            Aq_s[p] = sA[CH * CH + p];
+        }
+        const float* sB = sA + 2 * CH * CH;
+        if (v < c) b_s[v] = sB[v];
+        eGl[v] = sB[CH + v];
+        __syncthreads();
+        float U[CH];
+#pragma unroll
+        for (int t = 0; t < CH; ++t) {
+            U[t] = 0.0f;
+            if (t < c) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int d = 0; d < HD; ++d) acc += kE_s[t * LD + d] * s[d];
+                float sub = 0.0f;
+#pragma unroll
+                for (int i = 0; i < t; ++i) sub += A_s[t * CH + i] * U[i];
+                const float bt = b_s[t];
+                const float vtt = vc[static_cast<size_t>(s0 + t) * C + h * HD + v];
+                U[t] = bt * (vtt - acc) - bt * sub;
+            }
+        }
+        float O[CH];
+#pragma unroll
+        for (int t = 0; t < CH; ++t) {
+            O[t] = 0.0f;
+            if (t < c) {
+                float o = 0.0f;
+#pragma unroll
+                for (int d = 0; d < HD; ++d) o += qE_s[t * LD + d] * s[d];
+#pragma unroll
+                for (int i = 0; i <= t; ++i) o += Aq_s[t * CH + i] * U[i];
+                O[t] = o;
+                const float wsum = warp_sum(o * o);
+                if (lane == 0) parts[t * NW + w] = wsum;
+            }
+        }
+        __syncthreads();
+        for (int t = w; t < c; t += NW) {   // the cross-warp sum of block_sum, per row
+            float r = lane < NW ? parts[t * NW + lane] : 0.0f;
+            r = warp_sum(r);
+            if (lane == 0) ssv[t] = r;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < CH; ++t)
+            if (t < c) {
+                const float r = 1.0f / sqrtf(ssv[t] / static_cast<float>(HD) + eps);
+                const size_t tok = static_cast<size_t>(s0 + t);
+                out[tok * C + h * HD + v] = O[t] * r * o_norm[v] * sigmoidf(g_raw[tok * gs + h * HD + v]);
+            }
 #pragma unroll
         for (int d = 0; d < HD; ++d) {
             float acc = eGl[d] * s[d];
@@ -993,7 +1167,30 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 int g_kda_chunk_force = 0;
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
-              const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap) {
+              const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap, float* scratch, size_t scratch_floats) {
+    if (chunked && N > 1 && !snap && scratch) {   // the two-kernel form: the state-independent part of every chunk in parallel, then the sequential walk
+        // chunk length by the device (see below): 32 where the 91 KiB of the pre kernel fit, else 16
+        const int ch = g_kda_chunk_force ? g_kda_chunk_force : ((5ull * 32 * (hd + 1) + 2ull * 32 * 32 + 32 + hd) * sizeof(float) + 256 <= static_cast<size_t>(device_smem_optin()) ? 32 : 16);
+        auto go = [&](auto pre, auto seq, int HDv, int CHv, size_t fl) {
+            const int nch = (N + CHv - 1) / CHv;
+            const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (3ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float);
+            const size_t static2 = (static_cast<size_t>(CHv) * (HDv / 32) + CHv) * sizeof(float);
+            if (static_cast<size_t>(nch) * H * fl > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
+            set_dyn_smem(pre, smem1, 0, "kda_chunk_pre_kernel");
+            set_dyn_smem(seq, smem2, static2, "kda_chunk_seq_kernel");
+            pre<<<dim3(H, nch), HDv, smem1, s>>>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch);
+            seq<<<H, HDv, smem2, s>>>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch);
+            check_cuda(cudaGetLastError(), "kda_chunk_pre / kda_chunk_seq launch");
+        };
+        if (hd == 128) {
+            if (ch == 32) go(kda_chunk_pre_kernel<128, 32>, kda_chunk_seq_kernel<128, 32>, 128, 32, kda_chunk_scr_floats<128, 32>());
+            else go(kda_chunk_pre_kernel<128, 16>, kda_chunk_seq_kernel<128, 16>, 128, 16, kda_chunk_scr_floats<128, 16>());
+        } else if (hd == 64) {
+            if (ch == 32) go(kda_chunk_pre_kernel<64, 32>, kda_chunk_seq_kernel<64, 32>, 64, 32, kda_chunk_scr_floats<64, 32>());
+            else go(kda_chunk_pre_kernel<64, 16>, kda_chunk_seq_kernel<64, 16>, 64, 16, kda_chunk_scr_floats<64, 16>());
+        } else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
+        return;
+    }
     if (chunked && N > 1 && !snap) {
         // chunk length by the device: the 32-token tiles of head dim 128 need ~91 KiB of dynamic shared memory, the 16-token ones ~44 KiB
         auto smem_for = [&](int CHv, int HDv) { return (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float); };
@@ -1011,6 +1208,11 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
     if (hd == 128) kda_step_kernel<128><<<H, 128, 0, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H, snap);
     else if (hd == 64) kda_step_kernel<64><<<H, 64, 0, s>>>(S, qn, kn, vc, f_raw, fs, g_raw, gs, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H, snap);
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
+}
+
+size_t kda_chunk_scratch_floats(int N, int H, int hd) {
+    const auto fl = [&](int CHv) { const size_t nch = (static_cast<size_t>(N) + CHv - 1) / CHv; return nch * H * (hd == 64 ? (CHv == 32 ? kda_chunk_scr_floats<64, 32>() : kda_chunk_scr_floats<64, 16>()) : (CHv == 32 ? kda_chunk_scr_floats<128, 32>() : kda_chunk_scr_floats<128, 16>())); };
+    return std::max(fl(32), fl(16));
 }
 
 void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, bool cache_f32,

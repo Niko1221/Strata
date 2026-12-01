@@ -51,6 +51,8 @@ struct Ling32Engine::StageCtx {
     float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
     int* ridx = nullptr;
     bool h_ready = false;           // the previous MoE layer's combine kernel already wrote this layer's input rmsnorm into h
+    float* kscr = nullptr;          // chunk-parallel KDA: the state-independent per-chunk tiles (kda_chunk_scratch_floats(Nmax))
+    size_t kscr_floats = 0;
     unsigned int* rcnt = nullptr;   // fused router: blocks-done counter (self-resetting)
     int* ids = nullptr;
     void* actp = nullptr;                       // routed-expert hidden: Q8Blk or float
@@ -198,6 +200,10 @@ struct Ling32Engine::StageCtx {
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
                   alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
+        if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
+            kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(Nmax), c.H, c.hd);
+            if (!cu(cudaMalloc(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float)), "cudaMalloc (KDA chunk scratch)", err)) return false;
+        }
         ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
         if (!ok) return false;
         ok = cu(cudaMalloc(&actp, N * c.top_k * c.I_moe * sizeof(float)), "cudaMalloc", err);
@@ -283,7 +289,7 @@ struct Ling32Engine::StageCtx {
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
-        f(ridx); f(rcnt); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
+        f(ridx); f(rcnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
@@ -349,7 +355,7 @@ struct Ling32Engine::StageCtx {
             gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len, fbeta ? K.b_proj : nullptr, h, D);
         } else {
             gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st, he, ext_len);
-            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn);
+            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn, kscr, kscr_floats);
         }
         mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);

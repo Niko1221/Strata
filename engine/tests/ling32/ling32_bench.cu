@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         for (const Shape sh : {Shape{20480, 2560, 8}, Shape{2560, 4096, 8}, Shape{6144, 2560, 8}}) {
             uint8_t* W = make_w(sh.rows, sh.K, sh.code);
             const double wbytes = double(sh.rows) * (sh.K / 256) * sbytes(sh.code);
-            for (int N : {1, 4, 16, 64, 256, 1024}) {
+            for (int N : {1, 4, 16, 64, 256, 1024, 2048, 4096}) {
                 float *x, *o;
                 CK(cudaMalloc(&x, size_t(N) * sh.K * 4));
                 CK(cudaMalloc(&o, size_t(N) * sh.rows * 4));
@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(dsec, h.data(), h.size(), cudaMemcpyHostToDevice));
         CK(cudaMalloc(&dd, E * sizeof(ExpertDesc)));
         CK(cudaMemcpy(dd, descs.data(), E * sizeof(ExpertDesc), cudaMemcpyHostToDevice));
-        for (int N : {1, 4, 16, 64, 256, 1024}) {
+        for (int N : {1, 4, 16, 64, 256, 1024, 2048, 4096}) {
             const int P = N * top_k;
             std::vector<int> idx(P), perm(E);
             for (int t = 0; t < N; ++t) {
