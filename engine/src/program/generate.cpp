@@ -3662,6 +3662,31 @@ namespace {
 // The client-cancel flag for the prompt read (the engine half of #962/#3675): the stdin reader thread and the
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
+
+// STRATA_PEER_AUTONOMOUS runs a window with no host in it: an expert that is on neither card cannot be computed (the host pool
+// is not asked), so its rows would be stale or zero and the answer would differ from the default's.  With every expert on one of
+// the two cards nothing is lost.  So the mode stays on only then, and says so once; STRATA_PEER_AUTONOMOUS_LOSSY=1 keeps it on
+// when experts spill (their share is left out, as a tail skip does: opt-in, changes the output).
+void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
+    if (!peer.valid() || !peer.autonomous()) return;
+    const char* lossy = std::getenv("STRATA_PEER_AUTONOMOUS_LOSSY");
+    if (lossy != nullptr && std::atoi(lossy) != 0) {
+        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_LOSSY=1: experts on neither card are left out of every window\n");
+        return;
+    }
+    int64_t uncovered = 0;
+    if (host_res.size() != (size_t) (n_layers * n_expert)) uncovered = -1;   // the primary's table is not per layer here: not judged
+    else
+        for (int64_t l = 0; l < n_layers; ++l)
+            for (int64_t e = 0; e < n_expert; ++e)
+                if (host_res[(size_t) (l * n_expert + e)] < 0 && !peer.has(l, e)) ++uncovered;
+    if (uncovered == 0) return;
+    peer.set_autonomous(false);
+    std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: %s (the host computes them; "
+                         "STRATA_PEER_AUTONOMOUS_LOSSY=1 leaves them out instead)\n",
+                 uncovered < 0 ? "the primary's residency table is not per layer"
+                               : (std::to_string((long long) uncovered) + " experts are on neither card").c_str());
+}
 }
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -13478,6 +13503,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+            if (peer.valid()) ver_b.set_peer(&peer, 1);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -13493,6 +13520,8 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2) ver.set_batch_taps(true);
 #endif
+        peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+        if (peer.valid()) ver.set_peer(&peer, 0);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -13501,6 +13530,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+        if (peer.valid()) {
+            peer.set_target_flag(ver.h_flag());
+            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            if (pipe) {
+                peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
+            }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps on a layer split.  Every stage's prompt path taps the requested layers it runs into its own staging and hands them to its
@@ -24500,11 +24536,17 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
 #endif
+        peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+        if (peer.valid()) ver.set_peer(&peer, 0);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
         const bool use_mtp = !o.mtp.empty();
+        if (peer.valid()) {
+            peer.set_target_flag(ver.h_flag());
+            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+        }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
