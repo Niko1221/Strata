@@ -14,6 +14,10 @@
 #include "df2_bridge.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
+#if FNX_SM75_MEMORY
+#include <mutex>
+#include "strata/ngram/ple_reader.hpp"
+#endif
 
 namespace fnx {
 
@@ -237,6 +241,10 @@ public:
 
 private:
     Model& m_;
+#if FNX_SM75_MEMORY
+    std::unique_ptr<strata::ngram::PleReader> ple_reader_;
+    mutable std::mutex ple_reader_mutex_;
+#endif
     int max_ctx_, pos_ = 0;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table

@@ -32,6 +32,21 @@ namespace fnx {
 
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+#if FNX_SM75_MEMORY
+    if (env_int("FNX_PLE_DIRECT", 0)) {
+        const Tensor& table = *m_.ple_table;
+        if (table.shard < 0) throw std::runtime_error("FNX_PLE_DIRECT needs a file-backed PLE tensor");
+        auto reader = std::make_unique<strata::ngram::PleReader>();
+        std::string error;
+        const long long cache = env_int("FNX_PLE_CACHE_ROWS", 1048576);
+        if (cache < 0) throw std::runtime_error("FNX_PLE_CACHE_ROWS must be nonnegative");
+        if (!reader->open(m_.g.shard_path(table.shard),table.offset,(uint64_t)table.ne[1],128,
+                          (uint64_t)cache,error,true,(uint32_t)table.row_bytes()))
+            throw std::runtime_error("PLE direct reader: "+error);
+        ple_reader_ = std::move(reader);
+        std::fprintf(stderr,"fnx: PLE direct reader: 128 reads in flight, %lld cached raw rows\n",cache);
+    }
+#endif
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -833,6 +848,29 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
         const int t = tok_at_cell(q);
         return t >= IMAGE_TOK ? m_.ple_image : t;
     };
+    auto unpack = [&](const uint8_t* src, float* row) {
+        for (int b = 0; b < PLE_DIM / 32; ++b) {
+            float* dst = row + b * 32;
+            uint16_t dh;
+            if (pt.type == T_Q8_0) {
+                std::memcpy(&dh, src + b * 34, 2);
+                const float d = h2f(dh);
+                for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                continue;
+            }
+            std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
+            const float d = h2f(dh);
+            const uint8_t* qs = src + b * 18 + 2;
+            for (int j = 0; j < 16; ++j) {
+                dst[j] = d * kv4[qs[j] & 15];
+                dst[j + 16] = d * kv4[qs[j] >> 4];
+            }
+        }
+    };
+#if FNX_SM75_MEMORY
+    std::vector<uint32_t> rows;
+    if (ple_reader_) rows.reserve((size_t) T * PLE_HEADS);
+#endif
     for (int t = 0; t < T; ++t) {
         const int p = p0 + t;
         embed_token(tok_at_cell(p), p, emb + (size_t) t * N);
@@ -852,27 +890,30 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
             for (int gi = 0; gi < 8; ++gi) {
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
-                const uint8_t* src = pt.data + r * prb;
-                for (int b = 0; b < PLE_DIM / 32; ++b) {
-                    float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
-                    uint16_t dh;
-                    if (pt.type == T_Q8_0) {
-                        std::memcpy(&dh, src + b * 34, 2);
-                        const float d = h2f(dh);
-                        for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
-                        continue;
-                    }
-                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
-                    const float d = h2f(dh);
-                    const uint8_t* qs = src + b * 18 + 2;
-                    for (int j = 0; j < 16; ++j) {
-                        dst[j] = d * kv4[qs[j] & 15];
-                        dst[j + 16] = d * kv4[qs[j] >> 4];
-                    }
+#if FNX_SM75_MEMORY
+                if (ple_reader_) {
+                    if (r > UINT32_MAX) throw std::runtime_error("PLE row exceeds the direct reader's index range");
+                    rows.push_back((uint32_t) r);
+                    continue;
                 }
+#endif
+                unpack(pt.data + r * prb, ple + (size_t) t * N + h * PLE_DIM);
             }
         }
     }
+#if FNX_SM75_MEMORY
+    if (!rows.empty()) {
+        std::vector<uint8_t> raw(rows.size() * prb);
+        {
+            std::lock_guard<std::mutex> lock(ple_reader_mutex_);
+            std::string error;
+            auto ticket = ple_reader_->issue(rows.data(), rows.size(), raw.data());
+            if (!ple_reader_->collect(ticket, error)) throw std::runtime_error("PLE read: " + error);
+        }
+        for (size_t i = 0; i < rows.size(); ++i)
+            unpack(raw.data() + i * prb, ple + (i / PLE_HEADS) * N + (i % PLE_HEADS) * PLE_DIM);
+    }
+#endif
 }
 
 // a sequence's device state on one card, in a fixed order: (pointer, bytes) pieces
