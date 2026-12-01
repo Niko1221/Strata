@@ -20,6 +20,25 @@ struct ExpertDesc {
 namespace strata::ling32::gpu {
 
 // ---- device limits and loud failures (a sticky error from a failed attribute call used to surface much later as silently wrong results)
+// ---- programmatic dependent launch (sm_90+): a kernel launched through launch_pdl may start while the previous kernel of the stream is still running; it must call dev::pdl_wait() before it reads
+// anything the previous kernels wrote (weights may be prefetched before).  Off (plain launches) unless the engine switches it on.
+inline bool g_pdl_on = false;
+#if !defined(STRATA_USE_HIP)
+template <typename... KA, typename... A>
+inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = g; cfg.blockDim = b; cfg.dynamicSmemBytes = smem; cfg.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = g_pdl_on ? 1 : 0;
+    cudaLaunchKernelEx(&cfg, k, static_cast<KA>(a)...);
+}
+#else
+template <typename... KA, typename... A>
+inline void launch_pdl(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... a) { hipLaunchKernelGGL(k, g, b, smem, s, static_cast<KA>(a)...); }
+#endif
+
 inline int device_smem_optin() {   // the largest dynamic shared memory a block may request on the current device (opt-in); 64 KiB where the query is not available
 #if defined(STRATA_USE_HIP)
     return 64 * 1024;
@@ -84,6 +103,8 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
 // Packed S8_K for decode: repack_s8 turns the superblock layout into q int8 [rows][K] + fp32 group scales [rows][K / 64]; gemv_s8p is the GEMV over it (float activations, N < tensor-core threshold)
 void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s);
 void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);
+// Packed S8_K (single-token decode, float activations): repack once at load, then gemv_s8p1 is bit-identical to gemv_sk and reads the weights with aligned wide loads
+void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s);
 // Tensor-core GEMM (wmma, fp16 tiles, fp32 accumulate) for float activations; gemv_sk routes there when N >= g_tc_min_n (> 0).
 extern int g_tc_min_n;
 extern int g_tc_mode;   // precision of the tensor-core paths: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA
@@ -167,6 +188,11 @@ struct MoeTcWork {
 };
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp);
 void moe_tc_free(MoeTcWork& w);
+// The routed experts of ONE token (top 8, I = 768) in one persistent kernel: gate/up, swiglu + S_xd + FWHT-128, down; bit-identical to moe_gu + moe_act + moe_dn with float activations. ctr: 32 zeroed ints (self-resetting)
+bool moe_experts_fused_ok(int top_k, int D, int I);
+void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
+                       const uint8_t* const* slab_ptrs, cudaStream_t s);
+void set_moe_max_code(int code);   // the largest S_K code among the routed experts (4, 5, 6 or 8): sizes the shared memory of the grouped-expert tiles
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
 void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);

@@ -285,30 +285,6 @@ struct LoaderImpl {
         return true;
     }
 
-    // kv_b_proj [H*(nope+v), kv_lora] (S4_K, BF16 or F32) -> float32 wk [H, nope, kv_lora] and wv [H, v, kv_lora]
-    bool dfly_kvb(const std::string& name, DflyLayerW& L) {
-        const Cfg& c = m.cfg;
-        const TensorInfo* t = find(name);
-        if (!t || !shape_is(*t, {int64_t(c.H) * (c.nope + c.vhead), c.kv_lora})) return false;
-        const size_t kb = size_t(c.H) * c.nope * c.kv_lora * 4, vb = size_t(c.H) * c.vhead * c.kv_lora * 4;
-        const size_t ak = slot(kb), av = slot(vb);
-        if (!dry) {
-            std::vector<float> src;
-            if (!f.read_float(*t, 1, src, err)) return false;
-            std::vector<float> wk(kb / 4), wv(vb / 4);
-            const size_t rowlen = c.kv_lora, per_head = size_t(c.nope + c.vhead);
-            for (int h = 0; h < c.H; ++h) {
-                std::memcpy(wk.data() + size_t(h) * c.nope * rowlen, src.data() + (h * per_head) * rowlen, size_t(c.nope) * rowlen * 4);
-                std::memcpy(wv.data() + size_t(h) * c.vhead * rowlen, src.data() + (h * per_head + c.nope) * rowlen, size_t(c.vhead) * rowlen * 4);
-            }
-            if (!put_bytes(ak, wk.data(), kb) || !put_bytes(av, wv.data(), vb)) return false;
-        }
-        L.wk = reinterpret_cast<const float*>(dev(ak));
-        L.wv = reinterpret_cast<const float*>(dev(av));
-        ++m.trunk_tensors_loaded;
-        return true;
-    }
-
     bool i32(const std::string& name, int64_t numel, const int32_t*& out, int section) {
         const TensorInfo* t = find(name, section);
         if (!t) return false;
@@ -316,45 +292,6 @@ struct LoaderImpl {
         const size_t at = slot(t->bytes);
         if (!upload_raw(*t, section, at)) return false;
         out = reinterpret_cast<const int32_t*>(dev(at));
-        return true;
-    }
-
-    // The DFly drafter: model.dfly.* (Section 1) and the 64K screen head (Section 2).  Tensor names and shapes: pack doc 05 section 3, checked against the real index.
-    bool dfly() {
-        const Cfg& c = m.cfg;
-        DflyWeights& W = m.dfl;
-        const int D = c.D;
-        const Manifest& man = f.man();
-        if (!man.find("model.dfly.fc_proj.weight") || !man.find2("dfly_screen_head.weight")) { err = "this file has no DFly drafter (model.dfly.* / dfly_screen_head.*)"; return false; }
-        W.taps = man.dfly_taps.empty() ? std::vector<int>{5, 17, 23, 29, 41} : man.dfly_taps;
-        W.n_taps = static_cast<int>(W.taps.size());
-        if (W.n_taps != 5) { err = "the DFly drafter needs 5 tap layers"; return false; }
-        for (int t : W.taps) if (t < 0 || t >= c.n_layers) { err = "DFly tap layer outside the model"; return false; }
-        const TensorInfo* sp = man.find("model.dfly.slot_pos_emb");
-        const TensorInfo* gp = man.find("model.dfly.layers.0.gate_proj.weight");
-        const TensorInfo* sh = man.find2("dfly_screen_head.weight");
-        if (!sp || sp->shape.size() != 2 || !gp || gp->shape.size() != 2 || sh->shape.size() != 2) { err = "DFly tensors have unexpected shapes"; return false; }
-        W.B = static_cast<int>(sp->shape[0]);
-        W.inter = static_cast<int>(gp->shape[0]);
-        W.Vs = static_cast<int>(sh->shape[0]);
-        const std::string p = "model.dfly.";
-        if (!mat(p + "fc_proj.weight", D, W.n_taps * D, W.fc) || !mat(p + "eh_proj.weight", D, 2 * D, W.eh) || !mat_stack2({p + "hc_gate_proj.weight", p + "hc_up_proj.weight"}, {D, D}, 2 * D, W.hcgu, {&W.hc_gate, &W.hc_up}) || !mat(p + "hc_down_proj.weight", D, D, W.hc_down) || !mat("dfly_screen_head.weight", W.Vs, D, W.screen, 2))
-            return false;
-        if (!f32(p + "fc_proj.bias", D, W.fc_b) || !f32(p + "w_fuse", int64_t(DflyWeights::kLayers) * W.n_taps, W.w_fuse) || !f32(p + "enorm.weight", D, W.enorm) || !f32(p + "hnorm.weight", D, W.hnorm) ||
-            !f32(p + "slot_pos_emb", int64_t(W.B) * D, W.slot) || !f32(p + "hc_z_norm.weight", D, W.hc_z) || !f32(p + "hc_e_norm.weight", D, W.hc_e) || !f32(p + "final_norm.weight", D, W.final_norm) ||
-            !f32(p + "conf_proj.weight", D, W.conf_w) || !f32(p + "conf_proj.bias", 1, W.conf_b) || !i32("dfly_screen_head.vocab_ids", W.Vs, W.screen_ids, 2))
-            return false;
-        for (int i = 0; i < DflyWeights::kLayers; ++i) {
-            DflyLayerW& L = W.L[i];
-            const std::string q = p + "layers." + std::to_string(i) + ".";
-            if (!f32(p + "cond_norms." + std::to_string(i) + ".weight", D, W.cond_norms[i])) return false;
-            if (!f32(q + "input_layernorm.weight", D, L.ln1) || !f32(q + "post_attention_layernorm.weight", D, L.ln2) || !f32(q + "kv_a_layernorm.weight", c.kv_lora, L.kvln) ||
-                !mat(q + "cond_proj.weight", D, D, L.cond) ||
-                !mat_stack2({q + "q_proj.weight", q + "kv_a_proj_with_mqa.weight", q + "g_proj.weight"}, {c.mla_q_dim(), c.mla_latent_vals(), c.H}, D, L.qkg, {&L.q, &L.kva, &L.g}) ||
-                !mat(q + "dense.weight", D, c.H * c.vhead, L.dense) || !mat_stack2({q + "gate_proj.weight", q + "up_proj.weight"}, {W.inter, W.inter}, D, L.gu, {&L.gate, &L.up}) || !mat(q + "down_proj.weight", D, W.inter, L.down) || !dfly_kvb(q + "kv_b_proj.weight", L))
-                return false;
-        }
-        W.loaded = true;
         return true;
     }
 
@@ -695,6 +632,18 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     experts.resize(dir.size());
     for (size_t i = 0; i < dir.size(); ++i)
         experts[i] = {dir[i].body_offset, dir[i].gu_code_id, dir[i].dn_code_id, static_cast<int>(dir[i].dn_offset), static_cast<int>(dir[i].body_bytes)};
+    {
+        int mx = 4;
+        size_t cnt[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (size_t i = 0; i < dir.size(); ++i) {
+            mx = std::max(mx, std::max<int>(dir[i].gu_code_id, dir[i].dn_code_id));
+            ++cnt[std::min<int>(8, dir[i].gu_code_id)];
+            ++cnt[std::min<int>(8, dir[i].dn_code_id)];
+        }
+        std::fprintf(stderr, "ling32: routed expert matrices by code: S4 %zu, S5 %zu, S6 %zu, S8 %zu\n", cnt[4], cnt[5], cnt[6], cnt[8]);
+        gpu::set_moe_max_code(mx);
+        std::fprintf(stderr, "ling32: routed experts use S_K codes up to S%d_K\n", mx);
+    }
     if (!f.load_rank_map(rank_to_eid, eid_to_rank, err)) {  // the rank map is Section 2 (optional for Mode A)
         rank_to_eid.clear();
         eid_to_rank.clear();
@@ -703,7 +652,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
 
     // plan the arena (dry pass), then check the memory before allocating anything
     L.dry = true;
-    if (!L.trunk() || (opt.load_lookahead && !L.lookahead()) || (opt.load_dfly && !L.dfly())) return false;
+    if (!L.trunk() || (opt.load_lookahead && !L.lookahead())) return false;
     trunk_bytes = 0; mla_split_bytes = 0; lookahead_bytes = 0; trunk_tensors_loaded = 0;
     arena_size_ = L.cursor;
     size_t free_b = 0, total_b = 0;
@@ -745,7 +694,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     L.dry = false;
     L.cursor = 0;
     layers.clear();
-    const bool ok = L.trunk() && (!opt.load_lookahead || L.lookahead()) && (!opt.load_dfly || L.dfly());
+    const bool ok = L.trunk() && (!opt.load_lookahead || L.lookahead());
     cudaFreeHost(L.stage);
     L.stage = nullptr;
     if (!ok) return false;
@@ -772,7 +721,201 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     return true;
 }
 
+bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    std::vector<DevMat*> mats;
+    auto add = [&](DevMat& m) { if (m && m.code == 8 && !m.qp) mats.push_back(&m); };
+    add(head);
+    for (auto& L : layers) {
+        add(L.kda.qkvfg); add(L.kda.o);
+        add(L.mla.q); add(L.mla.kva); add(L.mla.dense);
+        add(L.dense.gate); add(L.dense.up); add(L.dense.down);
+        add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
+    }
+    if (mtp.loaded) {   // the MTP layer's chain steps are single-token decodes too
+        add(mtp.eh);
+        add(mtp.layer.mla.q); add(mtp.layer.mla.kva); add(mtp.layer.mla.dense);
+        add(mtp.layer.moe.sh_gate); add(mtp.layer.moe.sh_up); add(mtp.layer.moe.sh_down);
+    }
+    uint64_t need = 0;
+    for (const DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    if (need == 0 || need + keep_free > fr) return true;   // not enough room: the superblock kernels stay in use
+    for (DevMat* m : mats) {
+        int8_t* q = nullptr;
+        float* ep = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&q), static_cast<size_t>(m->rows) * m->cols) != cudaSuccess || cudaMalloc(reinterpret_cast<void**>(&ep), static_cast<size_t>(m->rows) * (m->cols / 64) * 4) != cudaSuccess) {
+            cudaGetLastError();
+            if (q) cudaFree(q);
+            err = "cudaMalloc (packed S8_K copies)";
+            return false;
+        }
+        gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+        m->qp = q;
+        m->ep = ep;
+        packed_bufs_.push_back(q);
+        packed_bufs_.push_back(ep);
+        packed_bytes += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    }
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = std::string("repack_s8: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+bool GpuModel::load_mtp(const std::string& path, std::string& err) {
+    for (void* p : mtp_bufs_) cudaFree(p);
+    mtp_bufs_.clear();
+    mtp = MtpWeights{};
+    if (layers.empty()) { err = "load_mtp: load the trunk first"; return false; }
+    const Cfg& c = cfg;
+    const int D = c.D;
+    artifact::StrataFileReader rd;
+    if (!rd.open(path, err)) return false;
+    if (rd.header().layout != artifact::StrataLayout::Page16K) { err = "not a .strata v1.1 file: " + path; return false; }
+    std::string kind;
+    if (!rd.manifest_top_string("kind", kind) || kind != "mtp_sidecar") { err = "not an MTP sidecar (manifest kind): " + path; return false; }
+    json::JVal man;
+    try { man = json::json_parse(rd.manifest_json()); } catch (const std::exception& ex) { err = std::string("MTP sidecar manifest: ") + ex.what(); return false; }
+    std::unordered_map<std::string, TensorInfo> tab;
+    detail::load_table(man.get("trunk_tensors"), tab);
+    const json::JVal* mj = man.get("mtp");
+    if (const json::JVal* b = man.get("build")) mtp.build = b->str();
+    if (const json::JVal* lj = man.get("license")) if (const json::JVal* sp = lj->get("spdx")) mtp.license_spdx = sp->str();
+    if (mj) {
+        if (const json::JVal* v = mj->get("gu_code")) mtp.gu_code = std::atoi(v->str().c_str() + 1);
+        if (const json::JVal* v = mj->get("dn_code")) mtp.dn_code = std::atoi(v->str().c_str() + 1);
+        if (const json::JVal* v = mj->get("dense_code")) mtp.dense_code = std::atoi(v->str().c_str() + 1);
+    }
+    const uint64_t s1 = rd.header().sections[1].file_offset;
+    auto up = [&](const TensorInfo& t, const void* host, size_t n, const void** out) -> bool {
+        void* d = nullptr;
+        cudaError_t e = cudaMalloc(&d, std::max<size_t>(n, 16));
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (MTP)"); return false; }
+        mtp_bufs_.push_back(d);
+        e = cudaMemcpy(d, host, n, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy (MTP)"); return false; }
+        mtp.bytes += n;
+        *out = d;
+        (void)t;
+        return true;
+    };
+    auto find = [&](const std::string& n) -> const TensorInfo* {
+        auto it = tab.find("mtp." + n);
+        if (it == tab.end()) { err = "MTP sidecar has no tensor mtp." + n; return nullptr; }
+        return &it->second;
+    };
+    auto raw = [&](const TensorInfo& t, std::vector<uint8_t>& buf) -> bool {
+        buf.resize(static_cast<size_t>(t.bytes));
+        return rd.read_at(s1 + t.off, buf.data(), buf.size(), err);
+    };
+    auto f32 = [&](const std::string& n, int64_t numel, const float*& out) -> bool {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (t->fmt != Fmt::F32 || t->numel() != numel) { err = "mtp." + n + " is not F32 [" + std::to_string(numel) + "]"; return false; }
+        std::vector<uint8_t> b;
+        const void* d = nullptr;
+        if (!raw(*t, b) || !up(*t, b.data(), b.size(), &d)) return false;
+        out = static_cast<const float*>(d);
+        return true;
+    };
+    auto mat = [&](const std::string& n, int64_t rows, int64_t cols, DevMat& m) -> bool {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (!fmt_is_sk(t->fmt) || t->shape.size() != 2 || t->shape[0] != rows || t->shape[1] != cols) { err = "mtp." + n + " has the wrong format or shape"; return false; }
+        std::vector<uint8_t> b;
+        const void* d = nullptr;
+        if (!raw(*t, b) || !up(*t, b.data(), b.size(), &d)) return false;
+        m.p = static_cast<const uint8_t*>(d);
+        m.code = fmt_sk_code(t->fmt);
+        m.rows = static_cast<int>(rows);
+        m.cols = static_cast<int>(cols);
+        return true;
+    };
+    Layer& L = mtp.layer;
+    L.is_mla = L.is_moe = true;
+    MlaLayer& a = L.mla;
+    MoeLayer& e = L.moe;
+    if (!f32("input_layernorm.weight", D, L.in_ln) || !f32("post_attention_layernorm.weight", D, L.post_ln) || !f32("enorm.weight", D, mtp.enorm) || !f32("hnorm.weight", D, mtp.hnorm) ||
+        !f32("final_layernorm.weight", D, mtp.final_ln) || !mat("eh_proj.weight", D, 2 * D, mtp.eh) || !mat("attention.q_proj.weight", c.mla_q_dim(), D, a.q) ||
+        !mat("attention.kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) || !f32("attention.kv_a_layernorm.weight", c.kv_lora, a.kva_ln) ||
+        !f32("attention.g_proj.weight", int64_t(c.H) * D, a.g_proj) || !mat("attention.dense.weight", D, c.H * c.vhead, a.dense) || !f32("mlp.gate.weight", int64_t(c.n_exp) * D, e.gate_w) ||
+        !f32("mlp.gate.expert_bias", c.n_exp, e.gate_bias) || !mat("mlp.shared_experts.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
+        !mat("mlp.shared_experts.up_proj.weight", c.I_shared, D, e.sh_up) || !mat("mlp.shared_experts.down_proj.weight", D, c.I_shared, e.sh_down))
+        return false;
+    if (tab.count("mtp.draft_head.weight") && !mat("draft_head.weight", c.V, D, mtp.dhead)) return false;
+    {   // kv_b_proj BF16 [H * (nope + v), kv_lora] -> wk_b / wv_b, as the trunk's MLA layers
+        const TensorInfo* t = find("attention.kv_b_proj.weight");
+        if (!t) return false;
+        if (t->fmt != Fmt::BF16 || t->shape.size() != 2 || t->shape[0] != int64_t(c.H) * (c.nope + c.vhead) || t->shape[1] != c.kv_lora) { err = "mtp.attention.kv_b_proj.weight is not BF16 [H*(nope+v), kv_lora]"; return false; }
+        std::vector<uint8_t> b;
+        if (!raw(*t, b)) return false;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(b.data());
+        const size_t rowlen = c.kv_lora, per_head = size_t(c.nope + c.vhead);
+        std::vector<uint16_t> wk(size_t(c.H) * c.nope * rowlen), wv(size_t(c.H) * c.vhead * rowlen);
+        for (int h = 0; h < c.H; ++h) {
+            std::memcpy(wk.data() + size_t(h) * c.nope * rowlen, src + (h * per_head) * rowlen, size_t(c.nope) * rowlen * 2);
+            std::memcpy(wv.data() + size_t(h) * c.vhead * rowlen, src + (h * per_head + c.nope) * rowlen, size_t(c.vhead) * rowlen * 2);
+        }
+        const void *dk = nullptr, *dv = nullptr;
+        if (!up(*t, wk.data(), wk.size() * 2, &dk) || !up(*t, wv.data(), wv.size() * 2, &dv)) return false;
+        a.wk_b = static_cast<const uint16_t*>(dk);
+        a.wv_b = static_cast<const uint16_t*>(dv);
+    }
+    // the 512 routed experts
+    const auto& dir = rd.expert_directory();
+    if (dir.size() != static_cast<size_t>(c.n_exp)) { err = "MTP sidecar: Section 3 holds " + std::to_string(dir.size()) + " experts, expected " + std::to_string(c.n_exp); return false; }
+    const uint64_t sec4_bytes = rd.header().sections[4].byte_length, sec4_off = rd.header().sections[4].file_offset;
+    std::vector<ExpertDesc> desc(dir.size());
+    int mx = 0;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        const auto& d = dir[i];
+        if (d.expert_id != i || d.body_offset + d.body_bytes > sec4_bytes || d.body_offset % kPage16K != 0) { err = "MTP sidecar: bad expert directory entry " + std::to_string(i); return false; }
+        desc[i] = {d.body_offset, d.gu_code_id, d.dn_code_id, static_cast<int>(d.dn_offset), static_cast<int>(d.body_bytes)};
+        mx = std::max<int>(mx, std::max<int>(d.gu_code_id, d.dn_code_id));
+        mtp.min_code = std::min<int>(mtp.min_code, std::min<int>(d.gu_code_id, d.dn_code_id));
+        if (!sk_superblock_bytes(d.gu_code_id) || !sk_superblock_bytes(d.dn_code_id)) { err = "MTP sidecar: expert " + std::to_string(i) + " uses a code this engine has no GPU kernel for (S" + std::to_string(std::max<int>(d.gu_code_id, d.dn_code_id)) + ")"; return false; }
+    }
+    uint8_t* dsec4 = nullptr;
+    cudaError_t ce = cudaMalloc(reinterpret_cast<void**>(&dsec4), static_cast<size_t>(sec4_bytes));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc (MTP experts)"); return false; }
+    mtp_bufs_.push_back(dsec4);
+    {
+        std::vector<uint8_t> stg(kStage);
+        for (uint64_t done = 0; done < sec4_bytes; done += kStage) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, sec4_bytes - done));
+            if (!rd.read_at(sec4_off + done, stg.data(), n, err)) return false;
+            ce = cudaMemcpy(dsec4 + done, stg.data(), n, cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy (MTP experts)"); return false; }
+        }
+    }
+    mtp.bytes += sec4_bytes;
+    ExpertDesc* dd = nullptr;
+    ce = cudaMalloc(reinterpret_cast<void**>(&dd), desc.size() * sizeof(ExpertDesc));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
+    mtp_bufs_.push_back(dd);
+    cudaMemcpy(dd, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+    std::vector<const uint8_t*> tabp(desc.size());
+    for (size_t i = 0; i < desc.size(); ++i) tabp[i] = dsec4 + desc[i].off;
+    const uint8_t** dt = nullptr;
+    ce = cudaMalloc(reinterpret_cast<void**>(&dt), tabp.size() * sizeof(const uint8_t*));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
+    mtp_bufs_.push_back(dt);
+    cudaMemcpy(dt, tabp.data(), tabp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
+    mtp.d_sec4 = dsec4;
+    mtp.d_experts = dd;
+    mtp.d_slab_ptrs = dt;
+    mtp.loaded = true;
+    std::fprintf(stderr, "ling32: MTP sidecar %s: build %s, licence %s, experts S%d / S%d, %.2f GiB on the card\n", path.c_str(), mtp.build.c_str(), mtp.license_spdx.c_str(), mtp.gu_code, mtp.dn_code, mtp.bytes / 1073741824.0);
+    return true;
+}
+
 void GpuModel::release() {
+    for (void* p : mtp_bufs_) cudaFree(p);
+    mtp_bufs_.clear();
+    mtp = MtpWeights{};
+    for (void* p : packed_bufs_) cudaFree(p);
+    packed_bufs_.clear();
+    packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
@@ -797,15 +940,13 @@ void GpuModel::release() {
     arena_used_ = arena_size_ = 0;
     layers.clear();
     experts.clear();
-    dfly.clear();
-    dfl = DflyWeights{};
     embed = head = DevMat{};
     final_norm = nullptr;
 }
 
 std::string GpuModel::report() const {
     char b[512];
-    std::snprintf(b, sizeof b, "loaded %llu trunk tensors (%llu in the file not used here: DFly, sq.*): trunk %.2f GiB (MLA split %.1f MiB, lookahead %.1f MiB), routed experts %.2f GiB resident, in %.1f s",
+    std::snprintf(b, sizeof b, "loaded %llu trunk tensors (%llu in the file not loaded: the DFly drafter section, sq.*): trunk %.2f GiB (MLA split %.1f MiB, lookahead %.1f MiB), routed experts %.2f GiB resident, in %.1f s",
                   static_cast<unsigned long long>(trunk_tensors_loaded), static_cast<unsigned long long>(trunk_tensors_skipped), arena_size_ / 1073741824.0, mla_split_bytes / 1048576.0,
                   lookahead_bytes / 1048576.0, expert_bytes / 1073741824.0, load_seconds);
     return b;

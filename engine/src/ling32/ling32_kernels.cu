@@ -55,8 +55,11 @@ template <int CODE, int NT, bool Q8>
 __global__ void __launch_bounds__(128) gemv_sk_kernel(const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, int N, float* __restrict__ out,
                                                        int out_stride, int accumulate) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    pdl_trigger();
     if (row >= rows) return;
     const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT, nsb = K >> 8;
+    prefetch_row_l2(W + static_cast<size_t>(row) * nsb * Sk<CODE>::kBytes, nsb * Sk<CODE>::kBytes, lane);
+    pdl_wait();
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
@@ -80,6 +83,7 @@ template <int CODE, int NT>
 void launch_gemv_nt(const uint8_t* W, int rows, int K, const void* act, bool q8, int N, float* out, int out_stride, int accumulate, cudaStream_t s) {
     const dim3 grid((rows + 3) / 4, (N + NT - 1) / NT);
     if (q8) gemv_sk_kernel<CODE, NT, true><<<grid, 128, 0, s>>>(W, rows, K, act, N, out, out_stride, accumulate);
+    else if (NT == 1) launch_pdl(gemv_sk_kernel<CODE, NT, false>, grid, dim3(128), 0, s, W, rows, K, act, N, out, out_stride, accumulate);
     else gemv_sk_kernel<CODE, NT, false><<<grid, 128, 0, s>>>(W, rows, K, act, N, out, out_stride, accumulate);
 }
 template <int CODE>
@@ -368,6 +372,47 @@ __global__ void __launch_bounds__(128) gemv_s8p_kernel(const int8_t* __restrict_
     }
 }
 
+
+// ------------------------------------------------------------------------------------------------ packed S8_K for single-token decode
+// An S8_K matrix repacked once at load into q int8 [rows][K] (payload bytes in row order, 256 B per superblock) and eff fp32 [rows][K / 64] = D * (u / 255) (the exact value row_dot computes per group):
+// a lane then reads its 8 weights of a superblock as ONE aligned 8-byte word and the group scale as one float, instead of 8 byte loads at odd addresses + 3 more.  The arithmetic per lane is the one of row_dot
+// (float activation, N = 1): s = sum_j q_j x_j in order, acc += eff * s per superblock, then the same butterfly: the results are bit-identical to gemv_sk.
+__global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int accumulate) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    pdl_trigger();
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31, nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const int8_t* qr = q + static_cast<size_t>(row) * K;
+    const float* er = ep + static_cast<size_t>(row) * (K >> 6);
+    prefetch_row_l2(qr, K, lane);
+    prefetch_row_l2(er, (K >> 6) * 4, lane);
+    pdl_wait();
+    float acc = 0.0f;
+#pragma unroll 2
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float eff = er[sb * 4 + g];
+        const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+        const float4* xp = reinterpret_cast<const float4*>(x + sb * 256 + idx0);
+        const float4 xa = xp[0], xb2 = xp[1];
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb2.x, xb2.y, xb2.z, xb2.w};
+        const uint32_t ww[2] = {w.x, w.y};
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t byte = (ww[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+            s += static_cast<float>(static_cast<int8_t>(byte)) * xs[j];
+        }
+        acc += eff * s;
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) {
+        float* o = out + row;
+        *o = accumulate ? *o + acc : acc;
+    }
+}
+
 #if defined(STRATA_USE_HIP)
 #define W2_SUNROLL 4
 #include "ling32_wmma2.inc"
@@ -413,6 +458,10 @@ void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x,
     else gemv_s8p_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(q, sc, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
 }
 
+void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s) {
+    launch_pdl(gemv_s8p1_kernel, dim3((rows + 3) / 4), dim3(128), 0, s, q, ep, rows, K, x, out, accumulate ? 1 : 0);
+}
+
 int g_tc_min_n = 0;   // 0: the float / dp4a GEMV always; n > 0: float activations with at least n tokens go through the tensor-core GEMM
 
 int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact float); bit 1: a fresh accumulator per MMA, summed in fp32 (no long chain in the tensor core)
@@ -456,6 +505,8 @@ void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
     if (!act_q8 && g_tc_min_n > 0 && N >= g_tc_min_n && (K & 255) == 0) { gemm_sk_tc(W, code, rows, K, static_cast<const float*>(act), N, out, out_stride, accumulate, s); return; }
     switch (code) {
+    case 2: launch_gemv_code<2>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
+    case 3: launch_gemv_code<3>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 4: launch_gemv_code<4>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 5: launch_gemv_code<5>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 6: launch_gemv_code<6>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;

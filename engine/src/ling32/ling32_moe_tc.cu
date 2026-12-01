@@ -29,15 +29,19 @@ constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2 + 1
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
 // CUDA: tiles of TN pairs of one expert (16, 32 or 64): the decode of a weight tile is amortised over more tokens; the tile width follows the pairs per expert of the batch.
 // The staging area also holds the epilogue tile [TN][kCl] floats: S4 stages give 2 * 8576 B, so TN = 64 needs the S8-sized area (always allocated).
+// shared memory of a tile: two weight stages of the LARGEST code the model's routed experts use (g_moe_max_code, 8 until the model says otherwise: Stage<4..8>), the fp16 weight tile and two activation terms (hi, lo; the 3-term mode a third);
+// the epilogue tile [TN][kCl] floats reuses the beginning of it.  With codes up to 6 a TN = 16 / 32 tile needs ~40 / 44 KiB, so two blocks share an SM.
+static std::atomic<int> g_moe_max_code{8};
+static size_t moe_stage_bytes(int code) { return code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
-constexpr size_t moe_smem_bytes() { return std::max<size_t>(2 * Stage<8>::kBytes, static_cast<size_t>(TN) * kCl * 4) + (kTm + 3 * TN) * kLd * 2 + TN * 4; }
+static size_t moe_smem_bytes(int code, int mode) { return 2 * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
     return 16;
 #else
     const int avg = P / std::max(1, n_exp);
-    return avg >= 48 ? 64 : avg >= 24 ? 32 : 16;
+    return avg >= 24 ? 32 : 16;   // 64 is built but no faster than 32 once two 32-wide blocks share an SM
 #endif
 }
 
@@ -230,7 +234,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
 template <bool DN, int MODE, int TN>
 __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                      const int* __restrict__ perm, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, const int* __restrict__ tile_e,
-                                                     const int* __restrict__ tile_j, const int* __restrict__ ntiles, int top_k, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
+                                                     const int* __restrict__ tile_j, const int* __restrict__ ntiles, int top_k, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int cls) {
     const int t = blockIdx.y;
     if (t >= ntiles[0]) return;
     const int e = tile_e[t], j = tile_j[t];
@@ -240,6 +244,7 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
     const uint8_t* wbase = slab + (DN ? d.dn_off : rows);   // gate/up rows follow the S_xd vector (rows = 2I bytes of fp16 I)
     const int code = DN ? d.dn_code : d.gu_code;
+    if ((cls == 0 && code > 6) || (cls == 1 && code <= 6)) return;   // cls 0: the experts of codes S4..S6 (small stages), 1: S8 (large stages), 2: all
     const int row0 = blockIdx.x * kTm;
     extern __shared__ __align__(128) uint8_t smem[];
     switch (code) {
@@ -275,6 +280,8 @@ void moe_tc_free(MoeTcWork& w) {
     w = MoeTcWork{};
 }
 
+void set_moe_max_code(int code) { g_moe_max_code.store(code < 4 ? 4 : code > 8 ? 8 : code); }
+
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
     moe_route_kernel<<<1, 1024, 0, s>>>(idx, P, w.n_exp, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, tn_for(P, w.n_exp));
 }
@@ -299,13 +306,20 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     int dev = 0;
     cudaGetDevice(&dev);
     const int tn = tn_for(P, w.n_exp), ti = tn == 64 ? 2 : tn == 32 ? 1 : 0;
-    auto go = [&](auto kern, size_t smem) {
-        if (!(attr_done[ti].load() & (1u << dev))) { set_dyn_smem(kern, smem, 0, "moe_tc_kernel"); attr_done[ti].fetch_or(1u << dev); }
-        kern<<<dim3((rows + kTm - 1) / kTm, tiles_for(w, P)), 128, smem, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out);
+    const int mc = g_moe_max_code.load();
+    // the few S8_K experts (1 % of the matrices of SQ-96) would force the large stages on every block: two passes, the S4..S6 experts with the small shared memory (two blocks per SM), then the S8 ones
+    auto go = [&](auto kern, auto smem_of) {
+        if (!(attr_done[ti].load() & (1u << dev))) { set_dyn_smem(kern, smem_of(8), 0, "moe_tc_kernel"); attr_done[ti].fetch_or(1u << dev); }
+        const dim3 grid((rows + kTm - 1) / kTm, tiles_for(w, P));
+        auto run = [&](int cls, int code) {
+            kern<<<grid, 128, smem_of(code), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
+        };
+        if (mc >= 8) { run(0, 6); run(1, 8); }
+        else run(2, mc);
     };
-    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64>, moe_smem_bytes<64>());
-    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32>, moe_smem_bytes<32>());
-    else go(moe_tc_kernel<DN, MODE, 16>, moe_smem_bytes<16>());
+    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64>, [](int code) { return moe_smem_bytes<64>(code, MODE); });
+    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32>, [](int code) { return moe_smem_bytes<32>(code, MODE); });
+    else go(moe_tc_kernel<DN, MODE, 16>, [](int code) { return moe_smem_bytes<16>(code, MODE); });
 #endif
 }
 

@@ -81,13 +81,12 @@ int cmd_info(const std::string& file) {
     return 0;
 }
 
-// one key=value line for the launcher: arch=ling32 layers=42 vocab=157184 drafter=dfly|none images=0 tiers=A,B,C
+// one key=value line for the launcher: arch=ling32 layers=42 vocab=157184 drafter=none mtp=1 images=0 tiers=A,B,C
 int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp
     return 0;
 }
 
@@ -144,6 +143,9 @@ struct RunOpts {
     bool no_dual = false;               // --no-dual
     bool fuse_router = true;            // --no-fuse-router
     bool kda_par = true;                // --no-kda-par
+    bool pdl = false;                   // --pdl
+    bool fuse_experts = false;          // --fuse-experts (bit-identical but 2 % slower than the three kernels on GB10 and A4000-class decode: off)
+    bool s8_packed = true;              // --no-s8-packed
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
@@ -171,25 +173,18 @@ struct RunOpts {
     double vision_hold = 0;  // --vision-hold S: after generating, wait S seconds and report the GPU memory (shows the idle unload of the GPU encoder)
     std::string vision_dump; // --vision-dump FILE: the picture embeddings (float32 [rows][2560], all pictures) are written there
     std::string mm_runs;     // --mm-runs FILE: many prompts (with or without pictures) in one process, see run_mm_batch
-    // speculative decoding with the DFly drafter
-    bool spec = false;                  // --spec dfly
+    // speculative decoding (MTP drafting)
+    bool spec = false;                  // --spec mtp
+    bool spec_mtp = false;              // --spec mtp: the MTP layer of the sidecar (--mtp FILE) drafts
+    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata
+    bool spec_block_set = false;
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
-    float spec_cut = 0.0f;              // --spec-cut F: D-cut threshold on the confidence product (0 = verify the whole block)
-    int spec_ctx = 96;                  // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
-    bool spec_rerank = true;            // --spec-rerank 0|1
-    int spec_tap = 1;                   // --spec-tap out|in: residual after / entering the tap layers
-    bool spec_diag = false;             // --spec-diag (with --spec dfly --ids ...): the checklist of the maker's guide
-    bool spec_fuse = true;              // --spec-fuse 0|1: one kernel for the drafter attention
-    bool spec_split = true;             // --spec-split 0|1: split-K GEMV for the drafter
-    bool spec_q8 = false;               // --spec-q8 0|1: Q8_1 activations for the drafter backbone
-    bool spec_tc = false;                // --spec-tc 0|1: tensor-core GEMM for the drafter backbone
     bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
-    std::string dump_cache;             // --dump-cache DIR (spec generation from --ids / --tokens): the drafter's cache rows of layers 0 and 4 after the run + the full token sequence
-    std::string dump_taps;            // --dump-taps DIR (with --spec dfly and --ids / --tokens): taps.f32 [n][5][D], hfin.f32 [n][D], ids.i32
     std::string spec_sweep;            // --spec-sweep "tap=in;tap=out,ctx=0;...": with --genjobs, one run of the job file per entry in this process (keys: tap, ctx, cut, rerank, block, temp, label)
     std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
     float spec_oracle_err = 0.3f;
-    std::string dump_jobs;              // --dump-taps-jobs FILE --out DIR (with --spec dfly): for every {"id","prompt_ids"} line (the whole token sequence) write DIR/<id>.taps.f32 [n][5][D], .hfin.f32 [n][D], .ids.i32
+    bool hidden_decode = false;         // --hidden-decode (with --dump-hidden-jobs): the continuation rows go through the one-token decode path
+    std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
@@ -226,7 +221,7 @@ int default_prefill_chunk(int device) {
     double gib = 24.0;
     if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
     cudaGetLastError();
-    int chunk = gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000 (L32-CUDA): 2048 is as fast as 4096 at half the activation memory
+    int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
 #if defined(STRATA_USE_HIP)
     chunk = std::min(chunk, 1024);
 #endif
@@ -609,7 +604,6 @@ int cmd_run(const RunOpts& o) {
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
     lo.lock_mapped = o.lock_mapped;
-    lo.load_dfly = o.spec;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
@@ -617,6 +611,8 @@ int cmd_run(const RunOpts& o) {
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
+    if (!o.mtp_file.empty() && !M.load_mtp(o.mtp_file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (o.spec_mtp && !M.mtp.loaded) { std::fprintf(stderr, "strata-ling32: --spec mtp needs --mtp FILE (the Ling-3.2-Air-MTP.strata sidecar)\n"); return 2; }
     std::unique_ptr<ExpertStore> store;
     if (tiered) {
         StoreOptions so;
@@ -651,6 +647,9 @@ int cmd_run(const RunOpts& o) {
     eo.dual_stream = !o.no_dual;
     eo.fuse_router = o.fuse_router;
     eo.kda_par = o.kda_par;
+    eo.fuse_experts = o.fuse_experts;
+    eo.pdl = o.pdl;
+    eo.s8_packed = o.s8_packed;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
@@ -681,7 +680,7 @@ int cmd_run(const RunOpts& o) {
     auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
         sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse;
+        sp.block = o.spec_block; sp.adaptive = o.spec_adaptive; sp.mtp = o.spec_mtp; if (o.spec_mtp && !o.spec_block_set) sp.block = 4;
         if (tiered) { sp.tier = plan.mode == TierMode::B ? 1 : 2; sp.experts_per_layer = plan.vram_ranks; sp.turbo_ssd = plan.turbo_ssd; }   // the controller's tier-aware bypass
         std::stringstream es(entry);
         std::string kv;
@@ -690,16 +689,9 @@ int cmd_run(const RunOpts& o) {
             const size_t eq = kv.find('=');
             if (eq == std::string::npos) continue;
             const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-            if (k == "tap") sp.tap_after = v == "in" ? 0 : 1;
-            else if (k == "ctx") sp.ctx_window = std::atoi(v.c_str());
-            else if (k == "cut") sp.cut = static_cast<float>(std::atof(v.c_str()));
-            else if (k == "rerank") sp.rerank = std::atoi(v.c_str()) != 0;
-            else if (k == "block") sp.block = std::atoi(v.c_str());
-            else if (k == "tc") sp.tc = std::atoi(v.c_str()) != 0;
-            else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
-            else if (k == "fuse") sp.fuse = std::atoi(v.c_str()) != 0;
+            if (k == "block") sp.block = std::atoi(v.c_str());
             else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
-            else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
+            else if (k == "calibrate") sp.mtp_calibrate = std::atoi(v.c_str()) != 0;
             else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
             else if (k == "label") label = v;
         }
@@ -708,8 +700,7 @@ int cmd_run(const RunOpts& o) {
     };
     auto init_spec = [&](const SpecParams& sp) -> bool {
         if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
-        std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
-                    sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
+        std::printf("speculative decoding: MTP (%s), K_max %d%s; greedy %s\n", M.mtp.build.c_str(), sp.block, sp.adaptive ? ", adaptive K" : ", fixed K", sp.temp <= 0 ? "yes" : "no");
         return true;
     };
     if (o.spec && o.jobs.empty() && o.genjobs.empty()) {
@@ -725,6 +716,7 @@ int cmd_run(const RunOpts& o) {
         sc.eos[0] = f.cfg().eos_id;
         sc.eos[1] = f.cfg().pad_id;
         sc.vram_ranks = f.cfg().n_exp;   // Mode A: every routed expert is on the card
+        sc.spec_mtp = o.spec_mtp;
         sc.model_base = o.model;
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
@@ -763,17 +755,23 @@ int cmd_run(const RunOpts& o) {
             sc.vopts = vo;
         }
         if (E.spec_active()) {   // speculative generation through the engine's cycle loop (no prefix reuse): spec=dfly in INFO
-            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err) {
+            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume_from, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err) {
                 (void)limit;
                 if (!E.spec_set_sampling(temp, top_p, top_k, seed ? seed : static_cast<uint64_t>(std::random_device{}()) + 1, err)) return false;
                 E.spec_reset_stats();
                 int first = 0;
-                if (!E.spec_start(ids.data(), static_cast<int>(ids.size()), o.chunk, first, err)) return false;
+                if (!E.spec_start(ids.data(), static_cast<int>(ids.size()), o.chunk, first, err, resume_from)) return false;
+                int shown = 1;
                 bool go = emit(first);
                 std::vector<int> com;
                 while (go) {
                     if (!E.spec_cycle(com, err)) return false;
-                    for (int t : com) if (!(go = emit(t))) break;
+                    for (int t : com) { ++shown; if (!(go = emit(t))) break; }
+                }
+                res.fed = 0;
+                if (o.spec_mtp) {   // keep the engine state up to the last shown token (the tokens a stop token cut off are rewound): the next request of the chat resumes there
+                    std::string e3;
+                    if (E.spec_trim_to(static_cast<int>(ids.size()) + shown - 1, e3)) res.fed = E.pos();
                 }
                 const SpecStats& ss = E.spec_stats();
                 res.drafted = ss.drafted;
@@ -785,10 +783,9 @@ int cmd_run(const RunOpts& o) {
         }
         return ling32_serve(E, sc);
     }
-    if (!o.dump_jobs.empty()) {   // the taps and final hidden rows of whole token sequences (offline drafter simulations)
-        if (!E.spec_active()) { std::fprintf(stderr, "strata-ling32: --dump-taps-jobs needs --spec dfly\n"); return 2; }
+    if (!o.hidden_jobs.empty()) {   // the hidden rows of whole token sequences (MTP / drafter work); needs only the model
         std::filesystem::create_directories(o.out);
-        std::ifstream jf(o.dump_jobs);
+        std::ifstream jf(o.hidden_jobs);
         std::string line2;
         while (std::getline(jf, line2)) {
             if (line2.find('{') == std::string::npos) continue;
@@ -796,13 +793,15 @@ int cmd_run(const RunOpts& o) {
             const std::string id = j.at("id").str();
             std::vector<int> seq;
             for (const auto& v : j.at("prompt_ids").a) seq.push_back(static_cast<int>(v.i()));
-            std::vector<float> tp, hf;
-            if (!E.debug_taps(seq.data(), static_cast<int>(seq.size()), tp, hf, err)) { std::fprintf(stderr, "dump %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const size_t np = seq.size();
+            if (j.get("cont_ids")) for (const auto& v : j.at("cont_ids").a) seq.push_back(static_cast<int>(v.i()));
+            std::vector<float> hp, hf;
+            if (!E.debug_hidden(seq.data(), static_cast<int>(seq.size()), hp, hf, err, o.hidden_decode ? static_cast<int>(np) : -1)) { std::fprintf(stderr, "dump %s: %s\n", id.c_str(), err.c_str()); return 1; }
             const std::string base2 = o.out + "/" + id;
-            std::ofstream(base2 + ".taps.f32", std::ios::binary).write(reinterpret_cast<const char*>(tp.data()), static_cast<std::streamsize>(tp.size() * 4));
+            std::ofstream(base2 + ".hpre.f32", std::ios::binary).write(reinterpret_cast<const char*>(hp.data()), static_cast<std::streamsize>(hp.size() * 4));
             std::ofstream(base2 + ".hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
             std::ofstream(base2 + ".ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(seq.data()), static_cast<std::streamsize>(seq.size() * 4));
-            std::printf("dumped %s: %zu positions\n", id.c_str(), seq.size());
+            std::printf("dumped %s: %zu positions (%zu prompt + %zu continuation)\n", id.c_str(), seq.size(), np, seq.size() - np);
         }
         return 0;
     }
@@ -873,6 +872,7 @@ int cmd_run(const RunOpts& o) {
         std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
         if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
         std::printf("\n");
+        { const std::string cr = E.mtp_controller_report(); if (!cr.empty()) std::printf("%s\n", cr.c_str()); }
         }
         return 0;
     }
@@ -1135,46 +1135,6 @@ int cmd_run(const RunOpts& o) {
         std::printf("invariance: %d of %d rows bit-identical (N=1 steps vs one N=%d batch), worst |dlogit| %.3e\n", same, K, K, worst);
         return 0;
     }
-    if (E.spec_active() && o.spec_diag) {   // the maker's 60-second checklist (guide section 5): alpha_0, draft time, unique experts per layer, verify / single-token time
-        std::string e2;
-        std::vector<int> tok(ids.begin(), ids.end());
-        E.reset();
-        { int dummy = 0; (void)dummy; }
-        // target-only timings: one token and N tokens from the state after the prompt (no drafter involved)
-        std::vector<float> lg;
-        for (size_t t0 = 0; t0 < tok.size(); t0 += o.chunk) { const int n = static_cast<int>(std::min<size_t>(o.chunk, tok.size() - t0)); if (!E.forward(tok.data() + t0, n, 0, nullptr, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; } }
-        std::vector<int> probe(9, 1000);
-        for (int i = 0; i < 9; ++i) probe[i] = 1000 + 37 * i;
-        const double t1 = E.debug_time_forward(probe.data(), 1, 12, e2);
-        std::printf("DIAG t_single_tok %.3f ms (target decode step, forward() path%s)\n", t1, o.graph ? ", CUDA graph" : "");
-        for (int n : {2, 3, 4, 5, 9}) { const double tn = E.debug_time_forward(probe.data(), n, 12, e2); std::printf("DIAG t_verify(T=%d) %.3f ms = %.2fx t_single\n", n, tn, tn / t1); }
-        for (int K : {1, 2, 3, 8}) {
-            SpecParams sp;
-            sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-            sp.block = K; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse;
-            if (!E.spec_init(sp, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
-            E.spec_diag(true);
-            std::vector<int> out;
-            double tp = 0, tg = 0;
-            if (!spec_generate(E, o, ids, o.gen > 0 ? o.gen : 64, out, tp, tg, e2)) { std::fprintf(stderr, "diag: %s\n", e2.c_str()); return 1; }
-            const SpecStats& ss = E.spec_stats();
-            const double td = E.debug_time_draft(K, 20);
-            if (K == 1 || K == 3) std::printf("%s", E.debug_profile_draft(K, 10).c_str());
-            std::printf("DIAG K_max=%d (cut %.2f): alpha_0 %.3f over %ld verifies, %.3f tokens / verify, acceptance %.3f, unique experts / layer %.1f (%.1f for the single token), t_draft %.3f ms, %.1f tok/s over %zu tokens\n", K, sp.cut,
-                        ss.alpha0(), ss.a0_n, ss.tokens_per_verify(), ss.acceptance(), E.spec_unique_experts(), 8.0, td, out.size() / std::max(1e-9, tg), out.size());
-        }
-        return 0;
-    }
-    if (E.spec_active() && !o.dump_taps.empty()) {   // the tap rows and final hidden rows of a token sequence (offline drafter experiments)
-        std::vector<float> tp, hf;
-        if (!E.debug_taps(ids.data(), static_cast<int>(ids.size()), tp, hf, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-        std::filesystem::create_directories(o.dump_taps);
-        std::ofstream(o.dump_taps + "/taps.f32", std::ios::binary).write(reinterpret_cast<const char*>(tp.data()), static_cast<std::streamsize>(tp.size() * 4));
-        std::ofstream(o.dump_taps + "/hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
-        std::ofstream(o.dump_taps + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
-        std::printf("dumped %zu positions to %s\n", ids.size(), o.dump_taps.c_str());
-        return 0;
-    }
     if (E.spec_active()) {
         std::vector<int> out;
         double t_pre = 0, t_gen = 0;
@@ -1196,20 +1156,6 @@ int cmd_run(const RunOpts& o) {
         for (int t : out) std::printf(" %d", t);
         std::printf("\n");
         print_spec_stats(E.spec_stats(), t_gen, out.size());
-        if (!o.dump_cache.empty()) {   // the drafter cache against the rows a plain pass over the same tokens would produce (checked offline)
-            DflyDrafter* dr = E.drafter();
-            const int len = dr->cache_len();
-            std::filesystem::create_directories(o.dump_cache);
-            std::vector<int> all = ids;
-            all.insert(all.end(), out.begin(), out.end());
-            for (int li : {0, 4}) {
-                std::vector<float> rows;
-                dr->debug_cache(li, len, rows);
-                std::ofstream(o.dump_cache + "/cache" + std::to_string(li) + ".f32", std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * 4));
-            }
-            std::ofstream(o.dump_cache + "/ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(all.data()), static_cast<std::streamsize>(all.size() * 4));
-            std::printf("drafter cache: %d rows after %zu prompt + %zu generated tokens (engine position %d)\n", len, ids.size(), out.size(), E.pos());
-        }
         return 0;
     }
     if (o.dist_n > 0) {   // the same histogram from the baseline sampler (one process, one seed stream)
@@ -1381,7 +1327,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-fuse-router") o.fuse_router = false;
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
         else if (a == "--no-kda-par") o.kda_par = false;
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--fuse-experts") o.fuse_experts = true;
+        else if (a == "--pdl") o.pdl = true;
+        else if (a == "--no-s8-packed") o.s8_packed = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1430,24 +1379,15 @@ int main(int argc, char** argv) {
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
-        else if (a == "--spec") o.spec = nx() == "dfly";
-        else if (a == "--spec-block") o.spec_block = std::atoi(nx().c_str());
-        else if (a == "--spec-cut") o.spec_cut = static_cast<float>(std::atof(nx().c_str()));
-        else if (a == "--spec-ctx") o.spec_ctx = std::atoi(nx().c_str());
-        else if (a == "--spec-rerank") o.spec_rerank = std::atoi(nx().c_str()) != 0;
-        else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
+        else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }
+        else if (a == "--mtp") o.mtp_file = nx();
+        else if (a == "--spec-block") { o.spec_block = std::atoi(nx().c_str()); o.spec_block_set = true; }
         else if (a == "--genjobs") o.genjobs = nx();
-        else if (a == "--dump-taps-jobs") o.dump_jobs = nx();
+        else if (a == "--dump-hidden-jobs") o.hidden_jobs = nx();
+        else if (a == "--hidden-decode") o.hidden_decode = true;
         else if (a == "--spec-oracle") o.spec_oracle = nx();
         else if (a == "--spec-sweep") o.spec_sweep = nx();
-        else if (a == "--dump-taps") o.dump_taps = nx();
-        else if (a == "--dump-cache") o.dump_cache = nx();
-        else if (a == "--spec-diag") o.spec_diag = true;
         else if (a == "--spec-adaptive") o.spec_adaptive = true;
-        else if (a == "--spec-tc") o.spec_tc = std::atoi(nx().c_str()) != 0;
-        else if (a == "--spec-q8") o.spec_q8 = std::atoi(nx().c_str()) != 0;
-        else if (a == "--spec-split") o.spec_split = std::atoi(nx().c_str()) != 0;
-        else if (a == "--spec-fuse") o.spec_fuse = std::atoi(nx().c_str()) != 0;
         else if (a == "--spec-oracle-err") o.spec_oracle_err = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--dist-test") o.dist_n = std::atoi(nx().c_str());
         else if (a == "--dist-len") o.dist_len = std::atoi(nx().c_str());
@@ -1462,7 +1402,7 @@ int main(int argc, char** argv) {
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"

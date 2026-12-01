@@ -7,7 +7,7 @@
 //   j = 1 over all trials, j = 2 over the trials with an accepted d1 (per t1), j = 3 over the trials with accepted d1, d2 (per (t1, t2)),
 // and the acceptance probability of d1 against min(1, p/q) summed.  Threshold 0.002 (the P3 gate), the sampling-noise floor is printed.
 // Also a greedy check (temp 0): accepted length and bonus against a host evaluation.
-#include "ling32_dfly.hpp"
+#include "ling32_spec.hpp"
 
 #include <algorithm>
 #include <cmath>

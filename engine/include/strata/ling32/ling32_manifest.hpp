@@ -16,7 +16,7 @@
 
 namespace strata::ling32 {
 
-enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown };
+enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown, S2_K, S3_K };   // S2_K / S3_K: the MTP sidecar only
 
 inline Fmt fmt_from_string(const std::string& s) {
     if (s == "F32") return Fmt::F32;
@@ -25,15 +25,17 @@ inline Fmt fmt_from_string(const std::string& s) {
     if (s == "U16") return Fmt::U16;
     if (s == "I32") return Fmt::I32;
     if (s == "I8") return Fmt::I8;
+    if (s == "S2_K") return Fmt::S2_K;
+    if (s == "S3_K") return Fmt::S3_K;
     if (s == "S4_K") return Fmt::S4_K;
     if (s == "S5_K") return Fmt::S5_K;
     if (s == "S6_K") return Fmt::S6_K;
     if (s == "S8_K") return Fmt::S8_K;
     return Fmt::Unknown;
 }
-inline bool fmt_is_sk(Fmt f) { return f == Fmt::S4_K || f == Fmt::S5_K || f == Fmt::S6_K || f == Fmt::S8_K; }
-inline int fmt_sk_code(Fmt f) { return f == Fmt::S4_K ? 4 : f == Fmt::S5_K ? 5 : f == Fmt::S6_K ? 6 : f == Fmt::S8_K ? 8 : 0; }
-inline int sk_superblock_bytes(int code) { return code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 8 ? 262 : 0; }
+inline bool fmt_is_sk(Fmt f) { return f == Fmt::S2_K || f == Fmt::S3_K || f == Fmt::S4_K || f == Fmt::S5_K || f == Fmt::S6_K || f == Fmt::S8_K; }
+inline int fmt_sk_code(Fmt f) { return f == Fmt::S2_K ? 2 : f == Fmt::S3_K ? 3 : f == Fmt::S4_K ? 4 : f == Fmt::S5_K ? 5 : f == Fmt::S6_K ? 6 : f == Fmt::S8_K ? 8 : 0; }
+inline int sk_superblock_bytes(int code) { return code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 8 ? 262 : 0; }
 
 struct Cfg {
     int n_layers = 42, first_k_dense = 2, layer_group_size = 6;
@@ -74,8 +76,6 @@ struct Manifest {
     std::unordered_map<std::string, TensorInfo> sec2;   // Section 2: rank map, lookahead routers, screen head
     std::string chat_template, tokenizer_json, model_type, family;
     int n_moe = 0, n_experts_per_layer = 0;
-    std::vector<int> dfly_taps;   // manifest "drafter": the target layers whose residual the DFly drafter reads ({5, 17, 23, 29, 41} on the real file)
-    int dfly_block = 0;           // "drafter".block_size (8)
 
     const TensorInfo* find(const std::string& n) const { auto it = trunk.find(n); return it == trunk.end() ? nullptr : &it->second; }
     const TensorInfo* find2(const std::string& n) const { auto it = sec2.find(n); return it == sec2.end() ? nullptr : &it->second; }
@@ -145,11 +145,6 @@ inline bool parse_manifest(const std::string& text, Manifest& m, std::string& er
         m.n_experts_per_layer = detail::geti(man, "n_experts_per_layer", c.n_exp);
         detail::load_table(man.get("trunk_tensors"), m.trunk);
         detail::load_table(man.get("section2_tensors"), m.sec2);
-        if (const json::JVal* dr = man.get("drafter")) {
-            m.dfly_block = detail::geti(*dr, "block_size", 0);
-            if (const json::JVal* tl = dr->get("tap_layers"))
-                for (const auto& v : tl->a) m.dfly_taps.push_back(static_cast<int>(v.i()));
-        }
         if (keep_text) {
             if (const json::JVal* t = man.get("chat_template")) m.chat_template = t->str();
             if (const json::JVal* t = man.get("tokenizer_json")) m.tokenizer_json = t->str();

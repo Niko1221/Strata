@@ -20,8 +20,21 @@ CHUNK, CTX = 64, 2048
 fails = 0
 
 
-SPEC = '--spec' in EXTRA   # speculative requests run through the engine cycle loop: no prefix reuse and one PP line, not one per chunk
-NA_WITH_SPEC = ('one PP line per prefill chunk', 'extension of prompt + generated', 'same prompt again', 'the same 150-token prompt twice')
+SPEC = '--spec' in EXTRA   # speculative requests run through the engine cycle loop: one PP line, not one per chunk; DFly: no prefix reuse; MTP: append-only resume (RESUME = the fed positions)
+MTP = SPEC and 'mtp' in EXTRA
+NA_WITH_SPEC = ('one PP line per prefill chunk', 'same prompt again', 'the same 150-token prompt twice') if MTP else ('one PP line per prefill chunk', 'extension of prompt + generated', 'same prompt again', 'the same 150-token prompt twice')
+
+
+def _strip_spec(a):   # the batch reference of a speculative run is the plain greedy run
+    out, skip = [], False
+    for x in a:
+        if skip:
+            skip = False
+        elif x in ('--spec', '--mtp', '--spec-block'):
+            skip = True
+        elif x != '--spec-adaptive':
+            out.append(x)
+    return out
 
 
 def check(ok, what):
@@ -49,7 +62,7 @@ def batch_tokens(ids, gen):
 
 def _batch_raw(ids, gen):
     """greedy continuation of the batch mode for the same ids"""
-    r = subprocess.run([ENGINE, "--model", MODEL, "--ids", ",".join(map(str, ids)), "--gen", str(gen), "--chunk", str(CHUNK), "--ctx", str(CTX), "--no-selfcheck"] + EXTRA,
+    r = subprocess.run([ENGINE, "--model", MODEL, "--ids", ",".join(map(str, ids)), "--gen", str(gen), "--chunk", str(CHUNK), "--ctx", str(CTX), "--no-selfcheck"] + (_strip_spec(EXTRA) if MTP else EXTRA),
                        capture_output=True, text=True, timeout=600)
     for ln in r.stdout.splitlines():
         if ln.startswith("GEN:"):
