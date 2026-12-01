@@ -4,19 +4,13 @@
 
 # files whose own text says where the code came from (adapted / transcribed / ported ... from llama.cpp or ggml, the ggml authors' licence)
 engine/cmake/backends/quant.cmake
-engine/include/strata/artifact/dequant.hpp
-engine/include/strata/hip_compat/intrinsics.hpp
 engine/include/strata/kernels/cpu/expert.hpp
-engine/include/strata/kernels/dp4a.hpp
-engine/include/strata/kernels/rope_scaling.hpp
 engine/include/strata/prefill/gdn_chunk.hpp
 engine/include/strata/quant/strata-quant-common.h
 engine/metal/kernels/quant.metal
 engine/metal/src/ref_quant.cpp
 engine/metal/src/ref_quant.h
 engine/src/kernels/bf16_bits_test.cpp
-engine/src/kernels/cpu/expert.cpp
-engine/src/kernels/cpu/kq_avx2.cpp
 engine/src/kernels/cuda/dequant_bf16.cu
 engine/src/kernels/cuda/iq_kernels.cu
 engine/src/kernels/cuda/native_bf16.cu
@@ -40,25 +34,18 @@ engine/src/kernels/quantize_act_parity.cpp
 engine/src/kernels/rope_parity.cpp
 engine/src/prefill/kernels.cu
 engine/src/quant/act_ref.cpp
-engine/src/quant/arm/arm_act.inc
 engine/src/quant/arm/arm_dots.inc
 engine/src/quant/arm/arm_helpers.inc
 engine/src/quant/arm/arm_tables.inc
-engine/src/quant/arm/dot_neon.cpp
 engine/src/quant/arm/tier_common.hpp
 engine/src/quant/dequant.cpp
 engine/src/quant/dot_generic.cpp
-engine/src/quant/x86/act_avx512.cpp
-engine/src/quant/x86/dot_avx2.cpp
 engine/src/quant/x86/dot_avx512.cpp
 engine/src/quant/x86/tier_common.hpp
 engine/src/quant/x86/x86_act.inc
 engine/src/quant/x86/x86_dots.inc
 engine/src/quant/x86/x86_helpers.inc
-engine/src/split/src/iqdot_hip.cuh
 engine/src/split/src/qdot.cuh
-engine/sycl/include/strata/kernels/dp4a.hpp
-engine/sycl/include/strata/kernels/rope_scaling.hpp
 engine/sycl/src/kernels/cuda/dequant_bf16.dp.cpp
 engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp
 engine/sycl/src/kernels/cuda/native_bf16.dp.cpp
@@ -77,7 +64,6 @@ engine/sycl/src/kernels/cuda/native_rope.dp.cpp
 engine/sycl/src/kernels/cuda/native_router.dp.cpp
 engine/sycl/src/kernels/cuda/s_gemv.dp.cpp
 engine/sycl/src/kernels/dequant_s2_parity.cpp
-engine/sycl/src/kernels/iq2xs_host_tables.inc
 engine/sycl/src/kernels/native_expert_parity.cpp
 engine/sycl/src/kernels/quantize_act_parity.cpp
 engine/sycl/src/kernels/rope_parity.cpp
@@ -86,20 +72,10 @@ terminal/ref/tqp/tqp_ref_c.c
 terminal/tools/gen_quant_header.py
 terminal/tools/image/sdcpp_native/qi21-native.cu
 terminal/tools/pack_layer.py
-terminal/tools/strata_gguf.py
 terminal/tools/strata_tokenizer.py
 terminal/tools/test_quant_header_names.py
 terminal/tools/tqp_ref.py
-terminal/tools/vision/own/image_prep.cpp
 tools/check_vendored.py
 
 # derived code with no wording of its own (found by tools/ggml_similarity.py; phaseA-tests/clean/CLEAN-INVENTORY.md)
 derived: engine/include/strata/quant/strata-quant-common.h
-derived: engine/src/kernels/cpu/kq_avx2.cpp
-derived: engine/src/quant/arm/arm_act.inc
-derived: engine/src/quant/arm/dot_neon.cpp
-derived: engine/src/quant/x86/act_avx512.cpp
-derived: engine/src/quant/x86/dot_avx2.cpp
-derived: engine/src/split/src/iqdot_hip.cuh
-derived: engine/sycl/src/kernels/iq2xs_host_tables.inc
-derived: terminal/tools/strata_gguf.py
