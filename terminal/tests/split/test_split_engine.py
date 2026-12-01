@@ -746,7 +746,7 @@ class NoPeerAccess(unittest.TestCase):
         self.assertIn('#error "CUDA split peer transport requires the opt-in SM75 build"', text)
         code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
         self.assertIn("cudaDeviceEnablePeerAccess", code)
-        self.assertNotRegex(code, r"cudaMemcpy(?:3D)?Peer")
+        self.assertNotRegex(code, r"(?:cu|cuda)Memcpy(?:3D)?Peer")
 
     def test_hip_peer_calls_only_in_the_one_probed_file(self):
         bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
