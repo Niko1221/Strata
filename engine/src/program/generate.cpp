@@ -15030,7 +15030,14 @@ int main(int argc, char** argv) {
             split_drive.pcie_num[0] = drive.d.pcie_num;
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
             for (int st = 1; st < n_stages; ++st) {
-                GpuStage& gs = *stages[(size_t) st - 1];
+                // a stage with no GPU of its own (--layer-split on one card: split_same, `stages` empty) runs on CUDA0 and takes its share
+                const int gi = strata::program::split_rules::stage_gpu_index(st, split_same, stages.size());
+                if (gi < 0) {
+                    split_drive.pcie_num[st] = drive.d.pcie_num;
+                    split_drive_b.pcie_num[st] = drive.d.pcie_num;
+                    continue;
+                }
+                GpuStage& gs = *stages[(size_t) gi];
                 if (!(gs.link_gbps > 0.0)) continue;
                 gs.pcie_frac = std::min(pcie_share_max(), std::max(0.10, std::round(gs.link_gbps / (gs.link_gbps +
                                    pcie_pool_k(rate) * rate) * 20.0) / 20.0));
