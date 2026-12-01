@@ -508,6 +508,27 @@ public:
         dev_cc_ = sm_cc;
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
 
+        {   // COMPACT keeps every expert in one VRAM slab and reads only SF4 / MX8 experts (the loader's own check, ink_runner.cuh). When the model has others it refuses,
+            // but only AFTER the sizing below has planned for it (FP8 K/V, drafter loaded on the compact budget): measured on an RTX 5060 Ti 16 GB (SQ-15, rented, quiet box)
+            // the refused run kept the compact plan, its whole global K/V in mapped host memory, and decoded a 4K / 8K document at 26 / 19 tok/s against 46 / 46 with
+            // STRATA_INK_SM120=0. Decide it here, before anything is sized, with the loader's conditions: the result is the same old path, planned for what it is.
+            const auto& c5e = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+            if (c5e.compact_vram && !c5e.compact_hybrid && sm_cc >= 80 && !opts.ssd_experts && opts.vram_experts_gb <= 0.0 && opts.ram_experts_gb != 0.0 &&
+                strata::ink::ink_elastic_ram_cap_bytes() == 0 &&
+                prop.totalGlobalMem <= ((size_t)std::max(1, strata::ink::sm120_cfg(gpu_id_).compact_max_vram_gib) << 30)) {
+                bool all_sf4_or_mx8 = true;
+                for (const auto& e : mf.expert_directory()) {
+                    const bool gu_ok = (e.gu_code_id == strata::ink::FMT_SF4 || e.gu_code_id == strata::ink::FMT_MX8);
+                    const bool dn_ok = (e.dn_code_id == strata::ink::FMT_SF4 || e.dn_code_id == strata::ink::FMT_MX8);
+                    if (!gu_ok || !dn_ok || e.gu_code_id != e.dn_code_id) { all_sf4_or_mx8 = false; break; }
+                }
+                if (!all_sf4_or_mx8) {
+                    std::fprintf(stderr, "[Ink5060Ti] COMPACT refused before the sizing: the model has experts that are not SF4 / MX8; the old path (every RTX 50 part off) runs\n");
+                    strata::ink::sm120_compact_refuse(gpu_id_);
+                }
+            }
+        }
+
         // A binary built without code for this card (the CUDA 13 packages hold sm_75 and newer) loads fine, then every kernel launch
         // fails with "no kernel image" without a message and the logits stay 0: token id 0 forever (#6759). Say so before anything loads.
         {
