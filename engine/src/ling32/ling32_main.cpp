@@ -1163,7 +1163,6 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
-                else if (part.size() == 3 && part[0] == 'f' && part[1] == 'm' && std::isdigit(static_cast<unsigned char>(part[2]))) gpu::g_kda_seq2_fmode = part[2] - '0';   // fmN: the KDA seq2 explicit-operation variant
                 else if (part == "hx" || part == "nohx") e2.mla_hipx = part == "hx";   // expanded-form WMMA MLA on / off
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off

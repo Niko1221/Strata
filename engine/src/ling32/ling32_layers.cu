@@ -570,12 +570,11 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
 // state update runs on both halves.
 template <int HD, int CH>
 __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restrict__ S, const float* __restrict__ vc, const float* __restrict__ g_raw, int gs, const float* __restrict__ o_norm, float eps,
-                                                                float* __restrict__ out, int N, int H, const float* __restrict__ scr, int fmode) {
+                                                                float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
     static_assert(CH % 4 == 0 && HD % 8 == 0, "float4 tiles");
-    // fmode: the two spots where a product pair meets a sum, written with explicit operations so that the result does not depend on the compiler's contraction choice
-    //   U:      0 = fma(bt, x, -(bt sub)), 1 = fma(-bt, sub, bt x), 2 = bt x - bt sub (two roundings)       (fmode % 3)
-    //   update: 0 = fma(e, s, k0 U0), 1 = fma(k0, U0, e s), 2 = e s + k0 U0 (two roundings), then fma chain (fmode / 3)
-    const int fm_u = fmode % 3, fm_up = fmode / 3;
+    // The two spots where a product pair meets a sum are written with explicit operations, so that the result does not depend on the compiler's contraction choice (two toolchains,
+    // AMD clang 23 and 24, fused them differently and moved the long_4k golden KL from 1e-5 to 3e-4): U = fma(bt, x, -(bt sub)), and the first term of the state update fma(k0, U0, e s).
+    // These are the choices that reproduce kda_chunk_seq_kernel bit for bit on both toolchains (nine variants were compared, fm3 of them).
     constexpr int LD = HD + 4, NW = HD / 32, HH = HD / 2;
     const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
     extern __shared__ __align__(16) float dyn[];
@@ -691,7 +690,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     for (int i = 0; i < t; ++i) sub += A_s[t * CH + i] * U[i];
                     const float bt = b_s[t];
                     const float xx = vc_s[t * LD + v] - accd[t];
-                    U[t] = fm_u == 0 ? __fmaf_rn(bt, xx, -__fmul_rn(bt, sub)) : fm_u == 1 ? __fmaf_rn(-bt, sub, __fmul_rn(bt, xx)) : __fsub_rn(__fmul_rn(bt, xx), __fmul_rn(bt, sub));
+                    U[t] = __fmaf_rn(bt, xx, -__fmul_rn(bt, sub));
                 }
                 Ush[t * HD + v] = U[t];
             }
@@ -735,16 +734,8 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                 {   // the first term of the sum (row 0 of the chunk; c >= 1 always): e s and k0 U0 meet
                     const float4 k0 = *reinterpret_cast<const float4*>(&k_s[d0]);
                     const float u0 = Uv[0];
-                    if (fm_up == 0) {
-                        a0 = __fmaf_rn(eg.x, s[j], __fmul_rn(k0.x, u0)); a1 = __fmaf_rn(eg.y, s[j + 1], __fmul_rn(k0.y, u0));
-                        a2 = __fmaf_rn(eg.z, s[j + 2], __fmul_rn(k0.z, u0)); a3 = __fmaf_rn(eg.w, s[j + 3], __fmul_rn(k0.w, u0));
-                    } else if (fm_up == 1) {
-                        a0 = __fmaf_rn(k0.x, u0, __fmul_rn(eg.x, s[j])); a1 = __fmaf_rn(k0.y, u0, __fmul_rn(eg.y, s[j + 1]));
-                        a2 = __fmaf_rn(k0.z, u0, __fmul_rn(eg.z, s[j + 2])); a3 = __fmaf_rn(k0.w, u0, __fmul_rn(eg.w, s[j + 3]));
-                    } else {
-                        a0 = __fadd_rn(__fmul_rn(eg.x, s[j]), __fmul_rn(k0.x, u0)); a1 = __fadd_rn(__fmul_rn(eg.y, s[j + 1]), __fmul_rn(k0.y, u0));
-                        a2 = __fadd_rn(__fmul_rn(eg.z, s[j + 2]), __fmul_rn(k0.z, u0)); a3 = __fadd_rn(__fmul_rn(eg.w, s[j + 3]), __fmul_rn(k0.w, u0));
-                    }
+                    a0 = __fmaf_rn(k0.x, u0, __fmul_rn(eg.x, s[j])); a1 = __fmaf_rn(k0.y, u0, __fmul_rn(eg.y, s[j + 1]));
+                    a2 = __fmaf_rn(k0.z, u0, __fmul_rn(eg.z, s[j + 2])); a3 = __fmaf_rn(k0.w, u0, __fmul_rn(eg.w, s[j + 3]));
                 }
 #pragma unroll
                 for (int i = 1; i < CH; ++i)
@@ -1605,12 +1596,6 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 
 int g_kda_chunk_force = 0;
 // the two-threads-per-column chunk walk (kda_chunk_seq2_kernel): on by default on AMD, where the one-thread form spills; STRATA_L32_KDA_SEQ2=0 / 1 forces it off / on
-int g_kda_seq2_fmode = -1;   // tests: config part fmN of the jobs mode sets it; -1: STRATA_L32_SEQ2_FMODE or 0
-static int kda_seq2_fmode() {   // the explicit-operation variants of kda_chunk_seq2_kernel (see there)
-    if (g_kda_seq2_fmode >= 0) return std::min(8, g_kda_seq2_fmode);
-    static const int m = [] { const char* e = std::getenv("STRATA_L32_SEQ2_FMODE"); return e ? std::max(0, std::min(8, std::atoi(e))) : 0; }();
-    return m;
-}
 static bool kda_seq2_on() {
     static const int v = [] {
         if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
@@ -1648,7 +1633,7 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
             set_dyn_smem(kda_chunk_pre_kernel<128, 8>, smem1, 0, "kda_chunk_pre_kernel");
             set_dyn_smem(kda_chunk_seq2_kernel<128, 8>, smem2, static2, "kda_chunk_seq2_kernel");
             kda_chunk_pre_kernel<128, 8><<<dim3(H, nch), HDv, smem1, s>>>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch);
-            kda_chunk_seq2_kernel<128, 8><<<H, 2 * HDv, smem2, s>>>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch, kda_seq2_fmode());
+            kda_chunk_seq2_kernel<128, 8><<<H, 2 * HDv, smem2, s>>>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch);
             check_cuda(cudaGetLastError(), "kda_chunk_pre / kda_chunk_seq2 launch");
             return;
         }
