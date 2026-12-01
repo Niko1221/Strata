@@ -1,0 +1,8 @@
+hop	metric	value	unit	n	note
+token	latency_mean	461.676	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	latency_p50	224.400	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	latency_p99	3407.300	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	latency_max	26675.700	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	last_token_of_window_mean	470.792	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	cpu_per_token	138.889	us	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32
+token	window_overhead_share	1.569	percent	900	real StrataEngine reader+queue+generate; window 30.0 ms, 3 tokens per flush; win32

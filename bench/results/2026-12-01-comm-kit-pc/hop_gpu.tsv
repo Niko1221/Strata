@@ -1,0 +1,33 @@
+hop	metric	value	unit	n	note
+device	NVIDIA GeForce GTX 1660 Ti	0.000	name	0	default schedule
+flag	round_trip_mean	2.472	us	20000	spin pause 0 ns; persistent kernel, host spins; one-way = half
+flag	one_way_est	1.236	us	20000	spin pause 0 ns; persistent kernel, host spins; one-way = half
+flag	round_trip_mean	2.827	us	20000	spin pause 100 ns; persistent kernel, host spins; one-way = half
+flag	one_way_est	1.413	us	20000	spin pause 100 ns; persistent kernel, host spins; one-way = half
+flag	round_trip_mean	2.655	us	20000	spin pause 1000 ns; persistent kernel, host spins; one-way = half
+flag	one_way_est	1.328	us	20000	spin pause 1000 ns; persistent kernel, host spins; one-way = half
+flag	satisfied_wait_kernel	33.929	us	20000	stream launches back to back, flag already set (gpu events)
+sync	launch_plus_stream_sync	41.023	us	20000	empty kernel, then stream synchronize, idle stream each time
+sync	idle_stream_sync	0.687	us	20000	stream synchronize with nothing queued
+sync	launch_host_cost	35.364	us	2000	host time of one empty-kernel launch into a busy queue
+event	record_plus_event_sync	68.701	us	20000	empty kernel, event record, event synchronize
+event	record_plus_event_query_poll	78.861	us	20000	same, host polls gpuEventQuery in a tight loop
+event	query_polls_per_event	1.205	calls	20000	
+hostfn	kernel_to_callback_mean	158.670	us	2000	launch time to the callback running on the driver thread (host spins on a flag)
+hostfn	kernel_to_callback_max	28884.700	us	2000	
+graph	graph_tiny_per_node	7.310	us	19040	1360 dependent 1-block kernels per graph, 14 launches, gpu events (LEADS.md note: about 2.8 us on gfx1100)
+graph	graph_tiny_launch_call	9941.764	us	14	host time of one graph launch call (queue not drained)
+graph	graph_tiny_one_launch_wall	7358.300	us	20	launch from idle + stream synchronize, whole graph
+graph	stream_tiny_per_node	45.726	us	1360	same chain by plain launches, gpu events
+graph	stream_tiny_enqueue_per_node	45.763	us	1360	host time to enqueue one launch
+graph	graph_wait_set_per_node	5.676	us	19040	1360 dependent 1-block kernels per graph, 14 launches, gpu events (LEADS.md note: about 2.8 us on gfx1100)
+graph	graph_wait_set_launch_call	7713.057	us	14	host time of one graph launch call (queue not drained)
+graph	graph_wait_set_one_launch_wall	8461.995	us	20	launch from idle + stream synchronize, whole graph
+graph	stream_wait_set_per_node	44.364	us	1360	same chain by plain launches, gpu events
+graph	stream_wait_set_enqueue_per_node	44.396	us	1360	host time to enqueue one launch
+copy	d2h_sync_memcpy	59.697	us	5000	4 bytes, synchronous copy
+copy	h2d_sync_memcpy	58.776	us	5000	4 bytes, synchronous copy
+copy	d2h_sync_memcpy	73.072	us	5000	4096 bytes, synchronous copy
+copy	h2d_sync_memcpy	54.498	us	5000	4096 bytes, synchronous copy
+copy	d2h_sync_memcpy	128.684	us	5000	65536 bytes, synchronous copy
+copy	h2d_sync_memcpy	121.932	us	5000	65536 bytes, synchronous copy

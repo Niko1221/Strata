@@ -1,0 +1,25 @@
+hop	metric	value	unit	n	note
+pipe	pipe_rtt_64B	69.475	us	20000	child=python, line of 64 bytes, text mode bufsize=1
+pipe	pump_queue_rtt_64B	128.577	us	20000	child=python, reader thread + queue.Queue as the server's _pump
+pipe	pipe_rtt_1024B	79.041	us	20000	child=python, line of 1024 bytes, text mode bufsize=1
+pipe	pump_queue_rtt_1024B	141.437	us	20000	child=python, reader thread + queue.Queue as the server's _pump
+pipe	pipe_rtt_102400B	1307.593	us	200	child=python, line of 102400 bytes, text mode bufsize=1
+pipe	pump_queue_rtt_102400B	1188.877	us	200	child=python, reader thread + queue.Queue as the server's _pump
+pipe	pipe_rtt_614400B	7683.968	us	200	child=python, line of 614400 bytes, text mode bufsize=1
+pipe	pump_queue_rtt_614400B	7551.665	us	200	child=python, reader thread + queue.Queue as the server's _pump
+pipe	burst1_per_line_wall	80.043	us	2000	request to DONE / lines, reader loop only (child's own work included)
+pipe	burst1_per_line_cpu	62.500	us	2000	parent process_time per line, reader loop only
+pipe	burst1_queue_per_line_wall	188.003	us	2000	with the reader thread + queue.Queue hop
+pipe	burst1_queue_per_line_cpu	101.562	us	2000	parent process_time per line with the queue hop
+pipe	burst3_per_line_wall	29.588	us	6000	request to DONE / lines, reader loop only (child's own work included)
+pipe	burst3_per_line_cpu	15.625	us	6000	parent process_time per line, reader loop only
+pipe	burst3_queue_per_line_wall	65.912	us	6000	with the reader thread + queue.Queue hop
+pipe	burst3_queue_per_line_cpu	44.271	us	6000	parent process_time per line with the queue hop
+pipe	burst5_per_line_wall	17.765	us	10000	request to DONE / lines, reader loop only (child's own work included)
+pipe	burst5_per_line_cpu	12.500	us	10000	parent process_time per line, reader loop only
+pipe	burst5_queue_per_line_wall	42.214	us	10000	with the reader thread + queue.Queue hop
+pipe	burst5_queue_per_line_cpu	17.188	us	10000	parent process_time per line with the queue hop
+pipe	burst16_per_line_wall	7.118	us	32000	request to DONE / lines, reader loop only (child's own work included)
+pipe	burst16_per_line_cpu	2.930	us	32000	parent process_time per line, reader loop only
+pipe	burst16_queue_per_line_wall	22.428	us	32000	with the reader thread + queue.Queue hop
+pipe	burst16_queue_per_line_cpu	15.137	us	32000	parent process_time per line with the queue hop

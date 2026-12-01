@@ -1,0 +1,5 @@
+hop	metric	value	unit	n	note
+device	NVIDIA GeForce GTX 1660 Ti	0.000	name	0	blocking-sync schedule
+event	record_plus_event_sync	91.271	us	20000	empty kernel, event record, event synchronize
+event	record_plus_event_query_poll	74.277	us	20000	same, host polls gpuEventQuery in a tight loop
+event	query_polls_per_event	3.063	calls	20000	

@@ -1,0 +1,5 @@
+hop	metric	value	unit	n	note
+device	NVIDIA GeForce GTX 1660 Ti	0.000	name	0	blocking-sync schedule
+sync	launch_plus_stream_sync	73.657	us	20000	empty kernel, then stream synchronize, idle stream each time
+sync	idle_stream_sync	0.597	us	20000	stream synchronize with nothing queued
+sync	launch_host_cost	63.331	us	2000	host time of one empty-kernel launch into a busy queue
