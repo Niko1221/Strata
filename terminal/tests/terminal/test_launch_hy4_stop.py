@@ -50,8 +50,10 @@ def test_a_flag_launch_of_a_hy4_gguf_without_a_name_plans_as_hy4_flash(gguf, tmp
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("fixture")
     out = io.StringIO()
-    real_catalog = C.Catalog                                       # a fixed NVIDIA computer, whatever this machine has
-    with Home(), contextlib.redirect_stdout(out), mock.patch.object(C, "Catalog", lambda *a, **k: real_catalog(*a, **{**k, "hardware": HW_12})):
+    from strata_cli.launch import catalog as catalog_module
+    real_catalog = catalog_module.Catalog                          # a fixed NVIDIA computer, whatever this machine has
+    with Home(), contextlib.redirect_stdout(out), \
+            mock.patch.object(catalog_module, "Catalog", lambda *a, **k: real_catalog(*a, **{**k, "hardware": HW_12})):
         main(["launch", "--family", "hy4-flash", "--model-path", str(gguf), "--engine-path", str(exe), "--pack-path", str(pack),
               "--plan", "--no-tui"])
     assert "Plan for 'hy4-flash':" in out.getvalue(), out.getvalue()[:400]
