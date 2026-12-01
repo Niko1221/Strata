@@ -25,6 +25,7 @@ PATH_FLAGS = {
     "--expert-profile": "file",
     "--mtp": "directory",
     "--control-vector-scaled": "file_with_scale",
+    "--loop-adapter": "file",
 }
 MONITOR_TEXTUAL_VERSION = "8.2.8"
 
