@@ -87,7 +87,7 @@ int cmd_info_kv(const std::string& file) {
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=0 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
     return 0;
 }
 
@@ -526,6 +526,8 @@ int cmd_run(const RunOpts& o) {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
+        if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
+            fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
@@ -548,7 +550,7 @@ int cmd_run(const RunOpts& o) {
     lo.load_dfly = o.spec;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
-    if ((!o.vis.images.empty() || !o.mm_runs.empty()) && (o.vis.backend == "gpu" || !o.mm_runs.empty() || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
+    if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -645,6 +647,17 @@ int cmd_run(const RunOpts& o) {
             };
         }
 #endif
+        std::unique_ptr<VisionRun> serve_vr;   // pictures in requests (image=<path> keys): the encoder lives as long as the server (idle unload of the GPU weights)
+        if (!o.vis.file.empty()) {
+            VisionRunOpts vo = o.vis;
+            vo.device = o.device;
+            vo.images.clear();
+            serve_vr.reset(new VisionRun(vo));
+            if (!serve_vr->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            std::fprintf(stderr, "[vision] picture encoder: %s (idle unload %.0f s)\n", serve_vr->backend().c_str(), vo.idle_s);
+            sc.vision = serve_vr.get();
+            sc.vopts = vo;
+        }
         return ling32_serve(E, sc);
     }
     // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")

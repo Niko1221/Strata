@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -43,6 +44,7 @@ public:
             if (!probe.load(o_.file, err)) return false;
             cfg_ = probe.c;
             gpu_.reset(new VisionGpu(o_.file, o_.device, o_.idle_s));
+            gpu_->set_on_unload([] { std::fprintf(stderr, "[vision] picture encoder idle: weights freed from the GPU\n"); });
         }
         return true;
     }
@@ -68,6 +70,7 @@ struct MmPrompt {
     std::vector<float> emb;            // [n_picture_tokens, D] concatenated picture embeddings
     std::vector<int> row;              // per token: row of `emb` for a picture token, else -1
     MmPositions pos;
+    std::vector<int> tokens;           // embeddings of each picture, in prompt order
     int D = 0;
 };
 
@@ -104,6 +107,7 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
     }
     if (!vision_mrope_positions(c, mp.ids, grids, mp.pos, err)) return false;
     mp.D = D;
+    mp.tokens = tok;
     mp.row.assign(mp.ids.size(), -1);
     size_t total = 0;
     for (int t : tok) total += static_cast<size_t>(t);
@@ -134,7 +138,8 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
 }
 
 // prefill mp.ids in chunks through forward_mm; the logits of the last token go to `last`; afterwards the rope delta of the following text is set on the engine
-inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vector<float>* last, std::string& err) {
+// on_chunk(done, total) after every chunk (false: stop here, *cancelled = true and the rope delta stays unset); the engine state is then the partial prompt
+inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vector<float>* last, std::string& err, const std::function<bool(int, int)>& on_chunk = nullptr, bool* cancelled = nullptr) {
     const int D = mp.D, V = E.model().cfg.V, n_all = static_cast<int>(mp.ids.size());
     std::vector<float> emb;
     std::vector<uint8_t> flag;
@@ -161,6 +166,10 @@ inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vect
         std::vector<float> lg;
         if (!E.forward_mm(mp.ids.data() + t0, n, is_last ? 1 : 0, is_last ? &lg : nullptr, mm, err)) return false;
         if (is_last && last) last->assign(lg.end() - V, lg.end());
+        if (on_chunk && !on_chunk(t0 + n, n_all) && !is_last) {
+            if (cancelled) *cancelled = true;
+            return true;
+        }
     }
     E.set_rope_delta(mp.pos.delta);
     return true;

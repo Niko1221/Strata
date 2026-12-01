@@ -269,7 +269,7 @@ bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, Pr
 
 bool vision_prepare_file(const VisionCfg& c, const std::string& path, PreparedImage& out, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) { err = "cannot open " + path; return false; }
+    if (!f) { err = "cannot read " + path; return false; }
     std::vector<uint8_t> buf;
     std::vector<uint8_t> tmp(65536);
     size_t n;
