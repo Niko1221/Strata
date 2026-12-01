@@ -42,7 +42,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                            PRIVATE ${_strata_gpu_include_directories})
-target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_prefill strata_warnings
+target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)
 target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1)
@@ -137,14 +137,14 @@ if(STRATA_BUILD_TESTS)
                              ${_strata_gpu_include_directories})
   # strata_kernels because attention.cu also holds mla_project, which reuses native_mmvq and
   # rms_norm_weighted - the rope kernel alone would not need it.
-  target_link_libraries(hy4_flash_rope_test PRIVATE strata_hy4_flash_own strata_prefill strata_kernels strata_warnings
+  target_link_libraries(hy4_flash_rope_test PRIVATE strata_hy4_flash_own strata_kernels strata_warnings
                         ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_rope_test COMMAND hy4_flash_rope_test)
 
   add_executable(hy4_flash_attention_window_parity tests/hy4flash_gguf/attention_window_parity.cu
                  src/hy4flash_gguf/attention.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_attention_window_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_attention_window_parity PRIVATE strata_hy4_flash_own strata_artifact strata_prefill
+  target_link_libraries(hy4_flash_attention_window_parity PRIVATE strata_hy4_flash_own strata_artifact 
                        strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_attention_window_parity COMMAND hy4_flash_attention_window_parity)
   set_tests_properties(hy4_flash_attention_window_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -152,7 +152,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(hy4_flash_mla_bench tests/hy4flash_gguf/mla_bench.cu
                  src/hy4flash_gguf/attention.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_mla_bench PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_mla_bench PRIVATE strata_hy4_flash_mmq strata_artifact strata_prefill
+  target_link_libraries(hy4_flash_mla_bench PRIVATE strata_hy4_flash_own strata_artifact
                        strata_kernels strata_warnings ${_strata_gpu_runtime_target})
 
   # Compare contiguous and scattered expert slots using identical synthetic weights.
@@ -183,7 +183,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(hy4_flash_ihc_parity tests/hy4flash_gguf/ihc_parity.cu src/hy4flash_gguf/ihc.cu
                  src/hy4flash_gguf/mat.cu src/hy4flash_gguf/attention.cu src/hy4flash_gguf/prefill_moe.cu)
   target_include_directories(hy4_flash_ihc_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hy4_flash_ihc_parity PRIVATE strata_hy4_flash_own strata_prefill strata_kernels strata_warnings
+  target_link_libraries(hy4_flash_ihc_parity PRIVATE strata_hy4_flash_own strata_kernels strata_warnings
                         ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_ihc_parity COMMAND hy4_flash_ihc_parity)
   # its hc_pre reference is the unfused path, so the fusion switch must not leak in from the caller
