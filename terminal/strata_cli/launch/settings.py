@@ -361,7 +361,7 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     return out
 
 
-def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False) -> list[Notice]:
+def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
     speed as one warning when the model is not all in video memory, the --turbo-ssd note (faster, may change answers), and a plain line for a Ling-only flag given to another
     model.  Never an error: recommend, never force."""
@@ -379,6 +379,8 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
+    if vendor and str(vendor).lower() not in ("nvidia", "cuda"):
+        out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA cards in this version; the AMD, Intel and Mac engines are not ready yet.", "It will not start on this computer until one exists."))
     if not adv["plan"]["ok"]:
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
     elif adv["tier"] not in (None, "A"):

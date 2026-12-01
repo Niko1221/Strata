@@ -504,7 +504,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
-    notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog))
+    notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor)
     return s, notices
 
 

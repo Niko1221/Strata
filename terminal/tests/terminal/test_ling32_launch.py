@@ -207,6 +207,15 @@ class Notices(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertIn("--tier vram", out[0].text)
 
+    def test_other_makes_of_card_are_told(self):
+        amd = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor="amd")
+        self.assertTrue(any("NVIDIA" in n.text for n in amd))
+        self.assertFalse(any("NVIDIA" in n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor="nvidia")))
+
+    def test_the_default_context_is_128k_like_every_model(self):
+        self.assertEqual(ling32_family.DEFAULT_CONTEXT, 131072)
+        self.assertEqual(ling32_fit.plan(24, 96)["ctx"], 131072)
+
     def test_parallel_is_one(self):
         self.assertEqual(S.max_parallel("ling-3.2-air"), 1)
         out = S.check_parallel(S.LaunchSettings(family="ling-3.2-air", parallel=4), vram_gb=24)

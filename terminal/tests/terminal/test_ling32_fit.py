@@ -42,6 +42,8 @@ def test_python_planner_equals_engine_planner(case):
 
 
 def p(vram, ram, **kw):
+    """The plan at 32K context (the table below is calibrated there; the launcher's own default is 128K, which costs a card about 1.5 GiB of experts more)."""
+    kw.setdefault("ctx", 32768)
     return F.plan(vram, ram, **kw)
 
 
