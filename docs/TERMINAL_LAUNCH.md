@@ -99,7 +99,7 @@ strata launch --show-key
 | `--drafting auto\|mtp\|dflash2\|off` | Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why. |
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
-| `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
+| `--set KEY=VALUE` | An advanced launch setting or a `STRATA_*` variable for the engine (repeatable). See [Engine and server environment](#engine-and-server-environment). Unknown names get a warning. |
 | `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). |
 | `--access local\|lan\|cloudflare\|tailscale`, `--port N` | Who can reach the server. |
 | `--api-key KEY`, `--api-key-env NAME`, `--new-key`, `--no-api-key` | The key clients must send. |
@@ -132,6 +132,26 @@ The Auto drafter policy rebuilds its options at every start and keeps only layer
 (another context, pictures, access, or another model on the same port) make the screens ask once, "Restart the model with these
 settings? Answers in progress stop." With `--no-tui` the command refuses with one line naming the running model, its port and settings. Add
 `--restart` or run `strata launch --stop` first. A different `--port` runs beside the first server; two big models may not fit in graphics memory together, and the launch says so.
+
+## Engine and server environment
+
+`--set STRATA_PIN_BY_NEED=1` goes into the engine's environment. The Python server reads its own variables from the shell
+that starts the launch. Set `STRATA_ADMIT_SHORT_FIRST` and `STRATA_ADMIT_MAX_WAIT_S` there to change admission order.
+
+For example, to give prompts of up to 2,048 tokens priority and treat a longer prompt as short after 45 seconds:
+
+```sh
+STRATA_ADMIT_SHORT_FIRST=2048 STRATA_ADMIT_MAX_WAIT_S=45 strata launch --preset Office --no-tui
+```
+
+```powershell
+$env:STRATA_ADMIT_SHORT_FIRST = '2048'
+$env:STRATA_ADMIT_MAX_WAIT_S = '45'
+strata launch --preset Office --no-tui
+```
+
+If that preset is already serving, run `strata launch --preset Office --stop` before launching it again so the new
+server inherits the values.
 
 ## Defaults for every launch
 
