@@ -43,6 +43,19 @@ bool la_time_on() {
     }();
     return on;
 }
+// Where the tiers' lookahead predictor runs.  HIP (Windows iGPU, R9700): on the compute stream, because a second stream with its events cost 11 ms per decode token there.  CUDA: on the
+// separate lookahead stream, which overlaps with the layer (the compute-stream form measured -6 % on an RTX 4090).  STRATA_L32_LA_INLINE=0/1 overrides.
+bool la_inline() {
+    static const bool v = [] {
+        if (const char* e = std::getenv("STRATA_L32_LA_INLINE")) return e[0] == '1';
+#if defined(STRATA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return v;
+}
 int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
     static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
     return v;
@@ -99,6 +112,7 @@ struct Ling32Engine::StageCtx {
     std::vector<int*> d_pred[2];                // [il] -> [Nmax * kLookaheadTopN]
     std::vector<int*> d_pred1, h_pred1;         // the k = 1 predictor (EngineOptions::lookahead_k1): the layer own router on the residual that enters the layer
     std::vector<int*> h_pred[2];
+    std::vector<int*> hp_dev[2];                // device-visible alias of h_pred: the compute-stream predictor writes its ranked list there directly (no D2H copy)
     std::vector<char> pred_ok[2];
     std::vector<std::vector<int>> la_targets[2];  // [ki][s] -> target layers
     std::vector<std::unique_ptr<CbCtx>> cbs;
@@ -384,6 +398,12 @@ struct Ling32Engine::StageCtx {
                 for (int il = c.first_k_dense; il < c.n_layers; ++il) {
                     if (!alloc(d_pred[ki][il], N * kLookaheadTopN, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pred[ki][il]), N * kLookaheadTopN * sizeof(int)), "pinned", err))
                         return false;
+                    if (hp_dev[ki].empty()) hp_dev[ki].assign(c.n_layers, nullptr);
+                    {
+                        void* dp = nullptr;
+                        hp_dev[ki][il] = cudaHostGetDevicePointer(&dp, h_pred[ki][il], 0) == cudaSuccess && dp ? static_cast<int*>(dp) : nullptr;
+                        cudaGetLastError();
+                    }
                     la_targets[ki][lookahead_source_layer(il, kLookaheadKs[ki])].push_back(il);
                     if (!m.layers[il].moe.look[ki]) { err = "lookahead is on but the model was loaded without the Section 2 routers"; return false; }
                 }
@@ -627,7 +647,7 @@ struct Ling32Engine::StageCtx {
         if (!any) return;
         if (la_dbg() & 4) return;
         if (E.sink_ && !E.opt.lookahead_stats && !E.opt.capture && !E.sink_->wants_prediction(N)) return;   // nobody uses the predictions of this forward
-        if (E.sink_ && E.provider_ && !E.opt.lookahead_stats && !E.opt.capture && !(la_dbg() & 64)) {
+        if (E.sink_ && E.provider_ && !E.opt.lookahead_stats && !E.opt.capture && !(la_dbg() & 64) && la_inline()) {
             // The tiers: the predictor runs on the compute stream, right where the residual is, and its result is handed to the store by the compute thread after the next
             // layer router sync (flush_predictions).  No second stream, no snapshot copy, no events and no host callback: on the R9700 the second stream with its events cost
             // 11 ms per decode token (a third of the step) although it did almost nothing.
@@ -639,8 +659,9 @@ struct Ling32Engine::StageCtx {
                     if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, st); ac = {la_q8, true}; }
                     else ac = {la_u, false};
                     gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, st);
-                    gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, st);
-                    cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, st);
+                    int* dst = (!hp_dev[ki].empty() && hp_dev[ki][il]) ? hp_dev[ki][il] : nullptr;   // the route kernel writes into pinned host memory directly: one op less per layer
+                    gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, dst ? dst : d_pred[ki][il], nullptr, N, st);
+                    if (!dst) cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, st);
                     pend.push_back({il, kLookaheadKs[ki], N, h_pred[ki][il]});
                 }
             return;
