@@ -762,7 +762,7 @@ struct Opts {
     int reps = 0;
     std::string cmp_a, cmp_b, mtp;
     bool warm = false;
-    int spec_k = 2;
+    int spec_k = 0;   // 0: adaptive (1..3 per cycle)
     int cmp_n = 0;
     int mm_min = 32, mm_terms = 2, moe_mm_min = 32, moe_tm = 16, mla_kc = 256, trace_pos = -1;
     bool mm_shared = true;
@@ -1071,7 +1071,7 @@ int main(int argc, char** argv) {
                 std::vector<int> com;
                 bool go = true;
                 while (go) {
-                    if (E.pos_ + Rt.K + 2 > E.max_ctx) break;   // the context is full: the request ends here (finish = length)
+                    if (E.pos_ + Rt.Kmax + 2 > E.max_ctx) break;   // the context is full: the request ends here (finish = length)
                     if (!spec_cycle(E, com, err, &smp)) return false;
                     for (int tkn : com) if (!emit(tkn)) { go = false; break; }
                 }
@@ -1142,9 +1142,9 @@ int main(int argc, char** argv) {
                             Rt.drafted ? 100.0 * Rt.accepted / Rt.drafted : 0.0, Rt.cycles ? Rt.wall_s * 1e3 / Rt.cycles : 0.0, Rt.cycles ? Rt.gpu_s * 1e3 / Rt.cycles : 0.0);
                 if (rep == o.reps && o.profile) {
                     for (auto& kv : E.mtp->cyc) {
-                        if (kv.first.first != E.mtp->K + 1) continue;   // the steady cycle (all drafts of the last one accepted: update pass of K + 1 rows)
+                        if (std::get<0>(kv.first) != E.mtp->K + 1) continue;   // the steady cycle (all drafts of the last one accepted: update pass of K + 1 rows)
                         char nm[64];
-                        std::snprintf(nm, sizeof nm, "spec cycle (update rows %d, rollback %d)", kv.first.first, kv.first.second - 1);
+                        std::snprintf(nm, sizeof nm, "spec cycle (update rows %d, rollback %d)", std::get<0>(kv.first), std::get<1>(kv.first) - 1);
                         profile_tape(E, kv.second, 5, nm);
                         break;
                     }

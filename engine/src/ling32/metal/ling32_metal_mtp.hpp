@@ -111,10 +111,14 @@ static bool load_mtp(mtl::Context& cx, const Cfg& c, const std::string& path, Mt
 
 struct MtpRt {
     MtpModel M;
-    int K = 3;                     // drafts per cycle
+    int K = 3;                     // drafts of the current cycle
+    int Kmax = 3;                  // snapshot / buffer size; adaptive: K is chosen per cycle in 1..Kmax
+    bool adaptive = false;
+    float alpha[8] = {0.85f, 0.77f, 0.55f, 0.4f, 0.3f, 0.3f, 0.3f, 0.3f};   // P(slot j accepted | the slots before it were)
+    double step_ms[8] = {0, 17.2, 21.1, 25.7, 32.5, 40, 48, 56};         // modelled cycle time per K (ms)
     int C = 16;                    // candidates re-scored with the exact head
     mtl::Buffer mE, mcat, mout, mrow, mlog, part_v, part_i, cand_id, cand_val, mpos_arr, mnxt, agm, mcache;
-    std::map<std::pair<int, int>, std::vector<mtl::Dispatch>> cyc;   // (rows of the update pass, rollback index + 1)
+    std::map<std::tuple<int, int, int>, std::vector<mtl::Dispatch>> cyc;   // (rows of the update pass, rollback index + 1, K)
     std::map<std::tuple<int, int, int>, std::vector<mtl::Dispatch>> pre;   // prefill chunk: (n, n_logits, rows of the update pass)
     // the state between cycles
     int bonus = -1, upd_cnt = 0, rb = -1;
@@ -148,7 +152,10 @@ static bool mtp_init(Engine& E, const std::string& path, int K, std::string& err
     auto R = std::make_shared<MtpRt>();
     if (!load_mtp(E.cx, E.c, path, R->M, err)) return false;
     E.mtp = R;
-    R->K = K;
+    R->adaptive = K <= 0;
+    R->Kmax = K <= 0 ? 3 : K;
+    R->K = R->Kmax;
+    K = R->Kmax;
     mtl::Context& cx = E.cx;
     const size_t N = E.Nmax + 128, D = E.D;
     E.mtp_arena = R->M.arena;   // (Engine::ar() resolves bit-62 offsets here)
@@ -297,6 +304,17 @@ static bool spec_start(Engine& E, const std::vector<int>& prompt, int chunk, int
 // one cycle; the committed tokens (the accepted drafts, then the bonus token) go to `out`
 static bool spec_cycle(Engine& E, std::vector<int>& out, std::string& err, SpecSampler* smp = nullptr) {
     MtpRt& R = *E.mtp;
+    if (R.adaptive) {   // K maximising the modelled tokens per second: E[tokens] = 1 + a1 + a1 a2 + ..., over the cycle time of that K
+        double best = 0, prod = 1, toks = 1;
+        int bk = 1;
+        for (int k = 1; k <= R.Kmax; ++k) {
+            prod *= R.alpha[k - 1];
+            toks += prod;
+            const double sp = toks / R.step_ms[k];
+            if (sp > best) { best = sp; bk = k; }
+        }
+        R.K = bk;
+    }
     const int K = R.K, p = E.pos_, cnt = R.upd_cnt;
     if (p + K + 1 > E.max_ctx) { err = "context full"; return false; }
     int* ids = E.ids.as<int>();
@@ -306,7 +324,7 @@ static bool spec_cycle(Engine& E, std::vector<int>& out, std::string& err, SpecS
     mp[0] = p - cnt;
     for (int j = 1; j <= K; ++j) mp[j] = p - 1 + j;
     *E.pos.as<int>() = p;
-    const auto key = std::make_pair(cnt, R.rb + 1);
+    const auto key = std::make_tuple(cnt, R.rb + 1, K);
     auto it = R.cyc.find(key);
     if (it == R.cyc.end()) {
         if (R.cyc.size() > 40) R.cyc.clear();
@@ -340,6 +358,7 @@ static bool spec_cycle(Engine& E, std::vector<int>& out, std::string& err, SpecS
         out.push_back(g[a]);
     }
     ++R.cycles;
+    for (int j = 0; j < K && j <= a; ++j) R.alpha[j] = 0.92f * R.alpha[j] + 0.08f * (j < a ? 1.0f : 0.0f);   // the slots this cycle reached
     R.drafted += K;
     R.accepted += a;
     R.committed_total += a + 1;
