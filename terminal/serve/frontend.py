@@ -2180,7 +2180,9 @@ class OutputParser:
         `</think>` or "</think>...", or closed by the same quote right after it.  A quote that closes a sentence
         (`...number only."</think>2`) is no quoting of the tag: GLM ends short reasoning that way and answers on the
         same line, which the old test kept as reasoning, leaving the answer empty.  None while the character after the
-        tag has not arrived."""
+        tag has not arrived.
+        A quote the thinking opened on its line is still open around the tag however far it sits (a quoted test
+        string), and a line of only backticks is a fence, not a quote of the tag."""
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
@@ -2189,6 +2191,14 @@ class OutputParser:
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
             # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
             return False
+        # a tag inside a quoted string the thinking opened on its line can sit far from its opening quote; a backtick
+        # is no such sign: a real close often follows a stray one
+        line = head.split("\n")[-1]
+        if line.strip(" \t") and not self.fence and any(line.count(q) % 2 == 1 for q in ('"', "'")):
+            if not after or "\\n".startswith(after):
+                return None                                     # the typed escape, or the character behind it, has not arrived
+            if after[0] in "\r\n" or after.startswith("\\n"):
+                return True
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
