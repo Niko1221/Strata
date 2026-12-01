@@ -139,6 +139,10 @@ def test_import_uses_architecture_and_expert_format(tmp_path, monkeypatch):
     plan = models.plan_import(str(path))
     assert not plan["issues"]
     assert plan["candidate_selection"]["family"] == "hy4-flash"
+    # on NVIDIA the files are accepted, and the plan says the app does not start them: `strata launch` does
+    assert plan["candidate_selection"]["launch_only"] is True
+    assert any(m.startswith("Hy4-Flash GGUF runs from the terminal") and "strata launch --family hy4-flash --model-path" in m and str(path) in m
+               for m in plan["messages"])
     path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=42))
     assert models.plan_import(str(path))["issues"]
     path.write_bytes(gguf_fixture(architecture="unknown", expert_type=12))

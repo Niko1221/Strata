@@ -187,6 +187,15 @@ test('the import screens say .strata and .gguf, list all four engine families an
   for (const text of [screen, dialog, picker, models]) assert.doesNotMatch(text, /jailbreak|uncensor|abliterat|nsfw/i, 'neutral wording');
 });
 
+test('a Hy4-Flash GGUF (terminal-only in 0.2.24) shows the checker\'s `strata launch` line and has no Prepare and load', async () => {
+  const screen = await src('src/components/NativeLocalModel.tsx');
+  assert.match(screen, /launch_only\?: boolean/, 'the checker\'s flag is part of the preview type');
+  assert.match(screen, /const launchOnly = selection\?\.launch_only === true/);
+  assert.match(screen, /if \(!usable \|\| !selection \|\| !checked \|\| launchOnly\)\s*return;/, 'prepare() refuses it as well as the button being gone');
+  assert.match(screen, /launchOnly \? null : <div className="native-model-actions">/, 'no Prepare and load button');
+  assert.match(screen, /checked\.preview\.messages\?\.map\(m => <p className="small muted" key=\{m\}>\{tr\(m\)\}<\/p>\)/, 'the checker\'s messages (the strata launch line) are shown');
+});
+
 test('the host passes only a cleaned label to setup, never reuses the official install for a custom build, and removal adds no file deletion', async () => {
   const control = await src('server/native-control.mjs');
   assert.match(control, /import \{ customLabel \} from '\.\/local-models\.mjs'/);

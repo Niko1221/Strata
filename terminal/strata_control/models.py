@@ -1119,6 +1119,10 @@ def plan_import(raw_path: str) -> dict:
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")
             messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+        elif candidate is not None:
+            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
+            candidate["launch_only"] = True
+            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
