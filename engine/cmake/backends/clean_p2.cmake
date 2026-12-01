@@ -1,6 +1,5 @@
-# The clean-room round (P2): unit tests of the rewritten pieces, built from the spec vectors in tests/data/clean_p2 and, while the
-# old implementation still exists, compared bit for bit with it as a compiled black box (the "oracle_cmp" tests: delete them with the
-# old file).  Every test here is CPU-only and needs no model.
+# The clean-room round (P2): unit tests of the rewritten pieces, built from the spec vectors in tests/data/clean_p2.
+# Every test here is CPU-only and needs no model.
 if(STRATA_BUILD_TESTS)
   set(_cp2_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/clean_p2)
   set(_cp2_data ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/clean_p2)
@@ -18,7 +17,7 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME ${name} COMMAND ${name})
   endfunction()
 
-  # P-3: artifact/dequant_clean.hpp (to become dequant.hpp)
+  # P-3: artifact/dequant.hpp
   strata_clean_p2_test(dequant_vectors_test ${_cp2_dir}/dequant_vectors_test.cpp)
   # P-2: kernels/rope_yarn_math.hpp
   strata_clean_p2_test(rope_yarn_golden_test ${_cp2_dir}/rope_yarn_golden_test.cpp)
@@ -49,6 +48,4 @@ if(STRATA_BUILD_TESTS)
     endif()
   endfunction()
   cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL strata_clean_p2_quant_tests)
-  # TRANSITION (delete with the old artifact/dequant.hpp): the clean dequantisers against the old header, bit for bit
-  strata_clean_p2_test(dequant_oracle_cmp_test ${_cp2_dir}/dequant_oracle_cmp_test.cpp ${_cp2_dir}/dequant_oracle_tu.cpp)
 endif()

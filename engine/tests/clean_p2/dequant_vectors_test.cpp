@@ -1,8 +1,8 @@
-// dequant_vectors_test: the clean dequantisers (artifact/dequant_clean.hpp) against the format-spec vectors.
+// dequant_vectors_test: the dequantisers (artifact/dequant.hpp) against the format-spec vectors.
 //  - phaseA-tests/clean/p2 vectors (random blocks, float32 expected, %.9g): compared EXACTLY (bits; +0 and -0 count equal)
 //  - hy4gguf vectors (real blocks, float64 expected): compared within 4 float32 ulps (the float32 chain rounds at each step)
 // Plus synthetic edge blocks (subnormal / maximal halves, extreme quants) checked against an independent float64 evaluation.
-#include "strata/artifact/dequant_clean.hpp"
+#include "strata/artifact/dequant.hpp"
 
 #include <cmath>
 #include <cstdio>
