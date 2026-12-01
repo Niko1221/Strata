@@ -139,6 +139,7 @@ struct Ling32Engine::StageCtx {
     bool mtp_on = false;
     float *mE = nullptr, *mcat = nullptr, *mout = nullptr, *mrow = nullptr, *mlog = nullptr, *mcv = nullptr;
     int *mci = nullptr, *mnxt = nullptr, *mpos = nullptr;
+    int last_N = 0, last_a = 0;                  // the last speculative cycle: verify rows and accepted drafts (spec_trim_to)
     int mtp_next_tok = -1;                       // prefill hook: the token that follows the chunk's last row (-1: skip that row)
     const MtpWeights& MW() const { return m.mtp; }
     const Layer& LY(int il) const { return il < c.n_layers ? m.layers[il] : m.mtp.layer; }
@@ -210,12 +211,15 @@ struct Ling32Engine::StageCtx {
     long prof_n[10] = {};
     static constexpr int kCalSkip = 2, kCalNeed = 6;
     void mtp_cycle_time(int N, int Knext, double ms) {
-        if (N < 1 || N > 9 || N - 1 != Knext) return;
+        if (N < 1 || N > 9 || N - 1 != Knext || m_ms_n[N] >= kCalNeed) return;   // the table is frozen once complete: K decisions (and so seeded sampling) do not depend on later timings
         const int n = m_ms_n[N]++;
+
         if (n < kCalSkip) return;
-        m_ms[N] = (n == kCalSkip) ? ms : (n < kCalNeed ? (m_ms[N] * (n - kCalSkip) + ms) / (n - kCalSkip + 1) : 0.9 * m_ms[N] + 0.1 * ms);
+        m_ms[N] = (n == kCalSkip) ? ms : (m_ms[N] * (n - kCalSkip) + ms) / (n - kCalSkip + 1);
     }
+    int m_force_k = -1;   // calibration: the K every cycle uses
     int mtp_select_k() {
+        if (m_force_k >= 0) return std::min(m_force_k, sB);
         if (!sp.adaptive) return sB;
         if (sp.mtp_calibrate)
             for (int K = 0; K <= sB; ++K)
@@ -1097,6 +1101,10 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.m_probe = 0;
         spec_on_ = true;
         sstats_ = SpecStats{};
+        if (p.adaptive && p.mtp_calibrate) {   // measure the cycle time of every verify length now, once: the controller never changes its table during requests (seeded sampling stays reproducible)
+            std::string e2;
+            if (!spec_calibrate(e2)) std::fprintf(stderr, "ling32: MTP calibration failed (%s); the adaptive K uses the cost model\n", e2.c_str());
+        }
         return true;
     }
     if (!m_->dfl.loaded) { err = "speculative decoding needs the drafter (load the model with load_dfly)"; return false; }
@@ -1134,16 +1142,24 @@ bool Ling32Engine::spec_set_sampling(float temp, float top_p, int top_k, uint64_
     return true;
 }
 
-bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err) {
+bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err, int resume_from) {
     StageCtx& I = *p_->stages.front();
     const Cfg& c = m_->cfg;
     if (!spec_on_) { err = "spec_init first"; return false; }
-    reset();
-    I.dfly.reset();
+    if (resume_from > 0) {
+        if (!p_->stages.front()->mtp_on || pos_ != resume_from || resume_from >= n) { err = "spec_start: cannot resume at " + std::to_string(resume_from) + " (engine position " + std::to_string(pos_) + ", prompt " + std::to_string(n) + ")"; return false; }
+    } else {
+        reset();
+        p_->stages.front()->dfly.reset();
+    }
     const int W = I.sp.ctx_window;
+    if (I.mtp_on) {   // every request starts the K controller from the same priors: seeded sampling must not depend on the requests before it
+        for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
+        I.m_probe = 0;
+    }
     I.upd_hook = true;
     int last_n = 0;
-    for (int t0 = 0; t0 < n; t0 += chunk) {
+    for (int t0 = resume_from; t0 < n; t0 += chunk) {
         const int nn = std::min(chunk, n - t0);
         const bool last = t0 + nn >= n;
         I.upd_skip = !I.mtp_on && W > 0 && t0 + nn <= n - W;      // a chunk entirely before the drafter's window is never read (the MTP layer attends to every row)
@@ -1279,6 +1295,8 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     if (a < 0 || a > N - 1) { err = "spec_cycle: corrupt result record"; return false; }
     committed.assign(I.h_out + 1, I.h_out + 1 + a + 1);
     pos_ += a + 1;
+    I.last_N = N;
+    I.last_a = a;
     I.h_dnext = I.h_out[10];
     sstats_.cycles++;
     sstats_.committed += a + 1;
@@ -1292,6 +1310,46 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     sstats_.verify_ms += last_forward_ms;
     if (I.mtp_on) I.mtp_cycle_time(N, Knext, last_forward_ms);
+    return true;
+}
+
+bool Ling32Engine::spec_calibrate(std::string& err) {
+    if (!spec_on_ || !p_ || !p_->stages.front()->mtp_on) return true;
+    StageCtx& I = *p_->stages.front();
+    std::vector<int> prompt(40);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + static_cast<int>((i * 2654435761u) % 20000u);
+    const int chunk = std::min<int>(I.Nmax, 64);
+    std::vector<int> com;
+    for (int K = 0; K <= I.sB; ++K) {
+        I.m_force_k = K;
+        int first = 0;
+        bool ok = spec_start(prompt.data(), static_cast<int>(prompt.size()), chunk, first, err);
+        for (int it = 0; ok && it < 24 && I.m_ms_n[K + 1] < StageCtx::kCalNeed; ++it) ok = spec_cycle(com, err);
+        if (!ok) { I.m_force_k = -1; return false; }
+    }
+    I.m_force_k = -1;
+    reset();
+    sstats_ = SpecStats{};
+    for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
+    I.m_probe = 0;
+    I.dfly.set_sampling(I.sp.temp, I.sp.top_p, I.sp.top_k, I.sp.seed);   // the Philox stream of the first request starts at zero
+    return true;
+}
+
+bool Ling32Engine::spec_trim_to(int fed_target, std::string& err) {
+    if (!spec_on_ || !p_ || !p_->stages.front()->mtp_on) { err = "spec_trim_to: MTP speculative decoding is not active"; return false; }
+    StageCtx& I = *p_->stages.front();
+    const int drop = pos_ - fed_target;
+    if (drop < 0) { err = "spec_trim_to: target beyond the engine position"; return false; }
+    if (drop == 0) return true;
+    if (I.last_N < 2 || drop > I.last_a) { err = "spec_trim_to: more than the last cycle would be dropped"; return false; }
+    const int nacc = I.last_a + 1 - drop;   // rows of the last verify batch that stay
+    I.dfly.set_nacc(nacc, nacc - 1, nacc - 1);
+    gpu::kda_rollback(I.S_pool, I.snapS, I.hist_pool, I.snapH, I.n_kda, I.S_sz, I.C, I.last_N, I.snap_slots, I.ext_len, I.dfly.state(), I.st);
+    const cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("spec_trim_to: ") + cudaGetErrorString(e); return false; }
+    pos_ = fed_target;
+    I.last_a = nacc - 1;
     return true;
 }
 

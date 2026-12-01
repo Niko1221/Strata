@@ -114,7 +114,12 @@ public:
     double spec_unique_experts();         // their mean per MoE layer and verify step
     double debug_time_forward(const int* ids, int N, int reps, std::string& err);
     void spec_shutdown();               // free the drafter / snapshots (spec_init may be called again with other parameters)
-    bool spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err);
+    // resume_from > 0 (MTP only): the engine state already holds the first resume_from tokens of `prompt` (KV / KDA state and MTP cache rows, e.g. the previous request of a chat after spec_trim_to); only the rest is prefilled
+    bool spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err, int resume_from = 0);
+    // after a speculative request: drop the committed tokens that were not shown (the cycle that hit a stop token may have committed more) so that exactly `fed_target` positions stay fed; rewinds the KDA state
+    // from the last verify batch's per-token snapshots.  MTP runs only; fed_target <= pos().
+    bool spec_trim_to(int fed_target, std::string& err);
+    bool spec_calibrate(std::string& err);   // MTP: time every verify length on a synthetic request (called by spec_init for adaptive runs)
     bool spec_cycle(std::vector<int>& committed, std::string& err);
     const SpecStats& spec_stats() const { return sstats_; }
     std::string mtp_controller_report() const;   // MTP: per-slot acceptance EMAs and the measured steady cycle times (ms) per verify length

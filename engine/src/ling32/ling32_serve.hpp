@@ -59,6 +59,7 @@ struct ServeCounters {
 struct ServeSpecResult {
     long drafted = 0, accepted = 0, cycles = 0;
     double tokens_per_verify = 0;
+    int fed = 0;   // engine positions that stay fed after the request (MTP: the next request of the chat can resume there), 0: none
 };
 
 struct ServeCfg {
@@ -72,7 +73,7 @@ struct ServeCfg {
     bool prefetch = false, turbo_ssd = false;
     std::function<ServeCounters()> counters;   // the store's counters (null: Mode A)
     // speculative generation (null: off): runs a whole request, calling emit(token) for every generated token (false = stop); the request's first token included
-    using SpecRun = std::function<bool(const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err)>;
+    using SpecRun = std::function<bool(const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume_from, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err)>;
     SpecRun spec_run;
     bool spec_mtp = false;   // the speculative run is MTP drafting (INFO says spec=mtp)
     // pictures (null: refused with ERR image): the encoder object (CPU or GPU, idle unload of the GPU weights), its options (picture budget, newline token)
@@ -277,6 +278,7 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / KDA state is resident (== E.pos() when valid)
     int ck_pos = -1;           // the position of the checkpoint (start of the last prefill chunk of a request), -1: none
+    bool spec_ok = false;      // the resident state is a speculative (MTP) request's: its MTP cache rows are valid for the fed positions
     std::vector<float> lg;
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -297,7 +299,6 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
             if (has_images || pads > 0) {
                 if (!has_images) { proto("ERR image: 0 files for %d image placeholders", pads); continue; }
                 if (!cfg.vision) { proto("ERR image: this engine was started without the Vision shard (--vision Ling-3.2-Air-Vision.strata)"); continue; }
-                if (cfg.spec_run) { proto("ERR image: speculative decoding does not take pictures (start the engine without --spec for picture requests)"); continue; }
                 {   // one file per placeholder run (a prompt that already carries the full runs has one run per picture too)
                     const int img_tok = cfg.vision->cfg().image_token;
                     int runs = 0;
@@ -325,18 +326,30 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
         const double t_req = now_s();
 
         // ---- speculative request: the whole request through the engine's speculative loop (no prefix reuse)
-        if (cfg.spec_run && limit > 0) {
+        // pictures take the plain path (the speculative loop does not know picture rows): per request, no restart
+        if (cfg.spec_run && limit > 0 && !has_images) {
             int made = 0;
             const char* finish = "length";
             ServeSpecResult sr;
             std::string e2;
             double t_first = 0;
-            const bool ok = cfg.spec_run(q.ids, limit, q.temperature, q.top_p, q.top_k, q.seed, [&](int t) {
+            // MTP: the previous request was a speculative one that left its state resident (spec_ok): resume after the common prefix instead of prefilling the whole history again
+            int resume = 0;
+            if (spec_ok && fed > 0 && E.pos() == fed && fed < T0) {
+                int common2 = 0;
+                const int m2 = std::min<int>(static_cast<int>(tok.size()), T0);
+                while (common2 < m2 && tok[common2] == q.ids[common2]) ++common2;
+                if (common2 > fed) resume = fed;   // the token after the last fed position must be the one the MTP row was computed with
+            }
+            if (resume > 0) proto("RESUME %d", resume);
+            std::vector<int> gen_toks;
+            const bool ok = cfg.spec_run(q.ids, limit, q.temperature, q.top_p, q.top_k, q.seed, resume, [&](int t) {
                 if (made == 0) {   // the prompt was read and the first token sampled
                     t_first = now_s();
                     proto("PP %d %d %.0f %.1f", T0, T0, (t_first - t_req) * 1000.0, T0 / std::max(1e-9, t_first - t_req));
                 }
                 proto("T %d", t);
+                gen_toks.push_back(t);
                 ++made;
                 if (t == cfg.eos[0] || t == cfg.eos[1]) { finish = "stop"; return false; }
                 if (in.stop.load()) { finish = "cancel"; return false; }
@@ -344,17 +357,25 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
             }, sr, e2);
             tok.clear();
             fed = 0;
-            ck_pos = -1;   // the engine state is the speculative loop's now: the next request starts clean
+            ck_pos = -1;
+            spec_ok = false;
+            if (ok && sr.fed > 0) {   // the engine kept its state up to the last shown token (minus the one that is not fed yet): the next request of the chat can continue from here
+                tok.assign(q.ids.begin(), q.ids.end());
+                tok.insert(tok.end(), gen_toks.begin(), gen_toks.end());
+                fed = sr.fed;
+                spec_ok = true;
+            }
             if (!ok) { proto("ERR spec: %s", e2.c_str()); return 1; }
             const double t_end = now_s();
             const double prompt_ms = ((made ? t_first : t_end) - t_req) * 1000.0, decode_ms = made ? (t_end - t_first) * 1000.0 : 0.0;
-            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f spec_accept=%.3f tok_per_verify=%.3f", made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
-                  T0 / std::max(1e-9, prompt_ms / 1000.0), sr.drafted ? static_cast<double>(sr.accepted) / sr.drafted : 0.0, sr.tokens_per_verify);
+            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f spec_accept=%.3f tok_per_verify=%.3f spec_k=%.2f", made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
+                  T0 / std::max(1e-9, prompt_ms / 1000.0), sr.drafted ? static_cast<double>(sr.accepted) / sr.drafted : 0.0, sr.tokens_per_verify, sr.cycles ? static_cast<double>(sr.drafted) / sr.cycles : 0.0);
             proto("DONE %d %d %.1f %.1f %s %ld %ld 0 0 0", made, T0, prompt_ms, decode_ms, finish, sr.accepted, sr.drafted);
             continue;
         }
 
         // ---- prefix reuse
+        if (spec_ok) { tok.clear(); fed = 0; ck_pos = -1; spec_ok = false; }   // the plain path does not write MTP cache rows: a speculative state is not resumed by it
         int common = 0;
         {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0);

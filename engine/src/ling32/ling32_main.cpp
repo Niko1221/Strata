@@ -81,13 +81,13 @@ int cmd_info(const std::string& file) {
     return 0;
 }
 
-// one key=value line for the launcher: arch=ling32 layers=42 vocab=157184 drafter=dfly|none images=0 tiers=A,B,C
+// one key=value line for the launcher: arch=ling32 layers=42 vocab=157184 drafter=dfly|none mtp=1 images=0 tiers=A,B,C
 int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s mtp=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");   // mtp=1: this engine takes --mtp FILE --spec mtp
     return 0;
 }
 
@@ -779,17 +779,23 @@ int cmd_run(const RunOpts& o) {
             sc.vopts = vo;
         }
         if (E.spec_active()) {   // speculative generation through the engine's cycle loop (no prefix reuse): spec=dfly in INFO
-            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err) {
+            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume_from, const std::function<bool(int)>& emit, ServeSpecResult& res, std::string& err) {
                 (void)limit;
                 if (!E.spec_set_sampling(temp, top_p, top_k, seed ? seed : static_cast<uint64_t>(std::random_device{}()) + 1, err)) return false;
                 E.spec_reset_stats();
                 int first = 0;
-                if (!E.spec_start(ids.data(), static_cast<int>(ids.size()), o.chunk, first, err)) return false;
+                if (!E.spec_start(ids.data(), static_cast<int>(ids.size()), o.chunk, first, err, resume_from)) return false;
+                int shown = 1;
                 bool go = emit(first);
                 std::vector<int> com;
                 while (go) {
                     if (!E.spec_cycle(com, err)) return false;
-                    for (int t : com) if (!(go = emit(t))) break;
+                    for (int t : com) { ++shown; if (!(go = emit(t))) break; }
+                }
+                res.fed = 0;
+                if (o.spec_mtp) {   // keep the engine state up to the last shown token (the tokens a stop token cut off are rewound): the next request of the chat resumes there
+                    std::string e3;
+                    if (E.spec_trim_to(static_cast<int>(ids.size()) + shown - 1, e3)) res.fed = E.pos();
                 }
                 const SpecStats& ss = E.spec_stats();
                 res.drafted = ss.drafted;
