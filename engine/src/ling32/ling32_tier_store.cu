@@ -351,8 +351,7 @@ struct ExpertStore::Impl {
         // window tables per pass: grown on demand
         if (!so.quiet) std::printf("tier store: filling the hot prefix on the card (%.2f GiB)\n", vp / 1073741824.0);
         if (vp && !fill_vram(err)) return false;
-        if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)
-", rp_file / 1073741824.0);
+        if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)\n", rp_file / 1073741824.0);
         if (rp_file && !fill_host(err)) return false;
         if (mtp_in) std::memcpy(host + rp_file, m.mtp.h_sec4, static_cast<size_t>(mtp_host_bytes));
         adapt_on = so.zero_copy && so.adaptive_default && rp > 0;   // default: on where the RAM tier is read in place (the Windows iGPU); STRATA_L32_ADAPT=0 / 1 overrides
@@ -682,12 +681,12 @@ struct ExpertStore::Impl {
 
     // ------------------------------------------------------------------ the adaptive warm tier
     void init_ram_slots() {   // after the warm prefix is read: one slot per expert of the static RAM tier (its own place), 2 spare slots per size class when adapting
-        ram_slot_of.assign(static_cast<size_t>(n_gi), -1);
+        ram_slot_of.assign(static_cast<size_t>(n_gi_all), -1);
         rslots.clear();
         cls_all.clear();
         cls_spare.clear();
         if (rp == 0) return;
-        for (int g = 0; g < n_gi; ++g) {
+        for (int g = 0; g < n_gi_all; ++g) {
             const ExpertDesc& d = ed[static_cast<size_t>(g)];
             if (d.off < vp || d.off + d.body_bytes > vp + rp) continue;
             RamSlot s;
@@ -709,8 +708,8 @@ struct ExpertStore::Impl {
                 cls_spare[kv.first].push_back(sid);
             }
         }
-        uc.assign(static_cast<size_t>(n_gi), 0.f);
-        ut.assign(static_cast<size_t>(n_gi), 0);
+        uc.assign(static_cast<size_t>(n_gi_all), 0.f);
+        ut.assign(static_cast<size_t>(n_gi_all), 0);
         if (!so.quiet) {
             size_t nsp = 0;
             for (auto& kv : cls_spare) nsp += kv.second.size();
