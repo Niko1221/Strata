@@ -114,7 +114,13 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
         for (int j = 0; j < tok[k]; ++j) mp.row[i + static_cast<size_t>(j)] = static_cast<int>(at + static_cast<size_t>(j));
         std::vector<float> e;
         double ms = 0;
-        if (!vr.encode(ims[k], e, err, &ms)) return false;
+        if (!o.ref_dir.empty()) {
+            std::string stem = o.images[k].substr(o.images[k].find_last_of("/\\") == std::string::npos ? 0 : o.images[k].find_last_of("/\\") + 1);
+            stem = stem.substr(0, stem.find_last_of('.'));
+            std::ifstream rf(o.ref_dir + "/" + stem + ".out.f32", std::ios::binary);
+            e.resize(static_cast<size_t>(tok[k]) * D);
+            if (!rf || !rf.read(reinterpret_cast<char*>(e.data()), static_cast<std::streamsize>(e.size() * 4))) { err = "cannot read the reference embeddings " + o.ref_dir + "/" + stem + ".out.f32"; return false; }
+        } else if (!vr.encode(ims[k], e, err, &ms)) return false;
         if (static_cast<int>(e.size()) != tok[k] * D) { err = "encoder returned " + std::to_string(e.size() / D) + " rows, expected " + std::to_string(tok[k]); return false; }
         for (float v : e)
             if (!std::isfinite(v)) { err = "NaN / Inf in the picture embeddings of " + o.images[k]; return false; }
@@ -178,6 +184,7 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
         const std::string tag = f[0];
         VisionRunOpts vo = base;
         vo.backend = f[2];
+        if (vo.backend.rfind("ref:", 0) == 0) { vo.ref_dir = vo.backend.substr(4); vo.backend = "cpu"; }   // backend "ref:DIR": float64 reference embeddings from DIR (the CPU object only supplies the config)
         vo.images.clear();
         for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(t); }
         const int gen = std::atoi(f[4].c_str());
@@ -215,6 +222,15 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
                 vr = cpu_run.get();
             }
             if (!build_mm_prompt(*vr, vo, ids, D, mp, err, false)) return 1;
+            if (f.size() >= 6 && std::atof(f[5].c_str()) > 0) {
+                // test knob: relative noise on every picture embedding value (seed in field 7); shows how far the greedy text moves for a perturbation of the size of the encoders' difference
+                const float eps = static_cast<float>(std::atof(f[5].c_str()));
+                uint64_t s = f.size() >= 7 ? std::strtoull(f[6].c_str(), nullptr, 10) * 2654435761ull + 12345ull : 12345ull;
+                for (float& v : mp.emb) {
+                    s = s * 6364136223846793005ull + 1442695040888963407ull;
+                    v *= 1.0f + eps * (static_cast<float>(s >> 40) / 8388608.0f - 1.0f);
+                }
+            }
             t_vis = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("RUN %s: %zu pictures, encoder %s, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), vr->backend().c_str(), mp.ids.size(), t_vis);
             if (!prefill_mm(E, chunk, mp, &last, err)) return 1;

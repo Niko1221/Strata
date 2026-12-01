@@ -424,6 +424,17 @@ void micro_dispatch(bool avx, int mr, const float* A, int64_t lda, const float* 
 
 // C[m, n] = (add ? C[m, n] : 0) + bias[n] + sum_k A[m, k] * W(n, k).  Parallel over the 16-wide column panels.
 void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const float* bias, float* C, int64_t ldc, bool add, int threads) {
+    if (add) {
+        // C += A W^T + bias: the product is summed on its own (small numbers) and added to C once.  Summing the terms into C itself would round every partial sum at the scale of the residual
+        // stream, whose few outlier channels are large: that cost the CPU encoder a factor 3 in accuracy against the GPU one.
+        std::vector<float> tmp(static_cast<size_t>(M) * N);
+        gemm(M, N, K, A, lda, W, bias, tmp.data(), N, false, threads);
+        parallel_for((M + 15) / 16, threads, [&](int blk, int) {
+            for (int r = blk * 16; r < std::min(M, blk * 16 + 16); ++r)
+                for (int j = 0; j < N; ++j) C[static_cast<size_t>(r) * ldc + j] += tmp[static_cast<size_t>(r) * N + j];
+        });
+        return;
+    }
     const bool avx = cpu_has_avx2_fma();
     const int np = (N + kNR - 1) / kNR;
     parallel_for(np, threads, [&](int pi, int) {
