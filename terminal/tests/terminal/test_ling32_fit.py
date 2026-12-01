@@ -229,6 +229,25 @@ def test_igpu_cap_replaces_the_carve_out_and_the_ram_floor_is_8_gib():
     assert fits["notes"] == []
 
 
+# ---- the prefill chunk (f-ling32-int 2b47393e1: the engine picks 4096 from 70 GiB, 2048 from 30 GiB, else 1024, when it gets no --chunk) ----
+
+def test_engine_chunk_rule_and_the_launchers_use_of_it():
+    assert [F.engine_chunk(g) for g in (8, 24, 29.9, 30, 48, 69.9, 70, 96, None)] == [1024, 1024, 1024, 2048, 2048, 2048, 4096, 4096, 1024]
+    # Mode A: everything is on the card, so the bigger chunk (faster prefill, measured in Mode A) costs no expert: the launcher passes the engine's own number when the plan is still A with it
+    a = p(96, 128, ctx=32768, chunk=None)
+    assert a["tier"] == "A" and a["chunk"] == 4096
+    assert p(None, 121, unified=True)["chunk"] == 4096 and p(None, 121, unified=True)["tier"] == "A"
+    # a card at the edge of A keeps the chunk it fits with (the engine's 4096 would push it into tier B)
+    edge = p(88, 128)
+    assert edge["tier"] == "A" and edge["chunk"] == 1024
+    # tiers B and C keep the small chunk: a bigger one would take hot ranks from the card and nothing measured says it pays there
+    for v, r in ((32, 128), (48, 128), (24, 64), (8, 16)):
+        got = p(v, r)
+        assert got["tier"] in ("B", "C") and got["chunk"] == F.chunk_for(v)
+    # an explicit chunk is never changed
+    assert p(96, 128, chunk=1024)["chunk"] == 1024
+
+
 def test_advise_defaults_to_pictures_on():
     a = F.advise(24, 64)
     assert a["plan"]["vision"]["on"] is True and a["plan"]["vision"]["device"] == "gpu"

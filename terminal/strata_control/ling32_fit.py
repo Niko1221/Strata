@@ -237,6 +237,14 @@ def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
     return 256 if vram_gib < 24 else (512 if vram_gib < 48 else 1024)
 
 
+def engine_chunk(device_gib: float | None) -> int:
+    """The prefill chunk the engine picks itself when it gets no `--chunk` (f-ling32-int 2b47393e1, by the card's total memory): 4096 from 70 GiB, 2048 from 30 GiB, else 1024.  Measured by
+    L32-CUDA on an RTX PRO 6000 in Mode A: prefill 4K 1,874 -> 3,131 tok/s, 16K 1,638 -> 2,629 tok/s.  Activation memory scales with it (about 0.6 MB a token, the logits buffer
+    chunk x 157,184 x 4 B = 2.6 GB at 4096, about 58 KB a token of KDA scratch)."""
+    g = float(device_gib or 0.0)
+    return 4096 if g >= 70.0 else 2048 if g >= 30.0 else 1024
+
+
 def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: float | None = None, device: str = "auto") -> dict:
     """Where the picture encoder runs and what it takes: {"device": "gpu" | "cpu", "vram_bytes", "host_bytes"}.  The engine's rule (`vision_default_backend`): the GPU encoder on a card of
     24 GiB or more (829 MiB of weights on the card, plus the activations of a big picture), the CPU encoder below it (about 1 GiB of host memory); `device` "gpu" / "cpu" is the
@@ -293,6 +301,15 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     got["vram_gb"] = round((got["vram_prefix_bytes"] + got["dyn_bytes"]) / 1e9, 2)
     got["ram_gb"] = round((got["ram_prefix_bytes"] + got["ring_bytes"]) / 1e9, 2)
     got["ssd_gb"] = round(got["ssd_bytes"] / 1e9, 2)
+    if chunk is None and got["ok"] and got["mode"] == "A" and not gpu_cap_gib:
+        # everything is on the card: the engine's own larger chunk (faster prefill, measured in Mode A) costs no expert, so use it when the plan still is Mode A with it; in tiers B and C a
+        # bigger chunk would take hot ranks from the card, and those plans keep the small chunk (nothing measured says the bigger one pays there)
+        big = engine_chunk(ram_gib if unified else vram_gib)
+        if big > got["chunk"]:
+            again = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=big,
+                         prefetch=prefetch, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib)
+            if again["ok"] and again["mode"] == "A":
+                return again
     return got
 
 

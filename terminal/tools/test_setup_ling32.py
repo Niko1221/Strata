@@ -136,7 +136,7 @@ class EngineArgs(unittest.TestCase):
     def test_the_fast_path_and_nothing_else_by_default(self):
         args, adv = setup.ling32_engine_args(ns(), 96.0, 128.0, False, 32768)
         self.assertEqual(adv["tier"], "A")
-        self.assertEqual(args, ["--ctx", "32768", "--chunk", "1024", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
+        self.assertEqual(args, ["--ctx", "32768", "--chunk", "4096", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
 
     def test_a_small_card_gets_a_small_chunk_and_the_plan_is_in_the_result(self):
         args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768)
