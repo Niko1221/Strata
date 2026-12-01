@@ -549,11 +549,73 @@ static int argmax_row(const float* row, int V) {
     return b;
 }
 
+// GPU time per kernel kind: the tape without that kind, run `reps` times (best of): what the kind costs inside the step (dispatches of other kinds keep their inputs from the last real run)
+static void profile_tape(Engine& E, const std::vector<mtl::Dispatch>& tape, int reps, const char* what) {
+    if (tape.empty()) { std::printf("[profile %s: no tape]\n", what); return; }
+    auto timeit = [&](const std::vector<mtl::Dispatch>& t) {
+        double best = 1e9;
+        for (int r = 0; r < reps; ++r) best = std::min(best, E.cx.run_graph(t));
+        return best;
+    };
+    const double full = timeit(tape);
+    std::map<std::string, int> cnt;
+    for (auto& d : tape) ++cnt[d.p->name];
+    std::vector<std::pair<double, std::string>> rows;
+    for (auto& kv : cnt) {
+        std::vector<mtl::Dispatch> t;
+        for (auto& d : tape) if (d.p->name != kv.first) t.push_back(d);
+        rows.push_back({full - timeit(t), kv.first});
+    }
+    std::sort(rows.rbegin(), rows.rend());
+    std::printf("[profile %s: %zu dispatches, %.3f ms]\n", what, tape.size(), full * 1e3);
+    double sum = 0;
+    for (auto& r : rows) {
+        std::printf("  %-22s x%-4d %8.3f ms  %5.1f %%\n", r.second.c_str(), cnt[r.second], r.first * 1e3, 100.0 * r.first / full);
+        sum += r.first;
+    }
+    std::printf("  (sum of the parts %.3f ms)\n", sum * 1e3);
+}
+
+// synthetic S_K GEMV bandwidth: nmat matrices of rows x K (random bytes, a valid-enough layout: only the speed matters), one token
+static void bench_gemv(mtl::Context& cx, int lib, const std::string& kernel, int code, int rows, int K, int nmat, int ntok) {
+    const int nsb = K / 256, sbb = sk_superblock_bytes(code);
+    const size_t per = (size_t(rows) * nsb * sbb + 255) & ~size_t(255);
+    mtl::Buffer W = cx.alloc(per * nmat), xb = cx.alloc(size_t(K) * ntok * 4), ob = cx.alloc(size_t(rows) * ntok * 4 * nmat);
+    uint32_t s = 12345;
+    uint8_t* w = W.as<uint8_t>();
+    for (size_t i = 0; i < W.bytes; ++i) { s = s * 1664525u + 1013904223u; w[i] = uint8_t(s >> 24); }
+    for (size_t i = 0; i < W.bytes; i += per) {   // sane headers: fp16 D = small, scales
+        for (size_t r = 0; r < size_t(rows) * nsb; ++r) { uint8_t* b = w + i + r * sbb; b[0] = 0x66; b[1] = 0x2e; }
+    }
+    float* x = xb.as<float>();
+    for (int i = 0; i < K * ntok; ++i) x[i] = float(i % 17) * 0.01f - 0.08f;
+    mtl::Pipeline p = cx.pipeline(lib, kernel);
+    for (int barrier = 0; barrier < 2; ++barrier) {
+        std::vector<mtl::Dispatch> ds;
+        for (int i = 0; i < nmat; ++i) {
+            mtl::Dispatch d;
+            d.p = &p;
+            d.args = {mtl::Arg::B(W, per * i), mtl::Arg::B(xb), mtl::Arg::B(ob, size_t(rows) * ntok * 4 * i), mtl::Arg::V<int>(rows), mtl::Arg::V<int>(K), mtl::Arg::V<int>(ntok), mtl::Arg::V<int>(rows), mtl::Arg::V<int>(0)};
+            d.grid[0] = (rows + 3) / 4; d.grid[1] = 1; d.grid[2] = 1; d.tg[0] = 128;
+            d.barrier = barrier != 0;
+            ds.push_back(d);
+        }
+        double best = 1e9;
+        cx.run_graph(ds);
+        for (int r = 0; r < 6; ++r) best = std::min(best, cx.run_graph(ds));
+        std::printf("%-14s S%d rows %5d K %5d x%d tok, %2d matrices (%.1f MiB): %.3f ms  %.1f GB/s  (barrier %d, %.2f us per dispatch)\n", kernel.c_str(), code, rows, K, ntok, nmat,
+                    per * nmat / 1048576.0, best * 1e3, per * nmat / best / 1e9, barrier, best * 1e6 / nmat);
+    }
+    cx.free(W); cx.free(xb); cx.free(ob);
+}
+
 struct Opts {
     std::string model, jobs, out, ids, kernels = ".", only, layers_for;
     int ctx = 4352, chunk = 256, gen = -1, tf = -1, topk = 64;
     bool prefault = true, check = false;
     std::string dump;
+    bool profile = false, bench_gemv = false;
+    int bench_prompt = 0;
 };
 
 static bool prefill_rows(Engine& E, const Opts& o, const std::vector<int>& prompt, const std::function<void(const float*, int)>& sink, std::string& err) {
@@ -684,15 +746,31 @@ int main(int argc, char** argv) {
         else if (a == "--no-prefault") o.prefault = false;
         else if (a == "--check") o.check = true;
         else if (a == "--dump") o.dump = nx();
+        else if (a == "--profile") o.profile = true;
+        else if (a == "--bench-gemv") o.bench_gemv = true;
+        else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.model.empty()) { std::fprintf(stderr, "usage: ling32-metal --model F.strata (--jobs J --out DIR | --ids 1,2,3 --gen N) [--kernels DIR] [--ctx N] [--chunk N]\n"); return 2; }
+    if (o.model.empty() && !o.bench_gemv) { std::fprintf(stderr, "usage: ling32-metal --model F.strata (--jobs J --out DIR | --ids 1,2,3 --gen N) [--kernels DIR] [--ctx N] [--chunk N]\n"); return 2; }
     std::string err;
     Ling32File f;
-    if (!o.check && !f.open(o.model, err, false)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }   // --check: the default (real) config, no file
+    if (!o.check && !o.bench_gemv && !f.open(o.model, err, false)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }   // --check: the default (real) config, no file
     mtl::Context cx;
     std::fprintf(stderr, "ling32-metal: device %s, working set %.1f GiB, max buffer %.1f GiB\n", cx.device_name().c_str(), cx.recommended_working_set() / 1073741824.0,
                  cx.max_buffer_length() / 1073741824.0);
+    if (o.bench_gemv) {
+        cx.kernel_dir = o.kernels;
+        cx.ggml_common_path.clear();
+        const int lib = cx.compile({"ling32_core.metal"}, Engine::prelude_for(Cfg{}));
+        const char* only = std::getenv("BENCH_KERNEL");
+        for (int code : {4, 5, 6, 8}) {
+            const std::string kn = only ? std::string(only) + "_" + std::to_string(code) + "_1" : fmt("gemv_sk_%d_1", code);
+            bench_gemv(cx, lib, kn, code, 20480, 2560, 24, 1);   // the KDA q/k/v/f/g projection
+            bench_gemv(cx, lib, kn, code, 1536, 2560, 256, 1);    // routed expert gate/up rows
+            bench_gemv(cx, lib, kn, code, 2560, 768, 256, 1);     // routed expert down rows
+        }
+        return 0;
+    }
     if (o.check) {   // compile the kernels and build every pipeline the tape uses, no model load
         Model m0;
         m0.c = f.cfg();
@@ -715,11 +793,12 @@ int main(int argc, char** argv) {
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (!o.jobs.empty()) return run_jobs(E, o, f);
-    if (!o.ids.empty()) {
+    if (!o.ids.empty() || o.bench_prompt > 0) {
         std::vector<int> prompt;
         std::stringstream ss(o.ids);
         std::string tk;
         while (std::getline(ss, tk, ',')) prompt.push_back(std::atoi(tk.c_str()));
+        for (int i = 0; i < o.bench_prompt; ++i) prompt.push_back(int((uint64_t(i) * 7919u + 13u) % uint64_t(E.c.V - 1000)) + 500);   // a synthetic prompt (speed runs)
         E.reset();
         const int V = E.c.V, D = E.D, NL = E.c.n_layers;
         if (!o.dump.empty()) {   // the whole prompt in ONE forward, every layer's output / routing and all logits written as raw float32 / int32 files (the names of ling32_pyref.py ref)
@@ -764,6 +843,10 @@ int main(int argc, char** argv) {
             if (!E.forward(&next, 1, 1, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         }
         const double t_gen = now_s() - t1;
+        if (o.profile) {
+            profile_tape(E, E.tapes[{1, 1}], 8, "decode step (N = 1)");
+            profile_tape(E, E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}], 3, "prefill chunk");
+        }
         std::printf("prefill %zu tokens in %.3f s (%.1f tok/s); generated %zu tokens in %.3f s (%.2f tok/s)\nids:", prompt.size(), t_pre, prompt.size() / std::max(1e-9, t_pre), out.size(), t_gen,
                     out.size() / std::max(1e-9, t_gen));
         for (int t : out) std::printf(" %d", t);
