@@ -73,6 +73,11 @@ elseif(NOT STRATA_SPLIT_ARCH)
   endif()
 endif()
 
+option(STRATA_SPLIT_SM75_COMPUTE "Build the opt-in two-card SM75 compute kernels" OFF)
+if(STRATA_SPLIT_SM75_COMPUTE AND (_fnx_hip OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT STRATA_SPLIT_ARCH STREQUAL "75" OR NOT STRATA_SPLIT_CARDS STREQUAL "2"))
+  message(FATAL_ERROR "STRATA_SPLIT_SM75_COMPUTE requires Linux CUDA SM75 and two cards")
+endif()
+
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
@@ -144,6 +149,10 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   find_package(Threads REQUIRED)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+  if(STRATA_SPLIT_SM75_COMPUTE)
+    target_sources(${_t} PRIVATE ${_sp}/src/cuda/attn_warps_sm75.cu)
+    target_compile_definitions(${_t} PRIVATE FNX_SM75_COMPUTE=1)
+  endif()
   if(_sp_df2)
     target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
     target_link_libraries(${_t} PRIVATE strata_split_df2)

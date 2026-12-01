@@ -1392,6 +1392,12 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
+#if FNX_SM75_COMPUTE
+    static const bool warp_attention = env_int("FNX_ATTN_WARPS", 0) != 0;
+    if (warp_attention && T <= MAXT)
+        attn_warps_single(qg, kc16, vc16, g, pos0, T, scratch, st, cells, n_cells, ar.card);
+    else
+#endif
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
