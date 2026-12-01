@@ -695,3 +695,23 @@ def test_hy4_flash_uses_free_memory_without_changing_physical_gpu_identity():
     with mock.patch.object(hy4_flash.subprocess, "check_output", return_value="12280\n"):
         assert hy4_flash.available_vram_gib(card) == 12280 / 1024
     assert hy4_flash.is_48g_4090(card)
+
+
+@pytest.mark.parametrize("name,kv,context,expected_pool", [
+    # measured on an A40 (sm_86, 46068 MiB): peak GPU memory of a 4K / 16K prompt = pool + 13.52 GiB (int8, chunk 1024, 20K
+    # positions), + 13.87 (fp16); the plan used to give 32.85 / 32.47 and the 4K prompt ended in "rope_norm: out of memory"
+    ("NVIDIA A40", "fp16", 20000, 30.72),
+    ("NVIDIA RTX A6000", "fp16", 20000, 30.72),
+    ("NVIDIA Test GPU", "fp16", 20000, 32.47),     # a card nobody measured keeps the fitted formula
+])
+def test_plan_pool_fits_where_the_peak_was_measured(name, kv, context, expected_pool):
+    s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", gpus=[0], context=context, kv=kv)
+    machine = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+        {"index": 0, "vendor": "nvidia", "name": name, "vram_gb": 45, "usable": True}])
+    with mock.patch.object(hy4_flash, "available_vram_gib", return_value=44.38), \
+         mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+        hy4_flash.defaults(s, machine)
+    assert s.expert_vram == pytest.approx(expected_pool, abs=0.02)
+    if "A40" in name or "A6000" in name:
+        # 45.0 GiB card, measured fp16 peak = pool + 13.87 GiB: at least 0.3 GiB of slack
+        assert s.expert_vram + 13.87 <= 45.0 - 0.3

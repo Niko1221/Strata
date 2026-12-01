@@ -63,6 +63,25 @@ def is_48g_4090(card: dict) -> bool:
             and 45 <= float(card.get("vram_gb") or 0) <= 50)
 
 
+#: Cards on which the working peak was measured above what trunk_reserve_gib() plus the prefill-chunk extra predicts, as
+#: (name pattern, GiB to add).  NVIDIA A40 (GA102, sm_86, 45 GiB), engine built for sm_86, CUDA 12.8, int8 KV: the peak GPU
+#: memory of a 4K or 16K prompt was pool + 13.52 GiB (chunk 1024, context 20000), pool + 12.48 (chunk 512) and pool + 15.74
+#: (chunk 2048), against 12.9 / 11.9 / 15.1 from the formula (the card's 0.62 GiB driver share already taken off): the plan's
+#: 32.85 GiB pool ended in "rope_norm: out of memory" at the 4K prompt, 30 GiB and below ran 4K and 16K.  The context and KV
+#: terms of the formula matched the measurements (+0.52 GiB from 4.2K to 20K positions, +0.35 for fp16).  1.75 GiB leaves
+#: 0.4 to 0.7 GiB of slack at those three chunk sizes.  The RTX A6000 is the same chip and the same kernels; it is listed on
+#: that ground, not measured.
+MEASURED_EXTRA_RESERVE_GIB = ((r"\bA40\b", 1.75), (r"\bRTX A6000\b", 1.75))
+
+
+def measured_extra_reserve_gib(card: dict | None) -> float:
+    name = (card or {}).get("name", "") or ""
+    for pattern, extra in MEASURED_EXTRA_RESERVE_GIB:
+        if re.search(pattern, name, re.I):
+            return extra
+    return 0.0
+
+
 def prefill_loan_profile(s, card, available: float):
     """Return (chunk, minimum pool, reserve credit) for measured ordinary 4090 plans."""
     if (not card or not is_48g_4090(card) or s.resident_experts
@@ -288,7 +307,7 @@ def defaults(s, computer, src: Path | None = None):
     s.kv = kv_format(s, src)
     vram = available_vram_gib(card) if s.expert_vram is None or s.mtp is None else None
     draft_reserve = draft_workspace_gib(s.context, s.kv)
-    reserve = trunk_reserve_gib(s.context, s.kv) + (2.0 if pictures else 0.0)
+    reserve = trunk_reserve_gib(s.context, s.kv) + (2.0 if pictures else 0.0) + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
     if vram is not None:
         chunk = str(s.extra.get("STRATA_HY4_FLASH_PREFILL_CHUNK", preferred_prefill_chunk(vram)))
