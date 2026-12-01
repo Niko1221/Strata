@@ -15073,7 +15073,20 @@
    "backends": [
     "hip"
    ],
-   "reads": [],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 930,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 930,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
    "parse": "flag",
    "default_state": null,
    "code_default": null,
@@ -15088,11 +15101,11 @@
    "since": "v0.2.23",
    "last_commit": "51a605564a",
    "last_date": "2026-11-26",
-   "status": "retired",
+   "status": "opt-in",
    "owner": "inkling2/hip",
-   "note": "Retired in 0.2.24: code removed, the setting is no longer read. `--kv auto` is FP8 on every HIP card now (one rule for every backend, engine/include/strata/core/ink_kv_rule.hpp), so the switch that brought FP8 back on the 8 / 10 / 12 GB cards does nothing. Evidence: [checked] FP8 K/V against FP16 K/V, teacher-forced, R9700 (SQ-15) 4K / 32K / 128K: KLD 0.0050-0.0069, top-1 95.6-97.7% (phaseA-tests/rel0224/ink-kv/RESULTS.md); the 0.2.23 note (KLD 0.005-0.088 on gfx1031) was measured with the old kernels. Use --kv fp16 for the lossless K/V.",
+   "note": "HIP cards of 13 GB and less keep an FP16 K/V by default (lossless: FP8 K/V costs KLD 0.005-0.09 against FP16); =1 gives them the FP8 K/V (AMD-RDNA32, 11-27).",
    "retire_after": "",
-   "retired_in": "v0.2.24"
+   "retired_in": ""
   },
   {
    "name": "STRATA_HIP_MAPPED_COHERENT",

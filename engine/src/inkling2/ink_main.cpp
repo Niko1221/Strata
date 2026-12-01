@@ -1209,7 +1209,7 @@ int main(int argc, char** argv) {
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
-                   "  --kv auto (the default) = fp8; k8v8 (int8 K and V, same size as fp8) when --parallel >= 16 or the card has <= 16 GB (CUDA; HIP, SYCL and Metal use fp8 there); fp16 where fp8 is not available (Metal outside the M5 Max set). k8v4 (4-bit V) only when asked for. An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
+                   "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
@@ -1271,11 +1271,8 @@ int main(int argc, char** argv) {
 #endif
     }
 
-    // CPU backend only (it is the lossless reference and has no VRAM): FP8_E4M3 K/V from 16 slots on unless the person forced a format. The GPU backends decide `--kv auto` themselves with
-    // the one rule in strata/core/ink_kv_rule.hpp (FP8; K8V8 at >= 16 slots or on a card of <= 16 GiB; the fallbacks of each backend) and print the [kv] start-up line.
-    if (cfg.bopts.kv_dtype_auto && cfg.bopts.parallel >= 16) {
-        cfg.bopts.kv_dtype = KvDtype::FP8_E4M3;
-    }
+    // `--kv auto` is decided by each backend (strata/core/ink_kv_rule.hpp): CUDA FP8, HIP the 0.2.23 rule (FP16; FP8 from 16 slots on a card of 36 GiB or less), Metal FP16, SYCL see its backend;
+    // each prints the [kv] start-up line. (This function used to set FP8 here at 16 slots for every backend, which also made a Mac and an Intel card take FP8 by the back door.)
 
     // The picture reader (ink_vision_policy.h): --vision-reader wins over STRATA_INK_VISION_READER; both default to "auto" (the 24 GB rule).
     if (!vision_reader_given) {

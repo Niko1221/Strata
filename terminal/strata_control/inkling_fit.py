@@ -137,7 +137,6 @@ def is_big_uma_arch(arch: str | None, name: str | None = None) -> bool:
 SLOT_WORKSPACE_EXTRA_GB = 0.54          # the extra 512 MiB of workspaces CUDA reserves from 8 slots on (applied to every backend: not measured elsewhere)
 DSPARK_KV_BYTES_PER_TOK_SYCL = 12288    # 3 drafter layers x K+V x 1024 x FP16, per slot and token (ink_sy_runner.h dsp_ctx_k/v)
 SLOT_BACKENDS_FULL_CTX = ("sycl",)      # backends that allocate every slot's K/V at the full context, in FP16
-FP16_AUTO_BACKENDS = ("sycl", "metal")  # backends whose `--kv auto` is FP16 (the engine's [kv] start-up line says why); the others are FP8
 
 
 def _full_ctx_slots(backend: str | None) -> bool:
@@ -175,10 +174,20 @@ def kv_cache_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False,
 
 def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 1, kv_offload: str = "auto",
                 backend: str | None = None) -> bool:
-    """Whether `--kv auto` is FP8 (0.2.24, the engine's one rule, engine/include/strata/core/ink_kv_rule.hpp): FP8 on every card and slot count where the backend stores FP8 K/V
-    (CUDA, HIP), FP16 where it does not by default: SYCL (FP8 is opt-in there, `--kv fp8`) and Metal (FP8 only in the M5 Max set, which the plan cannot see). K8V8 / K8V4 are
-    only ever asked for (`--kv`), and take the bytes of FP8 / less. The arguments stay for the callers; the answer no longer depends on the card, the context or the slots."""
-    if str(backend or "").strip().lower() in FP16_AUTO_BACKENDS:
+    """Whether `--kv auto` is FP8: the plan sizes the K/V the way the engine starts (engine/include/strata/core/ink_kv_rule.hpp, 0.2.24).
+    CUDA (and an unnamed backend): FP8 on every card and slot count. HIP (AMD): the 0.2.23 rule, unchanged: FP16, FP8 from 16 slots, and (the planner's own reading of the
+    card-size switch) FP8 on a card of 13 GiB or less that has no host K/V offload. Metal (Mac): FP16. SYCL: FP16 (its K/V is planned at the full context in FP16).
+    K8V8 / K8V4 are only ever asked for (`--kv`)."""
+    b = str(backend or "").strip().lower()
+    if _full_ctx_slots(b) or b == "metal":
+        return False
+    if b == "hip":
+        slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+        if slots >= 16:
+            return True
+        if str(kv_offload or "auto").lower() == "off":
+            v = float(vram_gib or 0.0)
+            return 0.0 < v <= 13.0
         return False
     return True
 

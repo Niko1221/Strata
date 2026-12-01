@@ -1,10 +1,13 @@
-"""0.2.24: `--kv auto` of Inkling-2-Mini is FP8 wherever the backend stores FP8 K/V (engine/include/strata/core/ink_kv_rule.hpp, the engine's one rule).
+"""0.2.24: `--kv auto` of Inkling-2-Mini by backend (engine/include/strata/core/ink_kv_rule.hpp, the engine's one rule, owner decisions 2026-12-01):
 
-The plan (inkling_fit) must size the K/V the way the engine starts: FP8 on CUDA and HIP at every card size and slot count, FP16 where the engine keeps FP16 by default (SYCL: FP8 is
-opt-in there; Metal: FP8 only in the M5 Max set, which a plan cannot see). K8V8 / K8V4 are never planned by default: they are only asked for (`--kv k8v8`), CUDA and CPU only."""
+  CUDA (and an unnamed backend)  FP8 on every card and slot count;
+  HIP (AMD)                      the 0.2.23 rule, unchanged: FP16, FP8 from 16 slots (FP8 costs the R9700 7% decode at 4K and 17% at 32K);
+  Metal (Mac)                    FP16 (`--kv fp8` is available);
+  SYCL (Intel)                   FP16 (its K/V is planned at the full context in FP16).
+
+The plan (inkling_fit.auto_fp8_kv) must size the K/V the way the engine starts. K8V8 / K8V4 are never planned by default: they are only asked for (`--kv k8v8`), CUDA and CPU only."""
 from __future__ import annotations
 
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -21,31 +24,42 @@ CARDS = (4.0, 6.0, 8.0, 10.0, 12.0, 15.9, 16.0, 24.0, 32.0, 48.0)
 SLOTS = (1, 2, 4, 8, 15, 16, 32, 64)
 
 
-class AutoKvIsFp8(unittest.TestCase):
-    def test_every_card_and_slot_count_is_fp8_on_cuda_hip_and_unknown_backends(self):
-        for backend in ("cuda", "hip", None, ""):
+class AutoKvByBackend(unittest.TestCase):
+    def test_cuda_and_unnamed_backends_are_fp8_at_every_card_and_slot_count(self):
+        for backend in ("cuda", None, ""):
             for vram in CARDS:
                 for n in SLOTS:
                     for offload in ("auto", "on", "off"):
                         self.assertTrue(F.auto_fp8_kv(vram, 32768, n, offload, backend=backend), (backend, vram, n, offload))
 
-    def test_sycl_and_metal_keep_fp16_by_default(self):
+    def test_hip_keeps_the_0_2_23_rule(self):
+        for vram in CARDS:
+            for n in (1, 2, 4, 8, 15):
+                self.assertFalse(F.auto_fp8_kv(vram, 32768, n, "auto", backend="hip"), (vram, n))        # FP16 below 16 slots
+            for n in (16, 32, 64):
+                self.assertTrue(F.auto_fp8_kv(vram, 32768, n, "auto", backend="hip"), (vram, n))         # FP8 from 16 slots
+        # the planner's own reading of the card-size switch (no host K/V offload on HIP): FP8 on a card of 13 GiB or less
+        self.assertTrue(F.auto_fp8_kv(12.0, 32768, 1, "off", backend="hip"))
+        self.assertFalse(F.auto_fp8_kv(16.0, 32768, 1, "off", backend="hip"))
+
+    def test_metal_and_sycl_are_fp16_by_default(self):
         for backend in ("sycl", "metal"):
             for vram in CARDS:
                 for n in SLOTS:
                     self.assertFalse(F.auto_fp8_kv(vram, 32768, n, "auto", backend=backend), (backend, vram, n))
 
     def test_the_plans_say_which_type_they_planned(self):
-        for backend, want in (("cuda", "fp8"), ("hip", "fp8"), (None, "fp8"), ("sycl", "fp16")):
-            p = F.compute("SQ-10", 12.0, 32.0, 32768, backend=backend)
+        for backend, want in (("cuda", "fp8"), (None, "fp8"), ("hip", "fp16"), ("sycl", "fp16")):
+            p = F.compute("SQ-10", 24.0, 64.0, 32768, backend=backend)
             self.assertEqual(p["kv_dtype"], want, backend)
-        for backend, want in (("hip", "fp8"), (None, "fp8"), ("metal", "fp16")):
+        for backend, want in (("hip", "fp16"), ("metal", "fp16"), (None, "fp8")):
             p = F.compute_unified("SQ-10", 24.0, 32768, backend=backend)
             self.assertEqual(p["kv_dtype"], want, backend)
 
     def test_an_explicit_choice_still_wins(self):
-        self.assertEqual(F.compute("SQ-10", 12.0, 32.0, 32768, backend="cuda", fp8_kv=False)["kv_dtype"], "fp16")
-        self.assertEqual(F.compute("SQ-10", 12.0, 32.0, 32768, backend="cuda", fp8_kv=True)["kv_dtype"], "fp8")
+        for backend in ("cuda", "hip"):
+            self.assertEqual(F.compute("SQ-10", 24.0, 64.0, 32768, backend=backend, fp8_kv=False)["kv_dtype"], "fp16")
+            self.assertEqual(F.compute("SQ-10", 24.0, 64.0, 32768, backend=backend, fp8_kv=True)["kv_dtype"], "fp8")
 
     def test_fp8_never_plans_fewer_experts_on_the_card_than_fp16(self):
         for build in ("SQ-10", "SQ-15", "SQ-20"):
@@ -91,11 +105,12 @@ class LauncherAndEngineAgree(unittest.TestCase):
             src = (REPO / "engine/src/inkling2" / rel).read_text(encoding="utf-8")
             self.assertIn("ink_kv_auto_rule", src, rel)
             self.assertIn("ink_kv_choice_line", src, rel)
-        # the old parallel / card-size rules are gone from the auto path of CUDA and HIP
-        cuda = (REPO / "engine/src/inkling2/cuda/ink_cuda_backend.cu").read_text(encoding="utf-8")
-        self.assertIsNone(re.search(r"kv_dtype\s*=\s*KvDtype::FP8_E4M3;\s*\n\s*\}\s*else if \(in\.kv_offload_mode", cuda))
+        # ink_main no longer sets FP8 at 16 slots for every backend (it made a Mac and an Intel card take FP8 by the back door)
+        main = (REPO / "engine/src/inkling2/ink_main.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("cfg.bopts.kv_dtype_auto && cfg.bopts.parallel >= 16", main)
+        # the 0.2.23 AMD switches are still read
         hip = (REPO / "engine/src/inkling2/hip/ink_hip_backend.hip.cpp").read_text(encoding="utf-8")
-        self.assertNotIn("STRATA_HIP_KV_FP8_SMALL", hip)
+        self.assertIn("STRATA_HIP_KV_FP8_SMALL", hip)
 
 
 if __name__ == "__main__":

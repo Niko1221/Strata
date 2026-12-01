@@ -258,10 +258,10 @@ public:
             // K/V halves, decode costs 10-12% at 4K-16K on an M5 Max, INK-PR measurement); K8V8 / K8V4 are refused above. `--kv auto` is therefore FP8 in the M5 Max set and FP16 elsewhere.
             strata::core::InkKvAutoIn ai;
             ai.has_fp8 = m5_fp8_by_itself;
-            ai.no_fp8_why = "Metal keeps FP16 K/V by default outside the M5 Max fast set (--kv fp8 halves it, decode -10 to -12% at 4K-16K)";
+            ai.no_fp8_why = "Mac default";
             const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
             const strata::core::InkKvKind kk = runner_.kv_is_fp8 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
-            const std::string why = (opts.kv_dtype_auto && m5_fp8_by_itself) ? std::string("the M5 Max fast set stores FP8 K/V") : ao.why;
+            const std::string why = (opts.kv_dtype_auto && m5_fp8_by_itself) ? std::string("the opt-in M5 Max fast set stores FP8 K/V") : ao.why;
             std::string line = strata::core::ink_kv_choice_line("metal", kk, !opts.kv_dtype_auto, why);
             if (!opts.kv_dtype_auto && runner_.kv_is_fp8 && opts.kv_dtype == KvDtype::FP16)
                 line += " - --kv fp16 was given, but the M5 Max fast set stores FP8 K/V (STRATA_INK_M5MAX=0 turns the set off)";

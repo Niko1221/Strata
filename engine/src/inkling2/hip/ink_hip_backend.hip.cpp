@@ -932,15 +932,30 @@ public:
                          (int)halo_->npu_probe.directml_present, (int)halo_->npu_probe.xrt_present);
         }
 
-        // The K/V type: FP8 for `--kv auto` on every card and slot count (0.2.24; before: FP16 below 16 slots, and FP8 on the <= 13 GB cards only with a small-card env switch, which is
-        // retired). An explicit --kv fp16 / fp8 wins. The measurement: teacher-forced KL of FP8 against FP16 K/V on an R9700, phaseA-tests/rel0224/ink-kv/RESULTS.md.
+        // The K/V type for `--kv auto`: the 0.2.23 rule, unchanged (owner, 2026-12-01: FP16 on AMD, because FP8 costs the R9700 7% decode at 4K and 17% at 32K): FP16, and FP8 from 16 slots
+        // on a card of 36 GiB or less (strata/core/ink_kv_rule.hpp states it). The 0.2.23 extras stay: STRATA_HIP_KV_FP8_SMALL=1 gives the 13 GiB and smaller discrete cards the FP8 K/V,
+        // the Strix Halo FP8_KV_C64 set takes it from 16 slots, and the post-load check below still picks FP8 when the FP16 K/V does not fit. An explicit --kv wins.
         default_kv_dtype_ = opts.kv_dtype;
         std::string kv_why = "--kv given";
         if (opts.kv_dtype_auto) {
-            // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule): FP8 on every card and slot count (this backend stores FP8 K/V everywhere; K8V8 / K8V4 are refused above).
-            const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(strata::core::InkKvAutoIn());
-            default_kv_dtype_ = KvDtype::FP8_E4M3;
+            strata::core::InkKvAutoIn ai;
+            ai.parallel = opts.parallel;
+            ai.vram_bytes = static_cast<unsigned long long>(mem_info_.effective_total_bytes);
+            ai.fp8_by_default = false;
+            ai.fp8_from_slots = strata::core::kKvManySlots;
+            ai.fp8_slots_card_cap = strata::core::kKvManySlotsCardBytes;
+            ai.fp16_why = "AMD default: FP16 (FP8 from 16 slots on a card of 36 GiB or less; --kv fp8 asks for it)";
+            const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
+            default_kv_dtype_ = ao.kind == strata::core::InkKvKind::FP8 ? KvDtype::FP8_E4M3 : KvDtype::FP16;
             kv_why = ao.why;
+            const bool kv_fp8_small = std::getenv("STRATA_HIP_KV_FP8_SMALL") && std::getenv("STRATA_HIP_KV_FP8_SMALL")[0] == '1';
+            if (default_kv_dtype_ == KvDtype::FP16 && kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) {
+                default_kv_dtype_ = KvDtype::FP8_E4M3;
+                kv_why = "STRATA_HIP_KV_FP8_SMALL=1 on a card of 13 GiB or less";
+            } else if (default_kv_dtype_ == KvDtype::FP16 && halo_ && halo_->cfg.fp8_kv_c64 && opts.parallel >= 16) {
+                default_kv_dtype_ = KvDtype::FP8_E4M3;
+                kv_why = "Strix Halo FP8_KV_C64 set, --parallel " + std::to_string(opts.parallel) + " >= 16";
+            }
         }
         std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("hip", default_kv_dtype_ == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16,
                                                                       !opts.kv_dtype_auto, kv_why).c_str());
@@ -2313,6 +2328,7 @@ public:
                     std::fprintf(stderr,
                                  "[ink-hip] Auto-selected FP8_E4M3 KV cache (post-load free=%.0f MiB, FP16 KV need=%.0f MiB for ctx=%d x slots=%d)\n",
                                  post_free / 1048576.0, fp16_kv_need / 1048576.0, max_ctx_, max_slots_);
+                    std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("hip", strata::core::InkKvKind::FP8, false, "the FP16 K/V does not fit next to the experts").c_str());
                 }
                 const bool tight_vram = (post_free < (2560ULL << 20))
 #if defined(_WIN32)
