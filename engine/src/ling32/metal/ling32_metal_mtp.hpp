@@ -165,7 +165,7 @@ static bool mtp_init(Engine& E, const std::string& path, int K, std::string& err
     R->mlog = cx.alloc(size_t(E.c.V) * 4);
     R->part_v = cx.alloc(128 * 16 * 4); R->part_i = cx.alloc(128 * 16 * 4); R->cand_id = cx.alloc(64 * 4); R->cand_val = cx.alloc(64 * 4);
     R->mpos_arr = cx.alloc(64 * 4); R->mnxt = cx.alloc(N * 4); R->agm = cx.alloc(64 * 4);
-    R->mcache = cx.alloc(size_t(E.max_ctx + 64) * E.c.mla_latent_vals() * 4);
+    R->mcache = cx.alloc(size_t((E.max_ctx + 64 + 7) / 8 * 8) * E.c.mla_latent_vals() * 4);
     // KDA snapshots of a verify of up to K + 1 rows
     E.snap_slots = K;
     E.ext_len = 3 + K + 1;

@@ -307,6 +307,8 @@ struct Engine {
     mtl::Buffer xh, xl, mpart, trace, mtp_arena;
     std::map<const void*, std::vector<size_t>> lbeg;   // build(): per tape, the index of the first dispatch of every layer (the profile of single layers)
     bool mla_mma = true;   // prefill attention on simdgroup matrices
+    bool kda_mma = true;   // chunk-parallel KDA walk on simdgroup matrices
+    bool fast_f32 = true;  // N > 16: plain fp32 GEMV for the router / beta / gate matrices
     int logits_rows = 0;   // rows of the logits buffer (0: Nmax + 128)
     int mm_tm128 = 128;   // N >= this: 128-token tiles in the dense matrix-unit GEMM
     bool no_mm_now = false, mm_shared = true;   // mm_shared false: the shared experts keep the plain GEMV in the matrix-unit modes (bisecting)
@@ -406,7 +408,7 @@ struct Engine {
         cache.assign(c.n_layers, mtl::Buffer{});
         int k = 0;
         for (int il = 0; il < c.n_layers; ++il) {
-            if (c.is_mla(il)) cache[il] = cx.alloc(size_t(max_ctx + 64) * c.mla_latent_vals() * 4);
+            if (c.is_mla(il)) cache[il] = cx.alloc(size_t((max_ctx + 64 + 7) / 8 * 8) * c.mla_latent_vals() * 4);
             else { s_off[il] = size_t(k) * S_sz * 4; h_off[il] = size_t(k) * hist_sz * 4; ++k; }
         }
         (void)err;
@@ -415,8 +417,8 @@ struct Engine {
     // create every pipeline up front (the first request would otherwise wait ~9 s for the matrix-unit kernels to compile)
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
-                                          "mla_qabs", "mla_attn", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows"};
+                                          "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "kda_chunk_seq", "kda_chunk_seq_mma"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
@@ -487,6 +489,7 @@ struct Engine {
         t.add(fmt("gemv_sk_%d_%d", W.code, NT), {B(ar(W.off)), B(in), B(out), I(W.rows), I(W.cols), I(N), I(out_stride), I(acc ? 1 : 0)}, (W.rows + 3) / 4, (N + NT - 1) / NT, 1, 128);
     }
     void gemv_f32(Tape& t, size_t W, int rows, int K, Ref in, int N, Ref out) {
+        if (N > 16 && fast_f32) { t.add("gemv_f32_nt", {B(ar(W)), B(in), B(out), I(rows), I(K), I(N)}, (rows + 3) / 4, (N + 15) / 16, 1, 128); return; }   // batches: the plain kernel (decode keeps the error-free one)
         t.add("gemv_f32", {B(ar(W)), B(in), B(out), I(rows), I(K), I(N)}, (rows + 3) / 4, N, 1, 128);
     }
     void rmsnorm(Tape& t, Ref in, size_t gamma, Ref out, int N) {
@@ -511,7 +514,8 @@ struct Engine {
             t.add("kda_prep", {B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(qn)), B(R(kn)), B(R(vc)), I(5 * C)}, N, H, 1, c.hd);
             const int nch = (N + 7) / 8;
             t.add("kda_chunk_pre", {B(R(qn)), B(R(kn)), B(R(proj, size_t(3) * C * 4)), B(R(beta)), B(ar(K.A_log)), B(ar(K.dt_bias)), B(R(kscr)), I(N), I(5 * C)}, H, nch, 1, c.hd);
-            t.add("kda_chunk_seq", {B(S), B(R(vc)), B(R(proj, size_t(4) * C * 4)), B(ar(K.o_norm)), B(R(ko)), B(R(kscr)), I(N), I(5 * C)}, H, 1, 1, c.hd);
+            if (kda_mma && c.hd == 128) t.add("kda_chunk_seq_mma", {B(S), B(R(vc)), B(R(proj, size_t(4) * C * 4)), B(ar(K.o_norm)), B(R(ko)), B(R(kscr)), I(N), I(5 * C)}, H, 1, 1, 256);
+            else t.add("kda_chunk_seq", {B(S), B(R(vc)), B(R(proj, size_t(4) * C * 4)), B(ar(K.o_norm)), B(R(ko)), B(R(kscr)), I(N), I(5 * C)}, H, 1, 1, c.hd);
             t.add("kda_hist", {B(R(proj)), B(hist), I(5 * C), I(N)}, (C + 127) / 128, 3, 1, 128);   // 128 threads per group: thread_position_in_grid = group * 128 + tid
         }
         gemv(t, K.o, R(ko), N, R(dlt), D, false);
@@ -534,8 +538,7 @@ struct Engine {
             else t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(S), I(mla_kc)}, N, H, S, 256);
             t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S)}, N * H, 1, 1, 256);
         } else {
-            if (mla_mma) t.add("mla_attn_mma", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H, 1, 128);
-            else t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
+            t.add("mla_attn_mma", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(N)}, (N + 7) / 8, H, 1, 128);
         }
         t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 4, 128);
         gemv(t, M.dense, R(av), N, R(dlt), D, false);
@@ -784,6 +787,8 @@ struct Opts {
     bool mm_shared = true;
     int mm_tm128 = 128;
     bool mla_mma = true;
+    bool fast_f32 = true;
+    bool kda_mma = true;
     int logits_rows = 0;
     int bench_prompt = 0;
 };
@@ -972,6 +977,8 @@ int main(int argc, char** argv) {
         else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--no-mm-shared") o.mm_shared = false;
         else if (a == "--no-mla-mma") o.mla_mma = false;
+        else if (a == "--exact-router") o.fast_f32 = false;
+        else if (a == "--no-kda-mma") o.kda_mma = false;
         else if (a == "--logits-rows") o.logits_rows = std::atoi(nx().c_str());
         else if (a == "--mm-tm128") o.mm_tm128 = std::atoi(nx().c_str());
         else if (a == "--trace-pos") o.trace_pos = std::atoi(nx().c_str());
@@ -1064,7 +1071,7 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_attn.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_attn_part", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);
@@ -1075,7 +1082,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.kda_mma = o.kda_mma; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());

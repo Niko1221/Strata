@@ -27,11 +27,11 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
         for (int tl = 0; tl < 2; ++tl) {
             const int kt = int(sg) * 2 + tl;
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            device const float* kbase = cache + (ulong)(kb + kt * 8) * W;
+            device const float* kbase = cache + cidx_(kb + kt * 8, 0);   // the key tile: 72 dim tiles of 64 contiguous floats
             for (int k = 0; k < W; k += 8) {
                 simdgroup_float8x8 qf, kf;
                 simdgroup_load(qf, Qs + k, W);
-                simdgroup_load(kf, kbase + k, W, ulong2(0, 0), true);
+                simdgroup_load(kf, kbase + (k >> 3) * 64, 8, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, qf, kf, acc);
             }
             simdgroup_store(acc, Ss + kt * 8, KB);
@@ -89,11 +89,11 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
         for (int s = 0; s < KB / 8; ++s) {
             simdgroup_float8x8 pf;
             simdgroup_load(pf, Ss + s * 8, KB);
-            device const float* vbase = cache + (ulong)(kb + s * 8) * W + int(sg) * 128;
+            device const float* vbase = cache + cidx_(kb + s * 8, int(sg) * 128);
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
                 simdgroup_float8x8 vf;
-                simdgroup_load(vf, vbase + i * 8, W);
+                simdgroup_load(vf, vbase + i * 64, 8);
                 simdgroup_multiply_accumulate(O[i], pf, vf, O[i]);
             }
         }
@@ -110,4 +110,114 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// The sequential part of the chunk-parallel KDA (the same arithmetic as kda_chunk_seq) on simdgroup matrices: per head one threadgroup of 256 threads (8 simdgroups); the state S [128][128] stays in
+// registers as 8 x 8 tiles, simdgroup w owning the columns 16 w .. 16 w + 15 (16 row tiles x 2 column tiles).  Per chunk of 8 tokens (scr from kda_chunk_pre):
+//   accd = kE S, O0 = qE S (matrix products), U by forward substitution per column (thread v), o = O0 + Aq U, RMSNorm over the 128 columns, S = diag(e^Gl) S + k^T U (matrix products).
+#define KSCR2 (3 * 8 * L32_HD + 2 * 8 * 8 + 8 + L32_HD)
+kernel void kda_chunk_seq_mma(device float* S [[buffer(0)]], device const float* vc [[buffer(1)]], device const float* g_raw [[buffer(2)]], device const float* o_norm [[buffer(3)]],
+                              device float* out [[buffer(4)]], device const float* scr [[buffer(5)]], constant int& N [[buffer(6)]], constant int& gs [[buffer(7)]],
+                              uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int HD = L32_HD, CH = 8, C = L32_C, H = L32_H;
+    threadgroup float kEs[CH * HD], qEs[CH * HD], ks[CH * HD], Ac[CH * HD], Oc[CH * HD], Us[CH * HD], Dm[16 * 64], A_s[64], Aq_s[64], b_s[8], eGl[HD], parts[8 * 4];
+    simdgroup_float8x8 St[16][2];
+    device float* Sh = S + (ulong)h * HD * HD;
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt)
+#pragma unroll
+        for (int c2 = 0; c2 < 2; ++c2) simdgroup_load(St[dt][c2], Sh + dt * 8 * HD + int(sg) * 16 + c2 * 8, HD);
+    for (int ci = 0, s0 = 0; s0 < N; ++ci, s0 += CH) {
+        const int c = min(CH, N - s0);
+        device const float* src = scr + ((ulong)ci * H + h) * KSCR2;
+        for (int i = int(tid); i < CH * HD; i += 256) {
+            const int t = i / HD;
+            const bool ok = t < c;
+            kEs[i] = ok ? src[i] : 0.0f;
+            qEs[i] = ok ? src[CH * HD + i] : 0.0f;
+            ks[i] = ok ? src[2 * CH * HD + i] : 0.0f;
+        }
+        device const float* sA = src + 3 * CH * HD;
+        if (tid < 64) { A_s[tid] = sA[tid]; Aq_s[tid] = sA[CH * CH + tid]; }
+        device const float* sB = sA + 2 * CH * CH;
+        if (tid < 8) b_s[tid] = tid < uint(c) ? sB[tid] : 0.0f;
+        if (tid < HD) eGl[tid] = sB[CH + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(tid); i < 16 * 64; i += 256) { const int dt = i / 64, e = i % 64; Dm[i] = (e / 8 == e % 8) ? eGl[dt * 8 + e / 8] : 0.0f; }
+        // kE S and qE S
+#pragma unroll
+        for (int c2 = 0; c2 < 2; ++c2) {
+            simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), a2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                simdgroup_float8x8 kf, qf;
+                simdgroup_load(kf, kEs + dt * 8, HD);
+                simdgroup_load(qf, qEs + dt * 8, HD);
+                simdgroup_multiply_accumulate(a1, kf, St[dt][c2], a1);
+                simdgroup_multiply_accumulate(a2, qf, St[dt][c2], a2);
+            }
+            simdgroup_store(a1, Ac + int(sg) * 16 + c2 * 8, HD);
+            simdgroup_store(a2, Oc + int(sg) * 16 + c2 * 8, HD);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float o[CH];
+        const int v = int(tid);
+        if (v < HD) {
+            float u[CH];
+#pragma unroll
+            for (int t = 0; t < CH; ++t) {
+                u[t] = 0.0f;
+                if (t < c) {
+                    float sub = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < t; ++i) sub += A_s[t * 8 + i] * u[i];
+                    const float bt = b_s[t];
+                    u[t] = bt * (vc[(ulong)(s0 + t) * C + h * HD + v] - Ac[t * HD + v]) - bt * sub;
+                }
+                Us[t * HD + v] = u[t];
+            }
+#pragma unroll
+            for (int t = 0; t < CH; ++t) {
+                float ov = Oc[t * HD + v];
+#pragma unroll
+                for (int i = 0; i <= t; ++i) ov += Aq_s[t * 8 + i] * u[i];
+                o[t] = t < c ? ov : 0.0f;
+                const float w = simd_sum(o[t] * o[t]);
+                if ((tid & 31) == 0) parts[t * 4 + (tid >> 5)] = w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (v < HD) {
+#pragma unroll
+            for (int t = 0; t < CH; ++t)
+                if (t < c) {
+                    const float ss = parts[t * 4] + parts[t * 4 + 1] + parts[t * 4 + 2] + parts[t * 4 + 3];
+                    const float r = 1.0f / sqrt(ss / float(HD) + L32_EPS);
+                    const ulong tok = (ulong)(s0 + t);
+                    out[tok * C + h * HD + v] = o[t] * r * o_norm[v] * sigmoidf_(g_raw[tok * gs + h * HD + v]);
+                }
+        }
+        // S = diag(e^Gl) S + k^T U
+        simdgroup_float8x8 uf[2];
+        simdgroup_load(uf[0], Us + int(sg) * 16, HD);
+        simdgroup_load(uf[1], Us + int(sg) * 16 + 8, HD);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            simdgroup_float8x8 df, kt;
+            simdgroup_load(df, Dm + dt * 64, 8);
+            simdgroup_load(kt, ks + dt * 8, HD, ulong2(0, 0), true);
+#pragma unroll
+            for (int c2 = 0; c2 < 2; ++c2) {
+                simdgroup_float8x8 tmp = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(tmp, df, St[dt][c2], tmp);
+                simdgroup_multiply_accumulate(tmp, kt, uf[c2], tmp);
+                St[dt][c2] = tmp;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt)
+#pragma unroll
+        for (int c2 = 0; c2 < 2; ++c2) simdgroup_store(St[dt][c2], Sh + dt * 8 * HD + int(sg) * 16 + c2 * 8, HD);
 }

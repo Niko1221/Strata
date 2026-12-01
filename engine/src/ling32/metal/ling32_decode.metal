@@ -1,5 +1,33 @@
 // ling32_decode.metal - decode-step variants of ling32_core.metal kernels (many threadgroups, coalesced reads); compiled in the same library, after ling32_core.metal.
 
+// plain fp32 GEMV for batches (the prefill router / beta / gate matrices): 16 tokens per pass over a weight row.  grid (rows / 4, ceil(N / 16)), 128 threads
+kernel void gemv_f32_nt(device const float* W [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
+                        constant int& rows [[buffer(3)]], constant int& K [[buffer(4)]], constant int& N [[buffer(5)]],
+                        uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int row = int(gid.x) * 4 + int(tid >> 5);
+    if (row >= rows) return;
+    const uint lane = tid & 31;
+    const int t0 = int(gid.y) * 16;
+    float acc[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
+    device const float4* wr = (device const float4*)(W + (ulong)row * K);
+    for (int i = int(lane); i < (K >> 2); i += 32) {
+        const float4 w = wr[i];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            if (t0 + t >= N) break;
+            const float4 xv = ((device const float4*)(x + (ulong)(t0 + t) * K))[i];
+            acc[t] += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const float s = simd_sum(acc[t]);
+        if (lane == 0 && t0 + t < N) out[(ulong)(t0 + t) * rows + row] = s;
+    }
+}
+
 // split-K attention, a simdgroup per key (the 576 floats of a cache row are read by 32 lanes, coalesced).  grid (N, H, S), 256 threads; split s covers the keys [s * kc, (s + 1) * kc), kc <= 256
 kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
                            device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
@@ -20,12 +48,12 @@ kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const 
     const int nk = j_hi - j_lo;
     const uint lane = tid & 31, w = tid >> 5;
     for (int j = int(w); j < nk; j += 8) {
-        device const float* row = cache + (ulong)(j_lo + j) * W;
+        const int jr = j_lo + j;
         float a = 0.0f;
 #pragma unroll
-        for (int k = 0; k < L32_KVL; k += 32) a += qa[k + lane] * row[k + lane];
+        for (int k = 0; k < L32_KVL; k += 32) a += qa[k + lane] * cache[cidx_(jr, k + int(lane))];
 #pragma unroll
-        for (int k = 0; k < L32_ROPE; k += 32) a += qp[k + lane] * row[L32_KVL + k + lane];
+        for (int k = 0; k < L32_ROPE; k += 32) a += qp[k + lane] * cache[cidx_(jr, L32_KVL + k + int(lane))];
         a = simd_sum(a);
         if (lane == 0) sc[j] = a * scale;
     }
@@ -37,10 +65,10 @@ kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const 
     const float l = tg_sum(p, sm, tid, 256);
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int i = 0; i < nk; ++i) {
-        device const float* row = cache + (ulong)(j_lo + i) * W;
+        const int jr = j_lo + i;
         const float pi = pr[i];
-        acc0 += pi * row[tid];
-        acc1 += pi * row[tid + 256];
+        acc0 += pi * cache[cidx_(jr, int(tid))];
+        acc1 += pi * cache[cidx_(jr, int(tid) + 256)];
     }
     po[tid] = acc0;
     po[tid + 256] = acc1;
@@ -156,17 +184,17 @@ kernel void mla_attn_part4(device const float* qabs [[buffer(0)]], device const 
     const int nk = j_hi - j_lo;
     const uint lane = tid & 31, w = tid >> 5;
     for (int j = int(w); j < nk; j += 8) {
-        device const float* row = cache + (ulong)(j_lo + j) * W;
+        const int jr = j_lo + j;
         float a[HG] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int k = 0; k < L32_KVL; k += 32) {
-            const float rv = row[k + lane];
+            const float rv = cache[cidx_(jr, k + int(lane))];
 #pragma unroll
             for (int hh = 0; hh < HG; ++hh) a[hh] += qa[hh * L32_KVL + k + lane] * rv;
         }
 #pragma unroll
         for (int k = 0; k < L32_ROPE; k += 32) {
-            const float rv = row[L32_KVL + k + lane];
+            const float rv = cache[cidx_(jr, L32_KVL + k + int(lane))];
 #pragma unroll
             for (int hh = 0; hh < HG; ++hh) a[hh] += qp[hh * L32_ROPE + k + lane] * rv;
         }
@@ -193,8 +221,8 @@ kernel void mla_attn_part4(device const float* qabs [[buffer(0)]], device const 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float acc[HG][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
     for (int i = 0; i < nk; ++i) {
-        device const float* row = cache + (ulong)(j_lo + i) * W;
-        const float v0 = row[tid], v1 = row[tid + 256];
+        const int jr = j_lo + i;
+        const float v0 = cache[cidx_(jr, int(tid))], v1 = cache[cidx_(jr, int(tid) + 256)];
 #pragma unroll
         for (int hh = 0; hh < HG; ++hh) {
             const float pi = pr[hh * 256 + i];

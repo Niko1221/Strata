@@ -4,6 +4,8 @@
 // Same arithmetic as the CUDA kernels (ling32_kernels.cu / ling32_layers.cu), float32 throughout; reduction orders differ.
 
 constexpr int sb_ct_(int c) { return c == 2 ? 70 : c == 3 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262; }
+// the latent cache is stored in 8 x 8 tiles ([key tile][dim tile][8 keys][8 dims], 576 / 8 = 72 dim tiles): a fragment of the matrix unit is 256 contiguous bytes
+inline ulong cidx_(int j, int k) { return ((ulong)(j >> 3) * ((L32_KVL + L32_ROPE) / 8) + (k >> 3)) * 64 + (j & 7) * 8 + (k & 7); }
 inline float sigmoidf_(float x) { return 1.0f / (1.0f + exp(-x)); }
 inline float siluf_(float x) { return x / (1.0f + exp(-x)); }
 inline float bf16f_(ushort b) { return as_type<float>(uint(b) << 16); }
@@ -544,13 +546,12 @@ kernel void mla_prep_cache(device const float* ckv [[buffer(0)]], device const f
     for (int i = int(tid); i < L32_KVL; i += 256) ss += cr[i] * cr[i];
     ss = tg_sum(ss, sm, tid, 256);
     const float r = 1.0f / sqrt(ss / float(L32_KVL) + L32_EPS);
-    const ulong cl = (ulong)pos * W;
-    for (int i = int(tid); i < L32_KVL; i += 256) cache[cl + i] = cr[i] * r * ln[i];
+    for (int i = int(tid); i < L32_KVL; i += 256) cache[cidx_(pos, i)] = cr[i] * r * ln[i];
     for (int j = int(tid); j < L32_ROPE / 2; j += 256) {
         const float2 cs_ = rope_cs[(ulong)pos * (L32_ROPE / 2) + j];
         const float xe = cr[L32_KVL + 2 * j], xo = cr[L32_KVL + 2 * j + 1];
-        cache[cl + L32_KVL + 2 * j] = xe * cs_.x - xo * cs_.y;
-        cache[cl + L32_KVL + 2 * j + 1] = xo * cs_.x + xe * cs_.y;
+        cache[cidx_(pos, L32_KVL + 2 * j)] = xe * cs_.x - xo * cs_.y;
+        cache[cidx_(pos, L32_KVL + 2 * j + 1)] = xo * cs_.x + xe * cs_.y;
     }
 }
 // part 2: rotate the rope part of every head's query in place.  grid (N, H), 32 threads
@@ -577,99 +578,6 @@ kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* w
     float acc = 0.0f;
     for (int d = 0; d < L32_NOPE; ++d) acc += qs[d] * bf16f_(wk[((ulong)h * L32_NOPE + d) * L32_KVL + k]);
     qabs[(ulong)th * L32_KVL + k] = acc;
-}
-// absorbed attention over the latent cache (online softmax, 256 keys per step).  grid (N, H), 256 threads
-kernel void mla_attn(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
-                     device float* ctx [[buffer(4)]], constant float& scale [[buffer(5)]],
-                     uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr int W = L32_KVL + L32_ROPE;
-    const int t = int(gid.x), h = int(gid.y), th = t * L32_H + h, L = *d_pos0 + t + 1;
-    threadgroup float qa[L32_KVL], qp[L32_ROPE], pr[256], sm[32];
-    for (int k = int(tid); k < L32_KVL; k += 256) qa[k] = qabs[(ulong)th * L32_KVL + k];
-    for (int i = int(tid); i < L32_ROPE; i += 256) qp[i] = q[(ulong)th * (L32_NOPE + L32_ROPE) + L32_NOPE + i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float acc[2] = {0.0f, 0.0f};
-    float m = -FLT_MAX, l = 0.0f;
-    for (int j0 = 0; j0 < L; j0 += 256) {
-        const int n = min(256, L - j0);
-        float sc = -FLT_MAX;
-        if (int(tid) < n) {
-            device const float* row = cache + (ulong)(j0 + int(tid)) * W;
-            float a = 0.0f;
-            for (int k = 0; k < L32_KVL; ++k) a += qa[k] * row[k];
-            for (int i = 0; i < L32_ROPE; ++i) a += qp[i] * row[L32_KVL + i];
-            sc = a * scale;
-        }
-        const float cm = tg_max(sc, sm, tid, 256);
-        const float mn = max(m, cm);
-        const float corr = exp(m - mn);
-        const float p = int(tid) < n ? exp(sc - mn) : 0.0f;
-        pr[tid] = p;
-        const float ps = tg_sum(p, sm, tid, 256);
-        l = l * corr + ps;
-        acc[0] *= corr; acc[1] *= corr;
-        m = mn;
-        for (int r = 0; r < 2; ++r) {
-            const int k = int(tid) + r * 256;
-            float a = 0.0f;
-            for (int i = 0; i < n; ++i) a += pr[i] * cache[(ulong)(j0 + i) * W + k];
-            acc[r] += a;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (int r = 0; r < 2; ++r) {
-        const int k = int(tid) + r * 256;
-        ctx[(ulong)th * L32_KVL + k] = acc[r] / l;
-    }
-}
-// split-K attention: grid (N, H, S), 256 threads; split s covers the keys [s * kc, (s + 1) * kc) of the token's L.  part[(th * S + s) * (KVL + 2)] = acc[KVL], m, l (an empty split: m = -inf, l = 0)
-kernel void mla_attn_part(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
-                          device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
-                          uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr int W = L32_KVL + L32_ROPE;
-    const int t = int(gid.x), h = int(gid.y), s = int(gid.z), th = t * L32_H + h, L = *d_pos0 + t + 1;
-    const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
-    device float* po = part + ((ulong)th * S + s) * (L32_KVL + 2);
-    if (j_lo >= L) {
-        if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
-        for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = 0.0f;
-        return;
-    }
-    threadgroup float qa[L32_KVL], qp[L32_ROPE], pr[256], sm[32];
-    for (int k = int(tid); k < L32_KVL; k += 256) qa[k] = qabs[(ulong)th * L32_KVL + k];
-    for (int i = int(tid); i < L32_ROPE; i += 256) qp[i] = q[(ulong)th * (L32_NOPE + L32_ROPE) + L32_NOPE + i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float acc[2] = {0.0f, 0.0f};
-    float m = -FLT_MAX, l = 0.0f;
-    for (int j0 = j_lo; j0 < j_hi; j0 += 256) {
-        const int n = min(256, j_hi - j0);
-        float sc = -FLT_MAX;
-        if (int(tid) < n) {
-            device const float* row = cache + (ulong)(j0 + int(tid)) * W;
-            float a = 0.0f;
-            for (int k = 0; k < L32_KVL; ++k) a += qa[k] * row[k];
-            for (int i = 0; i < L32_ROPE; ++i) a += qp[i] * row[L32_KVL + i];
-            sc = a * scale;
-        }
-        const float cm = tg_max(sc, sm, tid, 256);
-        const float mn = max(m, cm);
-        const float corr = exp(m - mn);
-        const float p = int(tid) < n ? exp(sc - mn) : 0.0f;
-        pr[tid] = p;
-        const float ps = tg_sum(p, sm, tid, 256);
-        l = l * corr + ps;
-        acc[0] *= corr; acc[1] *= corr;
-        m = mn;
-        for (int r = 0; r < 2; ++r) {
-            const int k = int(tid) + r * 256;
-            float a = 0.0f;
-            for (int i = 0; i < n; ++i) a += pr[i] * cache[(ulong)(j0 + i) * W + k];
-            acc[r] += a;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = acc[r];
-    if (tid == 0) { po[L32_KVL] = m; po[L32_KVL + 1] = l; }
 }
 // combine the splits: ctx[th][k] = sum_s acc_s[k] e^(m_s - M) / sum_s l_s e^(m_s - M).  grid N*H, 256 threads
 kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], uint th [[threadgroup_position_in_grid]],
