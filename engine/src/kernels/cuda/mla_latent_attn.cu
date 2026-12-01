@@ -784,7 +784,8 @@ Chosen choose(const MlaLatentArgs& a) {
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 80 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            c.rm = (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
+            static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();   // 32-head tiles in the split mode (bit-identical to 16 heads; STRATA_MLA_SPLIT_MT=0 turns them off)
+            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
@@ -864,9 +865,9 @@ cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) 
 // mt32: 32 heads a block (single-plane mode only)
 cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, bool mt32, dim3 grid, cudaStream_t st, bool pdl) {
     switch (type) {
-        case MlaCacheType::kF32: return split ? launch_tc_t<0, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
-        case MlaCacheType::kF16: return split ? launch_tc_t<1, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
-        default: return split ? launch_tc_t<2, true, 1>(d, grid, st, pdl) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF32: return split ? (mt32 ? launch_tc_t<0, true, 2>(d, grid, st, pdl) : launch_tc_t<0, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF16: return split ? (mt32 ? launch_tc_t<1, true, 2>(d, grid, st, pdl) : launch_tc_t<1, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
+        default: return split ? (mt32 ? launch_tc_t<2, true, 2>(d, grid, st, pdl) : launch_tc_t<2, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
     }
 }
 
@@ -933,7 +934,10 @@ void prep_tc() { set_smem(mla_tc_kernel<CT, SPLIT, MT>, tc_smem_bytes(CT == 1 ||
 
 void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
     const int ct = static_cast<int>(a.type);
-    if (c.variant == kVarTcSplit) { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+    if (c.variant == kVarTcSplit) {
+        if (c.rm == 32) { if (ct == 0) prep_tc<0, true, 2>(); else if (ct == 1) prep_tc<1, true, 2>(); else prep_tc<2, true, 2>(); }
+        else { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+    }
     if (c.variant == kVarTcFast) {
         if (c.rm == 32) { if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>(); else prep_tc<2, false, 2>(); }
         else { if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>(); else prep_tc<2, false, 1>(); }

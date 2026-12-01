@@ -38,6 +38,8 @@ struct EngineOptions {
     bool tier_grouped = false;     // L32-PREFILL: the grouped tensor-core experts (tc_moe_min_n) also with an ExpertProvider (tiers B / C): each pass runs the grouped kernels on its table (null entries are skipped)
     bool moe_q8 = false;          // routed experts of small batches (below tc_moe_min_n) on FWHT-128 + Q8_1 activations and dp4a (the Hadamard rotation flattens the outliers); the trunk stays float
     bool fuse_gu = true;           // shared experts / dense MLP: gate, up and swiglu in one kernel for small float batches (same arithmetic as the three kernels, bit-identical)
+    bool mla_expanded = false;     // prefill chunks (batches of more than kda_seq_max_n tokens, CUDA, fp32 latent cache): the expanded-form MLA (per-head K / V projected slab by slab, 3.4x fewer flops); --mla-prefill expanded
+    int mla_exp_slab = 2048;       // keys per slab of the expanded form (the transient K / V buffer is H x slab x 1280 B, 84 MB at 32 heads and 2048 keys; plus 16.6 KB per chunk token of attention state)
     int mla_prefill_kernel = 0;    // > 0: batches of more than kda_seq_max_n tokens (prefill chunks) use this MLA kernel kind (2 = tensor cores, hi/lo split about fp32) while decode and verify steps keep mla_kernel
     int mla_kernel = 0;            // 0: the original per-head attention kernel; 1: Strata's multi-head latent-attention kernel (scalar fp32); 2: tensor cores, hi/lo split (about fp32); 3: tensor cores, fp16 operands (lossy)
     int tc_mode = 0;               // tensor-core precision: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA (see gpu::g_tc_mode)
