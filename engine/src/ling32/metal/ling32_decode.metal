@@ -28,6 +28,39 @@ kernel void gemv_f32_nt(device const float* W [[buffer(0)]], device const float*
     }
 }
 
+// The same product on fp32 simdgroup matrices: out[t][row] = sum_k W[row][k] x[t][k].  Threadgroup = 4 simdgroups = 32 tokens x 32 rows (each simdgroup 16 x 16 = 2 x 2 tiles).  rows % 32 == 0, K % 8 == 0, N >= 8
+// (the last token tile of a ragged N is moved back to end at N: it recomputes some tokens with identical values).  grid (rows / 32, ceil(N / 32)), 128 threads
+kernel void gemv_f32_mm(device const float* W [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
+                        constant int& rows [[buffer(3)]], constant int& K [[buffer(4)]], constant int& N [[buffer(5)]],
+                        uint2 gid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const int row0 = int(gid.x) * 32 + int(sg & 1) * 16, tok0 = int(gid.y) * 32 + int(sg >> 1) * 16;
+    const int ta0 = min(tok0, N - 8), ta1 = min(tok0 + 8, N - 8);
+    device const float* xa0 = x + (ulong)ta0 * K;
+    device const float* xa1 = x + (ulong)ta1 * K;
+    device const float* wb0 = W + (ulong)row0 * K;
+    device const float* wb1 = W + (ulong)(row0 + 8) * K;
+    simdgroup_float8x8 acc[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b) acc[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int k = 0; k < K; k += 8) {
+        simdgroup_float8x8 xf0, xf1, wf0, wf1;
+        simdgroup_load(xf0, xa0 + k, K);
+        simdgroup_load(xf1, xa1 + k, K);
+        simdgroup_load(wf0, wb0 + k, K, ulong2(0, 0), true);
+        simdgroup_load(wf1, wb1 + k, K, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][0], xf0, wf0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], xf0, wf1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[1][0], xf1, wf0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], xf1, wf1, acc[1][1]);
+    }
+    simdgroup_store(acc[0][0], out + (ulong)ta0 * rows + row0, rows);
+    simdgroup_store(acc[0][1], out + (ulong)ta0 * rows + row0 + 8, rows);
+    simdgroup_store(acc[1][0], out + (ulong)ta1 * rows + row0, rows);
+    simdgroup_store(acc[1][1], out + (ulong)ta1 * rows + row0 + 8, rows);
+}
+
 // split-K attention, a simdgroup per key (the 576 floats of a cache row are read by 32 lanes, coalesced).  grid (N, H, S), 256 threads; split s covers the keys [s * kc, (s + 1) * kc), kc <= 256
 kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
                            device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
