@@ -79,6 +79,11 @@ bool VisionWeights::load(const std::string& path, std::string& err) {
         }
     } catch (const std::exception& e) { err = std::string("vision manifest: ") + e.what(); return false; }
     if (c.hidden % c.heads != 0 || c.merge != 2 || c.temporal != 2) { err = "vision config not supported"; return false; }
+    {   // the language model's hidden width is the projector's output width
+        auto it = T.find("linear_proj.2.bias");
+        if (it == T.end() || it->second.shape.size() != 1) { err = "vision file lacks linear_proj.2.bias"; return false; }
+        c.out_dim = static_cast<int>(it->second.shape[0]);
+    }
     const uint64_t base = rd.header().sections[1].file_offset;
     auto need = [&](const std::string& n, const char* fmt, int64_t numel, const TInfo*& out) {
         auto it = T.find(n);

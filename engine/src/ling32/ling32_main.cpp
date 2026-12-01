@@ -132,6 +132,7 @@ struct RunOpts {
     VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-idle S --vision-threads N --newline-id N (pictures: the prompt's <|image_pad|> placeholders)
     double vision_hold = 0;  // --vision-hold S: after generating, wait S seconds and report the GPU memory (shows the idle unload of the GPU encoder)
     std::string vision_dump; // --vision-dump FILE: the picture embeddings (float32 [rows][2560], all pictures) are written there
+    std::string mm_runs;     // --mm-runs FILE: many prompts (with or without pictures) in one process, see run_mm_batch
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -277,7 +278,7 @@ int cmd_run(const RunOpts& o) {
     lo.lock_mapped = o.lock_mapped;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
-    if (!o.vis.images.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
+    if ((!o.vis.images.empty() || !o.mm_runs.empty()) && (o.vis.backend == "gpu" || !o.mm_runs.empty() || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -309,6 +310,13 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
+    if (!o.mm_runs.empty()) {
+        VisionRunOpts vo = o.vis;
+        vo.device = o.device;
+        const int rc = run_mm_batch(E, o.mm_runs, vo, o.chunk, f.cfg().D, err);
+        if (rc) std::fprintf(stderr, "strata-ling32: %s\n", err.c_str());
+        return rc;
+    }
 
     auto run_jobs = [&](Ling32Engine& E, const RunOpts& o, const std::string& outdir) -> int {
         std::filesystem::create_directories(outdir);
@@ -595,6 +603,9 @@ int cmd_vision_encode(int argc, char** argv) {
         for (float v : e) { ss += static_cast<double>(v) * v; bad += !std::isfinite(v); }
         std::printf("%s: %dx%d -> grid %dx%d, %d embeddings x %d, rms %.5f, non-finite %zu, %.0f ms\n", img.c_str(), im.w, im.h, im.gh, im.gw, im.tokens(), c.out_dim, std::sqrt(ss / std::max<size_t>(1, e.size())), bad,
                     (now_s() - t0) * 1000.0);
+#ifdef LING32_HAVE_CUDA
+        if (vr.gpu()) std::printf("   gpu memory: weights %.0f MiB resident, activations of this picture %.0f MiB (allocated for the call, freed after it)\n", vr.gpu_stats().weight_bytes / 1048576.0, vr.gpu_stats().scratch_bytes / 1048576.0);
+#endif
         if (of) of.write(reinterpret_cast<const char*>(e.data()), static_cast<std::streamsize>(e.size() * 4));
     }
     return 0;
@@ -648,6 +659,7 @@ int main(int argc, char** argv) {
         else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
         else if (a == "--vision-hold") o.vision_hold = std::atof(nx().c_str());
         else if (a == "--vision-dump") o.vision_dump = nx();
+        else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
@@ -660,7 +672,7 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty())) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"

@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) threads = std::atoi(argv[++i]);
         else stems.push_back(argv[i]);
     }
-    if (stems.empty()) stems = {"tiny_100x60", "noise_250x370", "grad_300x500", "shapes_448", "doc_480x640"};
+    if (stems.empty()) stems = {"tiny_100x60", "noise_250x370", "grad_300x500", "shapes_448", "doc_480x640", "v_rgba_130x70", "v_gray_130x70", "v_pal_130x70", "big_1920x1080"};   // the last four: preparation only
 
     std::string err;
     VisionWeights W;
@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> rgb_ref;
         std::vector<float> pix_ref;
         std::vector<double> out_ref, merged_ref;
-        if (!read_all(gold + "/" + stem + ".rgb.u8", rgb_ref) || !read_all(gold + "/" + stem + ".pix.f32", pix_ref) || !read_all(gold + "/" + stem + ".out.f64", out_ref) ||
-            !read_all(gold + "/" + stem + ".merged.f64", merged_ref)) { std::printf("  golden files missing\n"); ++g_fail; continue; }
+        if (!read_all(gold + "/" + stem + ".rgb.u8", rgb_ref) || !read_all(gold + "/" + stem + ".pix.f32", pix_ref)) { std::printf("  golden files missing\n"); ++g_fail; continue; }
+        const bool prep_only = !read_all(gold + "/" + stem + ".out.f64", out_ref) || !read_all(gold + "/" + stem + ".merged.f64", merged_ref);   // pictures that only test the preparation
         CHECK(rgb_ref.size() == im.rgb.size(), "resized rgb size %zu vs reference %zu", im.rgb.size(), rgb_ref.size());
         size_t rgb_bad = 0;
         for (size_t i = 0; i < std::min(rgb_ref.size(), im.rgb.size()); ++i) rgb_bad += rgb_ref[i] != im.rgb[i];
@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
         CHECK(pix_ref.size() == im.pix.size(), "pixel value count %zu vs %zu", im.pix.size(), pix_ref.size());
         std::printf("  prep: %dx%d (grid %dx%d, %d embeddings), resized-rgb mismatches %zu, pixel-value mismatches %zu\n", im.w, im.h, im.gh, im.gw, im.tokens(), rgb_bad, pix_bad);
         CHECK(rgb_bad == 0 && pix_bad == 0, "preparation differs from the reference");
+        if (prep_only) continue;
 
         std::vector<float> out;
         VisionCheckpoints ck;
@@ -136,7 +137,7 @@ int main(int argc, char** argv) {
         std::printf("  encode: %zu embeddings x %d in %.2f s;  rel L2 vs float64: embed %.2e blk0 %.2e blk13 %.2e blk26 %.2e merged %.2e OUT %.2e (max abs %.2e)\n", out.size() / W.c.out_dim, W.c.out_dim, dt,
                     rel_l2f(ck.embed, e_ref), rel_l2f(ck.blk0, b0_ref), rel_l2f(ck.blk13, b13_ref), rel_l2f(ck.blk26, b26_ref), rel_m, rel, mx);
         CHECK(rel <= tol, "relative error %.3e above %.1e", rel, tol);
-        if (stem == "shapes_448") CHECK(im.tokens() == 196 && out.size() == 196u * 2560, "448x448 must give 196 embeddings, got %zu", out.size() / 2560);
+        if (stem == "shapes_448") CHECK(im.tokens() == 196 && out.size() == 196u * static_cast<size_t>(W.c.out_dim), "448x448 must give 196 embeddings, got %zu", out.size() / static_cast<size_t>(W.c.out_dim));
     }
 
     // M-RoPE positions against upstream get_rope_index, placeholder expansion

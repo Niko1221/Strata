@@ -10,8 +10,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::ling32 {
@@ -23,6 +27,7 @@ public:
     // "cpu" or "gpu": the backend that encode() uses
     std::string backend() const { return backend_; }
     VisionGpu* gpu() { return gpu_.get(); }
+    const VisionGpuStats& gpu_stats() const { return gpu_stats_; }   // of the last GPU encode
 
     bool init(std::string& err) {
         if (o_.file.empty()) { err = "pictures need --vision FILE (Ling-3.2-Air-Vision.strata)"; return false; }
@@ -44,7 +49,7 @@ public:
 
     bool encode(const PreparedImage& im, std::vector<float>& out, std::string& err, double* ms = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = cpu_ ? vision_encode_cpu(*cpu_, im, out, err, o_.threads) : gpu_->encode(im, out, err);
+        const bool ok = cpu_ ? vision_encode_cpu(*cpu_, im, out, err, o_.threads) : gpu_->encode(im, out, err, nullptr, &gpu_stats_);
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;
     }
@@ -55,6 +60,7 @@ private:
     std::string backend_;
     std::unique_ptr<VisionWeights> cpu_;
     std::unique_ptr<VisionGpu> gpu_;
+    VisionGpuStats gpu_stats_;
 };
 
 struct MmPrompt {
@@ -149,6 +155,97 @@ inline bool prefill_mm(Ling32Engine& E, int chunk, const MmPrompt& mp, std::vect
     }
     E.set_rope_delta(mp.pos.delta);
     return true;
+}
+
+// Batch of picture prompts in ONE engine process (the model is loaded once).  One line per run:  tag;ids_file;backend;image[,image...];gen
+//   backend: cpu | gpu | none (text only); ids_file: comma separated token ids (one <|image_pad|> per picture, or the full runs); greedy decoding, stops on 156895 / 156892.
+// Prints  RUN <tag> ... GEN: ids  lines.  A GPU encoder object lives for the whole batch (like in a server), so its idle unload can happen between runs.
+inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const VisionRunOpts& base, int chunk, int D, std::string& err) {
+    std::ifstream bf(batch_file);
+    if (!bf) { err = "cannot open " + batch_file; return 1; }
+    const int V = E.model().cfg.V;
+    std::string line;
+    std::unique_ptr<VisionRun> gpu_run;
+    while (std::getline(bf, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> f;
+        std::stringstream ls(line);
+        for (std::string t; std::getline(ls, t, ';');) f.push_back(t);
+        if (f.size() < 5) { err = "bad batch line: " + line; return 1; }
+        const std::string tag = f[0];
+        VisionRunOpts vo = base;
+        vo.backend = f[2];
+        vo.images.clear();
+        for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(t); }
+        const int gen = std::atoi(f[4].c_str());
+        std::vector<int> ids;
+        {
+            std::ifstream idf(f[1]);
+            std::string t;
+            while (std::getline(idf, t, ',')) ids.push_back(std::atoi(t.c_str()));
+        }
+        if (ids.empty()) { err = "no ids in " + f[1]; return 1; }
+        E.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<float> last;
+        MmPrompt mp;
+        double t_vis = 0;
+        if (vo.backend == "none") {
+            mp.ids = ids;
+            for (size_t t = 0; t < ids.size(); t += static_cast<size_t>(chunk)) {
+                const int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(chunk), ids.size() - t));
+                const bool is_last = t + static_cast<size_t>(n) >= ids.size();
+                std::vector<float> lg;
+                if (!E.forward(ids.data() + t, n, is_last ? 1 : 0, is_last ? &lg : nullptr, err)) return 1;
+                if (is_last) last.assign(lg.end() - V, lg.end());
+            }
+        } else {
+            // the CPU encoder object is cheap to recreate (the host weights are read once per run: 0.6 s); the GPU one is kept so that its idle clock runs across the runs
+            std::unique_ptr<VisionRun> cpu_run;
+            VisionRun* vr = nullptr;
+            if (vo.backend == "gpu") {
+                if (!gpu_run) { gpu_run.reset(new VisionRun(vo)); if (!gpu_run->init(err)) return 1; }
+                vr = gpu_run.get();
+            } else {
+                cpu_run.reset(new VisionRun(vo));
+                if (!cpu_run->init(err)) return 1;
+                vr = cpu_run.get();
+            }
+            if (!build_mm_prompt(*vr, vo, ids, D, mp, err, false)) return 1;
+            t_vis = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("RUN %s: %zu pictures, encoder %s, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), vr->backend().c_str(), mp.ids.size(), t_vis);
+            if (!prefill_mm(E, chunk, mp, &last, err)) return 1;
+        }
+        const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<int> out;
+        const auto td = std::chrono::steady_clock::now();
+        for (int i = 0; i < gen; ++i) {
+            const int next = static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin());
+            out.push_back(next);
+            if (next == 156895 || next == 156892) break;
+            if (!E.forward(&next, 1, 1, &last, err)) return 1;
+        }
+        const double t_gen = std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
+        bool bad = false;
+        for (float v : last) bad = bad || !std::isfinite(v);
+        std::printf("RUN %s: prompt %zu tokens, ready+prefill %.2f s, generated %zu tokens in %.2f s (%.1f tok/s)%s\nGEN %s:", tag.c_str(), mp.ids.size(), t_pre, out.size(), t_gen, out.size() / std::max(1e-9, t_gen),
+                    bad ? "  NaN/Inf IN LOGITS" : "", tag.c_str());
+        for (int t : out) std::printf(" %d", t);
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+    if (gpu_run) {   // memory behaviour of the GPU encoder after the last picture: the idle unload
+        size_t f0 = 0, t0m = 0, f1 = 0;
+        cudaMemGetInfo(&f0, &t0m);
+        std::printf("VISION GPU encoder: %s, %.0f MiB held by it, device free %.0f MiB; waiting for the idle unload (%.0f s configured)\n", gpu_run->gpu()->loaded() ? "loaded" : "unloaded",
+                    gpu_run->gpu()->device_bytes() / 1048576.0, f0 / 1048576.0, base.idle_s);
+        const auto th = std::chrono::steady_clock::now();
+        while (gpu_run->gpu()->loaded() && std::chrono::duration<double>(std::chrono::steady_clock::now() - th).count() < base.idle_s + 30) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        cudaMemGetInfo(&f1, &t0m);
+        std::printf("VISION GPU encoder: %s after %.1f s idle (unload count %d), device free %.0f MiB (%+.0f MiB)\n", gpu_run->gpu()->loaded() ? "STILL LOADED" : "unloaded",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - th).count(), gpu_run->gpu()->unload_count(), f1 / 1048576.0, (static_cast<double>(f1) - static_cast<double>(f0)) / 1048576.0);
+    }
+    return 0;
 }
 
 }  // namespace strata::ling32

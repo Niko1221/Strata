@@ -103,12 +103,12 @@ int main(int argc, char** argv) {
         read_all(gold + "/" + stem + ".ck_blk13.f32", b13);
         read_all(gold + "/" + stem + ".ck_blk26.f32", b26);
         std::printf("  gpu: %zu embeddings, encode %.1f ms (upload %.1f ms, weights %.0f MiB, scratch %.0f MiB); rel L2 vs float64: embed %.2e blk0 %.2e blk13 %.2e blk26 %.2e OUT %.2e (max abs %.2e)\n",
-                    out.size() / 2560, st.encode_ms, st.uploaded_now ? st.upload_ms : 0.0, st.weight_bytes / 1048576.0, st.scratch_bytes / 1048576.0, rel_ff(ck.embed, e_ref), rel_ff(ck.blk0, b0), rel_ff(ck.blk13, b13),
+                    out.size() / static_cast<size_t>(C.out_dim), st.encode_ms, st.uploaded_now ? st.upload_ms : 0.0, st.weight_bytes / 1048576.0, st.scratch_bytes / 1048576.0, rel_ff(ck.embed, e_ref), rel_ff(ck.blk0, b0), rel_ff(ck.blk13, b13),
                     rel_ff(ck.blk26, b26), rel, mx);
         CHECK(bad == 0, "%zu NaN / Inf", bad);
         CHECK(out.size() == ref.size(), "output size %zu vs %zu", out.size(), ref.size());
         CHECK(rel <= tol, "relative error %.3e above %.1e", rel, tol);
-        if (stem == "shapes_448") CHECK(out.size() == 196u * 2560, "448x448 must give 196 embeddings");
+        if (stem == "shapes_448") CHECK(out.size() == 196u * static_cast<size_t>(C.out_dim), "448x448 must give 196 embeddings");
         // run twice: bit-identical (no atomics, fixed order)
         VisionGpuStats st2;
         G.encode(im, out2, err, nullptr, &st2);
