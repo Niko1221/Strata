@@ -1,0 +1,52 @@
+finding	ledger_ids	verdict	name	in_positives	in_dev	source
+PROMPT_TAIL + W64	T-1746 T-1688 T-1691 T-1748	POSITIVE edit +4.2 %, gate PASS	STRATA_PROMPT_TAIL	yes	yes	port/v0223-ok 4ee3d2ff8
+PROMPT_TAIL + W64	T-1746 T-1688 T-1691 T-1748	POSITIVE edit +4.2 %, gate PASS	STRATA_PROMPT_TAIL_W	yes	yes	port/v0223-ok 4ee3d2ff8
+PROMPT_TAIL + W64	T-1746 T-1688 T-1691 T-1748	POSITIVE edit +4.2 %, gate PASS	engine/tests/program/prompt_tail_test.cpp	yes	yes	port/v0223-ok 4ee3d2ff8
+PROMPT_TAIL + W64	T-1746 T-1688 T-1691 T-1748	POSITIVE edit +4.2 %, gate PASS	bench/specs/356-v0223-lead-prompt-tail.json	yes	yes	port/v0223-ok 4ee3d2ff8
+ADAPT_SWAPS_AUTO (opt-in)	T-1688 T-1691 T-1746	POSITIVE at 32K, flat in the final comparison, opt-in	STRATA_ADAPT_SWAPS_AUTO	yes	yes	port/v0223-ok 4ee3d2ff8
+ADAPT_SWAPS_AUTO (opt-in)	T-1688 T-1691 T-1746	POSITIVE at 32K, flat in the final comparison, opt-in	engine/tests/program/swap_budget_test.cpp	yes	yes	port/v0223-ok 4ee3d2ff8
+ADAPT_SWAPS_AUTO (opt-in)	T-1688 T-1691 T-1746	POSITIVE at 32K, flat in the final comparison, opt-in	bench/specs/354b-v0223-lead-swaps-auto-rescreen.json	yes	yes	port/v0223-ok 4ee3d2ff8
+GR_DOWN_PF=2	T-1702 T-1744	POSITIVE in 2 runs, exact (parity PASS)	STRATA_GR_DOWN_PF	yes	yes	port/v0223-leads-coder 60446ff58
+GR_DOWN_PF=2	T-1702 T-1744	POSITIVE in 2 runs, exact (parity PASS)	gr_parity_down_pf2	yes	yes	port/v0223-leads-coder 60446ff58
+GR_DOWN_PF=2	T-1702 T-1744	POSITIVE in 2 runs, exact (parity PASS)	bench/specs/426b-v0223-g6-gr-down-pf-rescreen.json	yes	yes	port/v0223-leads-coder 60446ff58
+MSG_CKPT_TAIL	T-1729 T-1747	POSITIVE reuse -37 % prompt time	STRATA_MSG_CKPT_TAIL	yes	yes	port/v0223-leads-coder 8e8a2cde8
+MSG_CKPT_TAIL	T-1729 T-1747	POSITIVE reuse -37 % prompt time	engine/tests/program/message_cut_test.cpp	yes	yes	port/v0223-leads-coder 8e8a2cde8
+MSG_CKPT_TAIL	T-1729 T-1747	POSITIVE reuse -37 % prompt time	bench/specs/600r-v0223-consolidated-cache-replay.json	yes	yes	port/v0223-leads-coder 8e8a2cde8
+draft vocabulary + builder (MTP only)	T-1720 T-1722	POSITIVE against an MTP control	--mtp-draft-vocab	yes	yes	port/v0223-leads-coder 4dbef104d
+draft vocabulary + builder (MTP only)	T-1720 T-1722	POSITIVE against an MTP control	terminal/data/draft_vocab_en_code.bin	yes	yes	port/v0223-leads-coder 4dbef104d
+draft vocabulary + builder (MTP only)	T-1720 T-1722	POSITIVE against an MTP control	terminal/tools/vocab_corpus.py	yes	yes	port/v0223-leads-coder 4dbef104d
+draft vocabulary + builder (MTP only)	T-1720 T-1722	POSITIVE against an MTP control	bench/specs/441b-v0223-g7-mtp-draft-vocab-rescreen.json	yes	yes	port/v0223-leads-coder 4dbef104d
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	STRATA_VERIFY_DEFER_CPU	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	STRATA_VERIFY_DEFER_CPU_BELOW	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	STRATA_VERIFY_DEFER_CPU_TOP	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	STRATA_VERIFY_DEFER_CPU_FOLD	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	STRATA_VERIFY_DEFER_CHECK	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	engine/src/core/defer_rank_test.cpp	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	bench/specs/700-v0223-defer-cpu-screen.json	yes	yes	port/v0223-defer 824a91071
+expert deferral (default BELOW 0.1; TOP / FOLD opt-in)	T-1865 T-1874 T-1879 T-1880 T-1881 T-1883	POSITIVE +7..+14 %, gates PASS; TOP=2+FOLD=1 gate inconclusive (opt-in)	bench/specs/702-v0223-defer-top-fold.json	yes	yes	port/v0223-defer 824a91071
+ECAP lowered gate	T-1887 T-1889 T-1896	POSITIVE cold edit +99 %, warm +34..+44 %, gates PASS	STRATA_VERIFY_ECAP	yes	yes	v0.2.23 base (knobs) + port/v0223-cpukern spec 535b
+ECAP lowered gate	T-1887 T-1889 T-1896	POSITIVE cold edit +99 %, warm +34..+44 %, gates PASS	STRATA_VERIFY_ECAP_MIN_ROWS	yes	yes	v0.2.23 base (knobs) + port/v0223-cpukern spec 535b
+ECAP lowered gate	T-1887 T-1889 T-1896	POSITIVE cold edit +99 %, warm +34..+44 %, gates PASS	engine/src/core/verify_ecap_test.cpp	yes	yes	v0.2.23 base (knobs) + port/v0223-cpukern spec 535b
+ECAP lowered gate	T-1887 T-1889 T-1896	POSITIVE cold edit +99 %, warm +34..+44 %, gates PASS	bench/specs/535b-v0223-cpukern-ecap-lower-gate.json	yes	yes	v0.2.23 base (knobs) + port/v0223-cpukern spec 535b
+adaptive overlap	T-1864 T-1875	small: +3.1 % cold edit	STRATA_ADAPT_OVERLAP	yes	yes	v0.2.23 base
+adaptive overlap	T-1864 T-1875	small: +3.1 % cold edit	bench/specs/538-v0223-cpukern-adapt-overlap.json	yes	yes	v0.2.23 base
+MTP drafter install probe	T-1878 T-1895	per-machine choice, MTP off by default	tools/pancake/drafter_probe.py	yes	no	port/v0223-drafter-probe a32f134d5
+MTP drafter install probe	T-1878 T-1895	per-machine choice, MTP off by default	tools/pancake/test_drafter_probe.py	yes	no	port/v0223-drafter-probe a32f134d5
+product audit fixes + STRATA_SERVER_CPUS	T-1852	defect fixes, host tests PASS	terminal/serve/log_guard.py	yes	yes	port/v0223-product-audit 55577de44
+product audit fixes + STRATA_SERVER_CPUS	T-1852	defect fixes, host tests PASS	terminal/serve/aux_placement.py	yes	yes	port/v0223-product-audit 55577de44
+product audit fixes + STRATA_SERVER_CPUS	T-1852	defect fixes, host tests PASS	STRATA_SERVER_CPUS	yes	yes	port/v0223-product-audit 55577de44
+diagnostics REQ_TIMELINE / IDLE_ADAPT_DRAIN	T-1830 T-1832 T-1884	diagnostics, host tests PASS	STRATA_REQ_TIMELINE	yes	yes	port/v0223-pipeline 58234446a
+diagnostics REQ_TIMELINE / IDLE_ADAPT_DRAIN	T-1830 T-1832 T-1884	diagnostics, host tests PASS	STRATA_IDLE_ADAPT_DRAIN	yes	yes	port/v0223-pipeline 58234446a
+diagnostics REQ_TIMELINE / IDLE_ADAPT_DRAIN	T-1830 T-1832 T-1884	diagnostics, host tests PASS	engine/tests/program/req_timeline_test.cpp	yes	yes	port/v0223-pipeline 58234446a
+diagnostics REQ_TIMELINE / IDLE_ADAPT_DRAIN	T-1830 T-1832 T-1884	diagnostics, host tests PASS	engine/tests/program/idle_drain_test.cpp	yes	yes	port/v0223-pipeline 58234446a
+CACHE_STATS	T-1734	works, log only, no cost	STRATA_CACHE_STATS	yes	yes	port/v0223-leads-coder d32c03cbb
+CACHE_STATS	T-1734	works, log only, no cost	engine/tests/program/cache_stats_test.cpp	yes	yes	port/v0223-leads-coder d32c03cbb
+replay / proof / triage machinery	T-1712 T-1729	verdict machinery	tools/pancake/replay_turns.py	yes	yes	port/v0223-leads-coder 1b1a25923
+replay / proof / triage machinery	T-1712 T-1729	verdict machinery	tools/pancake/proof_check.py	yes	yes	port/v0223-leads-coder 1b1a25923
+replay / proof / triage machinery	T-1712 T-1729	verdict machinery	tools/pancake/lead_triage2.py	yes	yes	port/v0223-leads-coder 1b1a25923
+hipc_check / kernel_resources	T-1738	gfx1100 compile-only tools	tools/pancake/hipc_check.py	yes	yes	port/v0223-leads
+hipc_check / kernel_resources	T-1738	gfx1100 compile-only tools	tools/pancake/kernel_resources.py	yes	yes	port/v0223-leads
+abtest shared start + spec trace tool	T-1860 T-1759	harness tools	tools/pancake/test_abtest_shared.py	yes	yes	port/v0223-harness 69d3cba1c, port/v0223-speed a864cd99e
+abtest shared start + spec trace tool	T-1860 T-1759	harness tools	tools/pancake/spec_trace_report.py	yes	yes	port/v0223-harness 69d3cba1c, port/v0223-speed a864cd99e
+util_sample + comm kit tools	T-1820 T-1850	pure tools	tools/pancake/util_sample.py	yes	yes	port/v0223-parallel 34d566b74, port/v0223-product-audit 3e99e87a0
+util_sample + comm kit tools	T-1820 T-1850	pure tools	tools/pancake/comm_kit/hop_pipe.py	yes	yes	port/v0223-parallel 34d566b74, port/v0223-product-audit 3e99e87a0
