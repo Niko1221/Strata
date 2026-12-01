@@ -562,7 +562,8 @@ public:
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
     bool supports_batched_dspark() const noexcept override {
-        if (r9700_ != nullptr) return r9700_v2() && r9700_->cfg.spec_opt && max_slots_ > 1;
+        // The default set runs the batched multi-slot drafter as 0.2.23 did (p620: without it the DFlash 2 default is 17% slower in steady C64 decode than base 8db8753d5); EXACT does not.
+        if (r9700_ != nullptr) return !r9700_->cfg.exact && r9700_->cfg.spec_opt && max_slots_ > 1;
         return halo_ && halo_->cfg.c64_spec && !halo_->cfg.exact_mode && has_dspark_;
     }
 
@@ -843,21 +844,32 @@ public:
                 //  - 1..4 slots: the big chunk (8192 at one slot, 2048 at 2..4: prompts read 1.74x faster than 0.2.23), unless the VRAM guard below (after the load) says the card is too full.
                 const bool r9700_default_set = !r9700_->cfg.exact && !r9700_->cfg.v2;
                 const bool r9700_chunk_explicit = r9700::detail::env_set("STRATA_INK_R9700_CHUNK");
+                // Candidate rows (the on-GPU top-128 rows): the same slot split as the chunk rule (owner 2026-11-30, p620). Off at 1..4 slots, where they cost 1.6% of DFlash 2 decode against base
+                // with identical tokens; on above 4 slots, where they are worth 7 to 9% at C64 (the fast kernel set and EXACT keep them on). STRATA_INK_R9700_CAND written out always wins.
+                if (!r9700_->cfg.exact && !r9700_->cfg.fast_kernels) {
+                    if (r9700::detail::env_set("STRATA_INK_R9700_CAND")) r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + " (STRATA_INK_R9700_CAND written out)";
+                    else {
+                        r9700_->cfg.cand_rows = r9700_->cfg.v2 || opts.parallel > 4;   // v2: a fast switch set by hand keeps them on, as before
+                        r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (opts.parallel > 4 ? " (more than 4 slots)" : " (1 to 4 slots)");
+                    }
+                } else {
+                    r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (r9700_->cfg.exact ? " (EXACT)" : " (fast kernel set)");
+                }
                 if (r9700_default_set && rcfg.prefill_chunk > 0) {
                     if (r9700_chunk_explicit) {
                         r9700_->cfg.prefill_chunk = rcfg.prefill_chunk;
                         guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, rcfg.prefill_chunk);
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step: STRATA_INK_R9700_CHUNK written out wins over the default rule\n", rcfg.prefill_chunk);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step: STRATA_INK_R9700_CHUNK written out wins over the default rule; %s\n", rcfg.prefill_chunk, r9700_cand_note_.c_str());
                     } else if (opts.parallel > 4) {
                         r9700_->cfg.prefill_chunk = std::min(rcfg.prefill_chunk, 512);
                         guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (default rule: more than 4 parallel slots, as 0.2.23; STRATA_INK_R9700_CHUNK=N written out or --fast-kernels changes it)\n");
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (default rule: more than 4 parallel slots, as 0.2.23; STRATA_INK_R9700_CHUNK=N written out or --fast-kernels changes it); %s\n", r9700_cand_note_.c_str());
                     } else {
                         const int big = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
                         r9700_->cfg.prefill_chunk = big;
                         guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, big);
                         if (big > 512) r9700_chunk_pending_ = big;   // the VRAM guard decides after the load, where the free VRAM is known; it logs the mode
-                        else std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule)\n", big);
+                        else std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule); %s\n", big, r9700_cand_note_.c_str());
                     }
                 } else if (opts.parallel >= 16) {
                     if (r9700_->cfg.exact || !r9700_->cfg.v2) {   // EXACT: 512 per step at 16+ users, as in 0.2.23
@@ -2307,18 +2319,18 @@ public:
                     if (free_gib < need_gib) {
                         r9700_->cfg.prefill_chunk = 512;
                         guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides)\n",
-                                     free_gib, big, need_gib);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides); %s\n",
+                                     free_gib, big, need_gib, r9700_cand_note_.c_str());
                     } else {
-                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB)\n",
-                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
+                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib, r9700_cand_note_.c_str());
                     }
                 }
             }
         }
         if (r9700_ && r9700_chunk_pending_ > 0) {   // free VRAM could not be read: keep the big chunk, say so
-            std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, free VRAM not readable)\n",
-                         r9700_chunk_pending_, opts.parallel, opts.parallel == 1 ? "" : "s");
+            std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, free VRAM not readable); %s\n",
+                         r9700_chunk_pending_, opts.parallel, opts.parallel == 1 ? "" : "s", r9700_cand_note_.c_str());
             r9700_chunk_pending_ = 0;
         }
         const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
@@ -6390,7 +6402,7 @@ public:
         const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
         int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
         int max_stride, std::string& err) {
-        if (!r9700_v2() || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
+        if (r9700_->cfg.exact || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
         if (r9700_->bspec_cool_rem > 0) {
             --r9700_->bspec_cool_rem;
             return 0;
@@ -14591,6 +14603,7 @@ private:
     uint64_t tctx_graph_gen_[9]{};
     int tctx_graph_B_[9]{};
     std::unique_ptr<r9700::R9700State> r9700_;
+    std::string r9700_cand_note_;   // the start-up note on the candidate rows, printed with the chunk line
     int r9700_chunk_pending_ = 0;   // default-set big prefill chunk waiting for the VRAM guard after the load (0: decided)
     std::unique_ptr<StrixHaloState> halo_;
 };
