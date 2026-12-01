@@ -124,6 +124,8 @@ struct MtpRt {
     int bonus = -1, upd_cnt = 0, rb = -1;
     std::vector<int> upd_tokens;
     long cycles = 0, drafted = 0, accepted = 0, committed_total = 0;
+    int last_p = 0;                // the position of row 0 of the last verify and the tokens that cycle committed (spec_flush)
+    std::vector<int> last_out;
     double gpu_s = 0, wall_s = 0;
 };
 
@@ -263,11 +265,15 @@ static int sample_dist(const SparseDist& d, std::mt19937_64& rng, int skip_tok) 
     return d.tok[0];
 }
 
-static bool spec_start(Engine& E, const std::vector<int>& prompt, int chunk, int& first, std::string& err, SpecSampler* smp = nullptr) {
+static bool spec_start(Engine& E, const std::vector<int>& prompt, int chunk, int& first, std::string& err, SpecSampler* smp = nullptr, int resume_from = 0) {
     MtpRt& R = *E.mtp;
-    E.reset();
+    if (resume_from > 0) {   // the state already holds the first resume_from tokens (KDA state, latent caches, MTP cache rows): only the rest is read
+        if (E.pos_ != resume_from) { err = "resume: the engine is not at the resume position"; return false; }
+    } else {
+        E.reset();
+    }
     const int n = int(prompt.size()), D = E.D;
-    int at = 0;
+    int at = resume_from;
     while (at < n) {
         const int len = std::min(chunk, n - at);
         const bool last = at + len == n;
@@ -364,8 +370,50 @@ static bool spec_cycle(Engine& E, std::vector<int>& out, std::string& err, SpecS
     R.committed_total += a + 1;
     R.upd_cnt = a + 1;
     R.upd_tokens = out;
+    R.last_p = p;
+    R.last_out = out;
     R.rb = a < K ? a : -1;
     R.bonus = out.back();
     E.pos_ += a + 1;
+    return true;
+}
+
+// the end of a request: bring the state to exactly the fed positions of the tokens that were shown, so that the next request can continue from there.
+// shown_last = how many of the tokens of the last cycle were emitted (the request may stop inside a block; 0 / >= its size: all, or no cycle has run).
+// The KDA state goes back to the snapshot of the last kept verify row (the rows after a rejected or unshown token are dropped), the MTP cache rows of the kept rows are written.
+// After it the engine holds T0 + shown - 1 positions (every shown token but the last is fed), E.pos_ says so, and nothing is pending.
+static void build_flush(Engine& E, std::vector<mtl::Dispatch>& v, int cnt, int rb) {
+    MtpRt& R = *E.mtp;
+    Engine::Tape t{v, E};
+    if (rb >= 0) {
+        t.add("kda_rollback_s", {Engine::B(E.R(E.S_pool)), Engine::B(E.R(E.snapS)), Engine::I(rb), Engine::I(int(E.S_sz)), Engine::I(E.snap_slots)}, (int(E.S_sz) + 255) / 256, E.n_kda, 1, 256);
+        t.add("kda_rollback_h", {Engine::B(E.R(E.hist_pool)), Engine::B(E.R(E.snapH)), Engine::I(rb), Engine::I(E.ext_len)}, (3 * E.C + 255) / 256, E.n_kda, 1, 256);
+    }
+    mtp_pass(E, t, cnt, E.R(E.x), 1, E.R(R.mnxt), E.R(R.mpos_arr, 0));
+}
+static bool spec_flush(Engine& E, int shown_last, std::string& err) {
+    MtpRt& R = *E.mtp;
+    if (R.upd_cnt <= 0) return true;
+    if (R.cycles > 0 && shown_last > 0 && shown_last < int(R.last_out.size())) {   // stopped inside the block: keep the rows of the shown tokens only
+        const int j = shown_last - 1;
+        R.upd_cnt = j + 1;
+        R.upd_tokens.assign(R.last_out.begin(), R.last_out.begin() + j + 1);
+        R.rb = j;
+        R.bonus = R.last_out[j];
+        E.pos_ = R.last_p + j + 1;
+    }
+    const int cnt = R.upd_cnt, p = E.pos_;
+    for (int i = 0; i < cnt; ++i) R.mnxt.as<int>()[i] = R.upd_tokens[i];
+    R.mpos_arr.as<int>()[0] = p - cnt;
+    const auto key = std::make_tuple(cnt, R.rb + 1, -1);   // K = -1: the flush variant
+    auto it = R.cyc.find(key);
+    if (it == R.cyc.end()) {
+        it = R.cyc.emplace(key, std::vector<mtl::Dispatch>{}).first;
+        build_flush(E, it->second, cnt, R.rb);
+    }
+    E.cx.run_graph(it->second);
+    R.upd_cnt = 0;
+    R.rb = -1;
+    (void)err;
     return true;
 }

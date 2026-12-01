@@ -678,17 +678,33 @@ static void profile_layer(Engine& E, const std::vector<mtl::Dispatch>& tape, int
     const auto it = E.lbeg.find(&tape);
     if (it == E.lbeg.end() || il + 1 >= int(it->second.size()) || tape.empty()) return;
     const size_t b = it->second[il], e = it->second[il + 1];
-    auto tm = [&](size_t k) { double best = 1e9; for (int r = 0; r < reps; ++r) best = std::min(best, E.cx.run_graph(tape, k)); return best; };
-    double prev = tm(b);
-    std::printf("[layer %d (%s), %zu dispatches]\n", il, E.m.L[il].is_mla ? "MLA" : "KDA", e - b);
+    auto tm_range = [&](size_t b0, size_t e0) { std::vector<mtl::Dispatch> sub(tape.begin() + b0, tape.begin() + e0); double best = 1e9; for (int r = 0; r < reps; ++r) best = std::min(best, E.cx.run_graph(sub)); return best; };
+    std::printf("[layer %d (%s), %zu dispatches, each run alone in its own command buffer, best of %d]\n", il, E.m.L[il].is_mla ? "MLA" : "KDA", e - b, reps);
     double tot = 0;
     for (size_t k = b; k < e; ++k) {
-        const double cur_t = tm(k + 1);
-        std::printf("  %-18s %8.1f us  grid %u x %u x %u\n", tape[k].p->name.c_str(), (cur_t - prev) * 1e6, tape[k].grid[0], tape[k].grid[1], tape[k].grid[2]);
-        tot += cur_t - prev;
-        prev = cur_t;
+        const double d = tm_range(k, k + 1);
+        std::printf("  %-18s %8.1f us  grid %u x %u x %u\n", tape[k].p->name.c_str(), d * 1e6, tape[k].grid[0], tape[k].grid[1], tape[k].grid[2]);
+        tot += d;
     }
-    std::printf("  layer total %.1f us\n", tot * 1e6);
+    std::printf("  sum %.1f us, the layer as one command buffer %.1f us\n", tot * 1e6, tm_range(b, e) * 1e6);
+}
+
+// GPU time of every layer of a tape (prefix differencing at the layer boundaries) and the embedding / head parts
+static void profile_layers_all(Engine& E, const std::vector<mtl::Dispatch>& tape, int reps) {
+    const auto it = E.lbeg.find(&tape);
+    if (it == E.lbeg.end() || tape.empty()) return;
+    const auto& lb = it->second;
+    auto tm_range = [&](size_t b0, size_t e0) { std::vector<mtl::Dispatch> sub(tape.begin() + b0, tape.begin() + e0); double best = 1e9; for (int r = 0; r < reps; ++r) best = std::min(best, E.cx.run_graph(sub)); return best; };
+    double kda = 0, mla = 0, tot = 0;
+    int nk = 0, nm = 0;
+    for (size_t il = 0; il < lb.size(); ++il) {
+        const size_t e = il + 1 < lb.size() ? lb[il + 1] : tape.size();
+        const double d = tm_range(lb[il], e);
+        tot += d;
+        if (il < 8 || il % 6 == 5) std::printf("  layer %2zu %s: %.2f ms\n", il, E.m.L[il].is_mla ? "MLA" : "KDA", d * 1e3);
+        if (E.m.L[il].is_mla) { mla += d; ++nm; } else { kda += d; ++nk; }
+    }
+    std::printf("  [layers] KDA layers %.1f ms (%d), MLA layers %.1f ms (%d), sum %.1f ms\n", kda * 1e3, nk, mla * 1e3, nm, tot * 1e3);
 }
 
 // GPU time per kernel kind: the tape without that kind, run `reps` times (best of): what the kind costs inside the step (dispatches of other kinds keep their inputs from the last real run)
@@ -1088,7 +1104,7 @@ int main(int argc, char** argv) {
         sc.eos[1] = E.c.pad_id;
         sc.model_base = std::filesystem::path(o.model).filename().string();
         if (E.mtp) {
-            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int, const std::function<bool(int)>& emit,
+            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume, const std::function<bool(int)>& emit,
                                    l32m_serve::ServeSpecResult& res, std::string& err) -> bool {
                 (void)limit;
                 SpecSampler smp;
@@ -1099,20 +1115,24 @@ int main(int argc, char** argv) {
                 MtpRt& Rt = *E.mtp;
                 Rt.cycles = Rt.drafted = Rt.accepted = Rt.committed_total = 0;
                 int first = 0;
-                if (!spec_start(E, ids, o.chunk, first, err, &smp)) return false;
-                if (!emit(first)) return true;
+                if (!spec_start(E, ids, o.chunk, first, err, &smp, resume)) return false;
+                int shown_last = 0;
+                if (!emit(first)) { if (!spec_flush(E, 0, err)) return false; res.fed = E.pos_; return true; }
                 std::vector<int> com;
                 bool go = true;
                 while (go) {
                     if (E.pos_ + Rt.Kmax + 2 > E.max_ctx) break;   // the context is full: the request ends here (finish = length)
                     if (!spec_cycle(E, com, err, &smp)) return false;
-                    for (int tkn : com) if (!emit(tkn)) { go = false; break; }
+                    int n_em = 0;
+                    for (int tkn : com) { ++n_em; if (!emit(tkn)) { go = false; break; } }
+                    if (!go) shown_last = n_em;
                 }
+                if (!spec_flush(E, shown_last, err)) return false;   // the state to the fed positions of the shown tokens: the next request resumes from there
                 res.drafted = Rt.drafted;
                 res.accepted = Rt.accepted;
                 res.cycles = Rt.cycles;
                 res.tokens_per_verify = Rt.cycles ? double(Rt.committed_total) / Rt.cycles : 0.0;
-                res.fed = 0;   // the state is not resumed by the next request (a stop inside a block leaves extra tokens in the KDA state)
+                res.fed = E.pos_;
                 return true;
             };
         }
@@ -1226,7 +1246,7 @@ int main(int argc, char** argv) {
         if (o.profile) {
             profile_layer(E, E.tapes[{1, 1}], 3, 5); profile_layer(E, E.tapes[{1, 1}], 5, 5);
             profile_tape(E, E.tapes[{1, 1}], 8, "decode step (N = 1)");
-            profile_tape(E, E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}], 2, "prefill chunk");
+            { auto& tp = E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}]; profile_layers_all(E, tp, 3); profile_layer(E, tp, 3, 3); profile_layer(E, tp, 5, 3); }
         }
         std::printf("prefill %zu tokens in %.3f s (%.1f tok/s); generated %zu tokens in %.3f s (%.2f tok/s)\nids:", prompt.size(), t_pre, prompt.size() / std::max(1e-9, t_pre), out.size(), t_gen,
                     out.size() / std::max(1e-9, t_gen));
