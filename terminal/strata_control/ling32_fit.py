@@ -46,6 +46,7 @@ KDA_STATE_BYTES = 2 * 35 * 2 * MIB    # state + checkpoint of the 35 KDA layers
 ACT_EXTRA_BYTES = 1200 * 1024         # per token of a chunk, besides the float logits row
 ACT_FIXED_MIB = 64
 RAM_HEADROOM_GIB = 6                  # left to the system when no --ram-budget-gib is given
+IGPU_RAM_FLOOR_GIB = 8                # a Windows iGPU (Strix Halo, measured by L32-HIP): 8 GiB of free system RAM is a hard floor, and a sensible default for any Windows iGPU
 HOST_FIXED_MIB = 1536                 # process, CUDA context, the manifest, pinned staging, pointer tables
 NVME_DEFAULT_RAM_GIB = 16             # --tier nvme without --ram-budget-gib
 DYN_TARGET_MIB = 4096                 # the LRU pool of the card (a bigger pool beat a bigger static prefix)
@@ -133,7 +134,8 @@ def tier_name(mode: str) -> str:
 
 def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budget: int = 0, ram_budget: int = 0, turbo_ssd: bool = False,
               prefetch: bool = True, prefetch_width: int = -1, io_qd: int = DEFAULT_IO_QD, ctx: int = 8192, chunk: int = 256,
-              rt: RankTable | None = None, num_gpus: int = 1, turbo_threshold: float = 0.90, vision_vram: int = 0, vision_host: int = 0) -> dict:
+              rt: RankTable | None = None, num_gpus: int = 1, turbo_threshold: float = 0.90, vision_vram: int = 0, vision_host: int = 0,
+              ram_headroom: int = RAM_HEADROOM_GIB * GIB) -> dict:
     """The engine's `plan_tier`, field for field.  `tier` is the engine's word (auto, vram, hybrid, nvme); bytes in, bytes out.  Returns the plan as a dict with `ok`, `error`,
     `notes`, `mode` ("A" / "B" / "C"), `lookahead_k`, `vram_ranks`, `ram_ranks`, the byte sizes and the slot counts."""
     rt = rt or rank_table()
@@ -156,7 +158,7 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
     free_experts = p["vram_budget"] - p["vram_fixed"] - margin if p["vram_budget"] > p["vram_fixed"] + margin else 0
     # ---- RAM
     ram_explicit = ram_budget != 0
-    ram_cap = ram_budget if ram_explicit else (ram_bytes - RAM_HEADROOM_GIB * GIB if ram_bytes > RAM_HEADROOM_GIB * GIB else 0)
+    ram_cap = ram_budget if ram_explicit else (ram_bytes - ram_headroom if ram_bytes > ram_headroom else 0)
     if tier == "nvme" and not ram_explicit:
         ram_cap = min(ram_cap, NVME_DEFAULT_RAM_GIB * GIB)
         notes.append("--tier nvme without --ram-budget-gib: assuming a 16 GiB RAM budget")
@@ -247,8 +249,12 @@ def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: f
 
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
-         turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto") -> dict:
-    """The tier plan for a PC.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
+         turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
+         gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None) -> dict:
+    """The tier plan for a PC.  `gpu_cap_gib` (a Windows iGPU such as Strix Halo, L32-HIP's measurements): the most one process can allocate for the GPU in all, probed by the engine at its start
+    (about 63 GiB on a 96 GiB carve-out; what DXGI and hipMemGetInfo say is wrong), device memory and pinned host memory drawing from the SAME cap: the card is then `min(vram_gib, cap)`,
+    the system keeps `ram_floor_gib` (8 by default with a cap) of free RAM, and a plan whose card part + pinned part + ring is more than the cap says so.  The launcher cannot probe the cap
+    (the engine does), so nothing passes it yet: this is the rule, pinned by L32-HIP's example, for the engine's `--plan` output to be compared with.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
     pool (what the GPU can map) and `vram_gib` is ignored.  `tier` is the person's word: auto, A, B, C (or the engine's vram / hybrid / nvme).  Returns plan_tier()'s dict plus
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
@@ -270,8 +276,16 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
             got["notes"].append("one memory pool: the part of the file that does not fit it is read from the SSD")
     else:
         ch = chunk or chunk_for(vram_gib)
-        got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_gib * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+        if gpu_cap_gib:
+            vram_gib = min(float(vram_gib) if vram_gib else float(gpu_cap_gib), float(gpu_cap_gib))
+        headroom = int(((ram_floor_gib if ram_floor_gib is not None else IGPU_RAM_FLOOR_GIB) if gpu_cap_gib else RAM_HEADROOM_GIB) * GIB)
+        got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_gib * GIB), tier=engine_tier, ram_headroom=headroom, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                         turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh)
+    if gpu_cap_gib and not unified and got["ok"] and got["mode"] != "A":
+        shared = got["vram_total_planned"] + got["ram_prefix_bytes"] + got["ring_bytes"]       # pinned host memory is counted by the same cap as device memory
+        if shared > gpu_cap_gib * GIB:
+            got["notes"].append(f"device memory and pinned host memory draw from one cap of {gpu_cap_gib:g} GiB on this GPU: the plan needs {shared / GIB:.1f} GiB of it; lower --ram-budget-gib")
+    got["gpu_cap_gib"] = gpu_cap_gib
     got["tier"] = got["mode"] if got["ok"] else None            # an impossible choice (--tier A on a small card) has no tier: the error says why
     got["unified"] = bool(unified)
     got["chunk"], got["ctx"] = ch, n

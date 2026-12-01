@@ -206,6 +206,29 @@ def test_the_plan_with_pictures_gives_the_card_less_of_the_experts_and_the_engin
     assert p(None, 121, unified=True, vision=True)["tier"] == "A" and p(None, 121, unified=True, vision=True)["vision"]["device"] == "gpu"
 
 
+# ---- a Windows iGPU with a probed cap (L32-HIP, Strix Halo gfx1151, 128 GB, 96 GiB carve-out): device and pinned memory share ONE cap, 8 GiB of free RAM is a floor ----
+
+def test_igpu_example_of_l32_hip_is_reproduced():
+    # their `ling32 --plan` on the Strix: VRAM budget 54 GiB, RAM 4 GiB -> 277 ranks per layer on the card + 710 dynamic slots + an 88-slot ring, SSD 31.5 GiB (tier C)
+    a = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=54, ram_budget_gib=4, chunk=256, ctx=8192, tier="C")
+    assert a["tier"] == "C" and a["dyn_slots"] == 710 and a["ring_slots"] == 88
+    assert abs(a["vram_ranks"] - 277) <= 2 and abs(a["ssd_bytes"] / GIB - 31.5) <= 0.5
+    assert a["vram_budget"] == 54 * GIB and a["ram_budget"] == 4 * GIB and a["notes"] == []
+
+
+def test_igpu_cap_replaces_the_carve_out_and_the_ram_floor_is_8_gib():
+    auto = F.plan(96, 31.6, gpu_cap_gib=63, chunk=256, ctx=8192)            # what DXGI says (96) is wrong: the card is the cap
+    assert auto["gpu_cap_gib"] == 63 and auto["vram_budget"] < 63 * GIB
+    assert abs(auto["ram_budget"] / GIB - (31.6 - 8)) < 0.01                 # not the 6 GiB of the discrete-card rule
+    assert F.plan(96, 31.6, chunk=256, ctx=8192)["ram_budget"] / GIB == pytest.approx(31.6 - 6, abs=0.01)
+    # pinned host memory counts against the same cap: the plan says so instead of promising more than the GPU can allocate
+    assert any("one cap of 63 GiB" in n for n in auto["notes"])
+    # a cap above the carve-out changes nothing (min), and a plan inside the cap has no note
+    assert F.plan(24, 64, gpu_cap_gib=63, chunk=256, ctx=8192)["vram_budget"] == F.plan(24, 64, chunk=256, ctx=8192)["vram_budget"]
+    fits = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=54, ram_budget_gib=4, chunk=256, ctx=8192)
+    assert fits["notes"] == []
+
+
 def test_advise_defaults_to_pictures_on():
     a = F.advise(24, 64)
     assert a["plan"]["vision"]["on"] is True and a["plan"]["vision"]["device"] == "gpu"
