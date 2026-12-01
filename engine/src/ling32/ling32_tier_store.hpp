@@ -22,6 +22,7 @@ struct StoreOptions {
     int device = 0;
     int max_tokens = 256;          // forward() batch size (sizes the host tables)
     bool zero_copy = false;        // a miss used by one token is read in place (pinned RAM / ring); false: always staged into a slot first
+    bool adaptive_default = true;  // the adaptive warm tier is on by default where zero_copy and a RAM tier exist; main turns it off for MTP (its verify batches gain nothing: Strix ABAB -2 %)
     bool verify = true;            // compare a few slabs of every loaded tier with the file after the start-up fill
     int prefill_budget = 192;      // experts per layer prefetched for a batch (ranked union)
     bool turbo = false;            // --turbo-ssd: skip SSD-resident experts of decode layers once the covered routing mass reaches turbo_threshold (renormalised weights); NOT exact

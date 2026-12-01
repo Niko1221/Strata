@@ -638,6 +638,7 @@ int cmd_run(const RunOpts& o) {
         so.device = o.device;
         so.max_tokens = o.chunk;
         so.zero_copy = o.miss_explicit ? !o.miss_stage : (igpu_zero_copy ? true : !o.miss_stage);
+        so.adaptive_default = o.mtp_file.empty();
         so.prefill_budget = o.prefill_budget;
         so.turbo = o.turbo_ssd && plan.mode == TierMode::C;
         so.turbo_threshold = o.turbo_threshold;
