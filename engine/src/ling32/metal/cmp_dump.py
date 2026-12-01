@@ -34,5 +34,7 @@ for il in range(NL):
         rw, ew = ld(ref, f"route_w_{il}.f32", np.float32, (N, 8)), ld(eng, f"route_w_{il}.f32", np.float32, (N, 8))
         msg = f"  routes: sets {same_sets}/{N} order {same_order}/{N} w maxabs {np.abs(rw - ew).max():.2e}"
     print(f"layer {il}: maxabs {err:.3e} rel {rel:.3e}{msg}")
-a, b = ld(ref, "logits.f32", np.float32, (N, V)), ld(eng, "logits.f32", np.float32, (N, V))
-print("logits maxabs %.3e  top-1 agree %d/%d" % (np.abs(a - b).max(), int((a.argmax(1) == b.argmax(1)).sum()), N))
+nr = min(N, 8)
+a = ld(ref, "logits.f32", np.float32, (-1, V))[-nr:]
+b = ld(eng, "logits.f32", np.float32, (-1, V))[-nr:]
+print("logits maxabs %.3e  top-1 agree %d/%d (last rows)" % (np.abs(a - b).max(), int((a.argmax(1) == b.argmax(1)).sum()), nr))

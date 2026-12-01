@@ -137,6 +137,7 @@ kernel void gemv_sk(device const uchar* W [[buffer(0)]], device const float* x [
     }
 }
 #define INST_GEMV(C, NT) template [[host_name("gemv_sk_" #C "_" #NT)]] kernel void gemv_sk<C, NT>(device const uchar*, device const float*, device float*, constant int&, constant int&, constant int&, constant int&, constant int&, uint2, uint);
+INST_GEMV(2, 1) INST_GEMV(3, 1)
 INST_GEMV(4, 1) INST_GEMV(4, 4) INST_GEMV(4, 16)
 INST_GEMV(5, 1) INST_GEMV(5, 4) INST_GEMV(5, 16)
 INST_GEMV(6, 1) INST_GEMV(6, 4) INST_GEMV(6, 16)
@@ -151,15 +152,30 @@ kernel void gemv_f32(device const float* W [[buffer(0)]], device const float* x 
     const uint lane = tid & 31;
     const int t = int(gid.y);
     if (t >= N) return;
-    float acc = 0.0f;
+    // error-free dot product (fma product errors, TwoSum accumulation, compensated cross-lane sum): the routers decide near ties, a plain fp32 sum is off by ~1e-6
+    float s = 0.0f, c = 0.0f;
     device const float4* wr = (device const float4*)(W + (ulong)row * K);
     device const float4* xr = (device const float4*)(x + (ulong)t * K);
     for (int i = int(lane); i < (K >> 2); i += 32) {
         const float4 w = wr[i], xv = xr[i];
-        acc += w.x * xv.x + w.y * xv.y + w.z * xv.z + w.w * xv.w;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float p = w[j] * xv[j];
+            const float e = fma(w[j], xv[j], -p);
+            const float s2 = s + p;
+            const float bb = s2 - s;
+            c += ((s - (s2 - bb)) + (p - bb)) + e;
+            s = s2;
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0) out[(ulong)t * rows + row] = acc;
+    for (ushort o = 16; o >= 1; o >>= 1) {
+        const float so = simd_shuffle_xor(s, o), co = simd_shuffle_xor(c, o);
+        const float s2 = s + so;
+        const float bb = s2 - s;
+        c = (c + co) + ((s - (s2 - bb)) + (so - bb));
+        s = s2;
+    }
+    if (lane == 0) out[(ulong)t * rows + row] = s + c;
 }
 
 kernel void rmsnorm(device const float* x [[buffer(0)]], device const float* gamma [[buffer(1)]], device float* y [[buffer(2)]],

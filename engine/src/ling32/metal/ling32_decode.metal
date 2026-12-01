@@ -1,0 +1,135 @@
+// ling32_decode.metal - decode-step variants of ling32_core.metal kernels (many threadgroups, coalesced reads); compiled in the same library, after ling32_core.metal.
+
+// split-K attention, a simdgroup per key (the 576 floats of a cache row are read by 32 lanes, coalesced).  grid (N, H, S), 256 threads; split s covers the keys [s * kc, (s + 1) * kc), kc <= 256
+kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
+                           device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
+                           uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE;
+    const int t = int(gid.x), h = int(gid.y), s = int(gid.z), th = t * L32_H + h, L = *d_pos0 + t + 1;
+    const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
+    device float* po = part + ((ulong)th * S + s) * (L32_KVL + 2);
+    if (j_lo >= L) {
+        if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
+        for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = 0.0f;
+        return;
+    }
+    threadgroup float qa[L32_KVL], qp[L32_ROPE], sc[256], pr[256], sm[32];
+    for (int k = int(tid); k < L32_KVL; k += 256) qa[k] = qabs[(ulong)th * L32_KVL + k];
+    for (int i = int(tid); i < L32_ROPE; i += 256) qp[i] = q[(ulong)th * (L32_NOPE + L32_ROPE) + L32_NOPE + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int nk = j_hi - j_lo;
+    const uint lane = tid & 31, w = tid >> 5;
+    for (int j = int(w); j < nk; j += 8) {
+        device const float* row = cache + (ulong)(j_lo + j) * W;
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < L32_KVL; k += 32) a += qa[k + lane] * row[k + lane];
+#pragma unroll
+        for (int k = 0; k < L32_ROPE; k += 32) a += qp[k + lane] * row[L32_KVL + k + lane];
+        a = simd_sum(a);
+        if (lane == 0) sc[j] = a * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v0 = int(tid) < nk ? sc[tid] : -FLT_MAX;
+    const float m = tg_max(v0, sm, tid, 256);
+    const float p = int(tid) < nk ? exp(v0 - m) : 0.0f;
+    pr[tid] = p;
+    const float l = tg_sum(p, sm, tid, 256);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int i = 0; i < nk; ++i) {
+        device const float* row = cache + (ulong)(j_lo + i) * W;
+        const float pi = pr[i];
+        acc0 += pi * row[tid];
+        acc1 += pi * row[tid + 256];
+    }
+    po[tid] = acc0;
+    po[tid + 256] = acc1;
+    if (tid == 0) { po[L32_KVL] = m; po[L32_KVL + 1] = l; }
+}
+
+// out[t][h][v] = (sum_k ctx[t][h][k] * wv_b[h][v][k]) * sigmoid(gate_logit[t][h]); the 128 rows of a head over 4 threadgroups.  grid (N, H, 4), 128 threads
+kernel void mla_out2(device const float* ctx [[buffer(0)]], device const ushort* wv [[buffer(1)]], device const float* gate [[buffer(2)]], device float* out [[buffer(3)]],
+                     uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int t = int(gid.x), h = int(gid.y), th = t * L32_H + h, z = int(gid.z);
+    threadgroup float cs[L32_KVL];
+    for (int k = int(tid); k < L32_KVL; k += 128) cs[k] = ctx[(ulong)th * L32_KVL + k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint lane = tid & 31, w = tid >> 5;
+    const float g = sigmoidf_(gate[th]);
+    constexpr int RPS = L32_VH / 16;   // rows per simdgroup: 4 threadgroups x 4 simdgroups
+    for (int r = 0; r < RPS; ++r) {
+        const int v = z * (L32_VH / 4) + int(w) * RPS + r;
+        device const uint* row = (device const uint*)(wv + ((ulong)h * L32_VH + v) * L32_KVL);
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < L32_KVL / 64; ++i) {
+            const uint u = row[i * 32 + lane];
+            const int k = i * 64 + int(lane) * 2;
+            a += cs[k] * as_type<float>(u << 16) + cs[k + 1] * as_type<float>(u & 0xFFFF0000u);
+        }
+        a = simd_sum(a);
+        if (lane == 0) out[(ulong)th * L32_VH + v] = a * g;
+    }
+}
+
+// ALF-LB router, one threadgroup of 256 threads per token (the group scores in parallel, the top-n by rank).  Same selection as alflb_route.
+kernel void alflb_route2(device const float* logits [[buffer(0)]], device const float* sel_bias [[buffer(1)]], device int* out_idx [[buffer(2)]], device float* out_w [[buffer(3)]],
+                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int E = L32_E, per = L32_E / L32_NGROUP, top_n = L32_TOPK, NCAND = L32_TOPKG * (L32_E / L32_NGROUP);
+    threadgroup float sig[E], sc[E], scc[NCAND];
+    threadgroup int eid[NCAND], chosen[L32_TOPK], glist[L32_NGROUP];
+    threadgroup float gscore[L32_NGROUP];
+    device const float* lg = logits + (ulong)t * E;
+    const uint lane = tid & 31, warp = tid >> 5;
+    for (int e = int(tid); e < E; e += 256) {
+        sig[e] = sigmoidf_(lg[e]);
+        sc[e] = sig[e] + sel_bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = int(warp); g < L32_NGROUP; g += 8) {
+        float m1 = -FLT_MAX, m2 = -FLT_MAX;
+        for (int i = int(lane); i < per; i += 32) {
+            const float vv = sc[g * per + i];
+            if (vv > m1) { m2 = m1; m1 = vv; } else if (vv > m2) m2 = vv;
+        }
+        for (ushort o = 16; o >= 1; o >>= 1) {
+            const float b1 = simd_shuffle_xor(m1, o), b2 = simd_shuffle_xor(m2, o);
+            const float n1 = max(m1, b1);
+            m2 = max(min(m1, b1), max(m2, b2));
+            m1 = n1;
+        }
+        if (lane == 0) gscore[g] = m1 + m2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        int keep = 0;
+        for (int k = 0; k < L32_TOPKG; ++k) {
+            int best = -1;
+            for (int g = 0; g < L32_NGROUP; ++g)
+                if (!((keep >> g) & 1) && (best < 0 || gscore[g] > gscore[best])) best = g;
+            keep |= 1 << best;
+            glist[k] = best;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(tid); c < NCAND; c += 256) {
+        const int e = glist[c / per] * per + c % per;
+        eid[c] = e;
+        scc[c] = sc[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(tid); c < NCAND; c += 256) {
+        const float vv = scc[c];
+        const int e = eid[c];
+        int r = 0;
+        for (int f = 0; f < NCAND; ++f) r += (scc[f] > vv || (scc[f] == vv && eid[f] < e)) ? 1 : 0;
+        if (r < top_n) chosen[r] = e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < top_n) {
+        float tot = 0.0f;
+        for (int i = 0; i < top_n; ++i) tot += sig[chosen[i]];
+        out_idx[(ulong)t * top_n + tid] = chosen[tid];
+        out_w[(ulong)t * top_n + tid] = sig[chosen[tid]] * (L32_SCALE / (tot + 1e-20f));
+    }
+}

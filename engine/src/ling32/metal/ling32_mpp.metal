@@ -73,7 +73,8 @@ kernel void mm_dense(device const uchar* W [[buffer(0)]], device const half* xh 
     threadgroup float effs[TN];
     mm_body<CODE, TM, TN, SG, TERMS>(W, rows, xh, xl, C, rows, K, int(tg.y) * TM, int(tg.x) * TN, tid, wi, effs);
 }
-#define MMD(C, T) template [[host_name("mm_dense_" #C "_" #T)]] kernel decltype(mm_dense<C, 64, 64, 4, T>) mm_dense<C, 64, 64, 4, T>;
+#define MMD(C, T) template [[host_name("mm_dense_" #C "_" #T)]] kernel decltype(mm_dense<C, 64, 64, 4, T>) mm_dense<C, 64, 64, 4, T>; \
+                  template [[host_name("mm_dense_" #C "_" #T "_128")]] kernel decltype(mm_dense<C, 128, 64, 4, T>) mm_dense<C, 128, 64, 4, T>;
 MMD(4, 1) MMD(4, 2) MMD(5, 1) MMD(5, 2) MMD(6, 1) MMD(6, 2) MMD(8, 1) MMD(8, 2)
 
 // ------------------------------------------------------------------------------------------------ routed experts for prompt chunks: pairs grouped by expert
