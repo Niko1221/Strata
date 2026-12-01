@@ -5,7 +5,7 @@
 // sub-dword (SDWA) operand selects of the 24-bit integer multiply and adds the products with three-input adds; a and b may be the
 // same register and c is only an input.  No dot instruction is used.  The function exists only when compiling for gfx1010 or gfx1012.
 //
-// intrinsics.hpp calls this from its gfx1010 / gfx1012 branch (integrator: see P2-RESULTS.md, packet P-1).
+// intrinsics.hpp calls this from its gfx1010 / gfx1012 branch.
 #pragma once
 
 #include <cstdint>
