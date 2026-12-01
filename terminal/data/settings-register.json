@@ -15867,6 +15867,4113 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2718,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1464,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3706,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3674,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1471,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "dad6ae9ae6",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_SHARED_EARLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2716,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_SHARED_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2712,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1533,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3702,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_GATHER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1397,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_HEADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1225,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1305,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_MMA_PREC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1282,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "7c5cdce7fd",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_MMA_PREC_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1288,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "7c5cdce7fd",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_SKIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1406,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1237,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1318,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CAPTURE_ATTN_ONLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4780,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CAPTURE_PROBE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 421,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4785,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_COMPACT_PAIR_GU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 3189,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_CACHE_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1421,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_DIRECT_PARTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2605,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5286,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_EXPLORE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1435,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_FIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1439,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_MISS_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1416,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1423,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_TIER",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/cpu/own_rows.cpp",
+     "line": 327,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:108"
+   ],
+   "first_commit": "30f5457cc7",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "30f5457cc7",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_WORKERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1441,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/mtp.cu",
+     "line": 336,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:107",
+    "docs/hy4-flash/README.zh-CN.md:112"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DENSE_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3827,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DENSE_ARENA_FAIL_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 401,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DENSE_ARENA_FAIL_TAKE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 354,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DENSE_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 360,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DEVICE_ACCEPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 141,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DEVICE_CONTINUE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 142,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DEVICE_EPOCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1469,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DEVICE_LOOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5575,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 143,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 81,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_GATE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_GATE_FORK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4855,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3677,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_LOG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 24,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_MOE_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 3085,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_MOE_LOOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5219,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_MOE_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5218,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_MOE_WINDOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5212,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_PQ_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5044,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_PQ_LOOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4834,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ENGRAM_IO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engram_io.cpp",
+     "line": 17,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/metal/src/hy4flash_gguf/engram.cpp",
+     "line": 57
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:114",
+    "docs/hy4-flash/README.zh-CN.md:118"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "c25128eeaa",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ENGRAM_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 107,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ENGRAM_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4201,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_EXPERT_HOST_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 635,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_F32_DENSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2401,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_FUSED_ATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1379,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_FUSED_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1388,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GEMM_SITES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 304,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GEMM_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 293,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GPU_MISS_FRAC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1430,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GPU_SAMPLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 140,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GRAPHS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 1366,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 551,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "2d8506118f",
+   "last_date": "2026-11-30",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_GROUPED_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 649,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_HOT_CACHE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1840,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1842,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_INDEXER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4320,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/kv_cache.cu",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "08e7dba242",
+   "last_date": "2026-12-01",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_KV_F32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/kv_cache.cu",
+     "line": 44,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "5021fab3fc",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MOE_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MOE_TILE_OPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 235,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MTP_CACHE_ONLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mtp.cu",
+     "line": 736,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 158,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MTP_CPU_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mtp.cu",
+     "line": 324,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MTP_DUMP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mtp.cu",
+     "line": 422,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MTP_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 158,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 476,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_MTP_HOST_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mtp.cu",
+     "line": 270,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:113",
+    "docs/hy4-flash/README.zh-CN.md:117"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_NO_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 195,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_OFFLOAD_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 290,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PHASES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 1804,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PIN_EXPERT_MMAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1581,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3801,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_ADMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2766,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5346,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_AUTO_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 208,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_BORROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 197,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 498,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:110",
+    "docs/hy4-flash/README.md:118",
+    "docs/hy4-flash/README.zh-CN.md:114",
+    "docs/hy4-flash/README.zh-CN.md:122"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 202,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2984,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": "512",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:109",
+    "docs/hy4-flash/README.zh-CN.md:113"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "08e7dba242",
+   "last_date": "2026-12-01",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_DIRECT_DMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2079,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3805,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_GROUP_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 302,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:112",
+    "docs/hy4-flash/README.zh-CN.md:116"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_HOST_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1908,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:111",
+    "docs/hy4-flash/README.zh-CN.md:115"
+   ],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_LEND_PCT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3074,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3924,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "90",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_LM_R",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 193,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5365,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_PIPELINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1966,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_QUANT_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 433,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2223,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5200,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_ROW_PLAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2960,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 301,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_ROW_SCATTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/prefill_moe.cu",
+     "line": 532,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2997,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_VERIFY_RESTORE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3204,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_REFERENCE_ENGRAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engram_layer.cu",
+     "line": 293,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c917eb38e1",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "c917eb38e1",
+   "last_date": "2026-11-26",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_REFERENCE_MIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 496,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c917eb38e1",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "c917eb38e1",
+   "last_date": "2026-11-26",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_REFERENCE_ROUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/mat.cu",
+     "line": 590,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c917eb38e1",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "c917eb38e1",
+   "last_date": "2026-11-26",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_RESIDENT_DIRECT_DMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3357,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_RESIDENT_PAIR_GU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 3192,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_RESIDENT_PLANE_STREAMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 3398,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_RESIDENT_STRIPES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2505,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SEL_DIAG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1572,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1612,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SHEXP_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 2446,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SPLIT_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 1663,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_TOKEN_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4484,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/serve.cpp",
+     "line": 325,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_DIRECT_DMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2565,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4747,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_GRAPH_MAX_NT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4751,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_HEADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 416,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_HEADS_MULTI",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 439,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_PER_QUERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 1365,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4829,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_VERIFY_PQ_MERGED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4357,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5735,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_BALANCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_supply.inc",
+     "line": 150,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_COMPACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 132,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_GROUPED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 130,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_PAIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 129,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 81,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_SPIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_supply.inc",
+     "line": 201,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4096",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_WINDOW_STRIPES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 133,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_KERNELS",
    "backends": [
     "metal"
@@ -29332,6 +33439,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HY4_FLASH_KERNELS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/hy4flash_gguf/msl/hy4_flash_kernels.h",
+     "line": 21,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c25128eeaa",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "c25128eeaa",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_IGNORE_REPACK",
    "backends": [
     "metal"
@@ -30642,6 +34782,144 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SEG_FILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 782,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/hy4flash_gguf/main.cpp",
+     "line": 1468,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "106c49a18d",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "c25128eeaa",
+   "last_date": "2026-11-25",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SEG_FILL_ITERS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 798,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "106c49a18d",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "106c49a18d",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SEG_SPIN_US",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 716,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "50.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "106c49a18d",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "106c49a18d",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SEG_WAIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 709,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "106c49a18d",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "106c49a18d",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SKIP",
    "backends": [
     "metal"
@@ -31074,6 +35352,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_WIRE_STEPS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 550,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "106c49a18d",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "106c49a18d",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_WPF_MIB",
    "backends": [
     "metal"
@@ -31230,6 +35541,72 @@
    "status": "opt-in",
    "owner": "sycl/program",
    "note": "[auto] documented for users (docs/INTEL.md:134), 3 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MLA_FORCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/mla_latent_attn.cu",
+     "line": 777,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "59af1c1f06",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "59af1c1f06",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MLA_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/mla_latent_attn.cu",
+     "line": 745,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b9447e7cab",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "b9447e7cab",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40061,6 +44438,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PGEMM_DENSE_INT8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/pgemm/prompt_gemm.cu",
+     "line": 596,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "109e89c297",
+   "first_date": "2026-11-30",
+   "since": null,
+   "last_commit": "109e89c297",
+   "last_date": "2026-11-30",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PIN_BY_NEED",
    "backends": [
     "cuda-hip"
@@ -41862,6 +46272,39 @@
    "status": "research",
    "owner": "sycl/ngram",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POISON_SCRATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 785,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8d364141b",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "e8d364141b",
+   "last_date": "2026-11-25",
+   "status": "unsure",
+   "owner": "hy4-flash",
+   "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
    "retire_after": "",
    "retired_in": ""
   },

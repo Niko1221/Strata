@@ -3765,18 +3765,18 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-            // List only families enabled for discovery in this build.
-            std::printf("qwen4exp");
-#if defined(STRATA_HAVE_QWEN35)
-            std::printf(" qwen35moe");
+            // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
+            // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
+            // setup and `strata launch` take as "a model of this family can be downloaded and served".
+#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
+#elif defined(STRATA_HY4_FLASH_RUNS)
+            std::printf("qwen4exp hy_v4_flash\n");
+#elif defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe\n");
+#else
+            std::printf("qwen4exp\n");
 #endif
-#if defined(STRATA_HY4_FLASH_RUNS)
-            // Not STRATA_HAVE_HY4_FLASH: the NVIDIA (CUDA) builds with -DSTRATA_BUILD_HY4_FLASH=ON define STRATA_HY4_FLASH_RUNS
-            // (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what setup and `strata launch` take as
-            // "a model of this family can be downloaded and served".
-            std::printf(" hy_v4_flash");
-#endif
-            std::printf("\n");
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);

@@ -326,7 +326,6 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
-from serve.replicas import inference_turn
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -4609,6 +4608,29 @@ class Service:
                 if active:
                     self.client_disconnect_cancels += 1
 
+    @contextlib.contextmanager
+    def _inference_fifo(self, deadline: float | None, cancel: threading.Event | None = None):
+        if deadline is None:
+            with self.fifo:
+                yield
+            return
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise QueueCancelled("the client disconnected while waiting for the engine")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if self.fifo.acquire(timeout=min(0.1, left)):
+                break
+        try:
+            if cancel is not None and cancel.is_set():
+                raise QueueCancelled("the client disconnected while waiting for the engine")
+            if time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            yield
+        finally:
+            self.fifo.release()
+
     def begin_drain(self) -> int:
         """Stop new inference admission and return the number of owned calls to drain."""
         with self.admission_changed:
@@ -6313,7 +6335,7 @@ class Service:
                     if not par:
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
-                        with inference_turn(self.fifo, deadline, cancel):
+                        with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
                     with self.status_lock:
                         if par:

@@ -248,7 +248,7 @@ def budget_effort(tokens) -> dict:
 
 def thinking_enabled(kwargs: dict) -> bool:
     """The parser's initial state must match the model's rendered generation prefix."""
-    return kwargs.get("enable_thinking") is not False and kwargs.get("reasoning_effort") != "no_think"
+    return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
 def _has_image(content) -> bool:

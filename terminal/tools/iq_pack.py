@@ -453,6 +453,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     # Enumerate routing blocks after the dense prefix.
     blocks = sorted({int(n.split(".")[1]) for n in exps})
     block_base = blocks[0]
+    # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
+    noun = "layer" if block_base == 0 else "block"
     if blocks != list(range(block_base, block_base + len(blocks))):
         return "the blocks that route experts are not contiguous (%s); native_experts.txt cannot index them" % (
             ",".join(str(b) for b in blocks))
@@ -471,13 +473,13 @@ def expert_layout(model: Model, src: pathlib.Path):
         l = b - block_base
         names = ["blk.%d.ffn_%s_exps.weight" % (b, r) for r in ROLES]
         if any(n not in T for n in names):
-            return "block %d: missing %s" % (b, ", ".join(n for n in names if n not in T))
+            return "%s %d: missing %s" % (noun, b, ", ".join(n for n in names if n not in T))
         ts = [T[n] for n in names]
         if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
-            return "block %d: an expert tensor is not [*, *, %d] of whole blocks" % (b, n_expert)
+            return "%s %d: an expert tensor is not [*, *, %d] of whole blocks" % (noun, b, n_expert)
         per = [t.expected_bytes() // n_expert for t in ts]
         if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-            return "block %d: gate and up differ in type" % b
+            return "%s %d: gate and up differ in type" % (noun, b)
         blob = per[0] + per[1] + per[2]
         nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
         if nvfp4:
@@ -487,7 +489,7 @@ def expert_layout(model: Model, src: pathlib.Path):
             # with the weights; the gate/up kernels read it. See tools/nvfp4_convert.py.
             # a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has the tail too, with 1.0 for the other projection
             if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (b, r) not in T for t, r in zip(ts, ROLES)):
-                return "block %d: NVFP4 experts without their .scale tensors" % b
+                return "%s %d: NVFP4 experts without their .scale tensors" % (noun, b)
             blob += NVFP4_TAIL
         layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, ts))
         ws = [model.where[n] for n in names]

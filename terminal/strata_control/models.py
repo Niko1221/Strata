@@ -1039,8 +1039,6 @@ def plan_import(raw_path: str) -> dict:
                 continue
             if metadata is None:
                 metadata = inspected
-            elif inspected["architecture"] is not None and inspected["architecture"] != metadata["architecture"]:
-                issues.append(f"{item.name}: unsupported_architecture")
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)

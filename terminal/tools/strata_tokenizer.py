@@ -76,8 +76,9 @@ QWEN35_PATTERN = (
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Match exact GGUF pre-tokenizer names. Plain hunyuan uses a different regex.
-DEEPSEEK3_PRES = ("deepseek-v3", "hunyuan-dense", "joyai-llm", "hy_v4")
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
+# is another type is still refused with its name).
+DEEPSEEK3_PRES = ("hy_v4",)
 
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
@@ -145,7 +146,7 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p in ("qwen35", "qwen3"):
+    if p == "qwen35":
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
@@ -168,13 +169,15 @@ class Tokenizer:
             raise UnknownPreTokenizer("This model splits text with a rule Strata doesn't have yet (%r), so it isn't loaded: "
                                       "running it with the wrong rule would change what it reads." % (pre,))
         self.token_types = token_types
-        self.special_ids = dict(special_ids or {})
-        # Exported packs and GGUF metadata may keep fully qualified token-id keys.
-        # Both entry points must present the same EOS/BOS contract to the server.
-        for name in ("bos", "eos", "padding"):
-            value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
-            if value is not None:
-                self.special_ids.setdefault(name, int(value))
+        self.special_ids = special_ids or {}
+        if pre == "hy_v4":
+            # Hy4-Flash packs and GGUF metadata keep fully qualified token-id keys; both entry points present the same EOS/BOS contract
+            # to the server (scoped to this family: every other model keeps the dict it was given).
+            self.special_ids = dict(self.special_ids)
+            for name in ("bos", "eos", "padding"):
+                value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
+                if value is not None:
+                    self.special_ids.setdefault(name, int(value))
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
