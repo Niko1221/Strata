@@ -23,10 +23,19 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
             simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             device const float* kb0 = cache + cidx_(kb + int(sg) * 16, 0);   // a key tile: 72 dim tiles of 64 contiguous floats
             device const float* kb1 = cache + cidx_(kb + int(sg) * 16 + 8, 0);
-            for (int k = 0; k < W; k += 8) {
+#pragma clang loop unroll_count(8)
+            for (int k = 0; k < L32_KVL; k += 8) {
                 simdgroup_float8x8 qf, kf0, kf1;
-                if (k < L32_KVL) simdgroup_load(qf, qb + k, L32_H * L32_KVL);   // the queries straight from device memory (a threadgroup copy of them would limit the occupancy)
-                else simdgroup_load(qf, qr + (k - L32_KVL), L32_H * (L32_NOPE + L32_ROPE));
+                simdgroup_load(qf, qb + k, L32_H * L32_KVL);   // the queries straight from device memory (a threadgroup copy of them would limit the occupancy)
+                simdgroup_load(kf0, kb0 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_load(kf1, kb1 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, qf, kf0, acc0);
+                simdgroup_multiply_accumulate(acc1, qf, kf1, acc1);
+            }
+#pragma unroll
+            for (int k = L32_KVL; k < W; k += 8) {
+                simdgroup_float8x8 qf, kf0, kf1;
+                simdgroup_load(qf, qr + (k - L32_KVL), L32_H * (L32_NOPE + L32_ROPE));
                 simdgroup_load(kf0, kb0 + (k >> 3) * 64, 8, ulong2(0, 0), true);
                 simdgroup_load(kf1, kb1 + (k >> 3) * 64, 8, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc0, qf, kf0, acc0);
