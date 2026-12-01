@@ -712,6 +712,7 @@ int cmd_run(const RunOpts& o) {
             else if (k == "q8") sp.q8 = std::atoi(v.c_str()) != 0;
             else if (k == "fuse") sp.fuse = std::atoi(v.c_str()) != 0;
             else if (k == "adaptive") sp.adaptive = std::atoi(v.c_str()) != 0;
+            else if (k == "calibrate") sp.mtp_calibrate = std::atoi(v.c_str()) != 0;
             else if (k == "tapnorm") sp.tap_norm = std::atoi(v.c_str());
             else if (k == "temp") sp.temp = static_cast<float>(std::atof(v.c_str()));
             else if (k == "label") label = v;
@@ -739,6 +740,7 @@ int cmd_run(const RunOpts& o) {
         sc.eos[0] = f.cfg().eos_id;
         sc.eos[1] = f.cfg().pad_id;
         sc.vram_ranks = f.cfg().n_exp;   // Mode A: every routed expert is on the card
+        sc.spec_mtp = o.spec_mtp;
         sc.model_base = o.model;
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
@@ -909,6 +911,7 @@ int cmd_run(const RunOpts& o) {
         std::printf("genjobs done: %ld tokens in %.2f s (%.1f tok/s)", tot_tok, tot_s, tot_tok / std::max(1e-9, tot_s));
         if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
         std::printf("\n");
+        { const std::string cr = E.mtp_controller_report(); if (!cr.empty()) std::printf("%s\n", cr.c_str()); }
         }
         return 0;
     }

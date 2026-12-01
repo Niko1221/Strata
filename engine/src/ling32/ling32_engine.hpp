@@ -117,6 +117,7 @@ public:
     bool spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err);
     bool spec_cycle(std::vector<int>& committed, std::string& err);
     const SpecStats& spec_stats() const { return sstats_; }
+    std::string mtp_controller_report() const;   // MTP: per-slot acceptance EMAs and the measured steady cycle times (ms) per verify length
     void spec_reset_stats() { sstats_ = SpecStats{}; }
     DflyDrafter* drafter();
     // test hook (greedy identity with controlled acceptance): called before each verify with the number of drafted tokens; may overwrite the drafts the drafter produced

@@ -202,14 +202,31 @@ struct Ling32Engine::StageCtx {
     // adaptive K: per-slot acceptance EMAs (P(slot j accepted | slots before it accepted)); K maximises tokens per verify over the modelled cost
     float m_alpha[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.35f, 0.30f, 0.30f, 0.30f, 0.30f};
     int m_probe = 0;
+    // measured cycle times: m_ms[N] = mean wall time of a steady cycle (N verify rows, N - 1 drafts for the next block), after the two first uses of its graph; the controller explores each N a few times,
+    // then uses the measurements instead of the cost model (so it fits the box, the tier and the weights it runs with)
+    double m_ms[10] = {};
+    int m_ms_n[10] = {};
+    double prof_verify[10] = {}, prof_update[10] = {}, prof_draft[10] = {};   // STRATA_L32_MTP_PROF: GPU ms of verify + accept + rollback / the MTP update pass / the K draft steps, summed per verify length
+    long prof_n[10] = {};
+    static constexpr int kCalSkip = 2, kCalNeed = 6;
+    void mtp_cycle_time(int N, int Knext, double ms) {
+        if (N < 1 || N > 9 || N - 1 != Knext) return;
+        const int n = m_ms_n[N]++;
+        if (n < kCalSkip) return;
+        m_ms[N] = (n == kCalSkip) ? ms : (n < kCalNeed ? (m_ms[N] * (n - kCalSkip) + ms) / (n - kCalSkip + 1) : 0.9 * m_ms[N] + 0.1 * ms);
+    }
     int mtp_select_k() {
         if (!sp.adaptive) return sB;
+        if (sp.mtp_calibrate)
+            for (int K = 0; K <= sB; ++K)
+                if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
+        const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
         double best = 1.0, prod = 1.0, toks = 1.0;
         int bk = 0;
         for (int K = 1; K <= sB; ++K) {
             prod *= m_alpha[K - 1];
             toks += prod;
-            const double cost = sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
+            const double cost = cal && m_ms[K + 1] > 0 ? m_ms[K + 1] / m_ms[1] : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
             const double sp_up = toks / cost;
             if (sp_up > best) { best = sp_up; bk = K; }
         }
@@ -1075,6 +1092,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         q.block = I.sB;
         if (!I.dfly.init_mtp(*m_, q, I.st, err) || !I.mtp_alloc(err)) return false;
         I.mtp_on = true;
+        for (int j = 0; j < 10; ++j) { I.m_ms[j] = 0; I.m_ms_n[j] = 0; }
         for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
         I.m_probe = 0;
         spec_on_ = true;
@@ -1162,16 +1180,32 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
 }
 
 void Ling32Engine::StageCtx::enqueue_cycle_mtp(int N, int K) {
+    // STRATA_L32_MTP_PROF=1 (eager runs, no --graph): GPU time of the parts of a cycle, printed by mtp_controller_report()
+    static const bool prof = std::getenv("STRATA_L32_MTP_PROF") != nullptr;
+    cudaEvent_t e[5] = {};
+    if (prof) { for (auto& ev : e) cudaEventCreate(&ev); cudaEventRecord(e[0], st); }
     snap_active = N > 1;
     enqueue_body(N, N, 0);
     snap_active = false;
     gpu::topk_rows(logits, N, c.V, c.V, Kt, tv, ti, st);
     gpu::spec_accept(dfly.cfg_dev(), dfly.state(), tv, ti, Kt, N, ids, dfly.q_tok(), dfly.q_p(), dfly.q_n(), st);
     if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, dfly.state(), st);
+    if (prof) cudaEventRecord(e[1], st);
     gpu::mtp_nxt(dfly.state(), ids, N, mnxt, st);
     mtp_run(x, true, mnxt, N, d_pos);          // MTP cache rows p .. p + N - 1 (the first a + 1 are the kept ones); d_pos is still the position of the anchor token
     gpu::pos_advance(d_pos, dfly.state(), st);
+    if (prof) cudaEventRecord(e[2], st);
     mtp_draft(K);
+    if (prof) {
+        cudaEventRecord(e[3], st);
+        cudaEventSynchronize(e[3]);
+        float a = 0, b = 0, d = 0;
+        cudaEventElapsedTime(&a, e[0], e[1]);
+        cudaEventElapsedTime(&b, e[1], e[2]);
+        cudaEventElapsedTime(&d, e[2], e[3]);
+        prof_n[N]++; prof_verify[N] += a; prof_update[N] += b; prof_draft[N] += d;
+        for (auto& ev : e) cudaEventDestroy(ev);
+    }
     cudaMemcpyAsync(h_out, dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
 }
 
@@ -1257,7 +1291,24 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     I.h_K = Knext;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     sstats_.verify_ms += last_forward_ms;
+    if (I.mtp_on) I.mtp_cycle_time(N, Knext, last_forward_ms);
     return true;
+}
+
+std::string Ling32Engine::mtp_controller_report() const {
+    if (!p_ || p_->stages.empty() || !p_->stages.front()->mtp_on) return "";
+    const StageCtx& I = *p_->stages.front();
+    char b[400];
+    std::string s = "MTP controller: slot acceptance EMA";
+    for (int j = 0; j < I.sB; ++j) { std::snprintf(b, sizeof b, " %.2f", I.m_alpha[j]); s += b; }
+    s += "; steady cycle ms by verify rows";
+    for (int n = 1; n <= I.sB + 1; ++n) { std::snprintf(b, sizeof b, " %d:%.1f(%d)", n, I.m_ms[n], I.m_ms_n[n]); s += b; }
+    for (int n = 1; n <= I.sB + 1; ++n)
+        if (I.prof_n[n]) {
+            std::snprintf(b, sizeof b, "\n  GPU ms per cycle, %d verify rows (%ld cycles): verify+accept+rollback %.2f, MTP update pass %.2f, draft chain %.2f", n, I.prof_n[n], I.prof_verify[n] / I.prof_n[n], I.prof_update[n] / I.prof_n[n], I.prof_draft[n] / I.prof_n[n]);
+            s += b;
+        }
+    return s;
 }
 
 void Ling32Engine::restore() {

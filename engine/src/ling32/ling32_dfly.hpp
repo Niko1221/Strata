@@ -49,6 +49,7 @@ struct SpecParams {
     int snap_slots = 0;            // set by the engine
     // MTP drafting (the upstream MTP layer from the sidecar, chained K times): spec_init(mtp = true); block = K_max (<= 8); the cost model of the adaptive K (verify cost of T rows relative to one decode step, one MTP step relative to one decode step)
     bool mtp = false;
+    bool mtp_calibrate = true;     // the adaptive K measures the steady cycle time of every verify length first (a few cycles per length) and uses the measurements
     float mtp_step_cost = 0.07f;
     float mtp_verify_cost[9] = {1.00f, 1.00f, 1.21f, 1.46f, 1.58f, 1.95f, 2.20f, 2.45f, 2.70f};   // index T = verify rows
 };
