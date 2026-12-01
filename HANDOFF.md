@@ -1,9 +1,58 @@
 # Strata GUI & Harness Execution Handoff (`owner/app`)
 
-**Date:** 2026-11-29  
-**Branch:** `owner/app` (local-only; remote pushes intentionally blocked)  
-**Target Spec:** `C:\Users\AI-Server\Desktop\STRATA_HARNESS_UI_HANDOFF.md`  
-**Live Test Environment:** Windows (x64), NVIDIA GeForce RTX 5070 (11.9 GB VRAM), 63.1 GB RAM, Strata Engine `0.1.67` (with shape `inkling2` `0.1.69`), Control `0.1.67`, DeepSeek Harness (`DSH`) `0.2.1-alpha.3`, Node `v24.12.0`, sandboxed in `C:\Users\AI-Server\Desktop\Strata\owner\sandbox`.
+**Date:** 2026-12-01  
+**Branch:** `owner/app` (local-only; remote pushes intentionally blocked; **56 commits ahead** of `origin/main` `8db8753d55850a1e36cf61db19faf8f08fa90f30` before final handoff doc commit)  
+**Target Spec:** `C:\Users\AI-Server\Desktop\STRATA_HARNESS_UI_HANDOFF.md` + owner follow-up UX, Harness, performance diet, and localization passes  
+**Live Test Environment:** Windows (x64), NVIDIA GeForce RTX 5070 (11.9 GB VRAM), 63.1 GB RAM, Strata Engine `0.1.67` → `0.1.70` (with shape `inkling2` `0.1.69` → `0.1.71`), Control `0.1.67` → `0.1.70`, DeepSeek Harness (`DSH`) `0.2.1-alpha.3`, Node `v24.12.0`, sandboxed in `C:\Users\AI-Server\Desktop\Strata\owner\sandbox`.
+
+---
+
+## 0. Porting to `main` — Quick-Start & PR Slicing Guide
+
+- **Merge-base with `origin/main`:** `8db8753d55850a1e36cf61db19faf8f08fa90f30` (`239 files changed` across `app/host`, `app/desktop`, `terminal`, and `tools/packaging`; zero new runtime npm dependencies).
+- **Recommended PR slices for `main` (following `.github/CONTRIBUTING.md` area tags & single-scope PRs):**
+  1. **`[TUI]` Control, Serve & Packaging (`terminal/`, `tools/packaging/` — 18 files):**
+     - Local `.strata` on-disk discovery (`terminal/setup.py`, `terminal/tools/strata_mcp.py`, `terminal/tools/test_strata_mcp.py`).
+     - Engine `active + 1 previous` retention & auto-pruning (`terminal/strata_control/updater.py`, `engine_library.py`, `drafting.py`, `drafting_fetch.py`, `runtime.py`, `terminal/tests/terminal/test_diet_l2_l3.py`, `test_engine_library.py`, `test_updater.py`).
+     - Serve tool-markup retry, prompt prefix stability & telemetry/packaging diet (`terminal/serve/server.py`, `server_parts/core.py`, `frontend.py`, `telemetry.py`, `test_tool_markup_retry.py`, `terminal/tools/strata_tokenizer.py`, `tools/packaging/package_terminal.py`).
+  2. **`[GUI]` Desktop Tauri Shell & NSIS Updater (`app/desktop/src-tauri/` — 8 files):**
+     - Stop Strata host/Control processes before NSIS extraction (`#7396`, `nsis/installer.nsi`, `src/updater.rs`, `src/main.rs`).
+     - OS login autostart helpers, window title sync, one-click update handoff, empty-dist shell diet & bounded desktop logs (`src/shell.rs`, `src/supervisor.rs`, `src/desktoplog.rs`, `tauri.conf.json`, `empty-dist/index.html`).
+  3. **`[GUI]` Host Server, Harness Runtime, Cognitive Memory & Visual Browser (`app/host/server/` — ~36 files):**
+     - SSD write-amplification fix (`chat-store.mjs`), Docker `/v1/*` guard (`request-guard.mjs`), full skill deletion (`skill-files.mjs`), task deletion (`tasks.mjs`), and lightweight subprocess/telemetry/storage diet (`windows-poll.mjs`, `windows-gpu.mjs`, `monitor.mjs`, `system-telemetry.mjs`, `timeskip-fork.mjs`, `artifacts.mjs`).
+     - Harness P0/P1 upgrades: SQLite FTS5 cognitive memory (`cognitive-memory.mjs`, `agent/strata-memory-mcp.mjs`), RRF workspace index (`workspace-index.mjs`), tool-markup recovery & superseded tool/browser screenshot pruning (`agent/llm-shape.mjs`), context optimizer/budget, and skill selection (`skill-selection.mjs`).
+     - Headless CDP visual browser + Bezier cursor + `captureLlmFrame` downscaling (`visual-browser.mjs`, `visual-browser-snapshot.mjs`, `visual-browser-tools.mjs`, `visual-agent-loop.mjs`, `agent/visual-browser-mcp.mjs`) + seamless `update-resume.json` state restore (`app-updater.mjs`).
+  4. **`[GUI]` Host Web UI, Liquid Glass Studio System, Models/Chat/Tasks UX & 10-Language Catalogs (`app/host/src/`, `app/host/scripts/`, `app/host/tests/`):**
+     - Architectural Liquid Glass shell & de-greened Studio controls (`liquid.css`, `app.css`, `annotation-fixes.css`, `board.css`, `audit-ui.mjs`).
+     - Chat & agent UX (`Chat.tsx`, `ComposerControls.tsx`, `ModeDuotoneIcon.tsx`, `StageChecklist.tsx`, `StatusLine.tsx`, `ReasoningBlock.tsx`, `Deliverables.tsx`, `Markdown.tsx`, `LiveBrowserPanel.tsx`, `ArtifactPanel.tsx`, `TelemetryPopover.tsx`, `FolderChip.tsx`, `UsageDashboard.tsx`, `Sidebar.tsx`, `SidebarUpdateCard.tsx`).
+     - Models & quantization curation (`NativeModels.tsx`, `VersionPicker.tsx`, `GuidedSetup.tsx`, `PcFitCard.tsx`, `native-catalog.ts` — `Inkling-2-Mini` top-3 + dropdown, `Qwen3.6-35B-A3B` + `Ornith` finetune, `Hy4-Flash` `SQ-128` first) and Tasks Board/Schedule polish (`Tasks.tsx`, `TaskBoard.tsx`).
+     - Complete 10-language catalog sync (`locales/*.json` and `locales/gtui-*.json` for `en`, `zh`, `ja`, `de`, `fr`, `es`, `ru`, `pt`, `ko`, `he` — `0` missing `tr()` keys, French typography clean, German formal `Sie` clean).
+- **Note before landing on `main`:** Exclude `HANDOFF.md` itself (or move any enduring architecture notes into `docs/`) if `main` should not carry branch handoff logs.
+
+### Commits Added After Section 15 (`ec2c65eca6` → `bd0655bb92`)
+
+| Commit | Area | Summary |
+| --- | --- | --- |
+| `ec2c65eca6` | `[GUI]` | Add one-click seamless update resume (`update-resume.json`, `ui-resume.ts`, `updater.rs`) and live sidebar CDP visual browser (`visual-browser*.mjs`, `LiveBrowserPanel.tsx`) |
+| `274e11105b` | `[GUI]` | Refine neutral sidebar update pill, move `Skills`/`Serving` into `More`, and polish live browser cursor |
+| `70eeac8a2a` | `[GUI]` | Polish artifact cards, fix 2D code scroll, inline stream dot, compact errors, and Bezier browser cursor |
+| `ef4e758908` | `[GUI]` | Implement P0–P3 visual audit roadmap, de-green controls, and polish all screens |
+| `b80ba34135` | `[GUI]` | Second-pass visual polish across composer, wizards, sub-dialogs, settings, and responsive layouts |
+| `29a71cda48` | `[GUI]` | Elevate interactive update card, make code copy icon-only, and unify `Settings` in `More` |
+| `849c6c15d5` | `[GUI]` | Enable full skill deletion, unify `About` engine/update UI, refine `Serving` controls, and redesign `Context` dropdown |
+| `73286687dd` | `[GUI]` | Move `Tasks` to bottom sidebar above `Monitor`, default to `Board` view, and add task deletion |
+| `918c906292` | `[GUI]` | Add sidebar-stage gutter and upgrade page headers to frosted Liquid Glass with bar shadow |
+| `a0fb0aa89f` | `[GUI]` | Implement P0/P1 harness upgrades, SQLite cognitive memory, RRF workspace index, and tool-markup recovery |
+| `b7357be0dd` | `[GUI]` | Cut RAM, VRAM, idle CPU, startup latency, and disk bloat across UI, host, Tauri shell, and packaging |
+| `02d2159d86` | `[TUI]` | Keep active plus one previous engine in `Settings -> Engine` and auto-prune older versions |
+| `7ebb1b600d` | `[GUI]` | Add live stage checklist (`StageChecklist.tsx`), mid-turn file previews, browser thumbnails, and engine-backed status line |
+| `423c54c48b` | `[GUI]` | Show folder picker on every new chat, move mid-chat folder change to top-right `...` menu, and unify new-chat activity screen |
+| `f32fad4a0b` | `[GUI]` | Redesign `Manage Models` modal and `Expert` settings layout, and refine `Inkling-2-Mini`, `Qwen3.6-35B-A3B`/`Ornith`, and `Hy4-Flash` quant lists |
+| `0f3a1755de` | `[GUI]` | Prune superseded browser screenshots (`pruneSupersededToolImages` + `captureLlmFrame`), deduplicate deliverables, and polish live chat UX |
+| `9f91850039` | `[GUI]` | Replace cramped file badge box with clean vector icon and add breathing room around inline file pills and activity rows |
+| `5a263249a6` | `[GUI]` | Streamline `Tasks` Board, add icons and plain descriptions to Chat modes, and complete 10-language translations (`tr01`–`tr37`) |
+| `dd13cebdd5` | `[GUI]` | Add `Schedule` info popover (`tr38`), default archived chat search with 7-day expiry, and unboxed animated duotone mode icons (`ModeDuotoneIcon.tsx`) |
+| `bd0655bb92` | `[GUI]` | Fix French no-break punctuation (`fr.json:s9215`), German formal `Sie` strings (`gtui-de.json`), and 4 updated source-contract tests for a 100% green `npm test` |
 
 ---
 
@@ -319,3 +368,78 @@ Documented in `app/host/docs/LIQUID_GLASS_STUDIO_REDESIGN.md` and executed acros
   - `contrast.mjs` (**100% WCAG AA PASS**) & `luminance.mjs` (**9/9 routes `ok`**).
   - `npm.cmd test`: **2456 tests | 2308 passed | 0 failed | 148 skipped**.
   - Live `Inkling-2-Mini (SQ-20)` multi-turn verification on `http://127.0.0.1:18791` using a Lighthouse canvas scene prompt + multi-file `.tsx`/`.css` architecture prompt, confirming live HTML canvas preview, syntax-highlighted `LighthouseScene.tsx` & `ocean.css` sidebar tabs on click, subtle Light/Dark `Stop` button, sidebar `Update available` card, `864px` column width, hidden old-turn stats, visible `Quote` icon, and named `"Lighthouse Architecture"` chat branching (`0` console/page errors).
+
+## 16. Seamless One-Click Update Resume & Live Sidebar Visual Browser (`ec2c65eca6`, `274e11105b`, `70eeac8a2a`)
+
+- **One-Click Seamless Update & Automatic State Restore (`updater.rs`, `app-updater.mjs`, `native-control.mjs`, `ui-resume.ts`, `SidebarUpdateCard.tsx`)**:
+  - Wired `SidebarUpdateCard` so clicking the sidebar update card checkpoints active Harness work, writes `update-resume.json` (active route, open chat ID, unsent composer drafts, scroll position, and previously loaded model + run parameters), runs the Control/App update, and automatically reloads the model, restores the exact chat/draft, and resumes paused agents on restart (`tests/seamless-update-resume.test.mjs`).
+- **Headless CDP Visual Browser & Live Sidebar Stream (`visual-browser.mjs`, `visual-browser-snapshot.mjs`, `visual-browser-tools.mjs`, `visual-agent-loop.mjs`, `visual-browser-mcp.mjs`, `LiveBrowserPanel.tsx`, `browser-view.ts`)**:
+  - Built a zero-dependency headless Chrome/Edge CDP visual browser MCP server (`strata-visual-browser`) with SSRF target validation (`validateBrowserTarget` blocking cloud metadata, internal Strata ports, and out-of-workspace `file://` URLs), numbered `@eN` interactive element ref snapshots, cubic Bezier cursor trajectories with click/scroll ripple telemetry, `browser_inspect_design` contrast/overflow/computed-style auditing, and live `1280×800` JPEG frame streaming into `LiveBrowserPanel.tsx` (`Desktop | Mobile` viewport toggle, URL bar, cursor overlay, and recent action log; `tests/visual-browser.test.mjs`).
+- **Artifact Cards, 2D Code Scroll & Inline Stream Dot (`ArtifactCard.tsx`, `ui.tsx`, `liquid.css`)**:
+  - Fixed horizontal + vertical 2D scrolling inside code blocks without clipping, refined compact `ErrorNotice` cards, and smoothed Bezier cursor interpolation in `LiveBrowserPanel.tsx`.
+
+## 17. Full-App Visual Audit Roadmaps, Frosted Glass Headers, Sidebar Tasks & Skill/Serving Polish (`ef4e758908`, `b80ba34135`, `29a71cda48`, `849c6c15d5`, `73286687dd`, `918c906292`)
+
+- **P0–P3 Full-App Visual Audit & Second-Pass Polish (`ef4e758908`, `b80ba34135`)**:
+  - Completed two full-app visual audit passes across `Chat`, `Models`, `Monitor`, `Serving`, `Skills`, `Tasks`, `Settings`, wizards, sub-dialogs, and `390×844` responsive layouts; de-greened non-CTA controls and unified spacing/typography tokens in `liquid.css`.
+- **Sidebar Hierarchy, Unified `More` Menu & Frosted Headers (`29a71cda48`, `73286687dd`, `918c906292`)**:
+  - Moved `Skills`, `Serving`, and `Settings` cleanly into `More`, placed `Tasks` in the bottom sidebar rail directly above `Monitor` (defaulting `#/tasks` to the 4-lane Kanban `Board` view, with task deletion support in `tasks.mjs` and `Tasks.tsx`), made fenced-code copy icon-only, added a dedicated sidebar-stage gutter, and upgraded `.main__head` page headers to frosted Liquid Glass with subtle bar shadow.
+- **Full Skill Deletion, Unified `About` Engine/Update Card & Redesigned `Context` Popover (`849c6c15d5`)**:
+  - Enabled deletion of any installed skill card with confirmation, unified engine + Strata update controls in `Settings -> About`, refined `Serving` sharing toggles, and redesigned `TelemetryPopover.tsx` (`Context` dropdown) into structured metric sections.
+
+## 18. Harness P0/P1 Upgrades, SQLite Cognitive Memory, RRF Workspace Index & Tool-Markup Recovery (`a0fb0aa89f`)
+
+- **SQLite FTS5 Cognitive Memory (`server/cognitive-memory.mjs`, `server/agent/strata-memory-mcp.mjs`)**:
+  - Added built-in `node:sqlite` WAL + FTS5 persistent cognitive memory (`memory_remember`, `memory_recall`, `memory_forget`) scoped safely per workspace/user profile with BM25 ranking, decay-aware scoring, and zero external npm packages.
+- **Hybrid RRF Workspace Search Index (`server/workspace-index.mjs`)**:
+  - Added incremental workspace indexing combining trigram/token lexical matching and path/symbol heuristics via Reciprocal Rank Fusion (RRF) for fast local codebase retrieval.
+- **Tool-Markup Recovery, KV Prefix Stability & Context Optimizer (`llm-shape.mjs`, `context-optimizer.mjs`, `strata-edit-recovery.mjs`, `strata-working-memory.mjs`, `skill-selection.mjs`, `terminal/serve/server.py`)**:
+  - Added automatic recovery when local models emit raw XML/JSON tool markup in assistant text (`terminal/serve/test_tool_markup_retry.py`), stabilized system/tool prompt prefixes to preserve KV cache reuse across turns, and added dynamic relevant-skill selection (`tests/harness-p0-p1.test.mjs`).
+
+## 19. Full-Stack Lightweight Resource Diet & Engine `Active + 1` Retention (`b7357be0dd`, `02d2159d86`)
+
+- **Host, UI, Tauri Shell & Python Serve Resource Diet (`b7357be0dd` — 72 files)**:
+  - **Host & Subprocesses:** Added idle visibility/activity backoff on `windows-poll.mjs`, `windows-gpu.mjs`, `monitor.mjs`, and `system-telemetry.mjs`; idle auto-close & frame ring-buffer caps on `visual-browser.mjs`; prepared-statement reuse and bounded caches in `cognitive-memory.mjs` and `workspace-index.mjs`; bounded child-process buffers in `timeskip-fork.mjs` and `agent-bridge.mjs` (`tests/lightweight-host.test.mjs`).
+  - **Frontend UI & Vite Bundle:** Lazy-loaded heavy routes/modals (`CommandPalette`, `SyntaxCode`, `KaTeX`, `PDF`), paused background polling (`Tasks`, `use-board`, `TelemetryPopover`, `native`) when `document.visibilityState === 'hidden'`, memoized markdown/code blocks, and trimmed compositor layers (`tests/lightweight-ui.test.mjs`).
+  - **Tauri Shell, Serve & Packaging:** Pointed `tauri.conf.json` `frontendDist` to `empty-dist` (avoiding duplicate bundled web assets alongside `app/host/dist`), capped `desktoplog.rs` rotation, trimmed `package_terminal.py` payload bloat, and reduced idle Python `serve/telemetry.py` overhead.
+- **Engine `Active + 1 Previous` Auto-Pruning (`02d2159d86`)**:
+  - Updated `terminal/strata_control/updater.py` (`prune_old_engines(keep_previous=1)`) and `engine_library.py` so `Settings -> Engine` retains only the active engine plus at most one rollback version and automatically prunes older multi-hundred-MB engine directories (`terminal/tests/terminal/test_diet_l2_l3.py`).
+
+## 20. Live Stage Checklist, New-Chat Folder Flow, Models/Quants Lineup & Multi-Step Screenshot Pruning (`7ebb1b600d`, `423c54c48b`, `f32fad4a0b`, `0f3a1755de`, `9f91850039`)
+
+- **Live Multi-Step Progress & Mid-Turn Deliverables (`7ebb1b600d`)**:
+  - Added `StageChecklist.tsx` + `stage-checklist.ts` (live step checklist during multi-step tool/browser turns), mid-turn `FileCard` previews, clickable historical browser thumbnails in `Deliverables.tsx`, and engine-backed prompt/generation phase readouts in `StatusLine.tsx` (`tests/chat-visual-progress.test.mjs`).
+- **New-Chat Folder Picker & Unified Activity Welcome (`423c54c48b`)**:
+  - Showed `FolderChip` above the composer on every empty new conversation (`!hasMessages`), moved mid-chat folder switching into the top-right `...` conversation menu (`ChatToolbar.tsx`) alongside an active header `.chat-folder-pill`, and unified the new-chat empty state on `UsageDashboard.tsx` (`What do we start with?`), removing the duplicate `"Hello, I’m Strata."` hero.
+- **Manage Models Modal, Expert Settings Alignment & Curated Quant Lists (`f32fad4a0b`)**:
+  - Rebuilt `.local-models-dialog` (`GuidedSetup.tsx`), aligned `Expert` settings rows/switches (`NativeModels.tsx`, `NativeSettings.tsx`, `NativeSettingsFile.tsx`), and explained `Run multiple models` (`Keep loaded models running when loading another` — side-by-side multi-instance serving when RAM + VRAM fit).
+  - Updated quantization curation in `native-catalog.ts` & `VersionPicker.tsx`:
+    - **Inkling 2 Mini:** Top 3 primary options (`SQ-20` -> `GSQ-RCO IQ3_S` -> `UD-Q4_K_XL`, without redundant `Unsloth · ` prefix) + collapsible `Other quantizations (N)` dropdown for the remaining packs.
+    - **Qwen3.6-35B-A3B:** Merged `Ornith` finetune (`Ornith · IQ4_XS`) into `Qwen3.6-35B-A3B`'s secondary quantizations while keeping `UD-Q4_K_XL` first.
+    - **Tencent Hy4-Flash:** Promoted `SQ-128` to first recommended option.
+- **Multi-Step Browser Screenshot Pruning & Deliverable/File-Pill Polish (`0f3a1755de`, `9f91850039`)**:
+  - Added `pruneSupersededToolImages(messages, 1)` in `server/agent/llm-shape.mjs` and `captureLlmFrame` (`~800px` wide, JPEG quality `62`) in `server/visual-browser.mjs` so multi-step visual browser loops send only the latest compact tool screenshot to the LLM while preserving user-uploaded chat photos and crisp `1280×800` UI frames.
+  - **Measured RTX 5070 (`Inkling-2-Mini SQ-20`) impact:** A 4-step visual browser + canvas edit turn dropped from **`31m 44s` / `56K` context tokens** (before pruning) down to **`1m 57s` / `13.9K` context tokens** (`~16×` faster end-to-end).
+  - Deduplicated `<EditedFiles>` below `FileCard` (moving `+added −removed` inline onto `FileCard`), fixed `"ran N file searches"` / `"made N edits"` grammar, pinned historical browser frame clicks (`pinnedFrameRef`), docked `.jumplatest` to `right: 28px` clear of `.response-stats`, separated multi-attempt reasoning blocks with `\n\n`, made composer mode changes sticky (`setChatDefaults({ mode })`), switched `PcFitCard` meter to remaining free memory (`free / total`), and replaced cramped inline `<>` badge boxes with a clean `13px` vector `<Icon name="file" />` and taller `:is(p, li):has(.md-code--file)` line-height (`1.86`).
+
+## 21. Tasks Info Popovers, Default Archived Chat Search + 7-Day Expiry, Duotone Mode Icons, Complete 10-Language Sync & Final Verification (`5a263249a6`, `dd13cebdd5`, `bd0655bb92`)
+
+- **Tasks Board & Schedule Header Popovers (`Tasks.tsx`, `TaskBoard.tsx`)**:
+  - Removed `'Tasks run on a model loaded on this computer. Load one in Models.'` from both `Board` and `Schedule` tabs, removed the duplicate upcoming-schedule (`upnext`) strip from `TaskBoard.tsx`, and moved both explanatory notes (`'Cards move on their own as things happen...'` on `Board` and `'Runs while Strata’s host is open...'` on `Schedule`) into hover/focus `<TasksInfoPopover>` `(i)` buttons next to the `Tasks` title.
+- **Default Archived Chat Search & 7-Day Retention (`Sidebar.tsx`, `store.ts`, `types.ts`)**:
+  - Removed the `'Include archived chats'` checkbox from the `All chats` search modal (`Sidebar.tsx`) so archived chats are searched by default (`Archived` badge shown on matches), stamped `archivedAt` on archive, and added automatic 7-day expiry pruning (`ARCHIVED_CHAT_RETENTION_MS = 7 * 86_400_000`, `splitExpiredArchivedSessions`, `pruneExpiredArchivedSessions`) on startup and every hour (`deleteChatOnServer` + `agentForget`).
+- **Unboxed Animated Duotone Mode Icons & Complete 10-Language Translations (`ModeDuotoneIcon.tsx`, `ComposerControls.tsx`, `ChatDefaultsSetting.tsx`, `locales/gtui-*.json`, `locales/fr.json`)**:
+  - Added `ModeDuotoneIcon.tsx` with custom unboxed two-layer duotone SVGs and plain-English subtitles for `Chat only`, `Ask first`, `Read only`, and `Auto`, with slow `700ms cubic-bezier(0.22, 1, 0.36, 1)` hover micro-animations on `.mode-menu-item`.
+  - Added `tr01`–`tr38` across all 10 `locales/gtui-*.json` catalogs (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ru`, `pt`, `ko`, `he`), fixed French no-break spacing on `fr.json:s9215`, and enforced formal German `Sie` across `gtui-de.json` (`0` missing `tr()` strings across the entire `src/` tree).
+  - Also evaluated external request `Burntgogi/qwen38-fn-ko-output` (CJK/Hangul token leak mitigation on Qwen3.8): requires ~90% C++/CUDA engine UTF-8 FSM logit masking + `serve/server.py` request plumbing and ~10% GUI toggle (not a GUI-only workaround).
+
+### Final Verification Matrix on `bd0655bb92` (2026-12-01)
+
+- **`npm.cmd run audit`** (`app/host`): exit `0` — `ui audit: clean` (all `--st-*` tokens resolved, `5/5` motion tokens, kit copy in sync, `27` keyframes, `25` approved materials, `40` floating surfaces, `7/7` capsules, `52/58` sprite icons, `0` native `<select>`, all CSS classes defined).
+- **`npm.cmd run typecheck`** (`app/host`): exit `0` (`tsc --noEmit`, `0` errors).
+- **`python scripts/fr_sync.py check`** (`app/host`): exit `0` (`French catalogs complete`).
+- **`npm.cmd run build`** (`app/host`): exit `0` (`vite build`, `559` modules transformed in `5.14s`).
+- **Full `npm.cmd test`** (`app/host`, `node scripts/test.mjs`): exit `0` — **`2,492` tests | `2,343` passed | `0` failed | `149` skipped** (skipped tests are gated on `STRATA_HARNESS_DIR`, `STRATA_TEST_BROWSER`, or `STRATA_TEST_PI_AI_DIR`).
+- **Python Control & Serve `pytest`** (`terminal/tests/terminal/test_diet_l2_l3.py`, `terminal/tests/terminal/test_engine_library.py`, `terminal/serve/test_tool_markup_retry.py`): exit `0` — **`43` passed, `99` subtests passed, `0` failed**.
+- **Live Sandboxed RTX 5070 + `Inkling-2-Mini SQ-20` Visual Showcase (`http://127.0.0.1:18791`)**: Verified Dark & Light chat + HTML live preview split pane, Dark & Light unboxed duotone mode menus, `Tasks` Board/Schedule `(i)` popovers, `All chats` archived search, and live CDP visual browser Bezier cursor click + contrast/overflow audit (`0` uncaught JS console errors).
+
