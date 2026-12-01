@@ -28,6 +28,7 @@ Mode C (10 GB card, 16 GB RAM budget) 5-9 tok/s.  These are the words behind SPE
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 GIB = 1 << 30
@@ -365,7 +366,8 @@ def probe_cap(exe, timeout: float = 120.0) -> float | None:
     if not exe:
         return None
     try:
-        done = subprocess.run([str(exe), "--probe-cap"], capture_output=True, text=True, errors="replace", timeout=timeout)
+        from strata_control.childenv import quiet_crash_env
+        done = subprocess.run([str(exe), "--probe-cap"], capture_output=True, text=True, errors="replace", timeout=timeout, env=quiet_crash_env(dict(os.environ)))
     except (OSError, subprocess.SubprocessError):
         return None
     got = parse_probe_cap(done.stdout) if done.returncode == 0 else {}
