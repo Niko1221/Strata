@@ -77,7 +77,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     uint32_t* Qls = reinterpret_cast<uint32_t*>((reinterpret_cast<uintptr_t>(PreRow + kPreCap) + 15) & ~static_cast<uintptr_t>(15));   // [4 kg][9 ks][MT][32 lane][4 part]
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest (see mla_fast_kernel)
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, kg = w & 3, kh = w >> 2;
     const int h0 = hb * RO;
@@ -109,6 +109,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
 
     uint32_t qh[MT][9][4], ql[MT][9][4];
     Loader<CT, kTcCS> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
 #pragma unroll
         for (int m = 0; m < MT; ++m)

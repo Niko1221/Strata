@@ -34,13 +34,16 @@ constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
 constexpr int kPreCap = 1024;     // rows of one block resolved up front (shared-memory table)
 constexpr int kR = 512, kP = 64, kW = kR + kP;
-constexpr int kMaxSplit = 64;
+constexpr int kMaxSplit = 256;       // chunks of one call (the merge kernel loops over them)
+constexpr int kDefaultSplitCap = 64;   // the automatic rule keeps this cap for reserved lengths below kLongCtx (default arithmetic unchanged)
+constexpr int kLongCtx = 65536;        // from this reserved length the automatic rule may use up to kMaxSplit chunks (big cards at 64K+: more blocks than SMs)
 __device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
 
 struct DevArgs {
     const float* q_abs; const float* q_rope;
     int64_t qa_tok, qa_head, qr_tok, qr_head;
     const void* lat; const void* scales; const void* pe;   // pe == nullptr: k_pe interleaved after c_lat in the lat row
+    const void* lat_old; int recent;                       // study switch: slots below n_kv - recent come from lat_old (fp32 caches)
     int64_t lat_stride, scale_stride, pe_stride;
     const int* page_table; int page_size; int64_t pt_tok;
     int kv_base, n_kv; const int* kv_base_dev; const int* n_kv_dev; int n_kv_dev_stride;
@@ -147,6 +150,7 @@ template <int CT, int CS = kW> struct Loader;
 template <int CS> struct Loader<0, CS> {  // f32
     static constexpr int NU = 9;  // 16 * 144 float4 / 256 threads
     float4 r[NU];
+    int old_below = 0;            // study switch (a.lat_old): rows below this come from the second cache
     __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
@@ -154,9 +158,10 @@ template <int CS> struct Loader<0, CS> {  // f32
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (pr >= 0) {
                 const float* src;
-                if (c < 128) src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
+                const void* lb = pr < old_below ? a.lat_old : a.lat;
+                if (c < 128) src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
                 else if (a.pe) src = static_cast<const float*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 128) * 4;
-                else src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
+                else src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
                 v = __ldg(reinterpret_cast<const float4*>(src));
             }
             r[u] = v;
@@ -324,7 +329,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest: the blocks of a verify batch that read the same chunk of the cache are neighbours in the launch order and share it through L2
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int h0 = hb * RM;
     const int nkv = n_kv_of(a, t);
@@ -379,6 +384,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         __syncthreads();
     }
     Loader<CT> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
         ld.issue(a, Prow, tid);
         ld.commit(Cs, tid);
@@ -654,10 +660,10 @@ __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     for (int k = 0; k < ns; ++k) M = fmaxf(M, __ldg(a.pmd + (base + k) * 2));
     float sk = neg_inf();
     if (a.sinks) { sk = __ldg(a.sinks + h); M = fmaxf(M, sk); }
-    if (tid < ns) {
-        const float mk = __ldg(a.pmd + (base + tid) * 2);
-        wsh[tid] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
-        lsh[tid] = __ldg(a.pmd + (base + tid) * 2 + 1);
+    for (int k = tid; k < ns; k += 128) {
+        const float mk = __ldg(a.pmd + (base + k) * 2);
+        wsh[k] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
+        lsh[k] = __ldg(a.pmd + (base + k) * 2 + 1);
     }
     __syncthreads();
     float L = (a.sinks && sk != neg_inf()) ? expf(sk - M) : 0.0f;
@@ -757,8 +763,8 @@ bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80
 
 // Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does ceil(units / n) units of 64 slots
 // plus a fixed cost (loading its queries, the prologue: about 0.8 of a unit); a call takes waves(n) block times, and every extra chunk adds merge traffic (0.05 of a unit).
-int pick_splits_tc(long tiles, long resident, int units) {
-    const int hi = units < kMaxSplit ? units : kMaxSplit;
+int pick_splits_tc(long tiles, long resident, int units, int cap) {
+    const int hi = units < cap ? units : cap;
     int best = 1;
     double best_cost = 1e30;
     for (int n = 1; n <= hi; ++n) {
@@ -794,14 +800,15 @@ Chosen choose(const MlaLatentArgs& a) {
     // Chunks are round-robin units of kUnit slots, so the chunk count never needs to follow the real length: it follows the reserved length
     // (graph replay) and the number of row tiles (bit_exact_per_query: as for one token), aiming at two waves of blocks.
     const int units = ceil_div(max_idx, kUnit);
+    const int cap = max_idx >= kLongCtx ? kMaxSplit : kDefaultSplitCap;   // long reserved contexts (128K / 256K): up to 256 chunks, so a card with more SMs than 2 x 64 blocks is not left idle
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else if (c.variant == kVarTcFast) {
-        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units, cap);
     } else {
         const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
         ns = static_cast<int>((target + tiles - 1) / tiles);
-        if (ns > kMaxSplit) ns = kMaxSplit;
+        if (ns > cap) ns = cap;
         if (ns > units) ns = units;
     }
     if (ns < 1) ns = 1;
@@ -882,7 +889,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     const Resolved rs = resolve_strides(a);
     d->q_abs = a.q_abs; d->q_rope = a.q_rope;
     d->qa_tok = a.qa_tok; d->qa_head = a.qa_head; d->qr_tok = a.qr_tok; d->qr_head = a.qr_head;
-    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe;
+    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe; d->lat_old = a.lat_old; d->recent = a.recent;
     d->lat_stride = rs.lat_stride; d->scale_stride = rs.scale_stride; d->pe_stride = rs.pe_stride;
     d->page_table = a.page_table; d->page_size = a.page_size; d->pt_tok = a.pt_tok;
     d->kv_base = a.kv_base; d->kv_base_dev = a.kv_base_dev; d->n_kv = a.n_kv; d->n_kv_dev = a.n_kv_dev; d->n_kv_dev_stride = a.n_kv_dev_stride;
@@ -898,9 +905,9 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
 cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_empty, float* part, float* pmd, cudaStream_t st) {
     DevArgs d;
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
-    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(ceil_div(a.n_head, c.rm), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(ceil_div(a.n_head, 16), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(ceil_div(a.n_head, 8), c.n_split, a.n_tok), st, a.use_pdl);
+    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(a.n_tok, ceil_div(a.n_head, c.rm), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 8), c.n_split), st, a.use_pdl);
     const dim3 grid(a.n_head, c.n_split, a.n_tok);
     if (a.R <= 128) return launch_generic<4>(d, grid, st, a.use_pdl);
     if (a.R <= 256) return launch_generic<8>(d, grid, st, a.use_pdl);

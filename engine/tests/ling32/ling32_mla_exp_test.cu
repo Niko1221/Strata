@@ -15,6 +15,7 @@
 #include <vector>
 
 using namespace strata::ling32::gpu;
+using strata::ling32::LatentFmt;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA error %s at %d: %s\n", #x, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
 
@@ -92,11 +93,11 @@ void run_case(const Data& d, int N, int pos0, int slab, bool also_exact_tc) {
     mla_qabs(d.dq, d.dwk, qabs, N, H, NOPE, ROPE, R, 0);
     mla_attn(qabs, d.dq, d.dcache, dpos, ctx, N, H, NOPE, ROPE, R, scale, true, 0);
     mla_out(ctx, d.dwv, d.dgate, ref, N, H, V, R, 0);
-    const size_t wsb = mla_attn_fast_workspace(N, H, NOPE, ROPE, R, pos0 + N, true, 2);
+    const size_t wsb = mla_attn_fast_workspace(N, H, NOPE, ROPE, R, pos0 + N, LatentFmt::F32, 2);
     void* ws;
     CK(cudaMalloc(&ws, wsb + 16));
     if (also_exact_tc) {
-        mla_attn_fast(qabs, d.dq, d.dcache, dpos, ctx2, N, H, NOPE, ROPE, R, scale, true, pos0 + N, 2, ws, wsb, 0);
+        mla_attn_fast(qabs, d.dq, d.dcache, dpos, ctx2, N, H, NOPE, ROPE, R, scale, LatentFmt::F32, pos0 + N, 2, ws, wsb, 0);
         mla_out(ctx2, d.dwv, d.dgate, ref2, N, H, V, R, 0);
     }
     const size_t eb = mla_exp_workspace_bytes(N, H, slab);
@@ -156,12 +157,12 @@ int main(int argc, char** argv) {
         int* dpos;
         CK(cudaMalloc(&dpos, 4));
         CK(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice));
-        const size_t wsb = mla_attn_fast_workspace(N, H, NOPE, ROPE, R, pos0 + N, true, 2);
+        const size_t wsb = mla_attn_fast_workspace(N, H, NOPE, ROPE, R, pos0 + N, LatentFmt::F32, 2);
         void* ws;
         CK(cudaMalloc(&ws, wsb + 16));
         const double t_abs = time_ms([&] {
             mla_qabs(d.dq, d.dwk, qabs, N, H, NOPE, ROPE, R, 0);
-            mla_attn_fast(qabs, d.dq, d.dcache, dpos, ctx, N, H, NOPE, ROPE, R, scale, true, pos0 + N, 2, ws, wsb, 0);
+            mla_attn_fast(qabs, d.dq, d.dcache, dpos, ctx, N, H, NOPE, ROPE, R, scale, LatentFmt::F32, pos0 + N, 2, ws, wsb, 0);
             mla_out(ctx, d.dwv, d.dgate, ref, N, H, V, R, 0);
         }, 2);
         std::printf("N=%d context=%d: absorbed exact tensor-core path (qabs + attention + out): %.2f ms\n", N, pos0 + N, t_abs);

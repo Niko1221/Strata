@@ -100,6 +100,7 @@ struct Ling32Engine::StageCtx {
     size_t S_sz = 0, hist_sz = 0;
     int n_kda = 0;
     std::vector<void*> cache;                   // per layer fp16 [max_ctx, 576] (null for KDA layers)
+    std::vector<void*> cache2;                  // study (opt.age_recent > 0): the older, rounded copy of every latent cache (fp32)
     // lookahead
     static constexpr int kRing = 6;
     float* snap[kRing] = {};
@@ -253,6 +254,11 @@ struct Ling32Engine::StageCtx {
         if (n < kCalSkip) return;
         m_ms[N] = (n == kCalSkip) ? ms : (m_ms[N] * (n - kCalSkip) + ms) / (n - kCalSkip + 1);
     }
+    // L32-LONG: the cycle times above are measured at the context of the calibration (about 60 positions).  The attention part of a verify of N rows grows with the context (N times the work of one
+    // row, measured: 256K, 5 rows = 4.75 x one row), so the table is corrected for the current position: m_slope[N] = ms per cached position of a verify of N rows, measured at two contexts when the
+    // controller is calibrated.  Zero (no correction) when the reservation is below 4096 positions or the calibration is off.
+    double m_slope[10] = {};
+    int m_cal_ctx = 64;
     int m_force_k = -1;   // calibration: the K every cycle uses
     int mtp_select_k() {
         if (m_force_k >= 0) return std::min(m_force_k, sB);
@@ -261,17 +267,21 @@ struct Ling32Engine::StageCtx {
             for (int K = 0; K <= sB; ++K)
                 if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
         const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
-        double best = 1.0, prod = 1.0, toks = 1.0;
+        const double dctx = std::max(0, E.pos_ - m_cal_ctx);   // positions beyond the calibration context
+        const double base1 = cal ? m_ms[1] + m_slope[1] * dctx : 1.0;
+        double best = 1.0, prod = 1.0, toks = 1.0, cost1 = 1.0;
         int bk = 0;
         for (int K = 1; K <= sB; ++K) {
             prod *= m_alpha[K - 1];
             toks += prod;
-            const double cost = cal && m_ms[K + 1] > 0 ? m_ms[K + 1] / m_ms[1] : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
+            const double cost = cal && m_ms[K + 1] > 0 ? (m_ms[K + 1] + m_slope[K + 1] * dctx) / base1 : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
+            if (K == 1) cost1 = cost;
             const double sp_up = toks / cost;
             if (sp_up > best) { best = sp_up; bk = K; }
         }
-        if (bk == 0) {   // plain decode steps carry no acceptance information: probe now and then
-            if (++m_probe >= 12) { m_probe = 0; return 1; }
+        if (bk == 0) {   // plain decode steps carry no acceptance information: probe now and then, rarely enough that the probes (cost1 - 1 extra plain steps each) cost at most ~1 %
+            const int every = std::max(12, static_cast<int>(std::ceil(100.0 * std::max(0.0, cost1 - 1.0))));
+            if (++m_probe >= every) { m_probe = 0; return 1; }
         } else m_probe = 0;
         return bk;
     }
@@ -345,13 +355,14 @@ struct Ling32Engine::StageCtx {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
+        if (o.latent == LatentFmt::Q8 && o.mla_kernel <= 0) { err = "the Q8 latent cache needs the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
         if (o.mla_kernel > 0) {
-            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_kernel);
-            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_prefill_kernel));
+            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_kernel);
+            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
 #if defined(STRATA_USE_HIP)
-        if (o.mla_hipx && o.latent_fp32 && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+        if (o.mla_hipx && o.latent == LatentFmt::F32 && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
             hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
             if (!cu(cudaMalloc(&hx_ws, hx_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
             hx_wk.assign(c.n_layers, nullptr);
@@ -366,7 +377,7 @@ struct Ling32Engine::StageCtx {
             cudaStreamSynchronize(st);
         }
 #else
-        if (o.mla_expanded && o.latent_fp32 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+        if (o.mla_expanded && o.latent == LatentFmt::F32 && o.age_recent == 0 && gpu::mla_exp_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
             mla_exp_ws_bytes = gpu::mla_exp_workspace_bytes(static_cast<int>(N), c.H, o.mla_exp_slab);
             if (!cu(cudaMalloc(&mla_exp_ws, mla_exp_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
         }
@@ -385,7 +396,7 @@ struct Ling32Engine::StageCtx {
         int k = 0;
         for (int il = layer_first; il < layer_last; ++il) {
             if (c.is_mla(il)) {
-                if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (latent cache)", err)) return false;
+                if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
             } else {
                 S[il] = S_pool + S_sz * k;
                 hist[il] = hist_pool + hist_sz * k;
@@ -394,7 +405,13 @@ struct Ling32Engine::StageCtx {
         }
         if (m.mtp.loaded && layer_last == c.n_layers) {   // the MTP layer's own latent cache (cache[n_layers]); its buffers come with spec_init(mtp)
             cache.resize(c.n_layers + 1, nullptr);
-            if (!cu(cudaMalloc(&cache[c.n_layers], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (MTP latent cache)", err)) return false;
+            if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
+        }
+        if (o.age_recent > 0) {   // study: the second (rounded) cache of every MLA layer
+            if (o.latent != LatentFmt::F32) { err = "--age-mix needs the fp32 latent cache (the older copy is an emulation)"; return false; }
+            cache2.assign(cache.size(), nullptr);
+            for (size_t il = 0; il < cache.size(); ++il)
+                if (cache[il] && !cu(cudaMalloc(&cache2[il], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (older latent cache)", err)) return false;
         }
         // MoE routing capture for the lookahead statistics
         h_ridx.assign(c.n_layers, nullptr);
@@ -452,11 +469,17 @@ struct Ling32Engine::StageCtx {
         cudaDeviceSynchronize();
     }
 
+    void zero_cache() {   // L32-LONG: every latent cache zeroed (fake_context)
+        for (auto* p : cache) if (p) cudaMemset(p, 0, latent_layer_bytes(E.opt.latent, E.opt.max_ctx, c.kv_lora, c.rope));
+        cudaDeviceSynchronize();
+    }
+
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
         f(mla_exp_ws); f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
+        for (auto*& p : cache2) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
         graphs.clear();
@@ -542,10 +565,12 @@ struct Ling32Engine::StageCtx {
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
         mark(L_MLA_PROJ);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st,
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.age_recent > 0 ? 0 : E.opt.emul_lat, E.opt.age_recent > 0 ? 0 : E.opt.emul_pe, E.opt.rope_fp32, st,
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
+        if (E.opt.age_recent > 0)
+            gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
 #if defined(STRATA_USE_HIP)
-        if (hx_ws && N > E.opt.kda_seq_max_n && il < c.n_layers && hx_wk[il] && E.opt.latent_fp32 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
+        if (hx_ws && N > E.opt.kda_seq_max_n && il < c.n_layers && hx_wk[il] && E.opt.latent == LatentFmt::F32 && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
             gpu::mla_exph_prefill(q, static_cast<const float*>(cache[il]), W, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
             mark(L_MLA_ATT);
             Act o = make_act(av, N, H * c.vhead, false, 0);
@@ -554,7 +579,7 @@ struct Ling32Engine::StageCtx {
             return;
         }
 #else
-        if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
+        if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && E.opt.age_recent == 0 && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
             gpu::mla_exp_prefill(q, static_cast<const float*>(cache[il]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
                                  E.opt.mla_exp_slab, st);
             mark(L_MLA_ATT);
@@ -566,10 +591,11 @@ struct Ling32Engine::StageCtx {
 #endif
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
-            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, E.opt.max_ctx,
-                               (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
+            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
+                               (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st,
+                               E.opt.age_recent > 0 ? cache2[il] : nullptr, E.opt.age_recent);
         else
-            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
+            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent == LatentFmt::F32, st);
         mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);
@@ -968,6 +994,18 @@ void Ling32Engine::destroy() {
         delete p_;
         p_ = nullptr;
     }
+}
+
+// Decode-cost studies at a context nobody wants to prefill (256K on a 100 tok/s prefill box): an empty KDA state, all-zero latent caches and the position set to n.  The attention reads
+// the same bytes and runs the same kernels as at a real position n; the values are zeros (uniform softmax), so this measures cost, never quality.
+void Ling32Engine::fake_context(int n) {
+    reset();
+    if (p_)
+        for (auto& sp : p_->stages) {
+            gpu::DeviceGuard dg(sp->device);
+            sp->zero_cache();
+        }
+    pos_ = ckpt_pos_ = n;
 }
 
 void Ling32Engine::reset() {
@@ -1438,6 +1476,31 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
         if (!ok) { I.m_force_k = -1; return false; }
     }
     I.m_force_k = -1;
+    // the growth of a verify with the context: N rows at a small and at a large position (zeroed caches: cost only), ms per cached position
+    for (int n = 0; n < 10; ++n) I.m_slope[n] = 0.0;
+    I.m_cal_ctx = 64;
+    const int c1 = 128, c2 = std::min(opt.max_ctx - 64, 32768);
+    if (I.sp.mtp_calibrate && c2 >= 4096) {
+        std::vector<int> ids(16, 1000);
+        auto time_n = [&](int N, int ctx, double& ms) {
+            double best = 1e30;
+            for (int rep = 0; rep < 4; ++rep) {
+                fake_context(ctx);
+                std::vector<float> lg;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!forward(ids.data(), N, N, &lg, err)) return false;
+                const double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (rep > 0) best = std::min(best, d);   // the first run captures the graph
+            }
+            ms = best;
+            return true;
+        };
+        for (int n = 1; n <= I.sB + 1 && n <= 9; ++n) {
+            double a1 = 0, a2 = 0;
+            if (!time_n(n, c1, a1) || !time_n(n, c2, a2)) return false;
+            I.m_slope[n] = std::max(0.0, (a2 - a1) / static_cast<double>(c2 - c1));
+        }
+    }
     reset();
     sstats_ = SpecStats{};
     for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
