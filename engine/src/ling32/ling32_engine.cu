@@ -721,7 +721,8 @@ struct Ling32Engine::StageCtx {
             if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids_sp + t0, n, xs + static_cast<size_t>(t0) * D, st);
         }
         mark(L_EMBED);
-        for (int il = layer_first; il < layer_last; ++il)
+        for (int il = layer_first; il < layer_last; ++il) {
+            if (E.provider_ && c.is_moe(il)) E.provider_->layer_hint(il, N, true);   // the experts of the layer that starts now: its attention / KDA part runs while they travel
             for (int s = 0; s < ns; ++s) {
                 const int t0 = s * sub, n = std::min(sub, N - t0);
                 x = xs + static_cast<size_t>(t0) * D;
@@ -731,6 +732,7 @@ struct Ling32Engine::StageCtx {
                 layer(il, n, pos0 + t0);
                 h_ready = false;
             }
+        }
         x = x_save;
         d_pos = dpos_save;
         span_n = 0;

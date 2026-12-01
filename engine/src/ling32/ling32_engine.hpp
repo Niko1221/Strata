@@ -145,7 +145,7 @@ public:
         // the forward() boundaries (the store counts tokens, and drops predictions of an earlier forward)
         // layer-major prefill (forward_span): called once per layer, right after the staging of layer il - 1 was enqueued, with the next MoE layer il and the number of tokens of the span; the provider may
         // start moving its experts (nearly all of them are used by a span) while layer il - 1 computes.  Must not slow the demand copies.
-        virtual void layer_hint(int /*il*/, int /*n_tokens*/) {}
+        virtual void layer_hint(int /*il*/, int /*n_tokens*/, bool /*prev_done*/ = false) {}   // prev_done: every sub-chunk of layer il - 1 has run (its experts are dead for this span)
         virtual void begin_forward(int /*n_tokens*/) {}
         virtual void end_forward() {}
         // CPU co-execution of cold misses (L32-TIER; float activations only, single-token layers).  cpu_pending() after prepare(): some pairs of this layer are computed on the CPU, whose table entry

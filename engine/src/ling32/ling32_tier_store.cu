@@ -159,7 +159,7 @@ struct ExpertStore::Impl {
     std::vector<int> item_of_eid;
 
     // prefetch
-    struct Req { int fwd, il, k, n; std::vector<int> ranked; bool full = false; };   // full: a layer-major span hint (layer_hint): every non-resident expert of layer il
+    struct Req { int fwd, il, k, n; std::vector<int> ranked; bool full = false; int evict_below = 0; };   // full: a layer-major span hint (layer_hint): every non-resident expert of layer il
     bool spin_sync = false;                          // STRATA_L32_TIER_SPIN=1: the per-layer wait spins
     cudaEvent_t route_ev = nullptr;
     int pf_lead = 2;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
@@ -1106,7 +1106,7 @@ struct ExpertStore::Impl {
                 if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                 const bool in_host = off >= vp && off + bytes <= vp + rp;
                 if (in_host) {
-                    const int ds = alloc_dyn(false, 0, nullptr, cur_layer);
+                    const int ds = alloc_dyn(false, 0, nullptr, r.evict_below);
                     if (ds < 0) { ++S.pf_no_slot; break; }
                     Dyn& d = dyn[static_cast<size_t>(ds)];
                     d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
@@ -1149,7 +1149,7 @@ struct ExpertStore::Impl {
     }
 
     // the engine's hook (forward_span): layer `il` is the next layer of the span that will run
-    void layer_hint(int il, int n_tokens) {
+    void layer_hint(int il, int n_tokens, bool prev_done) {
         if (il < first_k || il - first_k >= n_moe || n_tokens < so.prefill_min_batch || span_hint_off) return;
         Req r;
         {
@@ -1158,6 +1158,7 @@ struct ExpertStore::Impl {
             ++S.pf_requests;
         }
         r.il = il; r.k = 0; r.n = n_tokens; r.full = true;
+        r.evict_below = prev_done ? il : il - 1;   // slots of layers below this one are dead for the span (the running layer il - 1 keeps its experts for its later sub-chunks)
         {
             std::lock_guard<std::mutex> ql(qmu);
             queue.push_back(std::move(r));
@@ -1315,7 +1316,7 @@ void ExpertStore::set_turbo(bool on) { std::lock_guard<std::mutex> lk(p_->mu); p
 void ExpertStore::set_route_buffers(float* d_rw, float* d_ye) { p_->d_rw_route = d_rw; p_->d_ye_route = d_ye; }
 void ExpertStore::set_cpu(int n) { std::lock_guard<std::mutex> lk(p_->mu); p_->cpu_max = std::max(0, std::min(n, p_->cpu_cap)); }
 const uint8_t* const* ExpertStore::next_pass(int j, void* stream) { return p_->next_pass(j, stream); }
-void ExpertStore::layer_hint(int il, int n) { p_->layer_hint(il, n); }
+void ExpertStore::layer_hint(int il, int n, bool prev_done) { p_->layer_hint(il, n, prev_done); }
 void ExpertStore::set_span_hint(bool on) { std::lock_guard<std::mutex> lk(p_->mu); p_->span_hint_off = !on; }
 void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
 void ExpertStore::end_forward() { p_->end_forward(); }

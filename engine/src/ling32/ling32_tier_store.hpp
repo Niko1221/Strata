@@ -47,7 +47,7 @@ public:
     void cpu_after_gu(void* stream) override;
     void cpu_after_act(void* stream) override;
     void cpu_before_combine(void* stream) override;
-    void layer_hint(int il, int n_tokens) override;
+    void layer_hint(int il, int n_tokens, bool prev_done = false) override;
     void set_span_hint(bool on);      // run-time switch of the layer-major next-layer hint (A/B in one process)
     void begin_forward(int n_tokens) override;
     void end_forward() override;
