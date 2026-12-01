@@ -13,11 +13,13 @@
 //       prompt + the first `tf` of cont_ids (decode steps one token at a time) and the greedy continuation, written to DIR/<id>.tf.bin / <id>.gen.json.
 #include "strata/ling32/ling32_file.hpp"
 #include "strata/ling32/ling32_selfcheck.hpp"
+#include "strata/ling32/ling32_vision.hpp"
 #include "strata/ling32/ling32_tier_planner.hpp"
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
 #include "ling32_serve.hpp"
+#include "ling32_vision_run.hpp"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -44,6 +46,8 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <memory>
+#include <thread>
 
 using namespace strata::ling32;
 
@@ -83,7 +87,7 @@ int cmd_info_kv(const std::string& file) {
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const bool dfly = f.man().find("model.dfly.fc_proj.weight") != nullptr && f.man().find2("dfly_screen_head.weight") != nullptr;
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=0 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=%s images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V, dfly ? "dfly" : "none");
     return 0;
 }
 
@@ -161,6 +165,10 @@ struct RunOpts {
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
     std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
+    VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-idle S --vision-threads N --newline-id N (pictures: the prompt's <|image_pad|> placeholders)
+    double vision_hold = 0;  // --vision-hold S: after generating, wait S seconds and report the GPU memory (shows the idle unload of the GPU encoder)
+    std::string vision_dump; // --vision-dump FILE: the picture embeddings (float32 [rows][2560], all pictures) are written there
+    std::string mm_runs;     // --mm-runs FILE: many prompts (with or without pictures) in one process, see run_mm_batch
     // speculative decoding with the DFly drafter
     bool spec = false;                  // --spec dfly
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
@@ -519,6 +527,8 @@ int cmd_run(const RunOpts& o) {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
+        if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(tot)[0] == 'g')))
+            fr = fr > (1600ull << 20) ? fr - (1600ull << 20) : 0;   // the GPU picture encoder (829 MiB of weights + the activations of one picture) is not the planner's to give to experts
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
@@ -541,6 +551,8 @@ int cmd_run(const RunOpts& o) {
     lo.load_dfly = o.spec;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
+    if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
+        lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
@@ -595,6 +607,13 @@ int cmd_run(const RunOpts& o) {
                 o.clamp_after ? "after" : "before");
     const int V = f.cfg().V;
     Sampler S(o);
+    if (!o.mm_runs.empty()) {
+        VisionRunOpts vo = o.vis;
+        vo.device = o.device;
+        const int rc = run_mm_batch(E, o.mm_runs, vo, o.chunk, f.cfg().D, err);
+        if (rc) std::fprintf(stderr, "strata-ling32: %s\n", err.c_str());
+        return rc;
+    }
     if (o.serve) {   // the line protocol of serve (Python): INFO / READY, then GEN / STOP / QUIT
         ServeCfg sc;
         sc.max_ctx = o.ctx;
@@ -630,6 +649,17 @@ int cmd_run(const RunOpts& o) {
             };
         }
 #endif
+        std::unique_ptr<VisionRun> serve_vr;   // pictures in requests (image=<path> keys): the encoder lives as long as the server (idle unload of the GPU weights)
+        if (!o.vis.file.empty()) {
+            VisionRunOpts vo = o.vis;
+            vo.device = o.device;
+            vo.images.clear();
+            serve_vr.reset(new VisionRun(vo));
+            if (!serve_vr->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            std::fprintf(stderr, "[vision] picture encoder: %s (idle unload %.0f s)\n", serve_vr->backend().c_str(), vo.idle_s);
+            sc.vision = serve_vr.get();
+            sc.vopts = vo;
+        }
         return ling32_serve(E, sc);
     }
     // the speculative parameters of a run: the command line, overridden by one entry of --spec-sweep ("tap=in,ctx=0,cut=0.3,rerank=0,block=4,label=x")
@@ -951,6 +981,25 @@ int cmd_run(const RunOpts& o) {
         ids = parse_ids(ss.str());
     }
     if (ids.empty()) { std::fprintf(stderr, "strata-ling32: no token ids (--ids or --tokens)\n"); return 2; }
+    const bool mm_run = !o.vis.images.empty();
+    std::unique_ptr<VisionRun> vrun;
+    MmPrompt mmp;
+    if (mm_run) {
+        if (o.invariance > 0) { std::fprintf(stderr, "strata-ling32: --invariance does not take pictures\n"); return 2; }
+        VisionRunOpts vo = o.vis;
+        vo.device = o.device;
+        vrun.reset(new VisionRun(vo));
+        if (!vrun->init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("pictures: %zu, encoder: %s (%s)\n", vo.images.size(), vrun->backend().c_str(), vo.backend.c_str());
+        const double tv = now_s();
+        if (!build_mm_prompt(*vrun, vo, ids, f.cfg().D, mmp, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::printf("prompt with pictures: %zu tokens (%zu picture rows), rope delta %d, pictures ready in %.2f s\n", mmp.ids.size(), mmp.emb.size() / static_cast<size_t>(f.cfg().D), mmp.pos.delta, now_s() - tv);
+        if (!o.vision_dump.empty()) {
+            std::ofstream df(o.vision_dump, std::ios::binary);
+            df.write(reinterpret_cast<const char*>(mmp.emb.data()), static_cast<std::streamsize>(mmp.emb.size() * 4));
+        }
+        ids = mmp.ids;
+    }
     if (o.invariance > 0) {
         const int K = o.invariance, T = static_cast<int>(ids.size());
         if (T <= K) { std::fprintf(stderr, "strata-ling32: --invariance K needs more than K ids\n"); return 2; }
@@ -1078,7 +1127,7 @@ int cmd_run(const RunOpts& o) {
     E.reset();
     std::vector<float> last;
     const double tp = now_s();
-    if (!prefill(E, o, ids, nullptr, &last, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (!(mm_run ? prefill_mm(E, o.chunk, mmp, &last, err) : prefill(E, o, ids, nullptr, &last, err))) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const double t_pre = now_s() - tp;
     std::printf("prefill: %zu tokens in %.2f s (%.0f tok/s)\n", ids.size(), t_pre, ids.size() / std::max(1e-9, t_pre));
     if (!o.layer_out.empty()) {   // the residual after each layer at the last prompt position (the last chunk's captures)
@@ -1104,6 +1153,17 @@ int cmd_run(const RunOpts& o) {
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
     if (o.lookahead) print_lookahead(E, f.cfg(), o.lookahead_json);
+    if (mm_run && o.vision_hold > 0 && vrun->gpu()) {   // memory behaviour of the GPU encoder: its weights are freed after the idle time
+        size_t f0 = 0, t0m = 0;
+        cudaMemGetInfo(&f0, &t0m);
+        std::printf("vision hold: GPU encoder %s, %.0f MiB held by it, free %.0f MiB\n", vrun->gpu()->loaded() ? "loaded" : "unloaded", vrun->gpu()->device_bytes() / 1048576.0, f0 / 1048576.0);
+        const double th = now_s();
+        while (now_s() - th < o.vision_hold && vrun->gpu()->loaded()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        size_t f1 = 0;
+        cudaMemGetInfo(&f1, &t0m);
+        std::printf("vision hold: after %.1f s the GPU encoder is %s (unload count %d), free %.0f MiB (%+.0f MiB)\n", now_s() - th, vrun->gpu()->loaded() ? "still loaded" : "unloaded", vrun->gpu()->unload_count(),
+                    f1 / 1048576.0, (static_cast<double>(f1) - static_cast<double>(f0)) / 1048576.0);
+    }
     if (store) {
         std::printf("%s\n", store->report().c_str());
         size_t fr2 = 0, tot2 = 0;
@@ -1120,6 +1180,58 @@ int cmd_run(const RunOpts&) {
 }
 #endif
 
+// strata-ling32 --vision-encode VISION.strata IMAGE [IMAGE ...] [--vision-device auto|cpu|gpu] [--device N] [--vision-threads N] [--out FILE] : picture -> embeddings, no language model loaded
+int cmd_vision_encode(int argc, char** argv) {
+    VisionRunOpts vo;
+    vo.file = argv[2];
+    std::string out;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--vision-device") vo.backend = nx();
+        else if (a == "--device") vo.device = std::atoi(nx().c_str());
+        else if (a == "--vision-threads") vo.threads = std::atoi(nx().c_str());
+        else if (a == "--out") out = nx();
+        else vo.images.push_back(a);
+    }
+    std::string err;
+    std::ofstream of;
+    if (!out.empty()) of.open(out, std::ios::binary);
+#ifdef LING32_HAVE_CUDA
+    VisionRun vr(vo);
+    if (!vr.init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("encoder: %s\n", vr.backend().c_str());
+    const VisionCfg c = vr.cfg();
+#else
+    if (vo.backend == "gpu") { std::fprintf(stderr, "strata-ling32: this build has no CUDA\n"); return 1; }
+    VisionWeights W;
+    if (!W.load(vo.file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    const VisionCfg c = W.c;
+    std::printf("encoder: cpu\n");
+#endif
+    for (const std::string& img : vo.images) {
+        PreparedImage im;
+        if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        std::vector<float> e;
+        const double t0 = now_s();
+#ifdef LING32_HAVE_CUDA
+        if (!vr.encode(im, e, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+#else
+        if (!vision_encode_cpu(W, im, e, err, vo.threads)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+#endif
+        double ss = 0;
+        size_t bad = 0;
+        for (float v : e) { ss += static_cast<double>(v) * v; bad += !std::isfinite(v); }
+        std::printf("%s: %dx%d -> grid %dx%d, %d embeddings x %d, rms %.5f, non-finite %zu, %.0f ms\n", img.c_str(), im.w, im.h, im.gh, im.gw, im.tokens(), c.out_dim, std::sqrt(ss / std::max<size_t>(1, e.size())), bad,
+                    (now_s() - t0) * 1000.0);
+#ifdef LING32_HAVE_CUDA
+        if (vr.gpu()) std::printf("   gpu memory: weights %.0f MiB resident, activations of this picture %.0f MiB (allocated for the call, freed after it)\n", vr.gpu_stats().weight_bytes / 1048576.0, vr.gpu_stats().scratch_bytes / 1048576.0);
+#endif
+        if (of) of.write(reinterpret_cast<const char*>(e.data()), static_cast<std::streamsize>(e.size() * 4));
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1127,6 +1239,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
+    if (argc >= 4 && !std::strcmp(argv[1], "--vision-encode")) return cmd_vision_encode(argc, argv);
     RunOpts o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1184,6 +1297,16 @@ int main(int argc, char** argv) {
         else if (a == "--hw-ram-gib") o.hw_ram_gib = std::atof(nx().c_str());
         else if (a == "--kda") o.kda_seq = nx() == "seq";
         else if (a == "--no-selfcheck") o.selfcheck = false;
+        else if (a == "--vision") o.vis.file = nx();
+        else if (a == "--image") o.vis.images.push_back(nx());
+        else if (a == "--vision-device") o.vis.backend = nx();
+        else if (a == "--vision-idle") o.vis.idle_s = std::atof(nx().c_str());
+        else if (a == "--vision-threads") o.vis.threads = std::atoi(nx().c_str());
+        else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") o.vis.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--vision-hold") o.vision_hold = std::atof(nx().c_str());
+        else if (a == "--vision-dump") o.vision_dump = nx();
+        else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
@@ -1217,7 +1340,7 @@ int main(int argc, char** argv) {
     }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && !o.serve)) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && !o.serve && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"
