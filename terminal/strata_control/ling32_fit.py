@@ -270,14 +270,25 @@ def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: f
     return {"device": "cpu", "vram_bytes": 0, "host_bytes": VISION_CPU_HOST_BYTES}
 
 
-def mtp_wanted(word: str | None, *, default_on: bool = False) -> bool:
+#: A discrete card of this many GiB or less starts without the MTP sidecar by default: the file takes room the expert pool needs there (owner, 2026-12-01).  A machine with one memory pool
+#: (a Strix, a Spark, a Mac) is not a "12 GB card" and keeps it.
+MTP_SMALL_CARD_GIB = 12.0
+
+
+def mtp_small_card(vram_gib: float | None, unified: bool = False) -> bool:
+    """Is this a discrete card of 12 GB or less (its memory known and not one shared pool)."""
+    return (not unified) and vram_gib is not None and 0 < float(vram_gib) <= MTP_SMALL_CARD_GIB
+
+
+def mtp_wanted(word: str | None, *, default_on: bool = False, vram_gib: float | None = None, unified: bool = False) -> bool:
     """Is the MTP sidecar in this start.  `--mtp on` / `--mtp off` (`word`) are the person's and win.  Nothing said: the family default (`ling32_family.DEFAULT_MTP`, passed as `default_on`): ON in
-    EVERY tier when the sidecar is there.  The planner counts the sidecar's memory in every tier (`plan(mtp=True)`)."""
+    every tier when the sidecar is there, EXCEPT on a discrete card of 12 GB or less (`mtp_small_card`), where it is off by default.  The planner counts the sidecar's memory only when this is
+    True (`plan(mtp=...)`), so a small card's expert pool gets the room back."""
     if word == "on":
         return True
     if word == "off":
         return False
-    return bool(default_on)
+    return bool(default_on) and not mtp_small_card(vram_gib, unified)
 
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
@@ -365,6 +376,7 @@ def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gi
 
 MTP_NOTE = ("MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same. It is on by "
             "default; it adds a small file (next to the model) and a little cache to graphics memory, and --mtp off turns it off.")
+MTP_SMALL_CARD_NOTE = ("A card of 12 GB or less starts without MTP by default: its sidecar takes memory the experts need there. --mtp on starts with it anyway, --mtp off is the default here.")
 MTP_NOTE_TIERED = ("MTP in tier B or C: it drafts several tokens per step and the model checks them in one pass; the engine's controller falls back to one draft by itself when that does not pay. "
                    "--mtp off turns it off.")
 TURBO_SSD_NOTE = ("--turbo-ssd: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts already in memory cover enough of the routing "

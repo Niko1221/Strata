@@ -39,10 +39,11 @@ THINKING = ("off", "on")
 DEFAULT_THINKING = "off"
 #: The MTP sidecar (L32-MTP): the upstream model's own multi-token-prediction layer (layer 42), re-encoded with Strata's codecs, as a second small `.strata` file next to the model.  The
 #: engine drafts with it (`--mtp FILE --spec mtp --spec-adaptive`, INFO `spec=mtp`) and verifies in one batch: greedy output is identical to a plain run (16 of 16 golden prompts, K = 1..4
-#: and adaptive); the sampling gate passed.  ON by default in EVERY tier (the owner, 2026-12-01), in the default download set; `--mtp off` turns it off.  The planner counts the sidecar's memory
-#: in every tier.  No speed figure is written into any text of the launcher: the measurements are still moving.
+#: and adaptive); the sampling gate passed.  ON by default in every tier (the owner, 2026-12-01), in the default download set; `--mtp off` turns it off.  EXCEPT on a discrete card of 12 GB or less
+#: (`ling32_fit.mtp_small_card`): there it is off by default and not downloaded or counted, because the file takes room the expert pool needs; `--mtp on` still forces it.  The planner counts the
+#: sidecar's memory whenever it is on.  No speed figure is written into any text of the launcher: the measurements are still moving.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
-DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier (ling32_fit.mtp_wanted); `--mtp off` always turns it off
+DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier except a discrete card of 12 GB or less (ling32_fit.mtp_wanted); `--mtp off` always turns it off
 MTP_MODES = ("on", "off")
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.

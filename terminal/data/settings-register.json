@@ -58558,8 +58558,8 @@
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on in every tier",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there; `--mtp off` turns it off. The planner counts the sidecar's memory in every tier",
+   "default": "on, except off on a discrete card of 12 GB or less",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there, EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner (a machine with one shared memory pool, such as a Strix, a Spark or a Mac, keeps it on). `--mtp on` forces it, `--mtp off` always turns it off",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
@@ -58594,7 +58594,7 @@
    "kind": "engine-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on in every tier",
+   "default": "on (off on a card of 12 GB or less)",
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
     "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""

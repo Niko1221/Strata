@@ -301,6 +301,16 @@ class Mtp(unittest.TestCase):
             self.assertIn("multi-token", text(vram, ram, mtp="on"))
             self.assertNotIn("multi-token", text(vram, ram, mtp="off"))
 
+    def test_a_card_of_12_gb_or_less_says_why_when_mtp_is_asked_for(self):
+        text = lambda vram, **kw: " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", **kw), vram_gb=vram, ram_gb=64))
+        self.assertIn(ling32_fit.MTP_SMALL_CARD_NOTE, text(8, mtp="on"))
+        self.assertIn(ling32_fit.MTP_SMALL_CARD_NOTE, text(12, mtp="on"))
+        self.assertNotIn(ling32_fit.MTP_SMALL_CARD_NOTE, text(16, mtp="on"))
+        for vram in (8, 12, 16, 96):
+            self.assertNotIn("multi-token", text(vram))                                   # nothing said: no MTP text at all
+            self.assertNotIn("multi-token", text(vram, mtp="off"))
+        self.assertNotIn(ling32_fit.MTP_SMALL_CARD_NOTE, " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=8, ram_gb=64, unified=True)))
+
     def test_the_planner_counts_it_from_the_settings(self):
         with_mtp = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=24, ram_gb=64)
         self.assertTrue(with_mtp)

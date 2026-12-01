@@ -353,3 +353,36 @@ def test_mtp_costs_a_machine_at_the_edge_its_tier_and_the_plan_says_so():
     """A 90 GB card with 128 GB RAM is tier A without the sidecar; with it (1.7 GB more on the card) the plan is tier B: the plan still counts it, and the person sees the tier it gets."""
     assert F.plan(90, 128, **KW)["tier"] == "A" and F.plan(90, 128, mtp=True, **KW)["tier"] == "B"
     assert F.advise(90, 128, mtp=True, **KW)["tier"] == "B"
+
+
+# ---- the small-card rule (owner, 2026-12-01): "switch off MTP automatically at 12 GB and below cards": a discrete card of 12 GB or less starts without it by default
+
+@pytest.mark.parametrize("vram, want", [(6, False), (8, False), (11.9, False), (12, False), (12.5, True), (16, True), (24, True), (32, True), (96, True), (None, True)])
+def test_mtp_default_by_card_size(vram, want):
+    assert F.mtp_wanted(None, default_on=True, vram_gib=vram) is want
+    assert F.mtp_wanted("on", default_on=True, vram_gib=vram) is True                    # --mtp on still forces it
+    assert F.mtp_wanted("off", default_on=True, vram_gib=vram) is False                  # --mtp off always wins
+    assert F.mtp_wanted(None, default_on=False, vram_gib=vram) is False                  # the family constant stays the one switch
+
+
+@pytest.mark.parametrize("vram", [4, 8, 12, 16, 96, None])
+def test_a_shared_memory_pool_is_not_a_12_gb_card(vram):
+    """A Strix, a Spark or a Mac (one memory pool) keeps MTP on whatever number its card memory shows."""
+    assert F.mtp_wanted(None, default_on=True, vram_gib=vram, unified=True) is True
+    assert F.mtp_small_card(vram, unified=True) is False
+
+
+def test_the_planner_gives_a_small_card_the_room_back_when_mtp_is_off():
+    off = F.plan(8, 64, mtp=F.mtp_wanted(None, default_on=True, vram_gib=8), **KW)
+    forced = F.plan(8, 64, mtp=F.mtp_wanted("on", default_on=True, vram_gib=8), **KW)
+    assert off["mtp"]["on"] is False and forced["mtp"]["on"] is True
+    assert off["vram_ranks"] >= forced["vram_ranks"] and off["vram_fixed"] < forced["vram_fixed"]      # no sidecar counted: the pool is bigger
+    assert F.advise(8, 64, mtp=False)["download_gb"] < F.advise(8, 64, mtp=True)["download_gb"]         # and it is not part of the download
+    assert F.plan(16, 64, mtp=F.mtp_wanted(None, default_on=True, vram_gib=16), **KW)["mtp"]["on"] is True
+
+
+def test_the_small_card_note_says_why_and_has_no_figure_but_the_limit():
+    import re
+    assert "12 GB or less" in F.MTP_SMALL_CARD_NOTE and "--mtp on" in F.MTP_SMALL_CARD_NOTE
+    assert not re.search(r"\d+(\.\d+)?\s*(%|percent|times|tok/s)", F.MTP_SMALL_CARD_NOTE)
+

@@ -10696,9 +10696,9 @@ def ling32_mtp_choice(a) -> str | None:
     return word if word in ling32_family.MTP_MODES else None
 
 
-def ling32_mtp_wanted(a) -> bool:
-    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (on, in every tier)."""
-    return ling32_fit.mtp_wanted(ling32_mtp_choice(a), default_on=ling32_family.DEFAULT_MTP)
+def ling32_mtp_wanted(a, vram_gib=None, unified: bool = False) -> bool:
+    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (on in every tier) except on a discrete card of 12 GB or less."""
+    return ling32_fit.mtp_wanted(ling32_mtp_choice(a), default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified)
 
 
 def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extra_dirs=()) -> Path | None:
@@ -10768,7 +10768,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     files = ling32_family.files_of(vision=False, mtp=False)             # the model first; the Vision shard and the MTP sidecar are fetched on their own below (their absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
-    mtp_on = ling32_mtp_wanted(a)                              # the MTP sidecar: ON by default in every tier (--mtp off turns it off); in the download set when it is wanted
+    mtp_on = ling32_mtp_wanted(a, vram_gib, unified)           # the MTP sidecar: ON by default in every tier except a card of 12 GB or less (--mtp on / off win); in the download set when it is wanted
     left = 0.0
     for n in files:
         if local_native is not None and n == local_native.name:
@@ -10858,6 +10858,8 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         lic = ling32_family.mtp_license(mtp_path)
         ok(f"MTP: on ({mtp_path.name}); licence {lic['spdx']}")
         say(f"  The MTP sidecar's licence: {lic['spdx']}. {lic['attribution']}")
+    elif ling32_mtp_choice(a) is None and ling32_fit.mtp_small_card(vram_gib, unified):
+        ok("MTP: off (a card of 12 GB or less starts without it by default; --mtp on starts with it)")
     else:
         ok("MTP: off")
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": ling32_family.model_key(model), "arch": fam["arch"],

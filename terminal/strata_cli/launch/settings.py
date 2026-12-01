@@ -375,7 +375,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         return out
     try:
         from strata_control import ling32_family, ling32_fit
-        mtp_on = ling32_fit.mtp_wanted(s.mtp, default_on=ling32_family.DEFAULT_MTP)
+        mtp_on = ling32_fit.mtp_wanted(s.mtp, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gb, unified=bool(unified))
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
                                 vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp=mtp_on)
@@ -390,6 +390,8 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
     if s.mtp == "on":                                       # asked for by hand: what it is, and the licence (on by default it is part of the plan and says nothing more)
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
+        if ling32_fit.mtp_small_card(vram_gb, bool(unified)):
+            out.append(Notice("warn", ling32_fit.MTP_SMALL_CARD_NOTE, ""))
         from strata_control import ling32_family
         out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))
     if s.turbo_ssd:

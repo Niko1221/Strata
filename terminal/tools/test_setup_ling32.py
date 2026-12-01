@@ -309,6 +309,25 @@ class Install(unittest.TestCase):
             _, w, _, _ = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)
             self.assertNotIn(key, w["cfg"])                                                 # the constant is the one switch
 
+    def test_a_card_of_12_gb_or_less_starts_without_mtp_unless_asked(self):
+        key = ling32_family.MTP_CONFIG_KEY
+        for vram, ram, want in ((8.0, 64, False), (12.0, 64, False), (16.0, 64, True), (24.0, 128, True), (32.0, 128, True), (96.0, 128, True)):
+            _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertEqual(key in w["cfg"], want, vram)                                  # nothing said
+            if not want:
+                self.assertTrue(any(s.startswith("ok MTP: off (a card of 12 GB or less") for s in says), says)
+            _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertIn(key, w["cfg"], vram)                                             # --mtp on forces it
+            _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertNotIn(key, w["cfg"], vram)                                          # --mtp off wins
+        _, w, _, _ = self.run_install(mtp_beside=True, igpu_cap=63.0, ram=128)             # one shared memory pool (a Strix): not a small card
+        self.assertIn(key, w["cfg"])
+
+    def test_a_small_card_does_not_download_the_sidecar_by_default(self):
+        with mock.patch.object(setup, "ling32_fetch_mtp", side_effect=AssertionError("fetched")):
+            _, w, _, _ = self.run_install(vram_gb=8.0, ram=64)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+
     def test_mtp_on_without_the_file_warns_and_goes_on(self):
         rc, w, says, _ = self.run_install(mtp="on")
         self.assertEqual(rc, 0)
