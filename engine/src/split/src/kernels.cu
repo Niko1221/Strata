@@ -2018,7 +2018,9 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     static const bool chunked = [] {
         const char* e = std::getenv("FNX_PF_GDN_CHUNK");
         if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
-        return !e || !std::strcmp(e, "1");
+        // Turing (sm_75): the 16-column chunk recurrence (64 KB of shared memory a block) read 16K tokens 5% slower than the row kernel
+        // (3x TITAN RTX: 2,794 against 2,940 tok/s), so the row kernel is its default; FNX_PF_GDN_CHUNK=1 asks for the chunks
+        return e ? !std::strcmp(e, "1") : FNX_ARCH != 75;
     }();
     if (chunked) {
         static thread_local bool smem_set[16] = {};
