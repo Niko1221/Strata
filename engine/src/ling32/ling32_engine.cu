@@ -110,13 +110,10 @@ struct Ling32Engine::StageCtx {
         cudaFreeHost(hp);
     }
     bool la_enabled = false;
-    // speculative decoding (DFly): see Ling32Engine::spec_*
-    DflyDrafter dfly;
+    // speculative decoding (MTP drafting): see Ling32Engine::spec_*
+    SpecState spec;   // the cycle record, sampling config and q records of the speculative run
     SpecParams sp;
     int sB = 0;                                  // drafted slots per block
-    float* taps = nullptr;                       // [Nmax][n_taps][D]: the residual at the tap layers
-    std::vector<int> tap_at;                     // layer -> tap index, -1 if none
-    bool taps_on = false, tap_pre = false;
     float *snapS = nullptr, *snapH = nullptr;    // per-token KDA state snapshots [n_kda][snap_slots][S_sz]; conv history sequences [n_kda][3][C][ext_len]
     int snap_slots = 0, ext_len = 0;
     bool snap_active = false;                    // the running step is a verify batch: the KDA layers record snapshots
@@ -125,16 +122,8 @@ struct Ling32Engine::StageCtx {
     int Kt = 1;
     int* h_out = nullptr;                        // pinned copy of the result record (16 ints)
     int h_dnext = 0;
-    bool upd_hook = false, upd_skip = false;     // forward(): append the drafter update after the body (prefill), unless this chunk is outside the drafter's window
-    float* tapn = nullptr;                       // scratch for a tap that goes through the final norm
-    void copy_tap(int j, int N) {
-        const float* src = x;
-        if ((sp.tap_norm >> j) & 1) { gpu::rmsnorm(x, m.final_norm, c.eps, tapn, N, D, st); src = tapn; }
-        cudaMemcpy2DAsync(taps + static_cast<size_t>(j) * D, static_cast<size_t>(c.D) * sizeof(float) * dfly.taps().size(), src, static_cast<size_t>(D) * sizeof(float), static_cast<size_t>(D) * sizeof(float), N,
-                          cudaMemcpyDeviceToDevice, st);
-    }
+    bool upd_hook = false;                       // forward(): append the MTP cache rows of the chunk after the body (prefill)
     void enqueue_cycle(int N, int K);
-    void enqueue_cycle_mtp(int N, int K);
     // ---- MTP drafting (the upstream MTP layer from the sidecar, applied once per verified row and K times chained for the next block)
     bool mtp_on = false;
     float *mE = nullptr, *mcat = nullptr, *mout = nullptr, *mrow = nullptr, *mlog = nullptr, *mcv = nullptr;
@@ -180,17 +169,17 @@ struct Ling32Engine::StageCtx {
     }
     // draft K tokens for the next block: ids[1..K] and the q records; the anchor row of the last update pass (row a of mout) starts the chain.  d_pos = the position of the anchor token.
     void mtp_draft(int K) {
-        if (K <= 0) { gpu::mtp_setk(dfly.state(), 0, st); return; }
-        gpu::mtp_gather(mout, dfly.state(), -1, D, mrow, st);
+        if (K <= 0) { gpu::mtp_setk(spec.state(), 0, st); return; }
+        gpu::mtp_gather(mout, spec.state(), -1, D, mrow, st);
         for (int j = 1; j <= K; ++j) {
             if (m.mtp.dhead) {   // low-bit copy of the head finds the 64 candidates, the exact head rows re-score them
                 gemv(m.mtp.dhead, Act{mrow, false}, 1, mlog, c.V, false);
                 gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
-                gpu::mtp_pick_rr(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, m.head.p, D, mrow, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+                gpu::mtp_pick_rr(spec.cfg_dev(), spec.state(), j - 1, mcv, mci, m.head.p, D, mrow, ids, const_cast<int*>(spec.q_tok()), const_cast<float*>(spec.q_p()), const_cast<int*>(spec.q_n()), st);
             } else {
                 gemv(m.head, Act{mrow, false}, 1, mlog, c.V, false);
                 gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
-                gpu::mtp_pick(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+                gpu::mtp_pick(spec.cfg_dev(), spec.state(), j - 1, mcv, mci, ids, const_cast<int*>(spec.q_tok()), const_cast<float*>(spec.q_p()), const_cast<int*>(spec.q_n()), st);
             }
             if (j < K) {
                 gpu::mtp_pos(d_pos, j - 1, mpos, st);
@@ -198,7 +187,7 @@ struct Ling32Engine::StageCtx {
                 cudaMemcpyAsync(mrow, mout, D * sizeof(float), cudaMemcpyDeviceToDevice, st);
             }
         }
-        gpu::mtp_setk(dfly.state(), K, st);
+        gpu::mtp_setk(spec.state(), K, st);
     }
     // adaptive K: per-slot acceptance EMAs (P(slot j accepted | slots before it accepted)); K maximises tokens per verify over the modelled cost
     float m_alpha[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.35f, 0.30f, 0.30f, 0.30f, 0.30f};
@@ -242,22 +231,7 @@ struct Ling32Engine::StageCtx {
     void mtp_update(int drafted, int accepted) {
         for (int j = 0; j < drafted && j <= accepted; ++j) m_alpha[j] = 0.92f * m_alpha[j] + 0.08f * (accepted > j ? 1.0f : 0.0f);
     }
-    // the maker's online controller (guide 4.4): K_max for the next block from the EMA of the first-draft acceptance and the tier
-    float ema = 0.70f;
-    int cooldown = 0, h_K = 0;
-    int select_k() const {
-        if (!sp.adaptive) return sp.block;
-        if (cooldown > 0) return 0;
-        if (sp.tier == 2 && !sp.turbo_ssd && sp.experts_per_layer < 140) return 0;
-        if (sp.tier == 1 && sp.experts_per_layer < 60 && ema < 0.72f) return 0;
-        int k = ema < 0.42f ? 0 : ema < 0.62f ? 1 : ema < 0.78f ? 2 : 3;
-        return std::min(k, sp.block);
-    }
-    void ctrl_update(int drafted, int accepted) {
-        if (drafted <= 0) { if (cooldown > 0) --cooldown; return; }
-        ema = 0.90f * ema + 0.10f * (accepted >= 1 ? 1.0f : 0.0f);
-        if (ema < 0.35f) { cooldown = 16; ema = 0.50f; }
-    }
+    int h_K = 0;
     int* d_uniq = nullptr;                       // diagnostics: per MoE layer, the sum over verify steps of the distinct routed experts of the batch
     long uniq_calls = 0;
     bool uniq_on = false;
@@ -413,8 +387,8 @@ struct Ling32Engine::StageCtx {
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
         graphs.clear();
         gpu::moe_tc_free(tcw);
-        dfly.destroy();
-        f(taps); f(tapn); f(snapS); f(snapH); f(tv); f(ti); f(d_uniq);
+        spec.destroy();
+        f(snapS); f(snapH); f(tv); f(ti); f(d_uniq);
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         f(d_pos);
         f(d_rdelta); f(mm_emb); f(mm_flag); f(d_mpos);
@@ -657,9 +631,7 @@ struct Ling32Engine::StageCtx {
         mark(L_EMBED);
         for (int il = layer_first; il < layer_last; ++il) {
             if (E.opt.capture) capture_in(il, N);
-            if (taps_on && tap_pre && tap_at[il] >= 0) copy_tap(tap_at[il], N);
             layer(il, N, pos0);
-            if (taps_on && !tap_pre && tap_at[il] >= 0) copy_tap(tap_at[il], N);
             if (E.opt.capture) capture_out(il, N);
         }
         if (has_head && n_logits > 0) {
@@ -876,13 +848,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
     }
-    if (spec_on_ && I.mtp_on && I.upd_hook) {      // prefill under MTP drafting: the MTP layer's cache rows of this chunk (needs the pre-norm residual x, still intact)
-        I.mtp_prefill_rows(ids, N);
-    } else if (spec_on_ && I.upd_hook && !I.upd_skip) {   // prefill under speculation: the drafter's conditioning rows of this chunk
-        I.dfly.update(I.taps, N);
-        I.dfly.set_nacc(N, 0, N - 1);
-        I.dfly.commit();
-    }
+    if (spec_on_ && I.mtp_on && I.upd_hook) I.mtp_prefill_rows(ids, N);   // prefill under MTP drafting: the MTP layer's cache rows of this chunk (needs the pre-norm residual x, still intact)
     cudaError_t e = cudaStreamSynchronize(I.st);
     I.prof_collect(N);
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
@@ -950,40 +916,7 @@ void Ling32Engine::checkpoint() {
     ckpt_pos_ = pos_;
 }
 
-// ================================================================================================ speculative decoding (DFly)
-DflyDrafter* Ling32Engine::drafter() { return (p_ && !p_->stages.empty()) ? &p_->stages.front()->dfly : nullptr; }
-
-// ms per DflyDrafter::draft() with K slots rolled out (the backbone, the screen head sweep and D-cut), eager, from the current drafter state
-double Ling32Engine::debug_time_draft(int K, int reps) {
-    StageCtx& I = *p_->stages.front();
-    cudaEvent_t a, b;
-    cudaEventCreate(&a); cudaEventCreate(&b);
-    I.dfly.draft(I.h, I.ids, K);
-    cudaStreamSynchronize(I.st);
-    // as a captured graph: what the cycle graph pays (no launch gaps)
-    cudaGraph_t g = nullptr;
-    cudaGraphExec_t ex = nullptr;
-    if (cudaStreamBeginCapture(I.st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-        I.dfly.draft(I.h, I.ids, K);
-        if (cudaStreamEndCapture(I.st, &g) == cudaSuccess && g) cudaGraphInstantiate(&ex, g, 0ULL);
-        if (g) cudaGraphDestroy(g);
-    }
-    cudaGetLastError();
-    cudaGraphLaunch(ex, I.st);
-    cudaStreamSynchronize(I.st);
-    cudaEventRecord(a, I.st);
-    for (int r = 0; r < reps; ++r) cudaGraphLaunch(ex, I.st);
-    cudaEventRecord(b, I.st);
-    cudaEventSynchronize(b);
-    if (ex) cudaGraphExecDestroy(ex);
-    float ms = 0;
-    cudaEventElapsedTime(&ms, a, b);
-    cudaEventDestroy(a); cudaEventDestroy(b);
-    return ms / reps;
-}
-
-std::string Ling32Engine::debug_profile_draft(int K, int reps) { return p_->stages.front()->dfly.profile_report(p_->stages.front()->h, p_->stages.front()->ids, K, reps); }
-
+// ================================================================================================ speculative decoding (MTP drafting)
 void Ling32Engine::spec_diag(bool on) {
     StageCtx& I = *p_->stages.front();
     if (on && !I.d_uniq) { cudaMalloc(reinterpret_cast<void**>(&I.d_uniq), static_cast<size_t>(m_->cfg.n_layers) * sizeof(int)); }
@@ -1015,25 +948,6 @@ double Ling32Engine::debug_time_forward(const int* ids, int N, int reps, std::st
     return t[t.size() / 2];
 }
 
-bool Ling32Engine::debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err) {
-    StageCtx& I = *p_->stages.front();
-    if (!spec_on_) { err = "spec_init first"; return false; }
-    const int D = m_->cfg.D, nt = static_cast<int>(m_->dfl.taps.size());
-    reset();
-    taps.clear();
-    hfin.clear();
-    for (int t0 = 0; t0 < n; t0 += I.Nmax) {
-        const int nn = std::min(I.Nmax, n - t0);
-        if (!forward(ids + t0, nn, nn, nullptr, err)) return false;
-        const size_t a = taps.size(), b = hfin.size();
-        taps.resize(a + static_cast<size_t>(nn) * nt * D);
-        hfin.resize(b + static_cast<size_t>(nn) * D);
-        cudaMemcpy(taps.data() + a, I.taps, static_cast<size_t>(nn) * nt * D * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(hfin.data() + b, I.h, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
-    }
-    return true;
-}
-
 bool Ling32Engine::debug_hidden(const int* ids, int n, std::vector<float>& pre, std::vector<float>& post, std::string& err, int one_by_one_from) {
     StageCtx& I = *p_->stages.front();
     if (p_->stages.size() > 1) { err = "debug_hidden runs on a single stage"; return false; }
@@ -1063,12 +977,11 @@ void Ling32Engine::spec_shutdown() {
         if (it->first >= (1L << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
     }
     for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
-    I.dfly.destroy();
+    I.spec.destroy();
     I.mtp_free();
     auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
-    f(I.taps); f(I.tapn); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
+    f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
     if (I.h_out) { cudaFreeHost(I.h_out); I.h_out = nullptr; }
-    I.taps_on = false;
     spec_on_ = false;
 }
 
@@ -1077,14 +990,12 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     const Cfg& c = m_->cfg;
     if (spec_on_) spec_shutdown();
     if (p_->stages.size() > 1) { err = "speculative decoding runs on a single stage (one device) for now"; return false; }
-    if (p.mtp) {   // MTP drafting: no taps, no DFly weights; the KDA snapshots and the verify buffers are the same
-        if (!m_->mtp.loaded) { err = "MTP drafting needs the sidecar (--mtp FILE, GpuModel::load_mtp before the engine init)"; return false; }
+    {   // MTP drafting (the only drafter): the KDA snapshots, the verify buffers and the MTP layer buffers
+        if (!p.mtp || !m_->mtp.loaded) { err = "speculative decoding needs the MTP sidecar (--mtp FILE, GpuModel::load_mtp before the engine init)"; return false; }
         I.sp = p;
         I.sB = std::max(1, std::min(p.block, 8));
         if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
         if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
-        I.tap_at.assign(c.n_layers, -1);
-        I.taps_on = false;
         I.snap_slots = I.sB;
         I.ext_len = 3 + I.sB + 1;
         I.Kt = p.temp > 0.0f ? std::max(1, std::min(p.top_k, 64)) : 1;
@@ -1094,7 +1005,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         if (!ok2) return false;
         SpecParams q = p;
         q.block = I.sB;
-        if (!I.dfly.init_mtp(*m_, q, I.st, err) || !I.mtp_alloc(err)) return false;
+        if (!I.spec.init(*m_, q, I.st, err) || !I.mtp_alloc(err)) return false;
         I.mtp_on = true;
         for (int j = 0; j < 10; ++j) { I.m_ms[j] = 0; I.m_ms_n[j] = 0; }
         for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
@@ -1107,28 +1018,48 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         }
         return true;
     }
-    if (!m_->dfl.loaded) { err = "speculative decoding needs the drafter (load the model with load_dfly)"; return false; }
-    I.sp = p;
-    I.sB = std::min(p.block, m_->dfl.B);
-    if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
-    if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
-    I.tap_at.assign(c.n_layers, -1);
-    const int nt = static_cast<int>(m_->dfl.taps.size());
-    for (int j = 0; j < nt; ++j) I.tap_at[m_->dfl.taps[j]] = j;
-    I.tap_pre = p.tap_after == 0;
-    I.snap_slots = I.sB;
-    I.ext_len = 3 + I.sB + 1;
-    I.Kt = p.temp > 0.0f ? std::max(1, std::min(p.top_k, 64)) : 1;
-    bool ok = I.alloc(I.tapn, static_cast<size_t>(I.Nmax) * c.D, err) && I.alloc(I.taps, static_cast<size_t>(I.Nmax) * nt * c.D, err) && I.alloc(I.snapS, static_cast<size_t>(I.n_kda) * I.snap_slots * I.S_sz, err) &&
-              I.alloc(I.snapH, static_cast<size_t>(I.n_kda) * 3 * I.C * I.ext_len, err) && I.alloc(I.tv, static_cast<size_t>(I.sB + 1) * 64, err) && I.alloc(I.ti, static_cast<size_t>(I.sB + 1) * 64, err) &&
-              cu(cudaMallocHost(reinterpret_cast<void**>(&I.h_out), 16 * sizeof(int)), "pinned", err);
-    if (!ok) return false;
-    SpecParams q = p;
-    q.block = I.sB;
-    if (!I.dfly.init(*m_, q, I.Nmax, opt.max_ctx, I.st, err)) return false;
-    I.taps_on = true;
-    spec_on_ = true;
-    sstats_ = SpecStats{};
+}
+
+bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err, int resume_from) {
+    StageCtx& I = *p_->stages.front();
+    const Cfg& c = m_->cfg;
+    if (!spec_on_) { err = "spec_init first"; return false; }
+    if (resume_from > 0) {
+        if (pos_ != resume_from || resume_from >= n) { err = "spec_start: cannot resume at " + std::to_string(resume_from) + " (engine position " + std::to_string(pos_) + ", prompt " + std::to_string(n) + ")"; return false; }
+    } else {
+        reset();
+        I.spec.reset();
+    }
+    // every request starts the K controller from the same priors: seeded sampling must not depend on the requests before it
+    for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
+    I.m_probe = 0;
+    I.upd_hook = true;
+    int last_n = 0;
+    for (int t0 = resume_from; t0 < n; t0 += chunk) {
+        const int nn = std::min(chunk, n - t0);
+        const bool last = t0 + nn >= n;
+        I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
+        last_n = nn;
+        if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
+    }
+    I.upd_hook = false;
+    I.mtp_next_tok = -1;
+    gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
+    gpu::spec_first(I.spec.cfg_dev(), I.spec.state(), I.tv, I.ti, I.Kt, I.ids, I.st);
+    // the last prompt row gets its MTP cache row now that its next token (the first generated one, ids[0]) exists; then the chain starts from it
+    cudaStreamSynchronize(I.st);
+    I.set_pos(n - 1);
+    cudaStreamSynchronize(I.st);
+    I.mtp_run(I.x + static_cast<size_t>(last_n - 1) * c.D, true, I.ids, 1, I.d_pos);
+    I.set_pos(n);
+    I.h_K = I.mtp_select_k();
+    I.mtp_draft(I.h_K);
+    cudaMemcpyAsync(I.h_out, I.spec.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, I.st);
+    const cudaError_t e = cudaStreamSynchronize(I.st);
+    if (e != cudaSuccess) { err = std::string("spec_start: ") + cudaGetErrorString(e); return false; }
+    first_token = I.h_out[1];
+    I.h_dnext = I.h_out[10];
+    sstats_.first_tokens++;
     return true;
 }
 
@@ -1138,64 +1069,11 @@ bool Ling32Engine::spec_set_sampling(float temp, float top_p, int top_k, uint64_
     if (temp > 0.0f && (top_k < 1 || top_k > 64)) { err = "speculative sampling needs 1 <= top_k <= 64"; return false; }
     I.Kt = temp > 0.0f ? top_k : 1;
     I.sp.temp = temp; I.sp.top_p = top_p; I.sp.top_k = top_k; I.sp.seed = seed;
-    I.dfly.set_sampling(temp, top_p, top_k, seed);
+    I.spec.set_sampling(temp, top_p, top_k, seed);
     return true;
 }
 
-bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_token, std::string& err, int resume_from) {
-    StageCtx& I = *p_->stages.front();
-    const Cfg& c = m_->cfg;
-    if (!spec_on_) { err = "spec_init first"; return false; }
-    if (resume_from > 0) {
-        if (!p_->stages.front()->mtp_on || pos_ != resume_from || resume_from >= n) { err = "spec_start: cannot resume at " + std::to_string(resume_from) + " (engine position " + std::to_string(pos_) + ", prompt " + std::to_string(n) + ")"; return false; }
-    } else {
-        reset();
-        p_->stages.front()->dfly.reset();
-    }
-    const int W = I.sp.ctx_window;
-    if (I.mtp_on) {   // every request starts the K controller from the same priors: seeded sampling must not depend on the requests before it
-        for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
-        I.m_probe = 0;
-    }
-    I.upd_hook = true;
-    int last_n = 0;
-    for (int t0 = resume_from; t0 < n; t0 += chunk) {
-        const int nn = std::min(chunk, n - t0);
-        const bool last = t0 + nn >= n;
-        I.upd_skip = !I.mtp_on && W > 0 && t0 + nn <= n - W;      // a chunk entirely before the drafter's window is never read (the MTP layer attends to every row)
-        I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
-        last_n = nn;
-        if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
-    }
-    I.upd_hook = false;
-    I.upd_skip = false;
-    I.mtp_next_tok = -1;
-    gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
-    gpu::spec_first(I.dfly.cfg_dev(), I.dfly.state(), I.tv, I.ti, I.Kt, I.ids, I.st);
-    I.ema = 0.70f; I.cooldown = 0;
-    if (I.mtp_on) {
-        // the last prompt row gets its MTP cache row now that its next token (the first generated one, ids[0]) exists; then the chain starts from it
-        cudaStreamSynchronize(I.st);
-        I.set_pos(n - 1);
-        cudaStreamSynchronize(I.st);
-        I.mtp_run(I.x + static_cast<size_t>(last_n - 1) * c.D, true, I.ids, 1, I.d_pos);
-        I.set_pos(n);
-        I.h_K = I.mtp_select_k();
-        I.mtp_draft(I.h_K);
-    } else {
-        I.h_K = I.select_k();
-        I.dfly.draft(I.h, I.ids, I.h_K);
-    }
-    cudaMemcpyAsync(I.h_out, I.dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, I.st);
-    const cudaError_t e = cudaStreamSynchronize(I.st);
-    if (e != cudaSuccess) { err = std::string("spec_start: ") + cudaGetErrorString(e); return false; }
-    first_token = I.h_out[1];
-    I.h_dnext = I.h_out[10];
-    sstats_.first_tokens++;
-    return true;
-}
-
-void Ling32Engine::StageCtx::enqueue_cycle_mtp(int N, int K) {
+void Ling32Engine::StageCtx::enqueue_cycle(int N, int K) {
     // STRATA_L32_MTP_PROF=1 (eager runs, no --graph): GPU time of the parts of a cycle, printed by mtp_controller_report()
     static const bool prof = std::getenv("STRATA_L32_MTP_PROF") != nullptr;
     cudaEvent_t e[5] = {};
@@ -1204,12 +1082,12 @@ void Ling32Engine::StageCtx::enqueue_cycle_mtp(int N, int K) {
     enqueue_body(N, N, 0);
     snap_active = false;
     gpu::topk_rows(logits, N, c.V, c.V, Kt, tv, ti, st);
-    gpu::spec_accept(dfly.cfg_dev(), dfly.state(), tv, ti, Kt, N, ids, dfly.q_tok(), dfly.q_p(), dfly.q_n(), st);
-    if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, dfly.state(), st);
+    gpu::spec_accept(spec.cfg_dev(), spec.state(), tv, ti, Kt, N, ids, spec.q_tok(), spec.q_p(), spec.q_n(), st);
+    if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, spec.state(), st);
     if (prof) cudaEventRecord(e[1], st);
-    gpu::mtp_nxt(dfly.state(), ids, N, mnxt, st);
+    gpu::mtp_nxt(spec.state(), ids, N, mnxt, st);
     mtp_run(x, true, mnxt, N, d_pos);          // MTP cache rows p .. p + N - 1 (the first a + 1 are the kept ones); d_pos is still the position of the anchor token
-    gpu::pos_advance(d_pos, dfly.state(), st);
+    gpu::pos_advance(d_pos, spec.state(), st);
     if (prof) cudaEventRecord(e[2], st);
     mtp_draft(K);
     if (prof) {
@@ -1222,23 +1100,7 @@ void Ling32Engine::StageCtx::enqueue_cycle_mtp(int N, int K) {
         prof_n[N]++; prof_verify[N] += a; prof_update[N] += b; prof_draft[N] += d;
         for (auto& ev : e) cudaEventDestroy(ev);
     }
-    cudaMemcpyAsync(h_out, dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
-}
-
-void Ling32Engine::StageCtx::enqueue_cycle(int N, int K) {
-    if (mtp_on) { enqueue_cycle_mtp(N, K); return; }
-    const Cfg& cc = c;
-    snap_active = N > 1;
-    enqueue_body(N, N, 0);
-    snap_active = false;
-    gpu::topk_rows(logits, N, cc.V, cc.V, Kt, tv, ti, st);
-    gpu::spec_accept(dfly.cfg_dev(), dfly.state(), tv, ti, Kt, N, ids, dfly.q_tok(), dfly.q_p(), dfly.q_n(), st);
-    if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, dfly.state(), st);
-    gpu::pos_advance(d_pos, dfly.state(), st);
-    dfly.update(taps, N);
-    dfly.commit();
-    dfly.draft(h, ids, K);
-    cudaMemcpyAsync(h_out, dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(h_out, spec.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
 }
 
 bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
@@ -1247,7 +1109,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     int N = std::min(I.h_dnext + 1, I.sB + 1);
     N = std::min(N, opt.max_ctx - pos_);
     if (N < 1) { err = "context full"; return false; }
-    const int Knext = I.mtp_on ? I.mtp_select_k() : I.select_k();    // slots the end of this cycle rolls out for the next one
+    const int Knext = I.mtp_select_k();    // slots the end of this cycle rolls out for the next one
     const auto t0 = std::chrono::steady_clock::now();
     if (spec_inject && N > 1) {
         std::vector<int> d(N - 1, 0);
@@ -1305,11 +1167,11 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     sstats_.pos_hit[std::min(a, 16)]++;
     if (N > 1) { sstats_.a0_n++; sstats_.a0_hit += a >= 1 ? 1 : 0; }
     sstats_.k_used[std::min(N - 1, 16)]++;
-    if (I.mtp_on) I.mtp_update(N - 1, a); else I.ctrl_update(N - 1, a);
+    I.mtp_update(N - 1, a);
     I.h_K = Knext;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     sstats_.verify_ms += last_forward_ms;
-    if (I.mtp_on) I.mtp_cycle_time(N, Knext, last_forward_ms);
+    I.mtp_cycle_time(N, Knext, last_forward_ms);
     return true;
 }
 
@@ -1332,7 +1194,7 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
     sstats_ = SpecStats{};
     for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
     I.m_probe = 0;
-    I.dfly.set_sampling(I.sp.temp, I.sp.top_p, I.sp.top_k, I.sp.seed);   // the Philox stream of the first request starts at zero
+    I.spec.set_sampling(I.sp.temp, I.sp.top_p, I.sp.top_k, I.sp.seed);   // the Philox stream of the first request starts at zero
     return true;
 }
 
@@ -1344,8 +1206,8 @@ bool Ling32Engine::spec_trim_to(int fed_target, std::string& err) {
     if (drop == 0) return true;
     if (I.last_N < 2 || drop > I.last_a) { err = "spec_trim_to: more than the last cycle would be dropped"; return false; }
     const int nacc = I.last_a + 1 - drop;   // rows of the last verify batch that stay
-    I.dfly.set_nacc(nacc, nacc - 1, nacc - 1);
-    gpu::kda_rollback(I.S_pool, I.snapS, I.hist_pool, I.snapH, I.n_kda, I.S_sz, I.C, I.last_N, I.snap_slots, I.ext_len, I.dfly.state(), I.st);
+    I.spec.set_nacc(nacc, nacc - 1, nacc - 1);
+    gpu::kda_rollback(I.S_pool, I.snapS, I.hist_pool, I.snapH, I.n_kda, I.S_sz, I.C, I.last_N, I.snap_slots, I.ext_len, I.spec.state(), I.st);
     const cudaError_t e = cudaStreamSynchronize(I.st);
     if (e != cudaSuccess) { err = std::string("spec_trim_to: ") + cudaGetErrorString(e); return false; }
     pos_ = fed_target;

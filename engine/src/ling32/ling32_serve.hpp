@@ -4,7 +4,7 @@
 // tool-call parsing and the HTTP APIs stay in Python (ids in, ids out).
 //
 //   stdout, at start:      INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=... layers=42 vocab=157184 chunk=N session_reuse=1 tier=A|B|C vram_ranks=N ram_ranks=N
-//                          ssd_ranks=N dyn_slots=N lookahead_k=N prefetch=0|1 turbo_ssd=0|1 spec=off|dfly images=0     then exactly one     READY <max_context> stop
+//                          ssd_ranks=N dyn_slots=N lookahead_k=N prefetch=0|1 turbo_ssd=0|1 spec=off|mtp images=0     then exactly one     READY <max_context> stop
 //   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N seed=N] [image=<path> ...] id,id,...
 //                          pictures (needs --vision FILE.strata, INFO images=1): one image=<path> key per <|image_pad|> placeholder of the ids, in prompt order (the chat template writes
 //                          <|vision_start|><|image_pad|><|vision_end|>); a path ends at the next space: %20 is a space, %25 a percent sign (any %XX is decoded).  The engine decodes and
@@ -269,7 +269,7 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
     proto("INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d ram_ranks=%d ssd_ranks=%d dyn_slots=%d lookahead_k=%d "
           "prefetch=%d turbo_ssd=%d spec=%s images=%d%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.ram_ranks, cfg.ssd_ranks, cfg.dyn_slots, cfg.lookahead_k, cfg.prefetch ? 1 : 0, cfg.turbo_ssd ? 1 : 0,
-          cfg.spec_run ? (cfg.spec_mtp ? "mtp" : "dfly") : "off", cfg.vision ? 1 : 0, cfg.vision ? (" vision=" + cfg.vision->backend()).c_str() : "");
+          cfg.spec_run ? "mtp" : "off", cfg.vision ? 1 : 0, cfg.vision ? (" vision=" + cfg.vision->backend()).c_str() : "");
     proto("READY %d stop", max_ctx);
 
     LineInput in;
