@@ -22,7 +22,9 @@ if(STRATA_BUILD_TESTS)
   # P-2: kernels/rope_yarn_math.hpp
   strata_clean_p2_test(rope_yarn_golden_test ${_cp2_dir}/rope_yarn_golden_test.cpp)
   # P-1: hip_compat/dp4a_rdna1.hpp, host emulation of the RDNA1 form
+  if(NOT MSVC)   # the host emulation uses GNU inline asm
   strata_clean_p2_test(dp4a_rdna1_host_test ${_cp2_dir}/dp4a_rdna1_host_test.cpp)
+  endif()
   # P-5: src/kernels/cpu/expert_oracle_parts.hpp
   strata_clean_p2_test(expert_oracle_parts_test ${_cp2_dir}/expert_oracle_parts_test.cpp)
   # P-7: the x86 tier (dot_avx2.cpp, act_avx512.cpp, kq_dots_avx2): against the plain / Avx2 kernels of the quant layer, bit for bit.  strata_quant is created

@@ -23,6 +23,7 @@
 #endif
 
 namespace strata::kernels::cpu {
+namespace {   // internal linkage: expert.cpp is built with AVX-512 flags, so no weak (COMDAT) copy of this code may reach the linker (isa_guard_check)
 
 namespace oracle_detail {
 
@@ -144,4 +145,5 @@ STRATA_ORACLE_NO_CONTRACT inline float row_dot_oracle(const uint8_t* codes, cons
     return result;
 }
 
+}  // namespace
 }  // namespace strata::kernels::cpu
