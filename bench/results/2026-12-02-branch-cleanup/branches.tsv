@@ -1,0 +1,69 @@
+branch	head	last_commit	class	archive_tag	reason
+NetworkPancake	093e1528c	2026-11-10	KEEP		research branch, never deleted (AGENTS.md)
+dev	479a74673	2026-12-01	KEEP		the box's test tree (positives + every pending switch)
+dev-prep	0c896272d	2026-12-01	ARCHIVE-THEN-DELETE	archive/dev-prep-2026-12-01	docs union and tools are in positives and dev
+integration-fix/u8	80810e1da	2026-11-27	ARCHIVE-THEN-DELETE	archive/integration-fix/u8-2026-11-28	old-line lead branch, tagged 2026-11-28
+integration/leads-v2	d8f2b5315	2026-11-27	ARCHIVE-THEN-DELETE	archive/integration/leads-v2-2026-12-01	old-line lead branch, tagged 2026-11-28
+lead-fix/kres-compat	447d15cd3	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead-fix/kres-compat-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/B88-B99	89fabb128	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/B88-B99-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/L3-O8	9135cbb9e	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/L3-O8-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/O9-L1	c373ce452	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/O9-L1-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/Q1-Q2-Q5	98647f470	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/Q1-Q2-Q5-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/Q3	dc462c18c	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/Q3-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/Q3-Q7-Q4	977a42003	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/Q3-Q7-Q4-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/S1-S2	96fb7b0ab	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/S1-S2-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/S3-S5	6ec0cbef3	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/S3-S5-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/S4-T8	90c8d716f	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/S4-T8-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/S6-S12-followup	95dac3a8b	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/S6-S12-followup-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/S6-S9-S12	9b2395bbc	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/S6-S9-S12-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/T2-T4	f85368ac1	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/T2-T4-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/T7-S7-S13	3acf49ed1	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/T7-S7-S13-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/T9-T13	19961052d	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/T9-T13-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/U1-U6-U9	86cfa2e93	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/U1-U6-U9-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/U2b-f32-clones	4b4400d52	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/U2b-f32-clones-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/U3	e9720085f	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/U3-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/U4-U7-U8	c4a2c953f	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/U4-U7-U8-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/U5-U2	4e01e4e1e	2026-11-21	ARCHIVE-THEN-DELETE	archive/lead/U5-U2-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/W-unknowns	a5746cd2d	2026-11-28	ARCHIVE-THEN-DELETE	archive/lead/W-unknowns-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/XL1-XL2-prep	30d1d6c82	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/XL1-XL2-prep-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/harness-fixes	04e3043d4	2026-11-27	ARCHIVE-THEN-DELETE	archive/lead/harness-fixes-2026-11-28	old-line lead branch, tagged 2026-11-28
+lead/test-debt	041fbb3fb	2026-11-28	ARCHIVE-THEN-DELETE	archive/lead/test-debt-2026-11-28	old-line lead branch, tagged 2026-11-28
+main	cb1f6b72b	2026-11-28	KEEP		trunk; untouched until the box validates `positives`
+main-backup-2026-11-20	eec0c0896	2026-11-14	ARCHIVE-THEN-DELETE	archive/main-backup-2026-11-20-2026-12-01	old main backup, archive-like
+port/rdna3-decode	a4f0b258f	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/rdna3-decode-2026-12-01	the old line; its bench/results stay reachable through the archive tag
+port/v0223	d21e2af11	2026-11-28	KEEP		the port session's branch: never touched
+port/v0223-bandwidth	d1b9125c0	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-bandwidth-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-consolidated	1d6c0aeec	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-consolidated-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-cpukern	2231282db	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-cpukern-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-defer	824a91071	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-defer-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-dev-review	9ad572c15	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-dev-review-2026-12-01	the review table is in positives and dev (bench/results/2026-12-01-dev-completeness)
+port/v0223-drafter-probe	a32f134d5	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-drafter-probe-2026-12-01	the probe is in positives and dev
+port/v0223-dual-drafter	6e2f6fdad	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-dual-drafter-2026-12-01	picked into dev (9c7b9d407 lineage); code lives on dev, pending the box test of spec 974
+port/v0223-engines-survey	b0f2e01b1	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-engines-survey-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-harness	69d3cba1c	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-harness-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-kernel-tuning	f131b75f8	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-kernel-tuning-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads	9ce9b1d94	2026-12-01	KEEP		the box results branch until the pending box tests finish (then folded into dev)
+port/v0223-leads-coder	675dc3afb	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-coder-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-coder-440c	b64cf76c1	2026-11-30	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-coder-440c-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-coder-box	e31007f69	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-coder-box-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-coder-x16fix	d9a1f600f	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-coder-x16fix-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g1	d1e89d530	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g1-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g2	ce41c89a6	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g2-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g2b	0f73f9f14	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g2b-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g3	265398078	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g3-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g4	ca409a871	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g4-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g5	53b176bde	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g5-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g6	6d47960dd	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g6-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-leads-g7	35f30d934	2026-11-28	ARCHIVE-THEN-DELETE	archive/port/v0223-leads-g7-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-ok	eddbcf777	2026-11-29	ARCHIVE-THEN-DELETE	archive/port/v0223-ok-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-oldwins	2c6f2fc5a	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-oldwins-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-parallel	c2993e0ff	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-parallel-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-pipeline	4c2167861	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-pipeline-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-prefill	279912228	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-prefill-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-product-audit	55577de44	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-product-audit-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+port/v0223-speed	128c8c405	2026-12-01	ARCHIVE-THEN-DELETE	archive/port/v0223-speed-2026-12-01	feature / group / box branch of the v0.2.23 work: its code is in positives or dev, or archived by the tag
+positives	fc38451f0	2026-12-01	KEEP		the tree that becomes main
+slim	eccaa310f	2026-12-01	ARCHIVE-THEN-DELETE	archive/slim-2026-12-01	superseded by positives
+updated-strata	36c907c6e	2026-11-21	KEEP		the old v0.2.16 port the old box queue used (owner rule)
+updated-strata-rdna3	2dc49b9b0	2026-11-20	ARCHIVE-THEN-DELETE	archive/updated-strata-rdna3-2026-12-01	paused port of the other project (owner: keep updated-strata only)
+updated-strata-v0.2.17	dc4312973	2026-11-20	ARCHIVE-THEN-DELETE	archive/updated-strata-v0.2.17-2026-12-01	reduced port on v0.2.17 (owner: keep updated-strata only)

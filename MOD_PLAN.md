@@ -33,6 +33,32 @@ Docs are identical on `positives` and `dev` (this file, LEADS.md, TEST_LEDGER.md
 | 9 | Open decisions for the owner: preset (step 5); whether the DFlash 2 speed switches (all untested) are worth their box time; whether the CPU-kernel and prefill-regression hunts continue | owner | open |
 <!-- TOP-END -->
 
+## Branch inventory (68 origin branches on 2026-12-02; table by `python tools/pancake/branch_cleanup.py inventory`, rows in `bench/results/2026-12-02-branch-cleanup/branches.tsv`)
+
+| branch | head | verdict | reason |
+|---|---|---|---|
+| `NetworkPancake` | 093e1528c | KEEP | research branch, never deleted (AGENTS.md) |
+| `dev` | 479a74673 | KEEP | the box's test tree (positives + every pending switch) |
+| `main` | cb1f6b72b | KEEP | trunk; untouched until the box validates `positives` |
+| `port/v0223` | d21e2af11 | KEEP | the port session's branch: never touched |
+| `port/v0223-leads` | 9ce9b1d94 | KEEP | the box results branch until the pending box tests finish (then folded into dev) |
+| `positives` | fc38451f0 | KEEP | the tree that becomes main |
+| `updated-strata` | 36c907c6e | KEEP | the old v0.2.16 port the old box queue used (owner rule) |
+| 1 branches: other (dev-prep) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 26 branches: old-line lead / integration branches (tagged 2026-11-28, tag heads equal the branch heads) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 1 branches: other (main-backup-2026-11-20) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 1 branches: other (port/rdna3-decode) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 17 branches: port/v0223-* feature branches (speed, prefill, cpukern, defer, pipeline, bandwidth, parallel, product-audit, kernel-tuning, oldwins, harness, ok, consolidated, engines-survey, dual-drafter, drafter-probe, dev-review): code on positives or dev | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 12 branches: port/v0223-leads-* group, coder, box, x16fix and 440c branches (the lead line; its findings are in the ledger and LEADS.md) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 1 branches: other (slim) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 1 branches: other (updated-strata-rdna3) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+| 1 branches: other (updated-strata-v0.2.17) | see the tsv | ARCHIVE-THEN-DELETE | archive tag `archive/<branch>-2026-12-01` (or the equal-head `archive/<branch>-2026-11-28`) |
+
+Tags: 61 archive tags exist on origin, `python tools/pancake/branch_cleanup.py verify` prints 0 mismatches (every tag at its branch head); `bench/results` stays reachable through `archive/port/rdna3-decode-2026-12-01` (7805 files) and `archive/port/v0223-leads-2026-12-02` (255 files). Every branch to delete has no commit outside the tags, `positives` and `dev` (`git rev-list origin/<b> --not --tags=archive/* origin/positives origin/dev` is empty for all 61).
+
+**Branches after cleanup: STATUS 2026-12-02: the 61 branches are tagged and verified but NOT yet deleted** (the deletion command `python tools/pancake/branch_cleanup.py delete --yes` needs the owner's explicit permission in the PC session). After it runs, origin keeps exactly: `main`, `dev`, `positives`, `port/v0223`, `port/v0223-leads`, `updated-strata`, `NetworkPancake`.
+
+
 # pancake-strata: plan
 
 A performance fork of [Strata](https://github.com/Niko1221/Strata) for single-user agent serving on one home box.
