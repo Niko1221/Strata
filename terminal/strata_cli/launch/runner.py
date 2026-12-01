@@ -870,7 +870,7 @@ def launch_dir(*, create: bool = True) -> Path:
 
 def launch_name_of(s) -> str:
     """The name of the launch these settings make (Runner.name): its run config is launch/<name>.json."""
-    return S.slug(s.name or (getattr(s, "custom_id", None) or s.model or "model") + "-" + S.context_label(s.context).lower())      # a custom build never shares the official build's launch profile
+    return S.slug(s.name or S.unnamed_hy4_gguf_name(s) or (getattr(s, "custom_id", None) or s.model or "model") + "-" + S.context_label(s.context).lower())      # a custom build never shares the official build's launch profile
 
 
 def saved_launch_word(name: str) -> str | None:

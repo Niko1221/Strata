@@ -992,7 +992,7 @@ def run_launch(a: argparse.Namespace) -> int:
             from strata_cli.launch import access
             s.api_key, s.no_key = access.new_key(), False
         if not s.name:
-            s.name = f"{s.model or 'model'} {S.context_label(s.context)}"
+            s.name = S.unnamed_hy4_gguf_name(s) or f"{s.model or 'model'} {S.context_label(s.context)}"
         move_data = _move_data_choice(a, s, catalog, machine)
         runner.s, runner.move_data = s, move_data
         if a.plan:

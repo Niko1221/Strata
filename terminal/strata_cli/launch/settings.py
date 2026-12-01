@@ -120,6 +120,17 @@ def words_for(tokens: int) -> str:
     return f"about {int(round(words / mag) * mag):,} words"
 
 
+#: the name of a Hy4-Flash GGUF launch that was given none: the family's own, which is what the model's README tells people to stop
+#: (`strata launch --stop --preset hy4-flash`) and what launch-hy4-flash.sh saves it as
+HY4_GGUF_LAUNCH_NAME = "hy4-flash"
+
+
+def unnamed_hy4_gguf_name(s) -> str | None:
+    """The name a launch gets when its settings carry none and it is a Hy4-Flash GGUF: "hy4-flash", so that `--stop --preset hy4-flash` finds the
+    launch however it was started (there is one Hy4 GGUF engine at a time). None for every other launch: they keep "<model> <context>"."""
+    return HY4_GGUF_LAUNCH_NAME if is_hy4_gguf(s) and not getattr(s, "custom_id", None) else None
+
+
 def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
