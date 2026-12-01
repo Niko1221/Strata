@@ -3447,7 +3447,12 @@ std::string nibble_refusal(const Options& o) {
 // (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
 // Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
 // uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
+#ifdef STRATA_EARLY_ARENA_BUILT
+// (`salt` != 0: other rows than the first probe's, which the row cache may hold by now - STRATA_EARLY_ARENA's second probe)
+static double ple_direct_rows_per_s(strata::kernels::PleTable& t, uint64_t salt = 0) {
+#else
 static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
+#endif
     const uint64_t n = t.rows();
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
@@ -3456,7 +3461,11 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     // buffer of 2560 floats a token was a heap overflow of 24 KB at hidden 4096 (found by an ASan run; on Metal it landed in Apple's
     // shader-cache objects and the first pipeline of the first window died in MTLCompilerFSCache::getElementImpl)
     std::vector<float> out(kTok * (size_t) strata::kernels::PLE_N_HEADS * (size_t) strata::kernels::PLE_HEAD_DIM);
+#ifdef STRATA_EARLY_ARENA_BUILT
+    uint64_t x = 0x9E3779B97F4A7C15ull ^ n ^ salt;
+#else
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
     double el = 0;
@@ -5587,6 +5596,39 @@ int main(int argc, char** argv) {
                                  "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
         }
     }
+#ifdef STRATA_EARLY_ARENA_BUILT
+    // Windows with CUDA, one GPU's plain arena (STRATA_EARLY_ARENA=0 turns it off): the expert arena is reserved,
+    // touched and registered on its own thread from here, and the experts are read into it while the dense weights, MTP
+    // and head load; open() below takes it.  Here, after the primary device is chosen and the PCIe probe has run on an
+    // idle link.  The other loads share the drive with the expert read meanwhile; the bytes read are the same, only
+    // their order changes.  It starts only with RAM for the arena plus the floor kept free (at least 8 GiB, or
+    // --ram-keep-gib when larger), else the start is as before.
+    strata::core::ArenaExpertSource arena_src;
+    {
+        const char* ea = std::getenv("STRATA_EARLY_ARENA");
+        // (pin by need, the deferred registration, a pin cap and a multi-GPU run - a layer split, also one that
+        // --split-skip-if-fits later drops, or helper caches, capped under WDDM below - make open() build another kind
+        // of arena: not started for them)
+        const char* pbn = std::getenv("STRATA_PIN_BY_NEED");
+        const char* dr = std::getenv("STRATA_DEFERRED_REGISTER");
+        if (!(ea && ea[0] == '0') && !o.mmap_experts && o.shared_expert_arena.empty() &&
+            strata::core::arena_pin_cap_gib() == -1 && !remote_caches && !multi_gpu &&
+            !(pbn && pbn[0] != '\0' && pbn[0] != '0') && !(dr && dr[0] != '\0' && dr[0] != '0')) {
+            arena_src.set_gguf(o.native_preset);
+            arena_src.ram_keep_bytes = o.ram_keep;
+            const uint64_t headroom = (uint64_t) std::max<int64_t>(o.conversation_cache_min_free_mib, 8192) << 20;
+            // the pinned-memory headroom is taken before the arena pins, as open() takes it (a second take is a no-op)
+            strata::core::pin_reserve_take();
+            std::string why;
+            const bool started = arena_src.begin_early_load(o.pack, strata::kernels::cpu::expert_layout().n_layers,
+                                                            strata::kernels::cpu::expert_layout().n_expert,
+                                                            o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6,
+                                                            why, headroom);
+            std::fprintf(stderr, "strata generate: STRATA_EARLY_ARENA: expert read %s%s\n",
+                         started ? "" : "not started: ", why.c_str());
+        }
+    }
+#endif
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
     // instead of the probe's fixed share above - the CPU's speed sets the right share as much as the link's.  IQ2_XS,
     // one AVX2 pool worker (emulated on an RTX 5090 + 9950X3D): 16.8-17.2 -> 12.8-13.0 ms a round; the 9950X3D's own
@@ -6314,13 +6356,27 @@ int main(int argc, char** argv) {
             if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
 #endif
             const uint64_t need = ple_table.table_bytes();
+#ifdef STRATA_EARLY_ARENA_BUILT
+            auto available = strata::core::available_host_bytes();
+#else
             const auto available = strata::core::available_host_bytes();
+#endif
             uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
             {
                 const auto& elay = strata::kernels::cpu::expert_layout();
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
+#ifdef STRATA_EARLY_ARENA_BUILT
+            // STRATA_EARLY_ARENA: the arena is in RAM already, or its pages are being touched in: counted once, as
+            // taken (the RAM available before it started, less the arena), not again as still to fill
+            if (arena_src.early_bytes() > 0 && available) {
+                const uint64_t before = arena_src.early_available_before();
+                const uint64_t left = before > arena_src.early_bytes() ? before - arena_src.early_bytes() : 0;
+                available = std::min<uint64_t>(*available, left);
+                experts_ram = 0;
+            }
+#endif
             if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
@@ -6351,7 +6407,20 @@ int main(int argc, char** argv) {
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
+#ifdef STRATA_EARLY_ARENA_BUILT
+            double rps = ple_direct_rows_per_s(ple_table);
+            if (rps > 0 && rps < kSlowRowsPerS && arena_src.early_reading()) {
+                // STRATA_EARLY_ARENA: the expert read shares the drive with this probe (measured 17-72K rows/s against
+                // ~230K alone, once 8.5K): measured again once that read is done, so the warning and STRATA_PLE_AUTO_MMAP
+                // see the drive, not the overlap
+                std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s while the early expert read "
+                                     "shares the drive; measuring again after it\n", rps);
+                arena_src.wait_early_load();
+                rps = ple_direct_rows_per_s(ple_table, 0x5851F42D4C957F2Dull);   // other rows: not the row cache's
+            }
+#else
             const double rps = ple_direct_rows_per_s(ple_table);
+#endif
             if (rps >= kSlowRowsPerS)
                 std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
             if (rps > 0 && rps < kSlowRowsPerS) {
@@ -8028,9 +8097,24 @@ int main(int argc, char** argv) {
                 uint64_t later = 0;
                 for (int64_t l = 0; l < g.n_layers; ++l)
                     later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+#ifdef STRATA_EARLY_ARENA_BUILT
+                const uint64_t arena_later = later;   // (the arena's part of `later`)
+#endif
                 if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
+#ifdef STRATA_EARLY_ARENA_BUILT
+                uint64_t avail = (uint64_t) hm.available;
+                if (arena_src.early_bytes() > 0) {
+                    // STRATA_EARLY_ARENA: the arena is in RAM already, or its pages are being touched in: counted once,
+                    // as taken (the RAM available before it started, less the arena), not again as still to load
+                    const uint64_t before = arena_src.early_available_before();
+                    const uint64_t left = before > arena_src.early_bytes() ? before - arena_src.early_bytes() : 0;
+                    avail = std::min<uint64_t>(avail, left);
+                    later -= arena_later;
+                }
+#else
                 const uint64_t avail = (uint64_t) hm.available;
+#endif
                 const uint64_t reserve = avail >= later + base ? later + base : base;
                 int ram_fit = avail > reserve ? (int) std::min<uint64_t>((avail - reserve) / slot_host, (uint64_t) o.batch) : 0;
                 if (ram_fit < o.batch && !stages.empty() && ram_fit > (int) stages.size() + 1)
@@ -8592,7 +8676,11 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+#ifdef STRATA_EARLY_ARENA_BUILT
+    // (arena_src: declared before the dense weights' load, for STRATA_EARLY_ARENA)
+#else
     strata::core::ArenaExpertSource arena_src;
+#endif
     strata::core::ExpertSource* srcp = nullptr;
     // #4846 (owner 11-01): the arena first, and when the RAM is still short after the wait and the give-back, the --mmap-experts source
     // for this run (o.mmap_experts is set here, before anything below sizes the experts' tier from it; nothing was sized for the arena

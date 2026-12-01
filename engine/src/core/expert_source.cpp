@@ -6512,12 +6512,29 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     return st;
 }
 
+#ifdef STRATA_EARLY_ARENA_BUILT
+struct ArenaExpertSource::EarlyLoad {
+    PinnedArena* arena = nullptr;   ///< set by the thread once constructed (reserved, touched, registered)
+    LoadStats st;
+    bool unbuffered = false;
+    std::string why;
+    ~EarlyLoad() { delete arena; }  // an arena nobody took (any early return of open()) goes with it
+};
+
+#endif
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err, uint64_t max_pinned_bytes,
                              const std::string& shared_arena_file) {
+#ifdef STRATA_EARLY_ARENA_BUILT
+    std::shared_ptr<EarlyLoad> early_load = std::move(early_);   // close() would drop it (the early arena load)
+    std::thread early_thread = std::move(early_thread_);
     close();
+    if (early_thread.joinable()) early_thread.join();          // the early read is complete before anything uses it
+#else
+    close();
+#endif
     const std::string path = pack_dir + "/experts.bin";
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
@@ -6602,7 +6619,13 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     ram_warning_.clear();
     ram_short_ = false;
     // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
+#ifdef STRATA_EARLY_ARENA_BUILT
+    // an early arena is in RAM already (begin_early_load checked the room, with the rest of the start and --ram-keep-gib)
+    if (detail::HostMemory hm; !(early_load && early_load->arena) && shared_arena_file.empty() &&
+                               detail::host_available_memory(hm)) {
+#else
     if (detail::HostMemory hm; shared_arena_file.empty() && detail::host_available_memory(hm)) {
+#endif
         // --ram-keep-gib W: the arena is chosen only if W GiB stay free after it, so its need here is the arena plus W
         const uint64_t need = arena_need_with_keep(want + (uint64_t) blob, ram_keep_bytes);
         // under a hard limit the arena also needs the headroom (the engine's own memory comes on top of it, and the arena is never given back)
@@ -6824,11 +6847,33 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #else
     const bool deferred = false;
 #endif
+#ifdef STRATA_EARLY_ARENA_BUILT
+    // the early arena, when this open is the plain one it stands for and its read succeeded; otherwise it goes
+    // (its RAM back first) and the arena loads as before
+    const bool early = early_load && early_load->arena && early_load->st.ok && !deferred && !by_need && !padded_ &&
+                       max_pinned_bytes == 0 && shared_arena_file.empty() && !arena_mmap &&
+                       early_load->arena->capacity == want + (uint64_t) blob;
+    if (early_load && !early) {
+        const std::string ewhy = early_load->arena == nullptr ? early_load->st.error
+                               : !early_load->st.ok ? "its read failed: " + early_load->st.error
+                                                    : std::string("this open needs another kind of arena");
+        std::fprintf(stderr, "ArenaExpertSource: STRATA_EARLY_ARENA: the early arena is not used (%s): loaded as "
+                             "before\n", ewhy.c_str());
+        delete early_load->arena;
+        early_load->arena = nullptr;
+    }
+    PinnedArena* a = early ? early_load->arena
+                   : by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
+#else
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
+#endif
                                                max_pinned_bytes, shared_arena_file, pack_hash)
                    : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
                               : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
                                                 shared_arena_file, pack_hash);
+#ifdef STRATA_EARLY_ARENA_BUILT
+    if (early) early_load->arena = nullptr;   // owned by `a` from here
+#endif
     if (!a->valid()) {
         const std::string why = a->note;
         delete a;
@@ -6849,10 +6894,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     } else {
         files.push_back(path);
     }
+#ifdef STRATA_EARLY_ARENA_BUILT
+    std::string why = early ? early_load->why : std::string{};
+    const bool unbuffered = early ? early_load->unbuffered : experts_unbuffered(files, want + (uint64_t) blob, why);
+#else
     std::string why;
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
+#endif
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
+#ifdef STRATA_EARLY_ARENA_BUILT
+    if (early) {
+        st = early_load->st;
+        a->note = "read early, on its own threads (STRATA_EARLY_ARENA); " + a->note;
+    }
+#endif
     // A shared arena (--shared-expert-arena, the replicas): ONE engine reads the experts into it, the others wait and skip the
     // read.  The state word in the file's header says who: 0 nobody, a pid loading, ~0 filled.  An engine that finds a
     // pid that is gone takes the load over (the previous one died mid-read: the arena is read again from the start), so a
@@ -6901,6 +6957,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
+#ifdef STRATA_EARLY_ARENA_BUILT
+    if (early) {
+        // loaded by the early thread
+    } else
+#endif
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
@@ -7014,8 +7075,101 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     record_inputs(path, gguf_, lay, from_gguf);
     return true;
 }
+#ifdef STRATA_EARLY_ARENA_BUILT
+
+bool ArenaExpertSource::begin_early_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
+                                         std::string& note, uint64_t headroom_bytes) {
+    if (arena_ != nullptr || early_ != nullptr) { note = "an arena is already open"; return false; }
+    const std::string path = pack_dir + "/experts.bin";
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (lay.n_layers != n_layers || lay.n_expert != n_expert) { note = "the layout is for another geometry"; return false; }
+    const int64_t blob = (int64_t) lay.max_blob;
+    const uint64_t want = lay.total;
+    const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
+    std::string err;
+    if (from_gguf) {
+        if (!check_experts_gguf(gguf_, lay, err)) { note = err; return false; }   // open() says it again
+    } else {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        const uint64_t got = f ? (uint64_t) f.tellg() : 0;
+        if (got != want && got != want + (uint64_t) blob) { note = "experts.bin does not match"; return false; }
+    }
+    // the room: the arena, plus the larger of the floor kept free for the rest of the start and --ram-keep-gib
+    detail::HostMemory hm;
+    if (!detail::host_available_memory(hm)) { note = "the available RAM is unknown: loaded as before"; return false; }
+    const uint64_t keep = std::max(headroom_bytes, ram_keep_bytes);
+    if (hm.available < want + (uint64_t) blob + keep) {
+        char buf[200];
+        std::snprintf(buf, sizeof buf, "%.1f GiB of RAM available, the arena needs %.1f GiB plus %.1f GiB for the rest "
+                      "of the start: loaded as before", hm.available / 1073741824.0,
+                      (want + (uint64_t) blob) / 1073741824.0, keep / 1073741824.0);
+        note = buf;
+        return false;
+    }
+    std::vector<uint64_t> bounds, loff, lbytes;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        bounds.push_back(lay.layer_offset(l));
+        loff.push_back(lay.layer_offset(l));
+        lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
+    }
+    bounds.push_back(want);
+    std::vector<std::string> files;
+    if (from_gguf) {
+        for (int64_t l = 0; l < n_layers; ++l)
+            for (int r = 0; r < 3; ++r) {
+                const std::string fl = expert_gguf_file(gguf_, lay, l, r);
+                if (std::find(files.begin(), files.end(), fl) == files.end()) files.push_back(fl);
+            }
+    } else {
+        files.push_back(path);
+    }
+    auto el = std::make_shared<EarlyLoad>();
+    el->unbuffered = experts_unbuffered(files, want + (uint64_t) blob, el->why);
+    const bool unbuffered = el->unbuffered;
+    const int readers = unbuffered ? std::max(threads, 16) : threads;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    early_ = el;
+    early_bytes_ = want + (uint64_t) blob;
+    early_avail_before_ = hm.available;
+    const std::string gg = gguf_;
+    const strata::kernels::cpu::ExpertLayout* lp = &lay;
+    const uint64_t bytes = want + (uint64_t) blob;
+    early_thread_ = std::thread([el, gg, lp, from_gguf, path, loff, lbytes, readers, threads, unbuffered, bounds,
+                                 bytes, dev] {
+        cudaSetDevice(dev);
+        // registered BEFORE the read, as open() registers it: an arena registered after it was filled cost
+        // ~1.5 s at the next large GPU step (measured: the expert cache's cudaMalloc, or its fill)
+        auto* a = new PinnedArena(bytes, bounds, 0, std::string{}, 0);
+        if (!a->valid()) {
+            el->st.error = "the arena could not be reserved: " + a->note;
+            delete a;
+            return;
+        }
+        LoadStats st;
+        if (from_gguf) {
+            st = load_experts_gguf(gg, a->data(), *lp, readers, unbuffered, nullptr, nullptr);
+        } else {
+            if (unbuffered) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, nullptr);
+            if (!unbuffered || (!st.ok && st.error.empty()))
+                st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, nullptr, nullptr,
+                                         /*drop_behind=*/strata::core::page_cache_drop::enabled());
+        }
+        el->st = std::move(st);
+        el->arena = a;
+    });
+    note = std::string("started (") + (unbuffered ? "unbuffered" : "through the file cache") + ", " +
+           std::to_string(readers) + " readers)";
+    return true;
+}
+#endif
 
 void ArenaExpertSource::close() {
+#ifdef STRATA_EARLY_ARENA_BUILT
+    if (early_thread_.joinable()) early_thread_.join();
+    early_.reset();                      // ~EarlyLoad frees an arena nobody took
+    early_bytes_ = early_avail_before_ = 0;
+#endif
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif
