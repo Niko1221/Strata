@@ -144,6 +144,9 @@ struct RunOpts {
     bool no_dual = false;               // --no-dual
     bool fuse_router = true;            // --no-fuse-router
     bool kda_par = true;                // --no-kda-par
+    bool pdl = false;                   // --pdl
+    bool fuse_experts = false;          // --fuse-experts (bit-identical but 2 % slower than the three kernels on GB10 and A4000-class decode: off)
+    bool s8_packed = true;              // --no-s8-packed
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
@@ -190,6 +193,8 @@ struct RunOpts {
     std::string spec_oracle;           // --spec-oracle FILE: replace the drafts by the tokens of a baseline continuation (ids in FILE), each corrupted with probability --spec-oracle-err (test of the accept / rollback paths)
     float spec_oracle_err = 0.3f;
     std::string dump_jobs;              // --dump-taps-jobs FILE --out DIR (with --spec dfly): for every {"id","prompt_ids"} line (the whole token sequence) write DIR/<id>.taps.f32 [n][5][D], .hfin.f32 [n][D], .ids.i32
+    bool hidden_decode = false;         // --hidden-decode (with --dump-hidden-jobs): the continuation rows go through the one-token decode path
+    std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
@@ -651,6 +656,9 @@ int cmd_run(const RunOpts& o) {
     eo.dual_stream = !o.no_dual;
     eo.fuse_router = o.fuse_router;
     eo.kda_par = o.kda_par;
+    eo.fuse_experts = o.fuse_experts;
+    eo.pdl = o.pdl;
+    eo.s8_packed = o.s8_packed;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
@@ -784,6 +792,28 @@ int cmd_run(const RunOpts& o) {
             };
         }
         return ling32_serve(E, sc);
+    }
+    if (!o.hidden_jobs.empty()) {   // the hidden rows of whole token sequences (MTP / drafter work); needs only the model
+        std::filesystem::create_directories(o.out);
+        std::ifstream jf(o.hidden_jobs);
+        std::string line2;
+        while (std::getline(jf, line2)) {
+            if (line2.find('{') == std::string::npos) continue;
+            const json::JVal j = json::json_parse(line2);
+            const std::string id = j.at("id").str();
+            std::vector<int> seq;
+            for (const auto& v : j.at("prompt_ids").a) seq.push_back(static_cast<int>(v.i()));
+            const size_t np = seq.size();
+            if (j.get("cont_ids")) for (const auto& v : j.at("cont_ids").a) seq.push_back(static_cast<int>(v.i()));
+            std::vector<float> hp, hf;
+            if (!E.debug_hidden(seq.data(), static_cast<int>(seq.size()), hp, hf, err, o.hidden_decode ? static_cast<int>(np) : -1)) { std::fprintf(stderr, "dump %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const std::string base2 = o.out + "/" + id;
+            std::ofstream(base2 + ".hpre.f32", std::ios::binary).write(reinterpret_cast<const char*>(hp.data()), static_cast<std::streamsize>(hp.size() * 4));
+            std::ofstream(base2 + ".hfin.f32", std::ios::binary).write(reinterpret_cast<const char*>(hf.data()), static_cast<std::streamsize>(hf.size() * 4));
+            std::ofstream(base2 + ".ids.i32", std::ios::binary).write(reinterpret_cast<const char*>(seq.data()), static_cast<std::streamsize>(seq.size() * 4));
+            std::printf("dumped %s: %zu positions (%zu prompt + %zu continuation)\n", id.c_str(), seq.size(), np, seq.size() - np);
+        }
+        return 0;
     }
     if (!o.dump_jobs.empty()) {   // the taps and final hidden rows of whole token sequences (offline drafter simulations)
         if (!E.spec_active()) { std::fprintf(stderr, "strata-ling32: --dump-taps-jobs needs --spec dfly\n"); return 2; }
@@ -1381,7 +1411,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-fuse-router") o.fuse_router = false;
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
         else if (a == "--no-kda-par") o.kda_par = false;
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--fuse-experts") o.fuse_experts = true;
+        else if (a == "--pdl") o.pdl = true;
+        else if (a == "--no-s8-packed") o.s8_packed = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1438,6 +1471,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tap") o.spec_tap = nx() == "in" ? 0 : 1;
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--dump-taps-jobs") o.dump_jobs = nx();
+        else if (a == "--dump-hidden-jobs") o.hidden_jobs = nx();
+        else if (a == "--hidden-decode") o.hidden_decode = true;
         else if (a == "--spec-oracle") o.spec_oracle = nx();
         else if (a == "--spec-sweep") o.spec_sweep = nx();
         else if (a == "--dump-taps") o.dump_taps = nx();
@@ -1462,7 +1497,7 @@ int main(int argc, char** argv) {
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
-    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
+    if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
         std::fprintf(stderr,
                      "usage: strata-ling32 --info FILE | --selfcheck FILE | --export-tokenizer FILE DIR\n"
                      "       strata-ling32 --model FILE (--ids 1,2,3 | --tokens ids.txt) [--gen N] [--act f32|q8] [--clamp after|before] [--ctx N] [--chunk N] [--lookahead] [--temp T --top-p P --top-k K]\n"

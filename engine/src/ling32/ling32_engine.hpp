@@ -38,6 +38,9 @@ struct EngineOptions {
     int mla_prefill_kernel = 0;    // > 0: batches of more than kda_seq_max_n tokens (prefill chunks) use this MLA kernel kind (2 = tensor cores, hi/lo split about fp32) while decode and verify steps keep mla_kernel
     int mla_kernel = 0;            // 0: the original per-head attention kernel; 1: Strata's multi-head latent-attention kernel (scalar fp32); 2: tensor cores, hi/lo split (about fp32); 3: tensor cores, fp16 operands (lossy)
     int tc_mode = 0;               // tensor-core precision: bit 0 = three-term activation split, bit 1 = fresh accumulator per MMA (see gpu::g_tc_mode)
+    bool s8_packed = true;         // single-token decode reads the S8_K trunk matrices from packed copies (aligned wide loads, bit-identical results; +4 % of the trunk bytes in VRAM; skipped when memory is short)
+    bool pdl = false;              // programmatic dependent launch for the decode kernels that support it (sm_90+; --pdl)
+    bool fuse_experts = false;      // decode (N = 1, experts resident, float activations): routed gate/up + swiglu + down in one persistent kernel (bit-identical)
     bool kda_par = true;           // chunk-parallel KDA (N > kda_seq_max_n): the state-independent part of every chunk in a parallel kernel, then the sequential walk (same numbers)
     bool fuse_router = true;       // decode (N = 1) MoE layers: post_ln rmsnorm, the fp32 gate GEMV and the ALF-LB routing in one kernel (bit-identical)
     bool fuse_kda = true;          // N <= kda_seq_max_n: causal conv, L2 norm, the recurrence and the conv-history update in one kernel (same arithmetic)
@@ -102,6 +105,8 @@ public:
     // per request (serve): the target sampling the draft / accept kernels use; temp <= 0 is greedy; top_k 1..64 when temp > 0.  The cycle graphs are keyed by it.
     bool spec_set_sampling(float temp, float top_p, int top_k, uint64_t seed, std::string& err);
     // diagnostics: run `ids` through the target (chunks, taps on) and return the tap rows [n][n_taps][D] and the final-normed hidden rows [n][D]
+    // the hidden rows of a token sequence, no drafter needed: pre = the residual stream after the last layer (the input of the final norm), post = after the final norm (what the lm_head reads); [n][D] each
+    bool debug_hidden(const int* ids, int n, std::vector<float>& pre, std::vector<float>& post, std::string& err, int one_by_one_from = -1);   // one_by_one_from >= 0: the rows from that position on go through the single-token (decode) path
     bool debug_taps(const int* ids, int n, std::vector<float>& taps, std::vector<float>& hfin, std::string& err);
     double debug_time_draft(int K, int reps);   // ms per draft() rolling out K slots (needs a started spec run)
     std::string debug_profile_draft(int K, int reps);   // per-stage GPU time of draft(K)

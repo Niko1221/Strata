@@ -53,6 +53,7 @@ struct Ling32Engine::StageCtx {
     bool h_ready = false;           // the previous MoE layer's combine kernel already wrote this layer's input rmsnorm into h
     float* kscr = nullptr;          // chunk-parallel KDA: the state-independent per-chunk tiles (kda_chunk_scratch_floats(Nmax))
     size_t kscr_floats = 0;
+    int* ecnt = nullptr;            // fused routed experts: queue / done / per-expert counters (self-resetting)
     unsigned int* rcnt = nullptr;   // fused router: blocks-done counter (self-resetting)
     int* ids = nullptr;
     void* actp = nullptr;                       // routed-expert hidden: Q8Blk or float
@@ -203,6 +204,7 @@ struct Ling32Engine::StageCtx {
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
                   alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
+        if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
         if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
             kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(Nmax), c.H, c.hd);
             if (!cu(cudaMalloc(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float)), "cudaMalloc (KDA chunk scratch)", err)) return false;
@@ -293,7 +295,7 @@ struct Ling32Engine::StageCtx {
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
-        f(ridx); f(rcnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
+        f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
@@ -338,7 +340,9 @@ struct Ling32Engine::StageCtx {
         }
         return {src, false};
     }
-    void gemv(const DevMat& W, Act ac, int N, float* out, int out_stride, bool acc) { gpu::gemv_sk(W.p, W.code, W.rows, W.cols, ac.p, ac.q8, N, out, out_stride, acc, st); }
+    void gemv(const DevMat& W, Act ac, int N, float* out, int out_stride, bool acc) {
+        if (W.qp && N == 1 && !ac.q8) { gpu::gemv_s8p1(W.qp, W.ep, W.rows, W.cols, static_cast<const float*>(ac.p), out, acc, st); return; }
+        gpu::gemv_sk(W.p, W.code, W.rows, W.cols, ac.p, ac.q8, N, out, out_stride, acc, st); }
 
     void kda_layer(int il, int N) {
         const Layer& L = m.layers[il];
@@ -464,8 +468,14 @@ struct Ling32Engine::StageCtx {
             if (ah.q8 || rq8 || grouped) { std::fprintf(stderr, "strata-ling32: CPU co-execution needs float activations and the plain MoE kernels\n"); std::abort(); }
             E.provider_->cpu_begin(il, N, static_cast<const float*>(ah.p), gu, static_cast<float*>(actp), ye, st);
         }
+        // single token, all experts resident, float activations: gate/up + act + down in one kernel
+        const bool fused_exp = o.fuse_experts && N == 1 && !grouped && !ah.q8 && !rq8 && !E.provider_ && !cpux && gpu::moe_experts_fused_ok(c.top_k, D, c.I_moe);
+        if (fused_exp) {
+            gpu::moe_experts_fused(m.d_sec4, m.d_experts, base, ridx, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), c.routed_limit(il), o.clamp_after_silu, gu, ye, ecnt, slabs, st);
+            mark(L_MOE_GU);
+        }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
-        const int passes = E.provider_ ? E.provider_->passes() : 1;
+        const int passes = fused_exp ? 0 : (E.provider_ ? E.provider_->passes() : 1);
         for (int pj = 0; pj < passes; ++pj) {
             if (pj) slabs = E.provider_->next_pass(pj, st);
             if (grouped) {
@@ -542,7 +552,8 @@ struct Ling32Engine::StageCtx {
             gpu::rmsnorm(xl, m.final_norm, c.eps, h, n_logits, c.D, st);
             Act a;
             if (E.opt.head_q8) { gpu::quant_q8(h, q8[0], n_logits, c.D, false, st); a = {q8[0], true}; } else a = {h, false};
-            gpu::gemv_sk(m.head.p, m.head.code, m.head.rows, m.head.cols, a.p, a.q8, n_logits, logits, c.V, false, st);
+            if (m.head.qp && n_logits == 1 && !a.q8) gpu::gemv_s8p1(m.head.qp, m.head.ep, m.head.rows, m.head.cols, static_cast<const float*>(a.p), logits, false, st);
+            else gpu::gemv_sk(m.head.p, m.head.code, m.head.rows, m.head.cols, a.p, a.q8, n_logits, logits, c.V, false, st);
         }
         mark(L_HEAD);
     }
@@ -641,6 +652,18 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
     p_->stages.emplace_back(new StageCtx(*this, model, o.device, 0, model.cfg.n_layers));
     for (auto& sp : p_->stages)
         if (!sp->init(err)) return false;
+#if !defined(STRATA_USE_HIP)
+    {
+        gpu::DeviceGuard dg(o.device);
+        int ccmaj = 0;
+        cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, o.device);
+        gpu::g_pdl_on = opt.pdl && ccmaj >= 9;
+    }
+    if (opt.s8_packed) {   // packed S8_K copies for single-token decode, if 2 GiB stay free after them
+        gpu::DeviceGuard dg(o.device);
+        if (!model.build_packed_s8(2ull << 30, err)) return false;
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     if (opt.tc_min_n > 0 || opt.tc_moe_min_n > 0)
         for (auto& sp : p_->stages) { gpu::w2_reserve(sp->st); gpu::w2_reserve(sp->st2); }   // the WMMA paths split the activations in scratch memory; a graph capture must not allocate it
@@ -890,6 +913,27 @@ bool Ling32Engine::debug_taps(const int* ids, int n, std::vector<float>& taps, s
         hfin.resize(b + static_cast<size_t>(nn) * D);
         cudaMemcpy(taps.data() + a, I.taps, static_cast<size_t>(nn) * nt * D * sizeof(float), cudaMemcpyDeviceToHost);
         cudaMemcpy(hfin.data() + b, I.h, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    return true;
+}
+
+bool Ling32Engine::debug_hidden(const int* ids, int n, std::vector<float>& pre, std::vector<float>& post, std::string& err, int one_by_one_from) {
+    StageCtx& I = *p_->stages.front();
+    if (p_->stages.size() > 1) { err = "debug_hidden runs on a single stage"; return false; }
+    const int D = m_->cfg.D;
+    reset();
+    pre.clear();
+    post.clear();
+    for (int t0 = 0; t0 < n;) {
+        int nn = std::min(I.Nmax, n - t0);
+        if (one_by_one_from >= 0) nn = t0 >= one_by_one_from ? 1 : std::min(nn, one_by_one_from - t0);
+        if (!forward(ids + t0, nn, nn, nullptr, err)) return false;
+        t0 += nn;
+        const size_t a = pre.size();
+        pre.resize(a + static_cast<size_t>(nn) * D);
+        post.resize(a + static_cast<size_t>(nn) * D);
+        cudaMemcpy(pre.data() + a, I.x, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(post.data() + a, I.h, static_cast<size_t>(nn) * D * sizeof(float), cudaMemcpyDeviceToHost);
     }
     return true;
 }

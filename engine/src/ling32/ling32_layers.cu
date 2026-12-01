@@ -1024,6 +1024,111 @@ __device__ __forceinline__ void rowdot1(const uint8_t* rowp, int K, const void* 
 }
 
 // pair p = token * top_k + slot; DN = false: gu[p][r] = W_gu(row r) . act[token] (rows 2I, K = D);  DN = true: ye[p][r] = W_dn(row r) . act2[p] (rows D, K = I)
+// ------------------------------------------------------------------------------------------------ the routed experts of a single token in ONE kernel
+// gate/up GEMV -> swiglu / S_xd / FWHT-128 -> down GEMV of the 8 experts, bit-identical to moe_gemv_kernel (gu), moe_act_kernel and moe_gemv_kernel (down): a persistent grid takes work units from a queue
+// (6 weight rows per unit, one per warp): the gate/up rows of all experts first, then the down rows.  A down unit of expert p waits until all gate/up units of p are done (a counter per expert; the queue order
+// guarantees that every unit it waits for is already running, so there is no deadlock for any grid size), builds the expert's activation vector in shared memory (the arithmetic of moe_act_kernel, once per
+// block and expert) and streams its rows.  One launch instead of three: no ramp/tail of the weight streams between the stages.  The last block to leave resets the queue and the counters.
+__device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpret_cast<const volatile int*>(p); }
+
+#ifndef L32_FUSED_R
+#define L32_FUSED_R 4
+#endif
+__global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
+                                                                const float* __restrict__ act_in, float lim, int post_silu, float* gu, float* __restrict__ ye, int* ctr,
+                                                                const uint8_t* const* __restrict__ slab_ptrs) {
+    __shared__ __align__(16) float act_s[768];
+    __shared__ int s_unit;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int R = L32_FUSED_R;   // rows per warp per unit: fewer queue grabs / barriers
+    const int rows1 = 2 * I, u1 = (rows1 + 6 * R - 1) / (6 * R), u2 = (D + 6 * R - 1) / (6 * R);
+    const int n1 = top_k * u1, n2 = top_k * u2;
+    int cur = -1;
+    for (;;) {
+        if (tid == 0) s_unit = atomicAdd(&ctr[0], 1);
+        __syncthreads();
+        const int u = s_unit;
+        __syncthreads();
+        if (u >= n1 + n2) break;
+        if (u < n1) {   // gate/up rows of expert slot p
+            const int p = u / u1, rbase = ((u % u1) * 6 + warp) * R;
+            const ExpertDesc d = desc[layer_base + idx[p]];
+            const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
+            for (int r = 0; r < R; ++r) {
+                const int row = rbase + r;
+                if (!slab || row >= rows1) break;
+                const int code = d.gu_code;
+                const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
+                const uint8_t* rowp = slab + 2 * I + static_cast<size_t>(row) * (D >> 8) * sbb;
+                float acc = 0.0f;
+                switch (code) {
+                case 4: rowdot1<4, false>(rowp, D, act_in, lane, acc); break;
+                case 5: rowdot1<5, false>(rowp, D, act_in, lane, acc); break;
+                case 6: rowdot1<6, false>(rowp, D, act_in, lane, acc); break;
+                default: rowdot1<8, false>(rowp, D, act_in, lane, acc); break;
+                }
+                acc = warp_sum(acc);
+                if (lane == 0) gu[static_cast<size_t>(p) * rows1 + row] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicAdd(&ctr[2 + p], 1);
+            }
+        } else {   // down rows of expert slot p
+            const int v = u - n1, p = v / u2, rbase2 = ((v % u2) * 6 + warp) * R;
+            const ExpertDesc d = desc[layer_base + idx[p]];
+            const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
+            if (!slab) continue;
+            if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of moe_act_kernel
+                if (tid == 0) {
+                    while (ld_volatile_int(&ctr[2 + p]) < u1) __nanosleep(64);
+                    __threadfence();
+                }
+                __syncthreads();
+                const __half* sxd = reinterpret_cast<const __half*>(slab);
+                const float* g = gu + static_cast<size_t>(p) * rows1;
+                float vv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int e = warp * 128 + lane * 4 + i;
+                    vv[i] = swiglu1(__ldcg(g + e), __ldcg(g + I + e), lim, post_silu) / __half2float(sxd[e]);
+                }
+                fwht128_warp(vv, lane);
+                *reinterpret_cast<float4*>(act_s + warp * 128 + lane * 4) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+                __syncthreads();
+                cur = p;
+            }
+            for (int r = 0; r < R; ++r) {
+                const int row = rbase2 + r;
+                if (row >= D) break;
+                const int code = d.dn_code;
+                const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
+                const uint8_t* rowp = slab + d.dn_off + static_cast<size_t>(row) * (I >> 8) * sbb;
+                float acc = 0.0f;
+                switch (code) {
+                case 4: rowdot1<4, false>(rowp, I, act_s, lane, acc); break;
+                case 5: rowdot1<5, false>(rowp, I, act_s, lane, acc); break;
+                case 6: rowdot1<6, false>(rowp, I, act_s, lane, acc); break;
+                default: rowdot1<8, false>(rowp, I, act_s, lane, acc); break;
+                }
+                acc = warp_sum(acc);
+                if (lane == 0) ye[static_cast<size_t>(p) * D + row] = acc;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&ctr[1], 1) == static_cast<int>(gridDim.x) - 1) {   // the last block out resets the queue and the counters for the next layer / step
+            ctr[0] = 0;
+            ctr[1] = 0;
+            for (int i = 0; i < top_k; ++i) ctr[2 + i] = 0;
+            __threadfence();
+        }
+    }
+}
+
 template <bool DN, bool Q8>
 __global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx,
                                                        int top_k, int E, int rows, int K, const void* __restrict__ act, float* __restrict__ out,
@@ -1327,6 +1432,24 @@ void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, cons
     if (N <= 1) gemv2_swiglu_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
     else if (N <= 4) gemv2_swiglu_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
     else gemv2_swiglu_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+}
+
+bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I == 768 && (D & 255) == 0 && (I & 255) == 0; }
+
+void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
+                       const uint8_t* const* slab_ptrs, cudaStream_t s) {
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int n = sms[dev & 63].load();
+    if (n == 0) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev & 63].store(n);
+    }
+    const int units = top_k * ((2 * I + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R)) + top_k * ((D + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R));
+    static const int mult = std::getenv("L32_FUSED_BLK") ? std::atoi(std::getenv("L32_FUSED_BLK")) : 4;
+    const int blocks = std::min(units, mult * n);
+    moe_experts_fused_kernel<<<blocks, 192, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,

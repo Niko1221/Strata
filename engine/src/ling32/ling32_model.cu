@@ -784,7 +784,46 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     return true;
 }
 
+bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    std::vector<DevMat*> mats;
+    auto add = [&](DevMat& m) { if (m && m.code == 8 && !m.qp) mats.push_back(&m); };
+    add(head);
+    for (auto& L : layers) {
+        add(L.kda.qkvfg); add(L.kda.o);
+        add(L.mla.q); add(L.mla.kva); add(L.mla.dense);
+        add(L.dense.gate); add(L.dense.up); add(L.dense.down);
+        add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
+    }
+    uint64_t need = 0;
+    for (const DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    if (need == 0 || need + keep_free > fr) return true;   // not enough room: the superblock kernels stay in use
+    for (DevMat* m : mats) {
+        int8_t* q = nullptr;
+        float* ep = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&q), static_cast<size_t>(m->rows) * m->cols) != cudaSuccess || cudaMalloc(reinterpret_cast<void**>(&ep), static_cast<size_t>(m->rows) * (m->cols / 64) * 4) != cudaSuccess) {
+            cudaGetLastError();
+            if (q) cudaFree(q);
+            err = "cudaMalloc (packed S8_K copies)";
+            return false;
+        }
+        gpu::repack_s8(m->p, m->rows, m->cols, q, ep, 0);
+        m->qp = q;
+        m->ep = ep;
+        packed_bufs_.push_back(q);
+        packed_bufs_.push_back(ep);
+        packed_bytes += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
+    }
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = std::string("repack_s8: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
 void GpuModel::release() {
+    for (void* p : packed_bufs_) cudaFree(p);
+    packed_bufs_.clear();
+    packed_bytes = 0;
     if (arena_) cudaFree(arena_);
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);

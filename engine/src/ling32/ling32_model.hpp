@@ -23,6 +23,8 @@ namespace strata::ling32 {
 struct DevMat {
     const uint8_t* p = nullptr;
     int code = 0, rows = 0, cols = 0;
+    const int8_t* qp = nullptr;   // S8_K only: the packed copy for single-token decode (build_packed_s8): q int8 [rows][cols] and the group scales ep fp32 [rows][cols / 64]
+    const float* ep = nullptr;
     explicit operator bool() const { return p != nullptr; }
 };
 
@@ -107,6 +109,10 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     bool load(const Ling32File& f, const LoadOptions& opt, std::string& err);
+    // packed copies of the S8_K trunk matrices (gemv_s8p1); skipped (returns true, nothing built) when less than `keep_free` bytes of device memory would remain
+    bool build_packed_s8(uint64_t keep_free, std::string& err);
+    uint64_t packed_bytes = 0;
+    std::vector<void*> packed_bufs_;
     void release();
 
     Cfg cfg;
