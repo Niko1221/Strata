@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     constexpr int NV = SR * 4;                        // values per lane in the score phase
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest: the blocks of a verify batch that read the same chunk of the cache are neighbours in the launch order and share it through L2
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int h0 = hb * RM;
     const int nkv = n_kv_of(a, t);
@@ -904,9 +904,9 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
 cudaError_t launch_main(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_empty, float* part, float* pmd, cudaStream_t st) {
     DevArgs d;
     fill_dev(a, c, direct, zero_empty, part, pmd, &d);
-    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(ceil_div(a.n_head, c.rm), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(ceil_div(a.n_head, 16), c.n_split, a.n_tok), st, a.use_pdl);
-    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(ceil_div(a.n_head, 8), c.n_split, a.n_tok), st, a.use_pdl);
+    if (c.variant == kVarTcFast || c.variant == kVarTcSplit) return launch_tc(d, a.type, c.variant == kVarTcSplit, c.rm == 32, dim3(a.n_tok, ceil_div(a.n_head, c.rm), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarFast16) return launch_fast<16, 8>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 16), c.n_split), st, a.use_pdl);
+    if (c.variant == kVarFast8) return launch_fast<8, 4>(d, a.type, dim3(a.n_tok, ceil_div(a.n_head, 8), c.n_split), st, a.use_pdl);
     const dim3 grid(a.n_head, c.n_split, a.n_tok);
     if (a.R <= 128) return launch_generic<4>(d, grid, st, a.use_pdl);
     if (a.R <= 256) return launch_generic<8>(d, grid, st, a.use_pdl);

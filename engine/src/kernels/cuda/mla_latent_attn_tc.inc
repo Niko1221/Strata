@@ -75,7 +75,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
     int* PreRow = Pnext + 3;   // [kPreCap] pre-resolved rows of the whole block
 
     pdl_wait();
-    const int hb = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
+    const int t = blockIdx.x, hb = blockIdx.y, s = blockIdx.z;   // token fastest (see mla_fast_kernel)
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, kg = w & 3, kh = w >> 2;
     const int h0 = hb * RO;
