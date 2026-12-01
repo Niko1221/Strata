@@ -34,7 +34,7 @@ def main():
     p.add_argument('--env', action='append', default=[])
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=False)
-    for name in ('hy4_flash_verify_rows', 'libstrata_kq.so'):
+    for name in ('hy4_flash_verify_rows',):
         shutil.copy2(a.build_dir/name, a.out/name)
     pack = a.pack or a.model.parent/'pack'
     base={**os.environ, **environment(), 'CUDA_VISIBLE_DEVICES': a.gpu, 'CUDA_MODULE_LOADING':'EAGER',
