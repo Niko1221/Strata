@@ -2998,21 +2998,10 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
                 if (!f32_of(f, ta, a) || !f32_of(f, tb, b)) { err = path + ": " + err; return false; }
                 const float s = (float) (alpha != 0.0 ? scale * alpha / (double) r : scale);
                 strata::kernels::LoraLayerHost& h = layers[(size_t) l];
-                const int64_t r0 = h.rank, rn = r0 + r;
-                if (rn > strata::kernels::kLoraMaxRank) {
+                if (!h.stack(n_in, N, r, s, a, b)) {
                     err = base + ": the summed rank is above " + std::to_string((long long) strata::kernels::kLoraMaxRank);
                     return false;
                 }
-                h.n_in = n_in;
-                h.n_out = N;
-                h.a.insert(h.a.end(), a.begin(), a.end());   // A: the new rows below the old ones
-                std::vector<float> nb((size_t) (N * rn));    // B: the new columns right of the old ones
-                for (int64_t i = 0; i < N; ++i) {
-                    for (int64_t k = 0; k < r0; ++k) nb[(size_t) (i * rn + k)] = h.b[(size_t) (i * r0 + k)];
-                    for (int64_t k = 0; k < r; ++k) nb[(size_t) (i * rn + r0 + k)] = s * b[(size_t) (i * r + k)];
-                }
-                h.b = std::move(nb);
-                h.rank = rn;
             }
         } catch (const std::exception& e) {
             err = e.what();

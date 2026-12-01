@@ -518,6 +518,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
+    add_executable(lora_lm_prefill_parity src/prefill/lora_lm_prefill_parity.cpp)
+    target_include_directories(lora_lm_prefill_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(lora_lm_prefill_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME lora_lm_prefill_parity COMMAND lora_lm_prefill_parity)
+    set_tests_properties(lora_lm_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  endif()
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
