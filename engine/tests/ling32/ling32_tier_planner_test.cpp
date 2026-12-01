@@ -98,19 +98,25 @@ int main(int argc, char** argv) {
         CHECK(p.vram_prefix_bytes + p.ram_prefix_bytes == rt.total && p.ssd_bytes == 0 && p.ring_slots == 0);
         CHECK(p.vram_total_planned <= p.vram_budget);
         rq.pool = -1;
-        // a 32 GiB card: not pool mode by default (budget 31.4 GiB > the 30 GiB auto line); a HIP build raises the line (pool_auto_max) and gets the pool
+        // a 32 GiB card (RTX 5090, R9700): pool mode by default (budget 31.75 GiB <= the 32.5 GiB auto line); --tier-pool off gives the static prefix;
+        // a 48 GiB card is above the line (not measured): static prefix
         {
             TierHardware h32 = hw;
             h32.vram_bytes = 32 * GiB;
             TierRequestOpts r32;
             TierPlan a32 = plan_tier(h32, r32, rt, sz);
-            CHECK(a32.ok && !a32.pool_mode && a32.vram_ranks > 0);
-            r32.pool_auto_max = (32ull << 30) + (512ull << 20);
-            TierPlan b32 = plan_tier(h32, r32, rt, sz);
-            CHECK(b32.ok && b32.pool_mode && b32.vram_ranks == 0 && b32.dyn_slots > 3000 && b32.vram_total_planned <= b32.vram_budget);
+            CHECK(a32.ok && a32.pool_mode && a32.vram_ranks == 0 && a32.dyn_slots > 3000 && a32.vram_total_planned <= a32.vram_budget);
             r32.pool = 0;
             TierPlan c32 = plan_tier(h32, r32, rt, sz);
-            CHECK(c32.ok && !c32.pool_mode);
+            CHECK(c32.ok && !c32.pool_mode && c32.vram_ranks > 0);
+            TierHardware h48 = hw;
+            h48.vram_bytes = 48 * GiB;
+            TierRequestOpts r48;
+            TierPlan a48 = plan_tier(h48, r48, rt, sz);
+            CHECK(a48.ok && !a48.pool_mode);
+            r48.pool_auto_max = 64ull << 30;
+            TierPlan b48 = plan_tier(h48, r48, rt, sz);
+            CHECK(b48.ok && b48.pool_mode && b48.vram_total_planned <= b48.vram_budget);
         }
         // an MTP sidecar takes its bytes out of the pool
         {

@@ -100,7 +100,7 @@ struct TierRequestOpts {
     int prefetch_width = -1;       // experts per layer prefetched for a decode token; -1: the mode decides (B: 0, C: 4), measured on a 5090: more bytes than the PCIe has to spare make decode slower (see P2-RESULTS)
     int io_qd = 16;                // O_DIRECT reads in flight (8-16)
     uint64_t mtp_bytes = 0;        // the MTP sidecar (--mtp FILE) that will sit on the card next to the pool
-    uint64_t pool_auto_max = 30ull << 30;   // --tier-pool auto: pool mode for cards whose budget is at most this (CUDA: 30 GiB, measured on 12-24 GB cards; HIP builds raise it to cover a 32 GB R9700: +27 % plain, +46 % MTP, L32-HIP)
+    uint64_t pool_auto_max = (32ull << 30) + (512ull << 20);   // --tier-pool auto: pool mode for cards whose budget is at most this. 32.5 GiB covers a 32 GB card: RTX 5090 (tier B, ids identical): plain 36-42 -> 54-73 tok/s, MTP 39-48 -> 60-76; R9700: +27 % plain, +46 % MTP (L32-HIP); 12-24 GB cards: x1.3-1.6. Bigger cards (48 GB and up) are not measured: static prefix as before.
     int pool = -1;                 // --tier-pool on|off|auto (-1): the card holds ONE LRU pool of expert slots, preloaded with the best-ranked experts, instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
 };
 

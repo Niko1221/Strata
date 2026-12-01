@@ -313,9 +313,6 @@ TierRequestOpts make_request(const RunOpts& o) {
     rq.prefetch_width = o.prefetch_width;
     rq.io_qd = o.io_qd;
     rq.pool = o.tier_pool;
-#if defined(STRATA_USE_HIP)
-    rq.pool_auto_max = (32ull << 30) + (512ull << 20);   // a 32 GB card (R9700) minus its reserve: measured +27 % plain / +46 % MTP with the pool (tier B, ids identical)
-#endif
     if (!o.mtp_file.empty()) { std::error_code ec; const auto sz = std::filesystem::file_size(o.mtp_file, ec); if (!ec) rq.mtp_bytes = static_cast<uint64_t>(sz); }
     return rq;
 }
