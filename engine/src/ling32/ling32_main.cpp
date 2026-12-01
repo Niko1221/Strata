@@ -210,6 +210,21 @@ uint64_t host_ram_available() {
 #endif
 }
 
+// Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
+// Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
+uint64_t probe_gpu_alloc_cap(int device) {
+    cudaSetDevice(device);
+    std::vector<void*> v;
+    constexpr size_t kGiB = 1ull << 30;
+    for (int i = 0; i < 512; ++i) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, kGiB) != cudaSuccess) { cudaGetLastError(); break; }
+        v.push_back(p);
+    }
+    for (void* p : v) cudaFree(p);
+    return static_cast<uint64_t>(v.size()) * kGiB;
+}
+
 constexpr double kGiB = 1073741824.0;
 
 // Linux: a "Key: N kB" line of /proc/meminfo or /proc/self/status
@@ -521,9 +536,23 @@ int cmd_run(const RunOpts& o) {
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
-        if (!o.map_experts && (!integrated || asked)) {
+        bool win_igpu = false;   // Windows + HIP + integrated: plan with the probed allocation cap and the RAM floor, whatever --tier says (auto included)
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        win_igpu = integrated;
+#endif
+        uint64_t plan_vram = fr, plan_ram = host_ram_available();
+        if (win_igpu && o.tier != "vram") {
+            constexpr uint64_t kGiBu = 1ull << 30;
+            const uint64_t cap = probe_gpu_alloc_cap(o.device);
+            const uint64_t reserve = 4 * kGiBu;   // the engine's buffers beyond the planner's own "fixed" figure; hipMalloc blocks instead of failing when the pool is full
+            const uint64_t floor_ram = 8 * kGiBu + kGiBu * 3 / 2;   // 8 GiB of Windows RAM stay free (+ the ring, staging and the process itself)
+            plan_vram = std::min<uint64_t>(fr, cap > reserve ? cap - reserve : 0);
+            plan_ram = plan_ram > floor_ram ? plan_ram - floor_ram : 0;
+            std::printf("Windows integrated GPU: GPU allocation cap probed %.1f GiB (device + pinned host draw from it): card budget %.1f GiB, RAM tier budget %.1f GiB (registered pages, 8 GiB of RAM stay free)\n", cap / double(kGiBu), plan_vram / double(kGiBu), plan_ram / double(kGiBu));
+        }
+        if (!o.map_experts && (!integrated || asked || (win_igpu && o.tier != "vram"))) {
             std::string perr;
-            if (!make_plan(f, o, fr, host_ram_available(), plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
+            if (!make_plan(f, o, plan_vram, plan_ram, plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
             std::printf("%s\n", plan.describe().c_str());
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
             tiered = plan.mode != TierMode::A;
@@ -1123,6 +1152,13 @@ int cmd_run(const RunOpts&) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
+    if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
+        const uint64_t cap = probe_gpu_alloc_cap(0);
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
+        return 0;
+    }
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
