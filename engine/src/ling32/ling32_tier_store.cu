@@ -191,6 +191,7 @@ struct ExpertStore::Impl {
     std::vector<std::pair<int, long long>> quarantine;     // (slot, the step after which it is a spare again)
     bool adapt_on = false;
     double ad_decay = 0.99, ad_margin = 0.5, ad_min = 2.0;
+    int ad_qmax = 16, ad_spare = 8, ad_quar = 24;
     std::vector<float> uc;                                 // decayed use counts per expert
     std::vector<long long> ut;
     struct Promo { int gi, rs, tries; };
@@ -335,10 +336,14 @@ struct ExpertStore::Impl {
         if (vp && !fill_vram(err)) return false;
         if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)\n", rp / 1073741824.0);
         if (rp && !fill_host(err)) return false;
+        adapt_on = so.zero_copy && so.adaptive_default && rp > 0;   // default: on where the RAM tier is read in place (the Windows iGPU); STRATA_L32_ADAPT=0 / 1 overrides
         if (const char* e = std::getenv("STRATA_L32_ADAPT")) adapt_on = e[0] == '1' && rp > 0;
         if (const char* e = std::getenv("STRATA_L32_AD_DECAY")) ad_decay = std::max(0.5, std::min(0.9999, std::atof(e)));
         if (const char* e = std::getenv("STRATA_L32_AD_MARGIN")) ad_margin = std::max(0.0, std::atof(e));
         if (const char* e = std::getenv("STRATA_L32_AD_MIN")) ad_min = std::max(0.0, std::atof(e));
+        if (const char* e = std::getenv("STRATA_L32_AD_Q")) ad_qmax = std::max(1, std::min(std::atoi(e), 256));
+        if (const char* e = std::getenv("STRATA_L32_AD_SPARE")) ad_spare = std::max(1, std::min(std::atoi(e), 64));
+        if (const char* e = std::getenv("STRATA_L32_AD_QUAR")) ad_quar = std::max(2, std::min(std::atoi(e), 4000));
         init_ram_slots();
         if (!dyn.empty() && rp) {
             const char* pl = std::getenv("STRATA_L32_PRELOAD");   // =1 forces, =0 forbids; otherwise the plan's pool mode decides
@@ -678,7 +683,7 @@ struct ExpertStore::Impl {
         for (auto& kv : cls_all) {   // spares: the two slots of the class that are last in the file (the coldest ranks)
             std::vector<int>& v = kv.second;
             if (v.size() < 8) continue;
-            for (int k = 0; k < 2; ++k) {
+            for (int k = 0; k < ad_spare; ++k) {
                 const int sid = v[v.size() - 1 - static_cast<size_t>(k)];
                 ram_slot_of[static_cast<size_t>(rslots[static_cast<size_t>(sid)].gi)] = -1;
                 rslots[static_cast<size_t>(sid)].gi = -1;
@@ -704,7 +709,8 @@ struct ExpertStore::Impl {
         ut[g] = now;
     }
     void maybe_promote(int gi, int rs) {   // (under mu) an SSD-resident expert that is in the ring: queue it for the RAM tier if it is used often enough
-        if (!adapt_on || rp == 0 || cur_tokens > 16 || promo_q.size() >= 6) return;
+        if (!adapt_on || rp == 0 || cur_tokens > 1) return;   // single-token decode only: with MTP verify batches the copies cost more than they save (Strix ABAB -10 %)
+        if (promo_q.size() >= static_cast<size_t>(ad_qmax)) { ++S.ad_qfull; return; }
         if (use_score(gi, static_cast<long long>(S.tokens)) < ad_min) return;
         const uint32_t cls = static_cast<uint32_t>(ed[static_cast<size_t>(gi)].body_bytes);
         if (!cls_all.count(cls)) return;
@@ -732,10 +738,10 @@ struct ExpertStore::Impl {
             promo_q.pop_front();
             Ring& r = ring[static_cast<size_t>(p.rs)];
             if (r.gi == p.gi && r.state == 1 && p.tries < 60) { ++p.tries; promo_q.push_back(p); return false; }   // the read is still in flight: look again when it has completed
-            if (r.gi != p.gi || r.state != 2 || ram_slot_of[static_cast<size_t>(p.gi)] >= 0) { ++S.ad_dropped; return true; }
+            if (r.gi != p.gi || r.state != 2 || ram_slot_of[static_cast<size_t>(p.gi)] >= 0) { ++S.ad_dropped; ++S.ad_drop_ring; return true; }
             bytes = static_cast<uint32_t>(ed[static_cast<size_t>(p.gi)].body_bytes);
             auto sp = cls_spare.find(bytes);
-            if (sp == cls_spare.end() || sp->second.empty()) { ++S.ad_dropped; return true; }
+            if (sp == cls_spare.end() || sp->second.empty()) { ++S.ad_dropped; ++S.ad_drop_spare; return true; }
             const long long now = static_cast<long long>(S.tokens);
             const double cand = use_score(p.gi, now);
             double best = 1e300;
@@ -745,7 +751,7 @@ struct ExpertStore::Impl {
                 const double sc = use_score(g, now);
                 if (sc < best) { best = sc; victim = sid; }
             }
-            if (victim < 0 || cand <= best + ad_margin) { ++S.ad_dropped; return true; }
+            if (victim < 0 || cand <= best + ad_margin) { ++S.ad_dropped; ++S.ad_drop_score; return true; }
             spare = sp->second.back();
             sp->second.pop_back();
             r.state = 3;       // the ring slot stays put until the copy is done
@@ -760,7 +766,7 @@ struct ExpertStore::Impl {
             const int vg = rslots[static_cast<size_t>(victim)].gi;
             ram_slot_of[static_cast<size_t>(vg)] = -1;
             rslots[static_cast<size_t>(victim)].gi = -1;
-            quarantine.emplace_back(victim, static_cast<long long>(step) + 80);   // the GPU or a DMA may still read the demoted slab: the slot is reused after 80 layer steps
+            quarantine.emplace_back(victim, static_cast<long long>(step) + ad_quar);   // the GPU or a DMA may still read the demoted slab: the slot is reused after 80 layer steps
             ++S.ad_promos;
             S.ad_promo_bytes += bytes;
         }
@@ -982,7 +988,7 @@ struct ExpertStore::Impl {
             it.kind = 4;
             stage.push_back(static_cast<int>(i));
         }
-        if (adapt_on) {   // usage counts of the experts outside the card prefix; SSD-resident ones that are in the ring become candidates for the RAM tier
+        if (adapt_on && cur_tokens <= 1) {   // usage counts of the experts outside the card prefix; SSD-resident ones that are in the ring become candidates for the RAM tier
             for (const Item& it : items) if (it.off + it.bytes > vp) ad_touch(it.gi, static_cast<long long>(S.tokens));
             for (const Item& it : items) if (!it.src_host && it.kind >= 3 && it.rslot >= 0) maybe_promote(it.gi, it.rslot);
         }
@@ -1760,9 +1766,10 @@ std::string ExpertStore::report() const {
         }
     }
     if (s.ad_promos || s.ad_dropped) {
-        char c9[200];
-        std::snprintf(c9, sizeof c9, "\n  adaptive warm tier: %llu promotions into the RAM tier (%.1f MB per token), %llu candidates dropped",
-                      static_cast<unsigned long long>(s.ad_promos), s.ad_promo_bytes / 1048576.0 / std::max<double>(1.0, static_cast<double>(s.tokens)), static_cast<unsigned long long>(s.ad_dropped));
+        char c9[320];
+        std::snprintf(c9, sizeof c9, "\n  adaptive warm tier: %llu promotions into the RAM tier (%.1f MB per token), %llu candidates dropped (ring slot gone %llu, no spare slot %llu, not hotter than the victim %llu), %llu not queued (queue full)",
+                      static_cast<unsigned long long>(s.ad_promos), s.ad_promo_bytes / 1048576.0 / std::max<double>(1.0, static_cast<double>(s.tokens)), static_cast<unsigned long long>(s.ad_dropped),
+                      static_cast<unsigned long long>(s.ad_drop_ring), static_cast<unsigned long long>(s.ad_drop_spare), static_cast<unsigned long long>(s.ad_drop_score), static_cast<unsigned long long>(s.ad_qfull));
         out += c9;
     }
     if (s.ad_uses > 0) {
