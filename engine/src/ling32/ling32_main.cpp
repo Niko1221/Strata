@@ -138,6 +138,7 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
+    bool fuse_router = true;            // --no-fuse-router
     int invariance = 0;                 // --invariance K: the last K ids as K single-token steps against one K-token batch: are the logits bit-identical?
     int tc_mode = 2;                    // --tc-mode N: tensor-core precision (bit 0: three-term split, bit 1: fresh accumulator per MMA); 2 measured best on the real model
     bool moe_q8 = false;                // --moe-q8
@@ -575,6 +576,7 @@ int cmd_run(const RunOpts& o) {
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
     eo.dual_stream = !o.no_dual;
+    eo.fuse_router = o.fuse_router;
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
@@ -1148,7 +1150,8 @@ int main(int argc, char** argv) {
         else if (a == "--profile") o.profile = true;
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--no-fuse-router") o.fuse_router = false;
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
