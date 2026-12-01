@@ -58558,8 +58558,8 @@
    "kind": "launcher-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on in tier A, off in tier B and C",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, in the default download set, MIT): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 to 41 percent faster in tier A (DGX Spark, PRO 6000, adaptive), break-even in tier B (the verify pass streams the experts of several words over PCIe, 1.8 to 3.2 times a step). On by default only when the plan with the sidecar is tier A; `--mtp on` forces it in any tier, `--mtp off` always turns it off",
+   "default": "on in every tier",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, in the default download set, MIT): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical. Decode is about 36 to 41 percent faster in tier A (DGX Spark, PRO 6000, adaptive) and 4.3 times faster in tier C from an SSD (Strix, 5.7 to 24.6 tok/s, same tokens: a verify batch issues its SSD misses together); tier B (experts over PCIe) is about break-even in L32-MTP's emulation. On by default in every tier when the sidecar is there; `--mtp off` turns it off. The planner counts the sidecar's memory in every tier",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
@@ -58594,7 +58594,7 @@
    "kind": "engine-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "on in tier A",
+   "default": "on in every tier",
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
     "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""

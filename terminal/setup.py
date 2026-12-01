@@ -10691,16 +10691,14 @@ def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | Non
 
 
 def ling32_mtp_choice(a) -> str | None:
-    """What the person said about the MTP sidecar: "on", "off", or None (nothing: `ling32_mtp_wanted` decides by the family default and the tier)."""
+    """What the person said about the MTP sidecar: "on", "off", or None (nothing: the family default, ON in every tier)."""
     word = getattr(a, "mtp", None)
     return word if word in ling32_family.MTP_MODES else None
 
 
-def ling32_mtp_wanted(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None) -> bool:
-    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (on) and then ON only when the plan is tier A."""
-    return ling32_fit.mtp_wanted(ling32_mtp_choice(a), vram_gib, ram_gib, default_on=ling32_family.DEFAULT_MTP, unified=unified, tier=getattr(a, "tier", None) or "auto",
-                                 vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0, ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
-                                 ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib)
+def ling32_mtp_wanted(a) -> bool:
+    """Is the sidecar in this start: `--mtp on` / `off` win; nothing said: ling32_family.DEFAULT_MTP (on, in every tier)."""
+    return ling32_fit.mtp_wanted(ling32_mtp_choice(a), default_on=ling32_family.DEFAULT_MTP)
 
 
 def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extra_dirs=()) -> Path | None:
@@ -10770,7 +10768,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     files = ling32_family.files_of(vision=False, mtp=False)             # the model first; the Vision shard and the MTP sidecar are fetched on their own below (their absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
-    mtp_on = ling32_mtp_wanted(a, vram_gib, ram_gib, unified, ctx, vision, vision_device)       # the MTP sidecar: ON by default in tier A (--mtp off / on win); in the download set when it is wanted
+    mtp_on = ling32_mtp_wanted(a)                              # the MTP sidecar: ON by default in every tier (--mtp off turns it off); in the download set when it is wanted
     left = 0.0
     for n in files:
         if local_native is not None and n == local_native.name:
@@ -10823,7 +10821,6 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                mtp_on = ling32_mtp_wanted(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap)         # the cap can change the tier: decide again
                 args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")

@@ -39,11 +39,11 @@ THINKING = ("off", "on")
 DEFAULT_THINKING = "off"
 #: The MTP sidecar (L32-MTP): the upstream model's own multi-token-prediction layer (layer 42), re-encoded with Strata's codecs, as a second small `.strata` file next to the model.  The
 #: engine drafts with it (`--mtp FILE --spec mtp --spec-adaptive`, INFO `spec=mtp`) and verifies in one batch: greedy output is identical to a plain run (16 of 16 golden prompts, K = 1..4
-#: and adaptive); +36 % decode on a DGX Spark and +41 % on a PRO 6000 (adaptive, tier A), the sampling gate passed (3,000 samples, KL <= 2.6e-4 against the 0.002 bar).  ON by default (the owner, 2026-12-01),
-#: in the default download set; `--mtp off` turns it off.  Tier B is break-even (the verify pass streams the experts of several words over PCIe, 1.8-3.2 times a step), so the default is ON only when the
-#: plan is tier A (`ling32_fit.mtp_wanted`); `--mtp on` forces it in any tier.
+#: and adaptive); +36 % decode on a DGX Spark and +41 % on a PRO 6000 (adaptive, tier A); in tier C on a Strix SSD 4.3 times faster (5.7 to 24.6 tok/s, same tokens: a verify batch issues its SSD
+#: misses together); tier B about break-even in L32-MTP's emulation; the sampling gate passed (3,000 samples, KL <= 2.6e-4 against the 0.002 bar).  ON by default in EVERY tier (the owner,
+#: 2026-12-01), in the default download set; `--mtp off` turns it off.  The planner counts the sidecar's memory in every tier.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
-DEFAULT_MTP = True                              # the family default: nothing said = ON, but only when the plan is tier A (ling32_fit.mtp_wanted); `--mtp on` forces it in any tier, `--mtp off` always turns it off
+DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier (ling32_fit.mtp_wanted); `--mtp off` always turns it off
 MTP_MODES = ("on", "off")
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.

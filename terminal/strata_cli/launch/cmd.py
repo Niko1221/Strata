@@ -130,8 +130,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
                         "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on. Ling-3.2-Air: its MTP sidecar "
-                        "(a 1 GB file in the download set that drafts words ahead; the answer is the same, decode is about 36 to 41 percent faster in tier A; MIT licence) is on by default when the whole model fits "
-                        "the card (tier A), and off in tier B and C where it only breaks even; on forces it in any tier, off starts without it.")
+                        "(a 1 GB file in the download set that drafts words ahead; the answer is the same, decode is about 36 to 41 percent faster in tier A; MIT licence) is on by default in every tier "
+                        "(tier C from an SSD measured 4.3 times faster); off starts without it, on is the same as the default.")
     g.add_argument("--drafting", type=_choice("a drafting setting", S.DRAFTING_MODES), metavar="auto|mtp|dflash2|off",
                    help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
                         "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "

@@ -311,8 +311,9 @@ def test_the_plan_with_mtp_costs_the_card_some_ranks_in_every_tier_and_the_pin_d
 
 def test_advise_says_what_mtp_is_and_counts_its_download():
     a = F.advise(96, 128, mtp=True)
-    assert F.MTP_NOTE not in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)      # tier A: the default, part of the plan, no warning
-    assert F.MTP_NOTE_TIERED in F.advise(24, 64, mtp=True)["warnings"]
+    assert F.MTP_NOTE not in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)      # the default, part of the plan: no warning
+    assert F.MTP_NOTE_TIERED not in F.advise(24, 64, mtp=True)["warnings"]                           # also in tier C
+    assert "4.3 times" in F.MTP_NOTE_TIERED and "SSD" in F.MTP_NOTE_TIERED                           # what `--mtp on` says in tier B / C
     assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "1.0 GB" in F.MTP_NOTE      # the measured gain and the cost
     assert not any("MTP" in w for w in F.advise(96, 128)["warnings"])
 
@@ -324,32 +325,29 @@ def test_advise_defaults_to_pictures_on():
 
 
 
-# ---- the MTP rule (coordinator, 2026-12-01): on only when the plan is tier A; tier B / C off; `--mtp on` still forces it; the family default stays OFF until the owner says go
+# ---- the MTP rule (owner, 2026-12-01): ON by default in EVERY tier (A, B and C); `--mtp off` turns it off; the planner counts the sidecar's memory in every tier
 
 KW = {"ctx": 131072, "vision": True}
 
 
 @pytest.mark.parametrize("vram, ram, tier", [(96, 128, "A"), (24, 128, "B"), (24, 16, "C")])
-def test_mtp_wanted_by_tier_when_the_default_is_on(vram, ram, tier):
-    assert F.plan(vram, ram, mtp=True, **KW)["tier"] == tier
-    assert F.mtp_wanted(None, vram, ram, default_on=True, **KW) is (tier == "A")          # tier A: on; B and C: off
-    assert F.mtp_wanted("on", vram, ram, default_on=True, **KW) is True                   # --mtp on forces it in every tier
-    assert F.mtp_wanted("off", vram, ram, default_on=True, **KW) is False                 # --mtp off wins in tier A too
-    assert F.mtp_wanted(None, vram, ram, default_on=False, **KW) is False                 # the family default is OFF today: nothing said = off in every tier
-    assert F.mtp_wanted("on", vram, ram, default_on=False, **KW) is True
+def test_mtp_is_the_default_in_every_tier_and_off_wins(vram, ram, tier):
+    got = F.plan(vram, ram, mtp=True, **KW)
+    assert got["tier"] == tier and got["ok"]
+    assert got["mtp"]["on"] is True and got["mtp"]["vram_mib"] > 1000                           # the sidecar's memory is in the plan of every tier
+    assert F.plan(vram, ram, **KW)["tier"] == tier                                                 # and the tier does not move with it on these machines
+    assert F.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP) is True                        # nothing said: on, whatever the tier
+    assert F.mtp_wanted("on", default_on=ling32_family.DEFAULT_MTP) is True
+    assert F.mtp_wanted("off", default_on=ling32_family.DEFAULT_MTP) is False                      # --mtp off turns it off in every tier
+    assert F.mtp_wanted(None, default_on=False) is False                                           # the one switch is the family constant
+    assert F.mtp_wanted("on", default_on=False) is True
 
 
-def test_mtp_wanted_decides_by_the_plan_with_the_sidecar_and_the_forced_tier():
-    assert F.plan(90, 128, **KW)["tier"] == "A" and F.plan(90, 128, mtp=True, **KW)["tier"] == "B"      # the sidecar's 1.7 GB pushes this card out of tier A
-    assert F.mtp_wanted(None, 90, 128, default_on=True, **KW) is False
-    assert F.mtp_wanted(None, 96, 128, default_on=True, tier="B", **KW) is False                       # a forced --tier B is tier B
-    assert F.mtp_wanted(None, 8, 16, default_on=True, tier="A", **KW) is False                         # an impossible forced tier is not a tier-A plan
-
-
-def test_the_family_default_is_on_and_means_tier_a_only():
-    """The owner's decision (2026-12-01): MTP is the default.  Nothing said: ON when the plan with the sidecar is tier A, off in B and C; --mtp on forces, --mtp off turns it off."""
+def test_the_family_default_is_on():
     assert ling32_family.DEFAULT_MTP is True
-    for vram, ram, want in ((96, 128, True), (24, 128, False), (24, 16, False)):
-        assert F.mtp_wanted(None, vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is want
-        assert F.mtp_wanted("on", vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is True
-        assert F.mtp_wanted("off", vram, ram, default_on=ling32_family.DEFAULT_MTP, **KW) is False
+
+
+def test_mtp_costs_a_machine_at_the_edge_its_tier_and_the_plan_says_so():
+    """A 90 GB card with 128 GB RAM is tier A without the sidecar; with it (1.7 GB more on the card) the plan is tier B: the plan still counts it, and the person sees the tier it gets."""
+    assert F.plan(90, 128, **KW)["tier"] == "A" and F.plan(90, 128, mtp=True, **KW)["tier"] == "B"
+    assert F.advise(90, 128, mtp=True, **KW)["tier"] == "B"

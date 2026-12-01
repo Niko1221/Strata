@@ -1283,7 +1283,7 @@ class Runner:
         return self.s.family == inkling_family.FAMILY
 
     def is_ling32(self) -> bool:
-        """The chosen model is inclusionAI Ling-3.2-Air: native .strata v1.1 engine (strata-ling32), one request at a time, memory tiers A / B / C, its MTP sidecar as the drafter (on in tier A), pictures."""
+        """The chosen model is inclusionAI Ling-3.2-Air: native .strata v1.1 engine (strata-ling32), one request at a time, memory tiers A / B / C, its MTP sidecar as the drafter (on by default), pictures."""
         from strata_control import ling32_family
         return self.s.family == ling32_family.FAMILY
 
@@ -3377,7 +3377,7 @@ class Runner:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
         if self.is_ling32():
-            return "Drafting: MTP sidecar (on when the whole model fits the card; --mtp off turns it off)"
+            return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_hy4():
             return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFly2 (built into the model)"
         if self.is_inkling():

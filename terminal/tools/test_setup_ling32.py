@@ -276,11 +276,11 @@ class Install(unittest.TestCase):
         self.assertNotIn("--vision", w["cfg"]["args"])
         self.assertTrue(any(s.startswith("warn") and "pictures are off" in s for s in says))
 
-    def test_the_mtp_sidecar_is_a_config_key_on_by_default_in_tier_a(self):
-        _, w, says, _ = self.run_install()                                           # 24 GB card, 64 GB RAM: tier C, where it only breaks even: off
+    def test_the_mtp_sidecar_is_a_config_key_on_by_default(self):
+        _, w, says, _ = self.run_install(mtp="off")
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s == "ok MTP: off" for s in says))
-        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # tier A: on by default
+        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # nothing said: on
         self.assertEqual(w["cfg"][ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
         self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
         _, w, says, mine = self.run_install(mtp="on", mtp_beside=True)
@@ -293,16 +293,16 @@ class Install(unittest.TestCase):
         _, w, says, _ = self.run_install(mtp="off", mtp_beside=True)
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
 
-    def test_with_the_default_on_nothing_said_means_tier_a_only(self):
-        """The rule the owner can switch on (DEFAULT_MTP stays False until he says go): MTP in tier A, not in B or C; --mtp on forces it, --mtp off wins."""
+    def test_with_the_default_on_nothing_said_means_every_tier(self):
+        """The owner's rule (2026-12-01): MTP is ON by default in tier A, B and C when the sidecar is there; --mtp off turns it off."""
         self.assertIs(ling32_family.DEFAULT_MTP, True)
         key = ling32_family.MTP_CONFIG_KEY
-        for vram, ram, tier, want in ((96.0, 128, "A", True), (24.0, 128, "B", False), (24.0, 16, "C", False)):
+        for vram, ram, tier in ((96.0, 128, "A"), (24.0, 128, "B"), (24.0, 16, "C")):
             _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
             self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
-            self.assertEqual(key in w["cfg"], want, tier)
+            self.assertIn(key, w["cfg"], tier)                                              # on by default, also in tier B and C
             _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
-            self.assertIn(key, w["cfg"])                                                    # forced in every tier
+            self.assertIn(key, w["cfg"])
             _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
             self.assertNotIn(key, w["cfg"])                                                 # --mtp off always turns it off
         with mock.patch.object(ling32_family, "DEFAULT_MTP", False):

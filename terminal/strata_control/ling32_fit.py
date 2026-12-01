@@ -270,20 +270,15 @@ def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: f
     return {"device": "cpu", "vram_bytes": 0, "host_bytes": VISION_CPU_HOST_BYTES}
 
 
-def mtp_wanted(word: str | None, vram_gib: float | None, ram_gib: float, *, default_on: bool = False, **plan_kw) -> bool:
-    """Is the MTP sidecar in this start.  `--mtp on` / `--mtp off` (`word`) are the person's and win.  Nothing said: the family default (`ling32_family.DEFAULT_MTP`, passed as `default_on`)
-    and then the tier rule: ON only when the plan WITH the sidecar is tier A (every expert on the card); OFF in tier B and C, where the verify pass reads the experts of several tokens
-    over PCIe or from the SSD and L32-MTP measured it break-even at best (1.8-3.2 times the cost of one step).  `plan_kw` is `plan()`'s (tier, budgets, ctx, vision, gpu_cap_gib ...), so a
-    forced `--tier B` is tier B here too.  A plan that cannot be made is not a tier-A plan."""
+def mtp_wanted(word: str | None, *, default_on: bool = False) -> bool:
+    """Is the MTP sidecar in this start.  `--mtp on` / `--mtp off` (`word`) are the person's and win.  Nothing said: the family default (`ling32_family.DEFAULT_MTP`, passed as `default_on`): ON in
+    EVERY tier when the sidecar is there.  (Measured: tier A +36 to 41 % decode; tier C on a Strix SSD 4.3 times faster, 5.7 to 24.6 tok/s with identical tokens, because a verify batch issues
+    its SSD misses together; tier B, expert streaming over PCIe, about break-even in L32-MTP's emulation.)  The planner counts the sidecar's memory in every tier (`plan(mtp=True)`)."""
     if word == "on":
         return True
-    if word == "off" or not default_on:
+    if word == "off":
         return False
-    try:
-        p = plan(vram_gib, ram_gib, mtp=True, **plan_kw)
-    except Exception:                                          # noqa: BLE001
-        return False
-    return bool(p["ok"]) and p["tier"] == "A"
+    return bool(default_on)
 
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
@@ -371,8 +366,8 @@ def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gi
 
 MTP_NOTE = ("MTP: the model's own multi-token-prediction layer drafts words ahead and the model checks them in one pass: greedy answers are identical, decode is about 36 % faster "
             "(measured on a DGX Spark, tier A, adaptive). It adds 1.0 GB (a file next to the model) and a little cache to graphics memory.")
-MTP_NOTE_TIERED = ("MTP in tier B or C: the gain was measured only in tier A (a verify of several words reads the union of their experts, which costs more when they come from RAM or the SSD); "
-                   "the engine's controller falls back to one draft by itself when that does not pay.")
+MTP_NOTE_TIERED = ("MTP in tier B or C: a verify of several words issues its expert reads together, which measured 4.3 times faster from an SSD (tier C, Strix, 5.7 to 24.6 tok/s, same words) "
+                   "and about break-even when the experts stream over PCIe (tier B); the engine's controller falls back to one draft by itself when that does not pay.")
 TURBO_SSD_NOTE = ("--turbo-ssd: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts already in memory cover enough of the routing "
                   "weight, so the same prompt can give a different reply than without it. Off unless you ask.")
 
@@ -434,8 +429,6 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
         warns.append(f"{p['ram_gb']:.0f} GB of the experts sit in RAM and cross the PCIe link while it answers: {SPEED_CLASS['B']}")
     if turbo_ssd:
         warns.append(TURBO_SSD_NOTE if p["mode"] == "C" else "--turbo-ssd only acts in tier C; this plan is not tier C, so it changes nothing")
-    if mtp and p["mode"] != "A":                          # in tier A it is the default and part of the plan; in B / C the person asked for it (`--mtp on`) and hears what it costs there
-        warns.append(MTP_NOTE_TIERED)
     need = round(disk_gb(vision) + (round(MTP_SIDECAR_BYTES / 1e9, 2) if mtp else 0.0), 2)
     if disk_free_gb is not None and disk_free_gb < need + DISK_MARGIN_GB:
         warns.append(f"the files take {need:.0f} GB and {disk_free_gb:.0f} GB are free: free {need + DISK_MARGIN_GB - disk_free_gb:.0f} GB more or pick another folder")

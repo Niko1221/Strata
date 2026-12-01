@@ -89,7 +89,7 @@ class Steps(unittest.TestCase):
         with mock.patch.object(R.Runner, "stop_own_server_for_tuning") as stop, mock.patch.object(R.Runner, "emit"):
             r.tune()
             stop.assert_not_called()
-        self.assertTrue(r.drafting_plan_line().startswith("Drafting: off"))
+        self.assertTrue(r.drafting_plan_line().startswith("Drafting: MTP sidecar"))      # its own MTP sidecar, not a Flash-Next drafter
 
     def test_the_setup_arguments_carry_no_flash_next_flags(self):
         r = runner_for("ling-3.2-air", model="SQ-96", context=32768, kv="int8", vision="off")
@@ -286,7 +286,7 @@ class Mtp(unittest.TestCase):
         self.assertIn("MIT", text)
         self.assertIn("inclusionAI/Ling-3.2-air", text)
         tiered = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=8, ram_gb=16))
-        self.assertIn("only in tier A", tiered)
+        self.assertIn("4.3 times", tiered)
         self.assertFalse(any("MTP" in n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=96, ram_gb=128)))
         other = S.check_ling32(S.LaunchSettings(family="qwen", mtp="on"), vram_gb=24, ram_gb=64)
         self.assertEqual(other, [])                                                    # --mtp on is the Qwen draft layer's flag too: it says nothing about Ling there
