@@ -3650,6 +3650,47 @@ struct InkCudaRunner {
         return true;
     }
 
+    // STRATA_INK_KV_PREALLOC=1: free and re-allocate the still-empty VRAM-only global K/V at `cap` tokens (start-up only, nothing to copy).
+    bool prealloc_global_kv_full(int cap) {
+        if (m.ls_active || kv_host_ctx != 0 || cap <= 0 || cap > max_ctx) return false;
+        cudaSetDevice(m.primary_gpu);
+        INK_CK(cudaStreamSynchronize(st));
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            if (kv_desc[v].k_f16) { cudaFree(kv_desc[v].k_f16); kv_desc[v].k_f16 = nullptr; }
+            if (kv_desc[v].v_f16) { cudaFree(kv_desc[v].v_f16); kv_desc[v].v_f16 = nullptr; }
+            if (kv_desc[v].k_f8)  { cudaFree(kv_desc[v].k_f8);  kv_desc[v].k_f8  = nullptr; }
+            if (kv_desc[v].v_f8)  { cudaFree(kv_desc[v].v_f8);  kv_desc[v].v_f8  = nullptr; }
+            if (kv_desc[v].k_sc)  { cudaFree(kv_desc[v].k_sc);  kv_desc[v].k_sc  = nullptr; }
+            if (kv_desc[v].v_sc)  { cudaFree(kv_desc[v].v_sc);  kv_desc[v].v_sc  = nullptr; }
+        }
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            const size_t elems = (size_t)max_slots * cap * kInkKVHeads * kInkHeadDim;
+            bool ok = true;
+            if (kv_dtype == InkKvDtype::FP16) {
+                ok = cudaMalloc(&kv_desc[v].k_f16, elems * sizeof(__half)) == cudaSuccess
+                  && cudaMalloc(&kv_desc[v].v_f16, elems * sizeof(__half)) == cudaSuccess;
+            } else {
+                const size_t v_b = (kv_dtype == InkKvDtype::K8V4) ? (elems / 2u) : elems;
+                const size_t sc_n = (size_t)max_slots * cap * kInkKVHeads;
+                ok = cudaMalloc(&kv_desc[v].k_f8, elems) == cudaSuccess
+                  && cudaMalloc(&kv_desc[v].v_f8, v_b) == cudaSuccess
+                  && cudaMalloc(&kv_desc[v].k_sc, sc_n * sizeof(float)) == cudaSuccess
+                  && cudaMalloc(&kv_desc[v].v_sc, sc_n * sizeof(float)) == cudaSuccess;
+            }
+            if (!ok) { cudaGetLastError(); return false; }
+            kv_desc[v].cap_pos = cap;
+            kv_desc[v].dev_cap = cap;
+        }
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        graph_cache.clear();
+        kv_dev_ctx = cap;
+        kv_alloc_ctx = cap;
+        return true;
+    }
+
     void reset_slot(int slot) {
         elastic_kv.reset_slot(slot);
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};

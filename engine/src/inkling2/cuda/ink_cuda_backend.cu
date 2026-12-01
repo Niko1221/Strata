@@ -756,6 +756,35 @@ public:
         shared_ckpts_.assign(max_slots_, PromptCkpt{});
         slot_hists_.assign(max_slots_, {});
         c64_gov_steps_ = 0; c64_gov_emit_sum_ = 0.0; c64_gov_disabled_ = false;
+
+        // Opt-in (STRATA_INK_KV_PREALLOC=1, only with --kv-offload off): re-allocate the still-empty VRAM-only global K/V, and the DSpark
+        // global context cache, at the full max_ctx now, after every VRAM-dependent start-up choice above (DSpark builds its fused pack
+        // only with enough free VRAM at its init). Nothing grows at runtime; start-up fails if the whole context does not fit.
+        {
+            const char* pe = std::getenv("STRATA_INK_KV_PREALLOC");
+            if (pe && pe[0] == '1' && runner_->kv_offload_mode < 0 && runner_->kv_host_ctx == 0) {
+                const bool had_ds = dspark_ && dspark_->ready && !dspark_->df2;
+                const bool fused = had_ds && dspark_->d_bf16_pool != nullptr;
+                const bool kv_ok = runner_->prealloc_global_kv_full(eff_max_ctx_);
+                const bool ds_ok = !had_ds || (kv_ok && dspark_->prealloc_ctx_full(eff_max_ctx_));
+                int ds_cap = 0;
+                if (had_ds)
+                    for (int il = 0; il < 3; ++il)
+                        if (model_.man.c.dspark_is_swa[il] == 0) ds_cap = std::max(ds_cap, dspark_->ctx_cap[il]);
+                size_t vf = 0, vt = 0;
+                cudaMemGetInfo(&vf, &vt);
+                std::fprintf(stderr, "[InkCUDA] KV prealloc: global KV %d of %d tokens, drafter %s, DSpark ctx %d (fused pack=%d), %.0f MiB VRAM free\n",
+                             runner_->kv_alloc_ctx, eff_max_ctx_,
+                             (dspark_ && dspark_->df2) ? "DFlash 2" : (had_ds ? "DSpark" : "none"), ds_cap, fused ? 1 : 0,
+                             (double)vf / 1048576.0);
+                if (!kv_ok || !ds_ok) {
+                    err = "STRATA_INK_KV_PREALLOC=1 could not pre-allocate " + std::to_string(eff_max_ctx_) +
+                          " tokens of VRAM-only K/V" + (kv_ok ? std::string(" (DSpark context cache failed)") : std::string()) +
+                          "; lower --max-context";
+                    return false;
+                }
+            }
+        }
         initialized_ = true;
         {   // the opt-in tail skip (environment): its tables are loaded now, never inside a CUDA graph capture
             const strata::ink::InkTailCfg& tc0 = strata::ink::ink_tail_cfg();

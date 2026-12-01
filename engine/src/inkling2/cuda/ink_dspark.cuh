@@ -2004,6 +2004,31 @@ struct InkDSpark {
     }
 
     // Elastic growth for DSpark Global layer(s) (e.g. layer 1) as sequence length grows!
+    // STRATA_INK_KV_PREALLOC=1: free and re-allocate the still-empty global context cache at `target` tokens (start-up only, nothing to copy).
+    bool prealloc_ctx_full(int target) {
+        if (df2) return true;   // DFlash 2's rings are fixed-size sliding windows
+        if (!ready || target <= 0) return false;
+        target = std::min(max_ctx, target);
+        INK_CK(cudaStreamSynchronize(r.st));
+        for (int il = 0; il < 3; ++il) {
+            if (m.man.c.dspark_is_swa[il] != 0) continue;
+            if (ctx_is_host[il]) continue;   // the COMPACT drafter's fixed mapped-host context: not a device buffer, left as it is
+            if (d_ctx_k[il]) { cudaFree(d_ctx_k[il]); d_ctx_k[il] = nullptr; }
+            if (d_ctx_v[il]) { cudaFree(d_ctx_v[il]); d_ctx_v[il] = nullptr; }
+            const size_t elems = (size_t)target * kInkKVHeads * kInkHeadDim;
+            if (cudaMalloc(&d_ctx_k[il], elems * sizeof(__half)) != cudaSuccess ||
+                cudaMalloc(&d_ctx_v[il], elems * sizeof(__half)) != cudaSuccess) {
+                cudaGetLastError();
+                ready = false;
+                return false;
+            }
+            ctx_cap[il] = target;
+        }
+        if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
+        if (beam_graph)  { cudaGraphExecDestroy(beam_graph);  beam_graph = nullptr; beam_graph_w = 0; }
+        return true;
+    }
+
     bool ensure_ctx_cap(int needed_pos) {
         if (df2) return true;   // DFlash 2's rings are fixed-size sliding windows
         if (!ready || needed_pos <= 0) return true;
