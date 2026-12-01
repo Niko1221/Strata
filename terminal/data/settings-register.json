@@ -1368,8 +1368,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:181",
-    "docs/DETAILS.md:195",
-    "docs/DETAILS.md:197"
+    "docs/DETAILS.md:197",
+    "docs/DETAILS.md:199"
    ],
    "first_commit": "cdf8808ab4",
    "first_date": "2026-11-30",
@@ -5503,7 +5503,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:203"
+    "docs/DETAILS.md:205"
    ],
    "first_commit": "343d577b16",
    "first_date": "2026-11-30",
@@ -5738,8 +5738,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:181",
-    "docs/DETAILS.md:200",
-    "docs/DETAILS.md:203"
+    "docs/DETAILS.md:202",
+    "docs/DETAILS.md:205"
    ],
    "first_commit": "343d577b16",
    "first_date": "2026-11-30",
@@ -8064,6 +8064,45 @@
    "status": "research",
    "owner": "sycl/program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EARLY_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5608,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:181",
+    "docs/DETAILS.md:207",
+    "docs/DETAILS.md:213",
+    "docs/DETAILS.md:216",
+    "docs/DETAILS.md:218"
+   ],
+   "first_commit": "eac5a2ec7d",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "eac5a2ec7d",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows with CUDA only: the expert arena is registered and read on its own thread from the start, while the dense weights, the draft layer and the head load. 0 loads it after them (the earlier behaviour). Not started for two GPUs, a pin cap, a shared arena file, --mmap-experts, pin by need, deferred registration, or without RAM for the arena plus the floor kept free.",
    "retire_after": "",
    "retired_in": ""
   },
