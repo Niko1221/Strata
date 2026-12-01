@@ -303,7 +303,8 @@ struct Engine {
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
     mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
-    mtl::Buffer xh, xl;
+    mtl::Buffer xh, xl, mpart;
+    int mla_kc = 1024;   // keys per split of the decode attention (0: the single-pass kernel)
     std::map<std::string, mtl::Pipeline> pipes;
     // work buffers
     mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
@@ -366,6 +367,7 @@ struct Engine {
         const size_t kscr_per = 3 * 8 * c.hd + 2 * 8 * 8 + 8 + c.hd;
         kscr = cx.alloc(((N + 7) / 8) * c.H * kscr_per * 4);
         layer_out = cx.alloc(size_t(c.n_layers) * D * 4);
+        if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + mla_kc - 1) / mla_kc) * (c.kv_lora + 2) * 4);
         // RoPE table [pos][rope/2] (cos, sin), angles in double like the CUDA kernel's
         rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
         {
@@ -482,7 +484,13 @@ struct Engine {
         t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cache[il])), B(R(rope)), B(R(pos)), I(W)}, N, 1, 1, 256);
         t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(R(pos))}, N, H, 1, 32);
         t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
-        t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cache[il])), B(R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
+        if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
+            const int S = (max_ctx + mla_kc - 1) / mla_kc;
+            t.add("mla_attn_part", {B(R(qabs)), B(R(q)), B(R(cache[il])), B(R(pos)), B(R(mpart)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(S), I(mla_kc)}, N, H, S, 256);
+            t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S)}, N * H, 1, 1, 256);
+        } else {
+            t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cache[il])), B(R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
+        }
         t.add("mla_out", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 1, 128);
         gemv(t, M.dense, R(av), N, R(dlt), D, false);
     }
@@ -653,7 +661,7 @@ struct Opts {
     bool prefault = true, check = false;
     std::string dump;
     bool profile = false, bench_gemv = false;
-    int mm_min = 0, mm_terms = 2, moe_mm_min = 0, moe_tm = 16;
+    int mm_min = 0, mm_terms = 2, moe_mm_min = 0, moe_tm = 16, mla_kc = 1024;
     int bench_prompt = 0;
 };
 
@@ -790,6 +798,7 @@ int main(int argc, char** argv) {
         else if (a == "--mm-terms") o.mm_terms = std::atoi(nx().c_str());
         else if (a == "--moe-mm-min") o.moe_mm_min = std::atoi(nx().c_str());
         else if (a == "--moe-tm") o.moe_tm = std::atoi(nx().c_str());
+        else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -843,7 +852,7 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_attn_part", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);
@@ -854,7 +863,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc;
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (!o.jobs.empty()) return run_jobs(E, o, f);

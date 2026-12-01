@@ -596,6 +596,76 @@ kernel void mla_attn(device const float* qabs [[buffer(0)]], device const float*
         ctx[(ulong)th * L32_KVL + k] = acc[r] / l;
     }
 }
+// split-K attention: grid (N, H, S), 256 threads; split s covers the keys [s * kc, (s + 1) * kc) of the token's L.  part[(th * S + s) * (KVL + 2)] = acc[KVL], m, l (an empty split: m = -inf, l = 0)
+kernel void mla_attn_part(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
+                          device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
+                          uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE;
+    const int t = int(gid.x), h = int(gid.y), s = int(gid.z), th = t * L32_H + h, L = *d_pos0 + t + 1;
+    const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
+    device float* po = part + ((ulong)th * S + s) * (L32_KVL + 2);
+    if (j_lo >= L) {
+        if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
+        for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = 0.0f;
+        return;
+    }
+    threadgroup float qa[L32_KVL], qp[L32_ROPE], pr[256], sm[32];
+    for (int k = int(tid); k < L32_KVL; k += 256) qa[k] = qabs[(ulong)th * L32_KVL + k];
+    for (int i = int(tid); i < L32_ROPE; i += 256) qp[i] = q[(ulong)th * (L32_NOPE + L32_ROPE) + L32_NOPE + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[2] = {0.0f, 0.0f};
+    float m = -FLT_MAX, l = 0.0f;
+    for (int j0 = j_lo; j0 < j_hi; j0 += 256) {
+        const int n = min(256, j_hi - j0);
+        float sc = -FLT_MAX;
+        if (int(tid) < n) {
+            device const float* row = cache + (ulong)(j0 + int(tid)) * W;
+            float a = 0.0f;
+            for (int k = 0; k < L32_KVL; ++k) a += qa[k] * row[k];
+            for (int i = 0; i < L32_ROPE; ++i) a += qp[i] * row[L32_KVL + i];
+            sc = a * scale;
+        }
+        const float cm = tg_max(sc, sm, tid, 256);
+        const float mn = max(m, cm);
+        const float corr = exp(m - mn);
+        const float p = int(tid) < n ? exp(sc - mn) : 0.0f;
+        pr[tid] = p;
+        const float ps = tg_sum(p, sm, tid, 256);
+        l = l * corr + ps;
+        acc[0] *= corr; acc[1] *= corr;
+        m = mn;
+        for (int r = 0; r < 2; ++r) {
+            const int k = int(tid) + r * 256;
+            float a = 0.0f;
+            for (int i = 0; i < n; ++i) a += pr[i] * cache[(ulong)(j0 + i) * W + k];
+            acc[r] += a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = acc[r];
+    if (tid == 0) { po[L32_KVL] = m; po[L32_KVL + 1] = l; }
+}
+// combine the splits: ctx[th][k] = sum_s acc_s[k] e^(m_s - M) / sum_s l_s e^(m_s - M).  grid N*H, 256 threads
+kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], uint th [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    device const float* pp = part + (ulong)th * S * (L32_KVL + 2);
+    float M = -FLT_MAX;
+    for (int s = 0; s < S; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
+    float lsum = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+        lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * (ms > -FLT_MAX ? exp(ms - M) : 0.0f);
+    }
+    for (int r = 0; r < 2; ++r) {
+        const int k = int(tid) + r * 256;
+        float a = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+            if (ms > -FLT_MAX) a += pp[(ulong)s * (L32_KVL + 2) + k] * exp(ms - M);
+        }
+        ctx[(ulong)th * L32_KVL + k] = a / lsum;
+    }
+}
 // out[t][h][v] = (sum_k ctx[t][h][k] * wv_b[h][v][k]) * sigmoid(gate_logit[t][h]).  grid (N, H), 128 threads
 kernel void mla_out(device const float* ctx [[buffer(0)]], device const ushort* wv [[buffer(1)]], device const float* gate [[buffer(2)]], device float* out [[buffer(3)]],
                     uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
