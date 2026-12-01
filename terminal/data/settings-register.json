@@ -58559,7 +58559,7 @@
    "family": "ling-3.2-air",
    "status": "default",
    "default": "on in every tier",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, in the default download set, MIT): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical. Decode is about 36 to 41 percent faster in tier A (DGX Spark, PRO 6000, adaptive) and 4.3 times faster in tier C from an SSD (Strix, 5.7 to 24.6 tok/s, same tokens: a verify batch issues its SSD misses together); tier B (experts over PCIe) is about break-even in L32-MTP's emulation. On by default in every tier when the sidecar is there; `--mtp off` turns it off. The planner counts the sidecar's memory in every tier",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there; `--mtp off` turns it off. The planner counts the sidecar's memory in every tier",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"

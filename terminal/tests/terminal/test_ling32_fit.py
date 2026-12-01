@@ -313,8 +313,10 @@ def test_advise_says_what_mtp_is_and_counts_its_download():
     a = F.advise(96, 128, mtp=True)
     assert F.MTP_NOTE not in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)      # the default, part of the plan: no warning
     assert F.MTP_NOTE_TIERED not in F.advise(24, 64, mtp=True)["warnings"]                           # also in tier C
-    assert "4.3 times" in F.MTP_NOTE_TIERED and "SSD" in F.MTP_NOTE_TIERED                           # what `--mtp on` says in tier B / C
-    assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "1.0 GB" in F.MTP_NOTE      # the measured gain and the cost
+    assert "several tokens per step" in F.MTP_NOTE and "several tokens per step" in F.MTP_NOTE_TIERED      # neutral wording, what it is
+    import re
+    for note in (F.MTP_NOTE, F.MTP_NOTE_TIERED):
+        assert not re.search(r"\d+(\.\d+)?\s*(%|percent|times|x\b|tok/s|GB)", note) and "break" not in note      # no measurement is written into the UI text while the numbers move
     assert not any("MTP" in w for w in F.advise(96, 128)["warnings"])
 
 
