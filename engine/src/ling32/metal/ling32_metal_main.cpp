@@ -316,6 +316,12 @@ struct Engine {
     mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
     std::vector<mtl::Buffer> cache;     // per layer (MLA only)
     std::vector<size_t> s_off, h_off;   // per layer state offsets
+    Ref posr{nullptr, 0};               // MLA position buffer override (the MTP layer uses its own); null: `pos`
+    bool allow_grouped = true;          // false while the MTP layer is built (its experts are S2: no matrix-unit decoder)
+    std::shared_ptr<struct MtpRt> mtp;  // the speculative path (ling32_metal_mtp.hpp)
+    bool snap_active = false;           // build(): the KDA layers of N > 1 batches keep per-token snapshots (the speculative verify)
+    int snap_slots = 0, ext_len = 0, n_kda = 0;
+    mtl::Buffer snapS, snapH, dummy;
     mtl::Buffer S_pool, hist_pool, S_ck, hist_ck;
     size_t S_sz = 0, hist_sz = 0;
     int pos_ = 0, ckpt_pos_ = 0;
@@ -346,7 +352,7 @@ struct Engine {
         max_ctx = max_ctx_;
         cx.kernel_dir = kdir;
         cx.ggml_common_path.clear();
-        lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mpp.metal"}, prelude_for(c));
+        lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, prelude_for(c));
         const size_t N = Nmax + 128;   // rows padded: the matmul tiles read and write whole 64-row tiles
         ids = cx.alloc(N * 4); dlt = cx.alloc(N * D * 4);
         { const size_t Kmax = std::max<size_t>({size_t(D), size_t(C), size_t(c.I_dense), size_t(c.I_shared), size_t(c.H) * c.vhead}); xh = cx.alloc(N * Kmax * 2); xl = cx.alloc(N * Kmax * 2); }
@@ -391,6 +397,7 @@ struct Engine {
         hist_sz = size_t(3) * C * 3;
         int nk = 0;
         for (int il = 0; il < c.n_layers; ++il) if (!c.is_mla(il)) ++nk;
+        n_kda = nk;
         S_pool = cx.alloc(S_sz * nk * 4); hist_pool = cx.alloc(hist_sz * nk * 4);
         S_ck = cx.alloc(S_sz * nk * 4); hist_ck = cx.alloc(hist_sz * nk * 4);
         s_off.assign(c.n_layers, 0); h_off.assign(c.n_layers, 0);
@@ -479,7 +486,9 @@ struct Engine {
         gemv_f32(t, K.b_proj, H, D, R(h), N, R(beta));
         const Ref S = R(S_pool, s_off[il]), hist = R(hist_pool, h_off[il]);
         if (N <= 16) {
-            t.add("kda_step_fused", {B(S), B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(beta)), B(ar(K.A_log)), B(ar(K.dt_bias)), B(ar(K.o_norm)), B(R(ko)), I(N), I(5 * C)}, H, 1, 1, c.hd);
+            const bool sn = snap_active && N > 1;   // speculative verify: per-token snapshots of S and the raw conv inputs for the rollback
+            const Ref snr = sn ? R(snapS, s_off[il] * size_t(snap_slots)) : R(dummy), exr = sn ? R(snapH, h_off[il] / (hist_sz * 4) * size_t(3) * C * size_t(ext_len) * 4) : R(dummy);
+            t.add("kda_step_fused", {B(S), B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(beta)), B(ar(K.A_log)), B(ar(K.dt_bias)), B(ar(K.o_norm)), B(R(ko)), I(N), I(5 * C), B(snr), B(exr), I(sn ? ext_len : 0)}, H, 1, 1, c.hd);
         } else {
             t.add("kda_prep", {B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(qn)), B(R(kn)), B(R(vc)), I(5 * C)}, N, H, 1, c.hd);
             const int nch = (N + 7) / 8;
@@ -496,17 +505,17 @@ struct Engine {
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
         NB(t, N);
         gemv_f32(t, M.g_proj, H, D, R(h), N, R(gate));
-        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope)), B(R(pos)), I(W)}, N, 1, 1, 256);
+        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope)), B(posr.b ? posr : R(pos)), I(W)}, N, 1, 1, 256);
         NB(t, N);
-        t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(R(pos))}, N, H, 1, 32);
+        t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
         NB(t, N);
         t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
             const int S = (max_ctx + mla_kc - 1) / mla_kc;
-            t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(R(pos)), B(R(mpart)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(S), I(mla_kc)}, N, H, S, 256);
+            t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(1.0f / std::sqrt(float(c.nope + c.rope))), I(S), I(mla_kc)}, N, H, S, 256);
             t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S)}, N * H, 1, 1, 256);
         } else {
-            t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
+            t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
         }
         t.add("mla_out2", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 4, 128);
         gemv(t, M.dense, R(av), N, R(dlt), D, false);
@@ -549,7 +558,7 @@ struct Engine {
         // routed experts
         const int P = N * c.top_k;
         const bool last = !has_next;
-        if (moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
+        if (allow_grouped && moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
             const std::string sfx = fmt("%d_%d", moe_tm, mm_terms >= 2 ? 2 : 1);
             t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64)}, 1, 1, 1, 512);
             t.add_ind("moe_gather", {B(R(fa)), B(R(m_srt)), B(R(m_xh)), B(R(m_xl))}, R(m_meta, 9 * 4), 256);
@@ -571,6 +580,9 @@ struct Engine {
     }
     void build(std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         Tape t{v, *this};
+        build_body(t, v, N, n_logits);
+    }
+    void build_body(Tape& t, std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         t.add("embed_s8k", {B(ar(m.embed.off)), B(R(ids)), B(R(x))}, N, 1, 1, 256);
         // capture_all (dump mode): cap = [embed N*D][x_out of every layer N*D][route_idx of every layer N*8][route_w N*8], all 4-byte words
         auto cap_copy = [&](Ref src, size_t word_off, int words) { t.add("copy_u32", {B(src), B(R(cap, word_off * 4)), I(words)}, (words + 255) / 256, 1, 1, 256); };
@@ -719,6 +731,8 @@ static void bench_gemv(mtl::Context& cx, int lib, const std::string& kernel, int
     cx.free(W); cx.free(xb); cx.free(ob);
 }
 
+#include "ling32_metal_mtp.hpp"
+
 struct Opts {
     std::string model, jobs, out, ids, kernels = ".", only, layers_for;
     int ctx = 4352, chunk = 256, gen = -1, tf = -1, topk = 64;
@@ -726,7 +740,8 @@ struct Opts {
     std::string dump;
     bool profile = false, bench_gemv = false, serve = false;
     int reps = 0;
-    std::string cmp_a, cmp_b;
+    std::string cmp_a, cmp_b, mtp;
+    int spec_k = 2;
     int cmp_n = 0;
     int mm_min = 0, mm_terms = 2, moe_mm_min = 0, moe_tm = 16, mla_kc = 128, trace_pos = -1;
     bool mm_shared = true;
@@ -865,6 +880,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump") o.dump = nx();
         else if (a == "--profile") o.profile = true;
         else if (a == "--serve") o.serve = true;
+        else if (a == "--mtp") o.mtp = nx();
+        else if (a == "--spec-k") o.spec_k = std::atoi(nx().c_str());
         else if (a == "--reps") o.reps = std::atoi(nx().c_str());
         else if (a == "--cmp") { o.cmp_a = nx(); o.cmp_b = nx(); o.cmp_n = std::atoi(nx().c_str()); }
         else if (a == "--mm-min") o.mm_min = std::atoi(nx().c_str());
@@ -924,7 +941,7 @@ int main(int argc, char** argv) {
     if (o.bench_gemv) {
         cx.kernel_dir = o.kernels;
         cx.ggml_common_path.clear();
-        const int lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mpp.metal"}, Engine::prelude_for(Cfg{}));
+        const int lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(Cfg{}));
         {   // dispatch overhead: n tiny dependent kernels with / without a barrier between them
             mtl::Pipeline p = cx.pipeline(lib, "copy_u32");
             mtl::Buffer a = cx.alloc(4096), b = cx.alloc(4096);
@@ -961,7 +978,7 @@ int main(int argc, char** argv) {
         Engine E0(cx, m0);
         cx.kernel_dir = o.kernels;
         cx.ggml_common_path.clear();
-        E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
+        E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
                                           "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_attn_part", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
@@ -977,6 +994,10 @@ int main(int argc, char** argv) {
     E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128;
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
+    if (!o.mtp.empty()) {
+        if (!mtp_init(E, o.mtp, o.spec_k, err)) { std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
+    }
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
         l32m_serve::g_out = fdopen(dup(1), "w");
         dup2(2, 1);
@@ -988,6 +1009,35 @@ int main(int argc, char** argv) {
         sc.eos[0] = E.c.eos_id;
         sc.eos[1] = E.c.pad_id;
         sc.model_base = std::filesystem::path(o.model).filename().string();
+        if (E.mtp) {
+            sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int, const std::function<bool(int)>& emit,
+                                   l32m_serve::ServeSpecResult& res, std::string& err) -> bool {
+                (void)limit;
+                SpecSampler smp;
+                smp.temperature = temp;
+                smp.top_p = top_p;
+                smp.top_k = top_k;
+                smp.rng.seed(seed ? seed : std::random_device{}());
+                MtpRt& Rt = *E.mtp;
+                Rt.cycles = Rt.drafted = Rt.accepted = Rt.committed_total = 0;
+                int first = 0;
+                if (!spec_start(E, ids, o.chunk, first, err, &smp)) return false;
+                if (!emit(first)) return true;
+                std::vector<int> com;
+                bool go = true;
+                while (go) {
+                    if (E.pos_ + Rt.K + 2 > E.max_ctx) break;   // the context is full: the request ends here (finish = length)
+                    if (!spec_cycle(E, com, err, &smp)) return false;
+                    for (int tkn : com) if (!emit(tkn)) { go = false; break; }
+                }
+                res.drafted = Rt.drafted;
+                res.accepted = Rt.accepted;
+                res.cycles = Rt.cycles;
+                res.tokens_per_verify = Rt.cycles ? double(Rt.committed_total) / Rt.cycles : 0.0;
+                res.fed = 0;   // the state is not resumed by the next request (a stop inside a block leaves extra tokens in the KDA state)
+                return true;
+            };
+        }
         return l32m_serve::serve(E, sc);
     }
     if (!o.jobs.empty()) return run_jobs(E, o, f);
@@ -1022,6 +1072,44 @@ int main(int argc, char** argv) {
                 wr("logits.f32", E.logits.as<float>() + size_t(N - nr) * V, size_t(nr) * V * 4);
             }
             std::printf("dumped %d tokens to %s\n", N, o.dump.c_str());
+            return 0;
+        }
+        if (E.mtp) {   // speculative greedy generation
+            const int gen_n = o.gen >= 0 ? o.gen : 16;
+            for (int rep = 0; rep <= o.reps; ++rep) {
+                const double t0 = now_s();
+                int first = 0;
+                if (!spec_start(E, prompt, o.chunk, first, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                const double t_pre = now_s() - t0;
+                std::vector<int> outv = {first}, com;
+                E.mtp->cycles = E.mtp->drafted = E.mtp->accepted = E.mtp->committed_total = 0;
+                E.mtp->gpu_s = E.mtp->wall_s = 0;
+                const double t1 = now_s();
+                while (int(outv.size()) < gen_n) {
+                    if (!spec_cycle(E, com, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                    for (int tkn : com) outv.push_back(tkn);
+                }
+                outv.resize(gen_n);
+                const double t_gen = now_s() - t1;
+                MtpRt& Rt = *E.mtp;
+                std::printf("spec run %d: prefill %zu tokens in %.3f s (%.1f tok/s); %d tokens in %.3f s = %.2f tok/s; %ld cycles, %.2f tokens per cycle, drafts accepted %.1f %%, %.2f ms per cycle (gpu %.2f)\n", rep,
+                            prompt.size(), t_pre, prompt.size() / std::max(1e-9, t_pre), gen_n, t_gen, (gen_n - 1) / std::max(1e-9, t_gen), Rt.cycles, Rt.cycles ? double(Rt.committed_total) / Rt.cycles : 0.0,
+                            Rt.drafted ? 100.0 * Rt.accepted / Rt.drafted : 0.0, Rt.cycles ? Rt.wall_s * 1e3 / Rt.cycles : 0.0, Rt.cycles ? Rt.gpu_s * 1e3 / Rt.cycles : 0.0);
+                if (rep == o.reps && o.profile) {
+                    for (auto& kv : E.mtp->cyc) {
+                        if (kv.first.first != E.mtp->K + 1) continue;   // the steady cycle (all drafts of the last one accepted: update pass of K + 1 rows)
+                        char nm[64];
+                        std::snprintf(nm, sizeof nm, "spec cycle (update rows %d, rollback %d)", kv.first.first, kv.first.second - 1);
+                        profile_tape(E, kv.second, 5, nm);
+                        break;
+                    }
+                }
+                if (rep == o.reps) {
+                    std::printf("ids:");
+                    for (int tkn : outv) std::printf(" %d", tkn);
+                    std::printf("\n");
+                }
+            }
             return 0;
         }
         // plain generation: chunked prefill (logits of the last token only), then greedy decode steps
@@ -1060,7 +1148,7 @@ int main(int argc, char** argv) {
         if (o.profile) {
             profile_layer(E, E.tapes[{1, 1}], 3, 5); profile_layer(E, E.tapes[{1, 1}], 5, 5);
             profile_tape(E, E.tapes[{1, 1}], 8, "decode step (N = 1)");
-            profile_layer(E, E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}], 3, 2); profile_layer(E, E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}], 5, 2);
+            profile_tape(E, E.tapes[{std::min<int>(o.chunk, int(prompt.size())), 0}], 2, "prefill chunk");
         }
         std::printf("prefill %zu tokens in %.3f s (%.1f tok/s); generated %zu tokens in %.3f s (%.2f tok/s)\nids:", prompt.size(), t_pre, prompt.size() / std::max(1e-9, t_pre), out.size(), t_gen,
                     out.size() / std::max(1e-9, t_gen));

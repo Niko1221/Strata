@@ -247,7 +247,7 @@ kernel void swiglu_k(device const float* g [[buffer(0)]], device const float* u 
 kernel void kda_step_fused(device float* S [[buffer(0)]], device const float* proj [[buffer(1)]], device const float* qw [[buffer(2)]], device const float* kw [[buffer(3)]],
                            device const float* vw [[buffer(4)]], device float* hist [[buffer(5)]], device const float* beta_raw [[buffer(6)]], device const float* A_log [[buffer(7)]],
                            device const float* dt_bias [[buffer(8)]], device const float* o_norm [[buffer(9)]], device float* out [[buffer(10)]],
-                           constant int& N [[buffer(11)]], constant int& ps [[buffer(12)]],
+                           constant int& N [[buffer(11)]], constant int& ps [[buffer(12)]], device float* snap [[buffer(13)]], device float* ext [[buffer(14)]], constant int& ext_len [[buffer(15)]],
                            uint h [[threadgroup_position_in_grid]], uint v [[thread_index_in_threadgroup]]) {
     constexpr int HD = L32_HD, C = L32_C;
     const int c = int(h) * HD + int(v);
@@ -291,6 +291,11 @@ kernel void kda_step_fused(device float* S [[buffer(0)]], device const float* pr
             s[d] += sk[d] * delta;
             o += sq[d] * s[d];
         }
+        if (ext_len > 0 && t < N - 1) {   // speculative verify: the state after token t (a rejected tail restores from here)
+            device float* sp = snap + (ulong)t * L32_H * HD * HD + (ulong)h * HD * HD;
+#pragma unroll
+            for (int d = 0; d < HD; ++d) sp[d * HD + v] = s[d];
+        }
         const float ss = tg_sum(o * o, sm, v, HD);
         const float r = 1.0f / sqrt(ss / float(HD) + L32_EPS);
         out[(ulong)t * C + c] = o * r * o_norm[v] * sigmoidf_(proj[(ulong)t * ps + 4 * C + c]);
@@ -302,6 +307,11 @@ kernel void kda_step_fused(device float* S [[buffer(0)]], device const float* pr
     for (int which = 0; which < 3; ++which) {
         device float* hp = hist + ((ulong)which * C + c) * 3;
         const float old[3] = {hp[0], hp[1], hp[2]};
+        if (ext_len > 0) {   // speculative verify: the raw sequence [old history, the N rows] (any accepted prefix rebuilds its history from it)
+            device float* e = ext + ((ulong)which * C + c) * ext_len;
+            e[0] = old[0]; e[1] = old[1]; e[2] = old[2];
+            for (int i = 0; i < N; ++i) e[3 + i] = proj[(ulong)i * ps + which * C + c];
+        }
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             const int idx = N - 3 + j;
