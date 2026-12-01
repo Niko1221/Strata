@@ -54,7 +54,7 @@ FILES = {
     VISION_FILE: (869_351_424, "e09f3f9e259f23ef19c2f3a9a0043b19eade26eb491baebd623d02588fe02709"),
 }
 BUILD_ABOUT = {BUILD: "the one build: runs on any PC with an NVIDIA card; how fast depends on how much of it fits your video memory and RAM (the rest is read from the SSD)"}
-LICENSE_NOTE = "inclusionAI's base model terms: https://huggingface.co/inclusionAI/Ling-3.2-air"
+LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air)"
 
 
 def build_file(build: str = BUILD) -> str:
