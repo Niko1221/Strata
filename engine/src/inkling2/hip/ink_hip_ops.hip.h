@@ -923,13 +923,14 @@ __global__ void __launch_bounds__(128) k1_loop_ctrl_down_wmma_fused(
 // Computes cg = gate @ W_gain^T & cf = gate @ W_forget^T in registers and updates cur in-place -> ZERO cg/cf DRAM traffic!
 // Grid: ((D + 63)/64, (M + 63)/64), Block: 128 (4 waves: 2x2 tiles/wave, 27.6 KB LDS < 32 KB -> 2 WG/CU!)
 __global__ void __launch_bounds__(128) k1_loop_ctrl_up_wmma_fused(
-    float* __restrict__ cur,              // [M, D] (updated in-place!)
+    float* __restrict__ cur,              // [M, D] (destination output)
     const float* __restrict__ msg_base,   // [M, msg_stride_ch, D]
     int msg_stride_ch, int msg_ch,
     const float* __restrict__ gate_in,    // [M, 64] FP32
     const uint16_t* __restrict__ w_gain,  // [D, 64] BF16
     const uint16_t* __restrict__ w_forget,// [D, 64] BF16
-    int M, int D) {
+    int M, int D,
+    const float* __restrict__ src_cur = nullptr) {
 #if INK_HAS_WMMA
     constexpr int BM = 64, BN = 64, BK = 64, LD = BK + 8;
     __shared__ alignas(16) uint16_t sG[BM * LD];   // 9,216 B
@@ -1013,7 +1014,7 @@ __global__ void __launch_bounds__(128) k1_loop_ctrl_up_wmma_fused(
                         const int gm = m_blk + wm * 32 + mi * 16 + wmma_acc_m(r, lane);
                         if (gm < M) {
                             const size_t cidx = static_cast<size_t>(gm) * D + gn;
-                            const float cv = cur[cidx];
+                            const float cv = (src_cur ? src_cur : cur)[cidx];
                             const float mv = msg_base[(static_cast<size_t>(gm) * msg_stride_ch + msg_ch) * D + gn];
                             cur[cidx] = fmaf(1.0f - tanhf(af[mi][ni][r]), cv, tanhf(ag[mi][ni][r]) * mv);
                         }
@@ -1675,7 +1676,8 @@ __global__ void __launch_bounds__(256) k2_shortconv4_prefill_par(
     const float* __restrict__ dyn_taps,   // nullptr or [B, n_heads, 4] (lag 0=t..3=t-3)
     const uint16_t* __restrict__ hist_in, // [3, C] BF16 for this slot (pre-batch history)
     float* __restrict__ out_y,            // [B, C]
-    int B, int C, int n_heads) {
+    int B, int C, int n_heads,
+    bool add_to_out = false) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int t0 = blockIdx.y * 16;
     if (c >= C || t0 >= B) return;
@@ -1699,7 +1701,11 @@ __global__ void __launch_bounds__(256) k2_shortconv4_prefill_par(
         } else {
             y *= 0.44721359549995793f;  // 1 / sqrt(5)
         }
-        out_y[static_cast<size_t>(t) * C + c] = y;
+        if (add_to_out) {
+            out_y[static_cast<size_t>(t) * C + c] += y;
+        } else {
+            out_y[static_cast<size_t>(t) * C + c] = y;
+        }
         x0 = x1;
         x1 = x2;
         x2 = bf16_to_f32(f32_to_bf16(x3));

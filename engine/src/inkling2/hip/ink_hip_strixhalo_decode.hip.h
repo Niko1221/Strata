@@ -1191,18 +1191,63 @@ __global__ void __launch_bounds__(256) k_gather_tree16_taps4(
 struct Q8TrunkMatrix {
     strata::hip_uma::GpuBuffer d_q8;
     strata::hip_uma::GpuBuffer d_sc;
+    strata::hip_uma::GpuBuffer d_q8_row;
+    strata::hip_uma::GpuBuffer d_sc_row;
     int N = 0;
     int K = 0;
     bool ready = false;
+    bool row_ready = false;
 
     void release() noexcept {
         strata::hip_uma::free_gpu_buffer(d_q8);
         strata::hip_uma::free_gpu_buffer(d_sc);
+        strata::hip_uma::free_gpu_buffer(d_q8_row);
+        strata::hip_uma::free_gpu_buffer(d_sc_row);
         N = K = 0;
         ready = false;
+        row_ready = false;
     }
     ~Q8TrunkMatrix() { release(); }
 };
+
+__global__ void __launch_bounds__(256) k_quant_bf16_to_q8_row(
+    const uint16_t* __restrict__ W_bf16,
+    int8_t* __restrict__ W_q8,
+    float* __restrict__ W_sc,
+    int N, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const uint16_t* src = W_bf16 + static_cast<size_t>(row) * K;
+    int8_t* dst = W_q8 + static_cast<size_t>(row) * K;
+    const int tid = threadIdx.x;
+    float amax = 0.0f;
+    for (int k = tid; k < K; k += 256) {
+        const float v = bf16_to_f32(src[k]);
+        amax = fmaxf(amax, fabsf(v));
+    }
+    __shared__ float s_max[8];
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    if ((tid & 31) == 0) s_max[tid >> 5] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, s_max[i]);
+        s_max[0] = m;
+        W_sc[row] = (m > 0.0f) ? (m / 127.0f) : 0.0f;
+    }
+    __syncthreads();
+    const float m = s_max[0];
+    const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+    for (int k = tid; k < K; k += 256) {
+        int q = __float2int_rn(bf16_to_f32(src[k]) * inv);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        dst[k] = static_cast<int8_t>(q);
+    }
+}
 
 __global__ void __launch_bounds__(256) k_quant_bf16_to_q8_g32(
     const uint16_t* __restrict__ W_bf16,

@@ -324,6 +324,113 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
     (void)k_scales; (void)v_scales;
 }
 
+// Wave32-per-head vectorized (float4 / uint2) norm+clip for head_dim == 128:
+// ZERO __syncthreads(), ZERO LDS, 4 heads per 128-thread block (4x fewer blocks!).
+template <bool STORE_TO_POOL, bool FP8_KV, bool STORE_CHUNK_F16 = false>
+__global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo_w32(
+    float* __restrict__ Q,
+    const float* __restrict__ q_sc, int q_sc_stride,
+    float* __restrict__ R,
+    const float* __restrict__ r_sc, int r_sc_stride,
+    float* __restrict__ K_io,
+    float* __restrict__ V_io,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ page_table,
+    int max_pages_per_slot,
+    void* __restrict__ k_pool,
+    void* __restrict__ v_pool,
+    bool apply_tau,
+    float qk_clip, float rel_clip, float rms_eps,
+    int M, int n_head, int n_kv, int d_rel, int swa_ring) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int bx = blockIdx.x * 4 + wave;
+    const int m = blockIdx.y;
+    const int tot_heads = 2 * n_head + 2 * n_kv;
+    if (m >= M || bx >= tot_heads) return;
+
+    auto pack_h4 = [](float a, float b, float c, float d) -> uint2 {
+        __half2 h0 = __floats2half2_rn(a, b);
+        __half2 h1 = __floats2half2_rn(c, d);
+        return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    };
+
+    if (bx < n_head) {
+        float4* xv = reinterpret_cast<float4*>(Q + (static_cast<size_t>(m) * n_head + bx) * 128);
+        const float4* sc = reinterpret_cast<const float4*>(q_sc + static_cast<size_t>(bx) * q_sc_stride);
+        float4 v = xv[lane];
+        const float4 s = sc[lane];
+        v.x *= s.x; v.y *= s.y; v.z *= s.z; v.w *= s.w;
+        float ss = wave32_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        float fac = fminf(1.0f, qk_clip / (sqrtf(ss) + 1e-6f));
+        if (apply_tau) {
+            const float r = static_cast<float>(pos[m] + 1) / static_cast<float>(kLogScaleFloor);
+            fac *= (1.0f + kLogScaleAlpha * logf(fmaxf(1.0f, r)));
+        }
+        v.x *= fac; v.y *= fac; v.z *= fac; v.w *= fac;
+        xv[lane] = v;
+    } else if (bx < 2 * n_head) {
+        const int h = bx - n_head;
+        float* xv = R + (static_cast<size_t>(m) * n_head + h) * d_rel;
+        const float* sc = r_sc + static_cast<size_t>(h) * r_sc_stride;
+        float v = (lane < d_rel) ? (xv[lane] * sc[lane]) : 0.0f;
+        float tot = wave32_sum(v * v);
+        float fac = fminf(1.0f, rel_clip / (sqrtf(tot) + 1e-6f));
+        if (apply_tau) {
+            const float r = static_cast<float>(pos[m] + 1) / static_cast<float>(kLogScaleFloor);
+            fac *= (1.0f + kLogScaleAlpha * logf(fmaxf(1.0f, r)));
+        }
+        if (lane < d_rel) xv[lane] = v * fac;
+    } else if (bx < 2 * n_head + n_kv) {
+        const int h = bx - 2 * n_head;
+        float4* xv = reinterpret_cast<float4*>(K_io + (static_cast<size_t>(m) * n_kv + h) * 128);
+        float4 v = xv[lane];
+        float ss = wave32_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        float fac = fminf(1.0f, qk_clip / (sqrtf(ss) + 1e-6f));
+        v.x *= fac; v.y *= fac; v.z *= fac; v.w *= fac;
+        if constexpr (STORE_CHUNK_F16 && !STORE_TO_POOL) {
+            uint2* dst = reinterpret_cast<uint2*>(static_cast<half_t*>(k_pool) + (static_cast<size_t>(m) * n_kv + h) * 128);
+            dst[lane] = pack_h4(v.x, v.y, v.z, v.w);
+        } else {
+            xv[lane] = v;
+        }
+        if constexpr (STORE_TO_POOL && !FP8_KV) {
+            const int slot = slot_ids[m];
+            const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
+            const int phys = page_table[slot * max_pages_per_slot + (p >> 6)];
+            const size_t tok_base = static_cast<size_t>(phys) * 64 + (p & 63);
+            uint2* dst = reinterpret_cast<uint2*>(static_cast<half_t*>(k_pool) + (tok_base * n_kv + h) * 128);
+            dst[lane] = pack_h4(v.x, v.y, v.z, v.w);
+        }
+    } else {
+        const int h = bx - 2 * n_head - n_kv;
+        float4* xv = reinterpret_cast<float4*>(V_io + (static_cast<size_t>(m) * n_kv + h) * 128);
+        float4 v = xv[lane];
+        float ss = wave32_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        float fac = rsqrtf(ss * (1.0f / 128.0f) + rms_eps);
+        v.x *= fac; v.y *= fac; v.z *= fac; v.w *= fac;
+        if constexpr (STORE_CHUNK_F16 && !STORE_TO_POOL) {
+            uint2* dst = reinterpret_cast<uint2*>(static_cast<half_t*>(v_pool) + (static_cast<size_t>(m) * n_kv + h) * 128);
+            dst[lane] = pack_h4(v.x, v.y, v.z, v.w);
+        } else {
+            xv[lane] = v;
+        }
+        if constexpr (STORE_TO_POOL && !FP8_KV) {
+            const int slot = slot_ids[m];
+            const int p = (swa_ring > 0) ? (pos[m] % swa_ring) : pos[m];
+            const int phys = page_table[slot * max_pages_per_slot + (p >> 6)];
+            const size_t tok_base = static_cast<size_t>(phys) * 64 + (p & 63);
+            uint2* dst = reinterpret_cast<uint2*>(static_cast<half_t*>(v_pool) + (tok_base * n_kv + h) * 128);
+            dst[lane] = pack_h4(v.x, v.y, v.z, v.w);
+        }
+    }
+}
+
 // =================================================================================================
 // WS2: Fused d_rel=16 WMMA RelPos + Intra-Chunk SWA-1024 FlashAttention-2 Prefill Kernel!
 // Uses transposed [max_rel, 16] FP16 rel_proj_t + hardware fdot2_f32 (coalesced 32 KB L1 hit!)
@@ -702,7 +809,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
         const bool blk_all_rb = (blk_has_rb && blk_full_causal && (q_max_pos - kb < max_rel));
 
         if (blk_full_causal && !blk_has_rb && blk_all_rows_valid) {
-#pragma unroll
+#pragma unroll 2
             for (int r = 0; r < 8; ++r) {
                 const int local_row = wave * 16 + wmma_acc_m(r, lane);
                 float sv[2];
@@ -720,7 +827,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
 
                 const float nm = fmaxf(row_max[r], lmax);
                 if (nm > row_max[r]) {
-                    const float alpha = (row_sum[r] > 0.0f) ? exp2f(row_max[r] - nm) : 0.0f;
+                    const float alpha = (row_sum[r] > 0.0f) ? fast_exp2f_halo(row_max[r] - nm) : 0.0f;
 #pragma unroll
                     for (int d = 0; d < 8; ++d) o_acc[d][r] *= alpha;
                     row_sum[r] *= alpha;
@@ -730,7 +837,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                 float lsum = 0.0f;
 #pragma unroll
                 for (int kt = 0; kt < 2; ++kt) {
-                    const float pv = exp2f(sv[kt] - nm);
+                    const float pv = fast_exp2f_halo(sv[kt] - nm);
                     lsum += pv;
                     sP[local_row * LDP + kt * 16 + col16] = static_cast<half_t>(pv);
                 }
@@ -815,7 +922,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
 
                 const float nm = fmaxf(row_max[r], lmax);
                 if (nm > row_max[r]) {
-                    const float alpha = (row_sum[r] > 0.0f) ? exp2f(row_max[r] - nm) : 0.0f;
+                    const float alpha = (row_sum[r] > 0.0f) ? fast_exp2f_halo(row_max[r] - nm) : 0.0f;
 #pragma unroll
                     for (int d = 0; d < 8; ++d) o_acc[d][r] *= alpha;
                     row_sum[r] *= alpha;
@@ -825,7 +932,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
                 float lsum = 0.0f;
 #pragma unroll
                 for (int kt = 0; kt < 2; ++kt) {
-                    const float pv = (sv[kt] > -1e20f) ? exp2f(sv[kt] - nm) : 0.0f;
+                    const float pv = (sv[kt] > -1e20f) ? fast_exp2f_halo(sv[kt] - nm) : 0.0f;
                     lsum += pv;
                     sP[local_row * LDP + kt * 16 + col16] = static_cast<half_t>(pv);
                 }
@@ -1228,7 +1335,7 @@ __global__ void __launch_bounds__(256) k3_flash_global_gqa_prefill_wmma_halo(
         compute_qk(s_acc);
 
         const bool blk_has_rb = (has_rel && (kb + BK - 1) > (q_min_pos - max_rel));
-#pragma unroll
+#pragma unroll 2
         for (int r = 0; r < 8; ++r) {
             const int local_row = wave * 16 + wmma_acc_m(r, lane);
             const int gm = q_blk + local_row;

@@ -4291,6 +4291,39 @@ __global__ void __launch_bounds__(256) k_moe_reduce_buckets(
     moe_out[static_cast<size_t>(b) * D + d] = acc;
 }
 
+__global__ void __launch_bounds__(256) k_moe_reduce_buckets_f16(
+    const half_t* __restrict__ bucket_y,        // [B * top_k, D] FP16
+    const int32_t* __restrict__ slotk_to_bidx,  // [B * top_k]
+    const float* __restrict__ topk_weights,     // [B * top_k]
+    float* __restrict__ moe_out,                // [B, D]
+    int B, int top_k, int D) {
+    const int d2 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    const int b = blockIdx.y;
+    if (d2 + 1 >= D || b >= B) {
+        if (d2 < D && b < B) {
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                const int sk = b * top_k + k;
+                const int bi = slotk_to_bidx[sk];
+                acc = fmaf(static_cast<float>(bucket_y[static_cast<size_t>(bi) * D + d2]), topk_weights[sk], acc);
+            }
+            moe_out[static_cast<size_t>(b) * D + d2] = acc;
+        }
+        return;
+    }
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int sk = b * top_k + k;
+        const int bi = slotk_to_bidx[sk];
+        const float w = topk_weights[sk];
+        const __half2 h2 = *reinterpret_cast<const __half2*>(bucket_y + static_cast<size_t>(bi) * D + d2);
+        const float2 f2 = __half22float2(h2);
+        acc0 = fmaf(f2.x, w, acc0);
+        acc1 = fmaf(f2.y, w, acc1);
+    }
+    *reinterpret_cast<float2*>(moe_out + static_cast<size_t>(b) * D + d2) = make_float2(acc0, acc1);
+}
+
 // Masked deterministic reduction across top_k=8 bucket outputs for Dual-GPU EP (skips experts with null body!)
 // Grid: ((D + 255) / 256, B), Block: 256
 __global__ void __launch_bounds__(256) k_moe_reduce_buckets_masked(
@@ -7482,6 +7515,11 @@ inline void launch_f32_linear(
             const dim3 grid((N + 63) / 64, (M + 63) / 64);
             k_f32_wmma_f16<64, 64><<<grid, 128, 0, st>>>(W, X, bias, Y, M, N, K);
         }
+        return;
+    }
+    if (gen != strata::hip_uma::AmdGen::Rdna2 && gen != strata::hip_uma::AmdGen::Unknown && N >= 16 && M >= 32) {
+        const dim3 grid((N + 31) / 32, (M + 63) / 64);
+        k_f32_wmma_f16<64, 32><<<grid, 128, 0, st>>>(W, X, bias, Y, M, N, K);
         return;
     }
     const dim3 grid((N + 7) / 8, (M + 3) / 4);

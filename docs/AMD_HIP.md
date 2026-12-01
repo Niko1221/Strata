@@ -841,3 +841,33 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 **Community gfx1150 (890M).** Prompts 3.6K tokens 124 -> 216 tok/s and 7K 130 -> 226 tok/s with the table, decode unchanged.
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
+
+**Inkling-2-Mini global attention (gfx1150).** On a Radeon 890M, limiting unrolling in the causal attention
+tail reduced allocated registers from 240 to 224 per thread. Two 16,384-token profiled runs with FP16 KV
+showed no clear speedup: global attention took 5.106–5.146 s before and 5.124–5.160 s after, with busy GPU
+clocks averaging 2.27–2.30 GHz. A synthetic 4,100-token prompt had mean KLD rounded to 0.000000 and 100%
+top-1 agreement over 4,099 positions; 32 greedy token IDs matched. This does not establish bitwise equivalence
+or performance on other hardware.
+
+**Inkling-2-Mini compact MoE launches (gfx1150).** On a Radeon 890M, two 16,384-token real-document
+prefill runs with FP16 KV took 43.21–43.64 s before and 44.61–44.87 s with compact launches. Busy GPU clocks
+averaged 2.248–2.275 GHz before and 2.234–2.240 GHz after. In one counter run, MoE W13 fetched 169M vs
+338M KB and W2 fetched 74M vs 185M KB. The cause of the regression is not established. A 4,096-token real
+prompt had mean KLD rounded to 0.000000 and 100% top-1 agreement over 4,095 positions; 32 greedy IDs matched.
+Other formats, long-context numerical parity, and other GPUs were not checked.
+
+Grouping compact tiles by expert improved one close-clock 16,384-token pair from 45.23 s to 43.81 s
+(2.242 vs 2.249 GHz). In one counter run, W13 fetched 341M vs 174M KB and W2 fetched 186M vs 76M KB.
+The prototype matched 32 greedy IDs on a 4,096-token real prompt and had mean KLD rounded to 0.000000 and
+100% top-1 agreement over 599 synthetic positions. Clocks drifted in the other runs; smaller batches,
+other formats, long-context numerical parity, and other GPUs need testing.
+
+**Inkling-2-Mini Strix Point prefill and opt-in XDNA 2 NPU offload (gfx1150 + aie2p).** On a Radeon 890M
+(16 CU, 33.5 W STAPM, 64 GB RAM) with `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` and FP16 KV, Strix Halo GPU prefill
+optimizations (fused W13->SiTU->Q8_G32 epilogue, `BM=128` W2, fused `loop_ctrl` down projection via
+`STRATA_INK_HALO_FUSED_CTRL=1`) moved 4,096-token prefill from 9.08 s (451.1 tok/s) to 8.11 s (505.1 tok/s)
+and 16,384-token prefill from 42.24 s (387.9 tok/s) to 35.90 s (456.3 tok/s), with `ref600.bin` mean KLD
+0.003908 (94.82% top-1; default non-halo path 0.001974, 95.99% top-1). With opt-in concurrent XDNA 2 NPU
+MoE W13 offload (`STRATA_INK_NPU=1 STRATA_INK_NPU_W4A8=1`, 24/128 experts, bidirectional zero-copy via
+`hipHostRegister` on `amdxdna` BOs), 4,096-token prefill reached 7.67 s (533.7 tok/s); sustained 16,384-token
+prefill was 36.29 s (451.5 tok/s, 8/8 greedy token match) due to the shared 33.5 W STAPM power limit.
