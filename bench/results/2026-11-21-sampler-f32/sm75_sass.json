@@ -1,0 +1,246 @@
+{
+ "src/kernels/cuda/sampler.cu": {
+  "coupled_merge_kernel<0>": {
+   "instr": 1720,
+   "f64": 308,
+   "reg": 56,
+   "stack": 0,
+   "shared": 33808,
+   "local": 0
+  },
+  "coupled_merge_kernel<1>": {
+   "instr": 1856,
+   "f64": 0,
+   "reg": 55,
+   "stack": 0,
+   "shared": 33552,
+   "local": 0
+  },
+  "coupled_penalize_kernel": {
+   "instr": 648,
+   "f64": 0,
+   "reg": 56,
+   "stack": 0,
+   "shared": 0,
+   "local": 0
+  },
+  "coupled_stage_kernel": {
+   "instr": 56,
+   "f64": 0,
+   "reg": 10,
+   "stack": 0,
+   "shared": 0,
+   "local": 0
+  },
+  "sampler_greedy_cluster_kernel": {
+   "instr": 8,
+   "f64": 0,
+   "reg": 4,
+   "stack": 0,
+   "shared": 0,
+   "local": 0
+  },
+  "sampler_greedy_kernel<0,0>": {
+   "instr": 752,
+   "f64": 0,
+   "reg": 54,
+   "stack": 0,
+   "shared": 256,
+   "local": 0
+  },
+  "sampler_greedy_kernel<0,1>": {
+   "instr": 4312,
+   "f64": 0,
+   "reg": 64,
+   "stack": 0,
+   "shared": 256,
+   "local": 0
+  },
+  "sampler_greedy_kernel<1,0>": {
+   "instr": 816,
+   "f64": 0,
+   "reg": 52,
+   "stack": 0,
+   "shared": 256,
+   "local": 0
+  },
+  "sampler_greedy_kernel<1,1>": {
+   "instr": 4376,
+   "f64": 0,
+   "reg": 64,
+   "stack": 0,
+   "shared": 256,
+   "local": 0
+  },
+  "sampler_kernel<0>": {
+   "instr": 2112,
+   "f64": 327,
+   "reg": 60,
+   "stack": 0,
+   "shared": 768,
+   "local": 0
+  },
+  "sampler_kernel<1>": {
+   "instr": 1904,
+   "f64": 0,
+   "reg": 61,
+   "stack": 0,
+   "shared": 768,
+   "local": 0
+  },
+  "sampler_one_block_kernel<0,0>": {
+   "instr": 2176,
+   "f64": 262,
+   "reg": 55,
+   "stack": 0,
+   "shared": 1280,
+   "local": 0
+  },
+  "sampler_one_block_kernel<0,1>": {
+   "instr": 2112,
+   "f64": 0,
+   "reg": 56,
+   "stack": 0,
+   "shared": 1024,
+   "local": 0
+  },
+  "sampler_one_block_kernel<1,0>": {
+   "instr": 1552,
+   "f64": 262,
+   "reg": 32,
+   "stack": 0,
+   "shared": 1280,
+   "local": 0
+  },
+  "sampler_one_block_kernel<1,1>": {
+   "instr": 1592,
+   "f64": 0,
+   "reg": 31,
+   "stack": 0,
+   "shared": 1024,
+   "local": 0
+  },
+  "sampler_split_merge_kernel<0>": {
+   "instr": 1760,
+   "f64": 338,
+   "reg": 46,
+   "stack": 0,
+   "shared": 33792,
+   "local": 0
+  },
+  "sampler_split_merge_kernel<1>": {
+   "instr": 1640,
+   "f64": 0,
+   "reg": 46,
+   "stack": 0,
+   "shared": 33536,
+   "local": 0
+  },
+  "sampler_split_part_kernel": {
+   "instr": 8120,
+   "f64": 0,
+   "reg": 80,
+   "stack": 0,
+   "shared": 2560,
+   "local": 0
+  },
+  "spec_draft_merge_kernel<0>": {
+   "instr": 1656,
+   "f64": 228,
+   "reg": 54,
+   "stack": 0,
+   "shared": 33808,
+   "local": 0
+  },
+  "spec_draft_merge_kernel<1>": {
+   "instr": 1576,
+   "f64": 0,
+   "reg": 55,
+   "stack": 0,
+   "shared": 33552,
+   "local": 0
+  },
+  "spec_verify_merge_kernel<0,0>": {
+   "instr": 2504,
+   "f64": 346,
+   "reg": 46,
+   "stack": 0,
+   "shared": 34304,
+   "local": 0
+  },
+  "spec_verify_merge_kernel<0,1>": {
+   "instr": 2248,
+   "f64": 0,
+   "reg": 47,
+   "stack": 0,
+   "shared": 33792,
+   "local": 0
+  },
+  "spec_verify_merge_kernel<1,0>": {
+   "instr": 2520,
+   "f64": 348,
+   "reg": 46,
+   "stack": 0,
+   "shared": 34304,
+   "local": 0
+  },
+  "spec_verify_merge_kernel<1,1>": {
+   "instr": 2264,
+   "f64": 0,
+   "reg": 47,
+   "stack": 0,
+   "shared": 33792,
+   "local": 0
+  },
+  "staged_split_merge_kernel<0>": {
+   "instr": 1576,
+   "f64": 262,
+   "reg": 56,
+   "stack": 0,
+   "shared": 33792,
+   "local": 0
+  },
+  "staged_split_merge_kernel<1>": {
+   "instr": 1608,
+   "f64": 0,
+   "reg": 54,
+   "stack": 0,
+   "shared": 33536,
+   "local": 0
+  },
+  "staged_split_part_kernel": {
+   "instr": 832,
+   "f64": 0,
+   "reg": 80,
+   "stack": 0,
+   "shared": 2048,
+   "local": 0
+  }
+ },
+ "src/kernels/cuda/router_top10.cu": {
+  "router_top10_f32_kernel": {
+   "instr": 1264,
+   "f64": 0,
+   "reg": 34,
+   "stack": 0,
+   "shared": 144,
+   "local": 0
+  },
+  "router_top10_fast_f32_kernel": {
+   "instr": 1304,
+   "f64": 0,
+   "reg": 49,
+   "stack": 0,
+   "shared": 128,
+   "local": 0
+  },
+  "router_top10_kernel": {
+   "instr": 1400,
+   "f64": 258,
+   "reg": 39,
+   "stack": 0,
+   "shared": 144,
+   "local": 0
+  }
+ }
+}

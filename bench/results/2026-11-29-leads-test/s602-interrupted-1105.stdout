@@ -1,0 +1,10 @@
+case long64k: 204873 chars, sha1 9c3c90f0e7a7, target 64000 tokens (a unique run line is prepended to every request)
+case longdec64k: 204873 chars, sha1 9c3c90f0e7a7, target 64000 tokens (a unique run line is prepended to every request)
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T10:51:14 prev_run_s=NA gap_s=NA rd_sect=10753339444 wr_sect=1211712792 io_ticks_ms=7661228 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=17508328 mlocked_kb=64 memavail_kb=59715932 nvme_temp_c=52 compact_stall_d=NA
+STARTLOAD 2026-12-01T10:52:02 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 35.4 s (1.02 GiB/s; stopped; waited 9.2 s for the arena)
+  long64k: 65214 prompt tokens by count_tokens (target 64000)
+  longdec64k: 65214 prompt tokens by count_tokens (target 64000)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+CONFIRM_DONE rc=124

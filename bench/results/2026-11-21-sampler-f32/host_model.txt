@@ -1,0 +1,23 @@
+tail {'k': 20, 'top_p': 0.95, 'temperature': 0.7} {'rows': 200000, 'mismatch': 0, 'rate': 0.0, 'max_cum_err': 4.768371585361919e-07, 'cut_differs': 1, 'unexplained': 0}
+tail {'k': 40, 'top_p': 0.9, 'min_p': 0.05, 'temperature': 1.3} {'rows': 200000, 'mismatch': 0, 'rate': 0.0, 'max_cum_err': 4.768371579810804e-07, 'cut_differs': 0, 'unexplained': 0}
+tail {'k': 64, 'top_p': 1.0, 'temperature': 1.0} {'rows': 200000, 'mismatch': 1, 'rate': 5e-06, 'max_cum_err': 1.1920928961739463e-06, 'cut_differs': 0, 'unexplained': 0}
+tail {'k': 20, 'top_p': 0.95, 'temperature': 0.7, 'ties': True} {'rows': 200000, 'mismatch': 0, 'rate': 0.0, 'max_cum_err': 8.668138790079993e-07, 'cut_differs': 1, 'unexplained': 0}
+tail {'k': 20, 'top_p': 0.95, 'temperature': 0.7, 'ulp': 2} {'rows': 200000, 'mismatch': 0, 'rate': 0.0, 'max_cum_err': 5.197114408828085e-07, 'cut_differs': 1, 'unexplained': 0}
+gumbel {'rows': 100000, 'same_token_fraction': 1.0}
+law f64 {'draws': 400000, 'chi2': 3.8556721801054823, 'df': 4, 'crit': 24.154884299018736, 'outside_support': 0, 'tv_to_exact': 0.001332338691161429}
+law f32 {'draws': 400000, 'chi2': 3.8556721801054823, 'df': 4, 'crit': 24.154884299018736, 'outside_support': 0, 'tv_to_exact': 0.001332338691161429}
+law f32 ulp2 {'draws': 400000, 'chi2': 3.8556721801054823, 'df': 4, 'crit': 24.154884299018736, 'outside_support': 0, 'tv_to_exact': 0.001332338691161429}
+law f32 gumbel {'draws': 400000, 'chi2': 1.7342875011884775, 'df': 4, 'crit': 24.154884299018736, 'outside_support': 0, 'tv_to_exact': 0.0008027134718009143}
+law f64 gumbel {'draws': 400000, 'chi2': 1.7342875011884775, 'df': 4, 'crit': 24.154884299018736, 'outside_support': 0, 'tv_to_exact': 0.0008027134718009143}
+tv {'tv_f32_f64_same_stream': 0.0, 'tv_f64_f64_independent': 0.0013149999999999898, 'same_token_fraction': 1.0}
+router {'rows': 20000, 'kind': 'normal', 'tree': False, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 4.1324178760463074e-07, 'rows_weights_bit_equal': 0.00275, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'normal', 'tree': True, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 4.1324178760463074e-07, 'rows_weights_bit_equal': 0.0048, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'peaky', 'tree': False, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 7.102785594130258e-07, 'rows_weights_bit_equal': 0.0004, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'peaky', 'tree': True, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 7.052723338589963e-07, 'rows_weights_bit_equal': 0.0006, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'ties', 'tree': False, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 4.3556008344460077e-07, 'rows_weights_bit_equal': 0.0487, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'ties', 'tree': True, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 4.6043886269759157e-07, 'rows_weights_bit_equal': 0.05545, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'neartie', 'tree': False, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 3.5600922206288834e-07, 'rows_weights_bit_equal': 0.00725, 'ids_equal_rows': 1.0}
+router {'rows': 20000, 'kind': 'neartie', 'tree': True, 'ulp': 0, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 3.8799903465840175e-07, 'rows_weights_bit_equal': 0.01245, 'ids_equal_rows': 1.0}
+router ulp2 {'rows': 20000, 'kind': 'normal', 'tree': True, 'ulp': 2, 'set_mismatch': 0, 'order_mismatch': 0, 'max_weight_rel_err': 4.936078836794688e-07, 'rows_weights_bit_equal': 0.0, 'ids_equal_rows': 1.0}
+tail 1M rows k64 p1 t1 {'rows': 1000000, 'mismatch': 8, 'rate': 8e-06, 'max_cum_err': 1.2815296679402621e-06, 'cut_differs': 0, 'unexplained': 0}
+tail 1M rows k20 p.95 t.7 ulp2 {'rows': 1000000, 'mismatch': 0, 'rate': 0.0, 'max_cum_err': 5.960464479759509e-07, 'cut_differs': 5, 'unexplained': 0}

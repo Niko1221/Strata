@@ -1,0 +1,71 @@
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+  WARNING: only 15 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+STARTDIAG 2026-12-01T19:20:02 prev_run_s=NA gap_s=NA rd_sect=26175729876 wr_sect=1281713016 io_ticks_ms=17685422 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=16325760 mlocked_kb=64 memavail_kb=59457536 nvme_temp_c=51 compact_stall_d=NA
+STARTLOAD 2026-12-01T19:20:54 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.22 35.3 s (1.03 GiB/s; stopped; waited 13.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 edit 71.2 edit 117.6 short 62.2 short 105.9 longdec32k 68.0/2125p 31411t  foreign CPU 18% [('kcompactd0', 50), ('localsearch-3', 12), ('kworker/17:0-events_freezable', 8)]  gpu 2035/1249 MHz 60C 159W gtt 127M cpu 3110MHz 73C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+  WARNING: only 16 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+STARTDIAG 2026-12-01T19:21:58 prev_run_s=110 gap_s=115 rd_sect=26260437428 wr_sect=1281781080 io_ticks_ms=17716090 d_rd_sect=84707552 d_wr_sect=68064 d_io_ticks_ms=30668 cached_kb=17340856 mlocked_kb=64 memavail_kb=59486216 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T19:22:53 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.27 38.2 s (0.95 GiB/s; stopped; waited 13.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-ecap0-from5     edit 141.6 edit 156.2 short 75.2 short 109.0 longdec32k 75.1/2123p 31411t  foreign CPU 18% [('kcompactd0', 43), ('kworker/17:1-events_freezable', 11), ('kworker/25:2-events', 10)]  gpu 1977/1249 MHz 61C 162W gtt 127M cpu 2784MHz 74C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+  WARNING: only 15 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+STARTDIAG 2026-12-01T19:23:50 prev_run_s=107 gap_s=112 rd_sect=26345103660 wr_sect=1281782568 io_ticks_ms=17748781 d_rd_sect=84666232 d_wr_sect=1488 d_io_ticks_ms=32691 cached_kb=17420944 mlocked_kb=64 memavail_kb=59459704 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T19:24:45 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.8 s (0.96 GiB/s; stopped; waited 13.8 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base-mtp-lookup12    edit 71.2 edit 110.1 short 63.5 short 101.5 longdec32k 77.5/2110p 31411t  foreign CPU 14% [('localsearch-3', 13), ('kworker/0:2-events', 6), ('kworker/0:1-events', 3)]  gpu 2026/1249 MHz 61C 159W gtt 127M cpu 2808MHz 76C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+  WARNING: only 15 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+STARTDIAG 2026-12-01T19:25:47 prev_run_s=113 gap_s=118 rd_sect=26430595100 wr_sect=1281783152 io_ticks_ms=17781085 d_rd_sect=85491440 d_wr_sect=584 d_io_ticks_ms=32304 cached_kb=17233128 mlocked_kb=64 memavail_kb=59467880 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T19:26:42 loaded 33.02 GiB at 0.95 GiB/s rate=0.95
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.25 37.8 s (0.96 GiB/s; stopped; waited 13.8 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-mtp-lookup12-ecap0-from9 edit 119.6 edit 167.0 short 74.1 short 95.8 longdec32k 73.9/2114p 31411t  foreign CPU 15% [('kcompactd0', 11), ('kworker/1:0-mm_percpu_wq', 10), ('localsearch-3', 8)]  gpu 2054/1249 MHz 61C 169W gtt 127M cpu 3137MHz 74C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+  WARNING: only 15 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+STARTDIAG 2026-12-01T19:27:40 prev_run_s=107 gap_s=112 rd_sect=26516057972 wr_sect=1281783768 io_ticks_ms=17813505 d_rd_sect=85462872 d_wr_sect=616 d_io_ticks_ms=32420 cached_kb=17228360 mlocked_kb=64 memavail_kb=59463836 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T19:28:34 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 37.2 s (0.98 GiB/s; stopped; waited 13.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base-late            edit 71.1 edit 115.0 short 57.8 short 103.7 longdec32k 71.5/2115p 31411t  foreign CPU 22% [('kcompactd0', 52), ('localsearch-3', 16), ('kworker/22:3-events', 12)]  gpu 2047/1249 MHz 61C 160W gtt 127M cpu 3193MHz 74C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+
+summary (decode tok/s; prompt tok/s for long* but longdec*; mean +- 95% interval over clean runs, or the quietest attempt)
+  edit   base                     94.4 +- 294.9  (n=2)
+                              drafts accepted 0.95
+  edit   plus-ecap0-from5        148.9 +-  92.8  (n=2)   vs base: +57.7% +- 214.1%  -> no difference
+                              drafts accepted 0.93
+  edit   base-mtp-lookup12        90.7 +- 247.2  (n=2)   vs base:  -4.0% +- 50.5%  -> no difference
+                              drafts accepted 0.96
+  edit   plus-mtp-lookup12-ecap0-from9    143.3 +- 301.2  (n=2)   vs base: +51.8% +-  6.7%  -> better
+                              drafts accepted 0.91
+  edit   base-late                93.0 +- 279.0  (n=2)   vs base:  -1.4% +- 16.8%  -> no difference
+                              drafts accepted 0.94
+  short  base                     84.1 +- 277.7  (n=2)
+                              drafts accepted 0.84
+  short  plus-ecap0-from5         92.1 +- 214.8  (n=2)   vs base:  +9.6% +- 74.9%  -> no difference
+                              drafts accepted 0.85
+  short  base-mtp-lookup12        82.5 +- 241.5  (n=2)   vs base:  -1.8% +- 43.1%  -> no difference
+                              drafts accepted 0.74
+  short  plus-mtp-lookup12-ecap0-from9     84.9 +- 137.9  (n=2)   vs base:  +1.1% +- 166.3%  -> no difference
+                              drafts accepted 0.72
+  short  base-late                80.8 +- 291.7  (n=2)   vs base:  -3.9% +- 16.6%  -> no difference
+                              drafts accepted 0.84
+  longdec32k base                     68.0 +-   nan  (n=1)
+  longdec32k plus-ecap0-from5         75.1 +-   nan  (n=1)   vs base: +10.4% +-  nan%  -> no difference
+  longdec32k base-mtp-lookup12        77.5 +-   nan  (n=1)   vs base: +14.0% +-  nan%  -> no difference
+  longdec32k plus-mtp-lookup12-ecap0-from9     73.9 +-   nan  (n=1)   vs base:  +8.7% +-  nan%  -> no difference
+  longdec32k base-late                71.5 +-   nan  (n=1)   vs base:  +5.1% +-  nan%  -> no difference
+
+generated text vs base (identical = exact: no quality gate needed; long* cases are not compared: unique prompt prefix per request)
+  plus-ecap0-from5     DIFFERENT text -> lossy or placement-dependent: quality gate
+  base-mtp-lookup12    DIFFERENT text -> lossy or placement-dependent: quality gate
+  plus-mtp-lookup12-ecap0-from9 DIFFERENT text -> lossy or placement-dependent: quality gate
+  base-late            DIFFERENT text -> lossy or placement-dependent: quality gate
+
+screen verdict (promote: > 0% on a case and no case below -3%; else drop)
+  base drift (late base run vs early): edit -1.4%  short -3.9%  longdec32k +5.1%  -> ORDER EFFECT (more than 5%): arms are judged against the mean of both base runs, treat every PROMOTE below as unconfirmed
+  plus-ecap0-from5     edit +58.9%  short +11.8%  longdec32k +7.7%  -> PROMOTE to confirm
+  base-mtp-lookup12    edit -3.3%  short +0.1%  longdec32k +11.1%  -> drop
+  plus-mtp-lookup12-ecap0-from9 edit +52.9%  short +3.1%  longdec32k +5.9%  -> PROMOTE to confirm
+SCREEN_DONE rc=0 prefill-min=1900

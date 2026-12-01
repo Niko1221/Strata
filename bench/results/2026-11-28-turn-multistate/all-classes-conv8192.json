@@ -1,0 +1,41 @@
+{
+ "agent_turns": 508,
+ "conversations": 13,
+ "cold_turns": 462,
+ "cold_first_turns": 13,
+ "cold_rereads": 449,
+ "reread_prompt_s": 4249.5142,
+ "agent_prompt_s": 4512.8937000000005,
+ "distance_hist": {
+  "0": 258,
+  "1": 75,
+  "2": 40,
+  "3": 61,
+  "4": 13,
+  "7": 1,
+  "10": 1
+ },
+ "slots": {
+  "1": {
+   "hit": 258,
+   "saved_tokens": 4121635,
+   "saved_s": 1755.81651
+  },
+  "2": {
+   "hit": 333,
+   "saved_tokens": 5651216,
+   "saved_s": 2407.418016
+  },
+  "4": {
+   "hit": 434,
+   "saved_tokens": 7894120,
+   "saved_s": 3362.89512
+  },
+  "8": {
+   "hit": 448,
+   "saved_tokens": 8148195,
+   "saved_s": 3471.13107
+  }
+ },
+ "shared_prefix_bound_s": 0.0
+}

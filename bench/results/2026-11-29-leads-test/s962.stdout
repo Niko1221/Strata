@@ -1,0 +1,42 @@
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T16:12:46 prev_run_s=NA gap_s=NA rd_sect=21232582892 wr_sect=1245362416 io_ticks_ms=14065573 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=19205292 mlocked_kb=64 memavail_kb=59544980 nvme_temp_c=49 compact_stall_d=NA
+STARTLOAD 2026-12-01T16:13:35 loaded 33.02 GiB at 1.00 GiB/s rate=1.00
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.22 36.1 s (1.00 GiB/s; stopped; waited 9.3 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 longdec32k 68.2/2101p 31409t edit 65.9 edit 111.9  foreign CPU 13% [('localsearch-3', 24), ('chrome', 4), ('python', 1)]  gpu 2056/1249 MHz 58C 160W gtt 127M cpu 2999MHz 72C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+STARTDIAG 2026-12-01T16:14:25 prev_run_s=94 gap_s=99 rd_sect=21317051932 wr_sect=1245749152 io_ticks_ms=14096329 d_rd_sect=84469040 d_wr_sect=386736 d_io_ticks_ms=30756 cached_kb=17673456 mlocked_kb=64 memavail_kb=59572308 nvme_temp_c=57 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T16:15:33 loaded 33.02 GiB at 0.62 GiB/s rate=0.62
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.20 56.0 s (0.65 GiB/s; stopped; waited 8.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 old-engine-v0216     longdec32k 47.3/1129p 31409t edit 44.0 edit 65.2  foreign CPU 11% [('kcompactd0', 22), ('localsearch-3', 7), ('chrome', 1)]  gpu 2048/1249 MHz 60C 169W gtt 127M cpu 2916MHz 78C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-PAUSE old-engine-v0216: SLOW box state (cold 64K prefill 1129, pack load 0.62 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+SETTLE 20 after a 134 s run
+STARTDIAG 2026-12-01T16:17:16 prev_run_s=134 gap_s=171 rd_sect=21402418876 wr_sect=1245750008 io_ticks_ms=14161020 d_rd_sect=85366944 d_wr_sect=856 d_io_ticks_ms=64691 cached_kb=17790916 mlocked_kb=64 memavail_kb=59556448 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T16:18:05 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.0 s (0.98 GiB/s; stopped; waited 8.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 old-engine-v0216     longdec32k 61.3/1286p 31409t edit 61.0 edit 72.8  foreign CPU 11% [('kcompactd0', 18), ('localsearch-3', 5), ('kswapd0', 1)]  gpu 2044/1249 MHz 60C 173W gtt 127M cpu 2624MHz 78C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-PAUSE old-engine-v0216: SLOW box state (cold 64K prefill 1286, pack load 0.96 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T16:19:18 prev_run_s=106 gap_s=122 rd_sect=21487765284 wr_sect=1245750608 io_ticks_ms=14201043 d_rd_sect=85346408 d_wr_sect=600 d_io_ticks_ms=40023 cached_kb=17756776 mlocked_kb=64 memavail_kb=59556072 nvme_temp_c=54 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T16:20:58 loaded 33.02 GiB at 0.42 GiB/s rate=0.42
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 80.5 s (0.45 GiB/s; stopped; waited 14.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 old-engine-v0216     longdec32k 60.6/1138p 31409t edit 47.5 edit 71.4  foreign CPU 13% [('kcompactd0', 30), ('localsearch-3', 15), ('chrome', 3)]  gpu 2050/1249 MHz 60C 164W gtt 127M cpu 2492MHz 77C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-STILL-SLOW old-engine-v0216: first start prefill 1129 / load 0.62 GiB/s (paused 16:16:40), second start prefill 1138 / load 0.42 GiB/s
+
+summary (decode tok/s; prompt tok/s for long* but longdec*; mean +- 95% interval over clean runs, or the quietest attempt)
+  longdec32k base                     68.2 +-   nan  (n=1)
+  longdec32k old-engine-v0216         47.3 +-   nan  (n=1)   vs base: -30.6% +-  nan%  -> no difference
+  edit   base                     88.9 +- 292.3  (n=2)
+                              drafts accepted 0.95
+  edit   old-engine-v0216         54.6 +- 134.7  (n=2)   vs base: -38.6% +- 177.3%  -> no difference
+                              drafts accepted 0.93
+
+generated text vs base (identical = exact: no quality gate needed; long* cases are not compared: unique prompt prefix per request)
+  old-engine-v0216     DIFFERENT text -> lossy or placement-dependent: quality gate
+
+screen verdict (promote: > 0% on a case and no case below -3%; else drop)
+  old-engine-v0216     longdec32k -30.6%  edit -38.6%  -> drop
+SCREEN_DONE rc=0 prefill-min=1900

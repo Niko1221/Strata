@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches, part B (verify window attention; exact, bitwise by the parity tests). STRATA_VERIFY_SHARED_SCAN (L3+O8: verify rows scan the union of their chunk lists once). Needs a drafter whose verify window has several rows (DFlash2, the stock default). Gate: none (exact). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads), not run. [Rescreen run 2 of the arm (screen run 1: s351, short +11.5%); order base, arm, base so the arm sits between two base starts. Written by the PC session 2026-11-29.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-verify-shared-scan": {
+   "env": {
+    "STRATA_VERIFY_SHARED_SCAN": "1"
+   }
+  },
+  "base-m1": {}
+ }
+}

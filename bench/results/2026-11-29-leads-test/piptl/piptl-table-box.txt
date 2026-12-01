@@ -1,0 +1,2 @@
+0 server lines, 29 engine lines, 0 joined (milliseconds; - = not reached)
+ req    ids reused   read     walk  parse render encode  ->gen  join write  pipe pickup parse adapt   park  restr r0>rsm   df2 rsm>p0  p0>pp1  prompt  ptail p>win0  1stwin t1>sock  decode end>dn  dn>wr ttft_srv outside ttft_cli

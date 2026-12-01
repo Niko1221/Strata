@@ -1,0 +1,61 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z Z1, third try (506: inert, kv-resident 32768 kept the live extent under 16385 blocks, T-1735; 506b: inert with the whole K/V in VRAM, T-1742). What the code says (read 2026-12-01): on gfx1100 the prompt's selection calls qsa_block_scores_two_pass first (HIP: qsa_two_pass_on() is false, never taken) and qsa_block_scores_tc second, and qsa_block_scores_tc returns false on HIP unless STRATA_SELECT_SIMT or (gfx12 and STRATA_SELECT_WMMA) is set (qsa_select.cu: simt_v is 0 off gfx103x, wmma_on needs gfx12), so the fallback qsa_block_scores IS what runs on gfx1100 by default, and its thread-kernel branch needs STRATA_SCORES_THREAD=1, 16385 <= active_blocks <= capacity, nq >= 64 and scores_thread_arch() = 1 (discrete RDNA3 by gcnArchName). STRATA_SELECT_OLD (any value) is NOT needed and would only skip the tc call. The static reading therefore finds no scorer in front of the thread kernel; why the guard did not pass in the engine is not known, so this spec carries two arms: plus-thread-trace (STRATA_SCORES_THREAD=1 + STRATA_SCORES_THREAD_TRACE=1: the engine now prints, for the first 4 calls that do NOT take the kernel, 'qsa exact thread: not taken (arch=.. nq=.. active_blocks=.. capacity=..)' - read which number fails) and plus-thread-forced (adds STRATA_QSA_FORCE_THREAD=1, a default-off switch of this build: the size guards are dropped, so a prompt call with an active-block count takes the kernel on gfx1100; its first line ends '[forced: STRATA_QSA_FORCE_THREAD=1]'). NEEDS A REBUILT ENGINE (the trace line and the switch are new in qsa_select.cu). Every arm and base start carries --kv-resident 131072 (the whole K/V in VRAM, the expert cache is about 8 percent smaller than the preset's). Exact: bitwise the warp scorer's scores (T-1741, 35 cases); standalone 3.7-4.6x faster as a kernel (ctx 131072 nq 256: 3.26 to 0.89 ms). Forced calls with nq < 64 (a chunk's tail) are outside the parity cases: read the answers, not only the rate. Judge the prompt tok/s of long100k and longdec128k against base and base-late (early and late slots; an arm inside the spread of the bases is a no-gain). Proof: python tools/pancake/proof_check.py <this spec> <arm> <engine log>. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset with --kv-resident 131072, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 0 --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "long100k",
+  "longdec128k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-thread-trace": [
+   "qsa exact thread: (the prompt's block scorer runs as the four-lanes-per-query kernel|not taken \\(arch=)"
+  ],
+  "plus-thread-forced": [
+   "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel .*\\[forced: STRATA_QSA_FORCE_THREAD=1\\]"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "args": {
+    "--kv-resident": "131072"
+   }
+  },
+  "base": {
+   "args": {
+    "--kv-resident": "131072"
+   }
+  },
+  "plus-thread-trace": {
+   "args": {
+    "--kv-resident": "131072"
+   },
+   "env": {
+    "STRATA_SCORES_THREAD": "1",
+    "STRATA_SCORES_THREAD_TRACE": "1"
+   }
+  },
+  "plus-thread-forced": {
+   "args": {
+    "--kv-resident": "131072"
+   },
+   "env": {
+    "STRATA_SCORES_THREAD": "1",
+    "STRATA_SCORES_THREAD_TRACE": "1",
+    "STRATA_QSA_FORCE_THREAD": "1"
+   }
+  },
+  "base-m1": {
+   "args": {
+    "--kv-resident": "131072"
+   }
+  },
+  "base-late": {
+   "args": {
+    "--kv-resident": "131072"
+   }
+  }
+ }
+}

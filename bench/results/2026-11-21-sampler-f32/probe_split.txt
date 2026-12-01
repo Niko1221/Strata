@@ -1,0 +1,37 @@
+RESULT device=NVIDIA GeForce GTX 1660 Ti vocab=248320 rows_per_set=65536
+RESULT check default_launches_no_clone PASS
+RESULT check switch_on_launches_clone PASS
+RESULT check greedy_never_launches_clone PASS
+RESULT sampler set=k20_p0.95_t0.7 rows=65536 mismatch=0 rate=0
+RESULT sampler set=k40_p0.9_minp0.05_t1.3 rows=65536 mismatch=0 rate=0
+RESULT sampler set=k64_p1_t1 rows=65536 mismatch=0 rate=0
+RESULT sampler set=k20_p0.95_t0.7_quant_ties rows=65536 mismatch=0 rate=0
+RESULT sampler set=k64_p1_t1_quant_ties rows=65536 mismatch=3 rate=4.58e-05
+RESULT sampler set=k20_p0.95_t0.7_gumbel rows=65536 mismatch=0 rate=0
+RESULT sampler set=k20_greedy_t0 rows=65536 mismatch=0 rate=0
+RESULT check greedy_all_rows_equal PASS
+RESULT sampler set=k1_t1 rows=65536 mismatch=0 rate=0
+RESULT check sampler_mismatch_rate_below_1e-3 PASS
+RESULT law draws=384000 chi2_f64=0.596 chi2_f32=0.596 df=4 crit=24.155 tv_f32_vs_f64=0
+RESULT check law_f64_chi2 PASS
+RESULT check law_f32_chi2 PASS
+RESULT check law_tv_f32_vs_f64 PASS
+RESULT check router_default_no_clone PASS
+RESULT check router_f32_variants_launch PASS
+RESULT router variant=portable_f32 quant=0 rows=65536 set_mismatch=0 order_mismatch=0 rows_bit_equal_weights=77 max_rel_weight_err=4.58e-07 max_abs_sum_minus_1=2.48e-07
+RESULT check router_portable_f32_order_rate PASS
+RESULT check router_weight_rel_err_below_1e-5 PASS
+RESULT router variant=fast_f32 quant=0 rows=65536 set_mismatch=0 order_mismatch=0 rows_bit_equal_weights=150 max_rel_weight_err=4.04e-07 max_abs_sum_minus_1=2.48e-07
+RESULT check router_fast_f32_order_rate PASS
+RESULT check router_weight_rel_err_below_1e-5 PASS
+RESULT check router_default_no_clone PASS
+RESULT check router_f32_variants_launch PASS
+RESULT router variant=portable_f32 quant=1 rows=65536 set_mismatch=0 order_mismatch=0 rows_bit_equal_weights=1021 max_rel_weight_err=4.5e-07 max_abs_sum_minus_1=3.05e-07
+RESULT check router_portable_f32_order_rate PASS
+RESULT check router_weight_rel_err_below_1e-5 PASS
+RESULT router variant=fast_f32 quant=1 rows=65536 set_mismatch=0 order_mismatch=0 rows_bit_equal_weights=1127 max_rel_weight_err=4.38e-07 max_abs_sum_minus_1=3.01e-07
+RESULT check router_fast_f32_order_rate PASS
+RESULT check router_weight_rel_err_below_1e-5 PASS
+RESULT time router_us f64=82.51 f32_portable=48.70 f32_fast=39.32 (1 row, includes the launch)
+RESULT time sampler_us f64=104.12 f32=107.67 (1 row, vocab 248320, whole sample_tokens incl. the sync of the null stream)
+RESULT overall PASS

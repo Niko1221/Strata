@@ -1,0 +1,52 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "MTP drafter draft vocabulary, position-balanced rescreen (order base, en-code, en, base-m1, en, en-code, base-late; exact: the draft subset only changes which tokens are proposed, the target verifies every one). --mtp-draft-vocab is an MTP-only option that the engine already has; without drafting mtp it does nothing. Every arm including the three base starts sets drafting = mtp (the control is MTP drafting without the option). plus-mtp-draft-vocab-en-code uses terminal/data/draft_vocab_en_code.bin (55,034 ids, built by terminal/tools/vocab_corpus.py and terminal/tools/draft_vocab.py from code, docs, diffs and agent tool calls); plus-mtp-draft-vocab-en uses terminal/data/draft_vocab_en.bin (40,525 ids). Evidence on the lead-test branch: TEST_LEDGER.md T-1720 (screen) and T-1722 (this rescreen): en-code positive in two runs. Judge with tools/pancake/lead_triage2.py on the clean final rows; the engine log line 'mtp: draft head over N tokens' proves the option acted. Run: python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {
+   "drafting": "mtp"
+  },
+  "base": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-draft-vocab-en-code": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en_code.bin"
+   }
+  },
+  "plus-mtp-draft-vocab-en": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en.bin"
+   }
+  },
+  "base-m1": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-draft-vocab-en-r": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en.bin"
+   }
+  },
+  "plus-mtp-draft-vocab-en-code-r": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en_code.bin"
+   }
+  },
+  "base-late": {
+   "drafting": "mtp"
+  }
+ }
+}

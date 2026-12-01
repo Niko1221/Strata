@@ -1,0 +1,43 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead X3 (LEADS.md Part X, unimatrix099 a96600d40f + cfcab9f32e): the HIP kernels of STRATA_SELECT_LONG (upstream's switch, until now CUDA sm_60 only): the thread-per-key-block decode scorer, the split pick and the fused four-launch select, exact (bitwise ids and scores; ctest qsa_scores_gfx1100_dec, _dec_fuse). A window past STRATA_SELECT_LONG_AT cells (default 65536) takes them, with a second set of captured window graphs (VRAM), so longdec64k decodes from about 64K up. plus-select-long = all three; -nofuse (STRATA_SELECT_FUSE=0) and -noscoresdec (STRATA_SCORES_DEC=0) are the author's rollback switches as arms, each against the same base; -at16k lowers the threshold so the 64K cases are inside it. Author: 128K prompt +10%, 240K +20% (2x RX 7900 XTX); decode here at 64K is expected under 0.5%. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-select-long": {
+   "env": {
+    "STRATA_SELECT_LONG": "1"
+   }
+  },
+  "plus-select-long-nofuse": {
+   "env": {
+    "STRATA_SELECT_LONG": "1",
+    "STRATA_SELECT_FUSE": "0"
+   }
+  },
+  "base-m1": {},
+  "plus-select-long-noscoresdec": {
+   "env": {
+    "STRATA_SELECT_LONG": "1",
+    "STRATA_SCORES_DEC": "0"
+   }
+  },
+  "plus-select-long-at16k": {
+   "env": {
+    "STRATA_SELECT_LONG": "1",
+    "STRATA_SELECT_LONG_AT": "16384"
+   }
+  },
+  "base-late": {}
+ }
+}

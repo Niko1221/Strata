@@ -1,0 +1,80 @@
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T10:22:24 prev_run_s=NA gap_s=NA rd_sect=10075906740 wr_sect=1181258136 io_ticks_ms=7306683 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=16867064 mlocked_kb=64 memavail_kb=59698548 nvme_temp_c=50 compact_stall_d=NA
+STARTLOAD 2026-12-01T10:23:12 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 35.4 s (1.02 GiB/s; stopped; waited 9.2 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 short 92.8 edit 75.4 longdec32k 67.0/2641p 31411t short 88.1 edit 73.2 longdec32k 66.3/2644p 31411t short 93.3 edit 75.2 longdec32k 65.6/2593p 31411t  foreign CPU 15% [('kcompactd0', 20), ('localsearch-3', 9), ('kworker/0:3-events', 4)]  gpu 2007/1249 MHz 65C 163W gtt 127M cpu 2911MHz 77C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 180 s run
+STARTDIAG 2026-12-01T10:25:49 prev_run_s=180 gap_s=205 rd_sect=10160598908 wr_sect=1185016008 io_ticks_ms=7339145 d_rd_sect=84692168 d_wr_sect=3757872 d_io_ticks_ms=32462 cached_kb=17511112 mlocked_kb=64 memavail_kb=59712112 nvme_temp_c=48 compact_stall_d=0
+STARTLOAD 2026-12-01T10:26:39 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.34 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 cons-unset           short 94.8 edit 73.1 longdec32k 64.1/2641p 31411t short 81.5 edit 76.2 longdec32k 65.0/2650p 31411t short 87.1 edit 74.2 longdec32k 64.5/2646p 31411t  foreign CPU 15% [('localsearch-3', 22), ('kcompactd0', 6), ('chrome', 4)]  gpu 2034/1249 MHz 66C 160W gtt 127M cpu 2894MHz 78C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 184 s run
+STARTDIAG 2026-12-01T10:29:18 prev_run_s=184 gap_s=209 rd_sect=10245249508 wr_sect=1188772176 io_ticks_ms=7373427 d_rd_sect=84650600 d_wr_sect=3756168 d_io_ticks_ms=34282 cached_kb=17490640 mlocked_kb=64 memavail_kb=59692704 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T10:30:08 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 cons-all             short 92.8 edit 79.2 longdec32k 63.0/2577p 31412t short 85.6 edit 76.4 longdec32k 64.5/2548p 31412t short 87.6 edit 81.3 longdec32k 57.9/2637p 31412t  foreign CPU 15% [('kcompactd0', 22), ('localsearch-3', 6), ('kworker/0:3-events', 4)]  gpu 2020/1249 MHz 66C 164W gtt 127M cpu 2887MHz 77C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 184 s run
+STARTDIAG 2026-12-01T10:32:47 prev_run_s=184 gap_s=209 rd_sect=10330073596 wr_sect=1192900864 io_ticks_ms=7410378 d_rd_sect=84824088 d_wr_sect=4128688 d_io_ticks_ms=36951 cached_kb=17336408 mlocked_kb=64 memavail_kb=59668172 nvme_temp_c=51 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T10:33:56 loaded 33.02 GiB at 0.62 GiB/s rate=0.62
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 56.4 s (0.64 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 cons-all             short 74.0 edit 63.7 longdec32k 53.6/2614p 31412t short 25.1 edit 75.2 longdec32k 65.1/2647p 31412t short 86.6 edit 85.9 longdec32k 62.4/2631p 31412t  foreign CPU 13% [('localsearch-3', 23), ('kswapd0', 4), ('chrome', 2)]  gpu 2035/1249 MHz 65C 153W gtt 127M cpu 2672MHz 76C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE cons-all: SLOW box state (cold 64K prefill 2614, pack load 0.62 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+SETTLE 20 after a 229 s run
+STARTDIAG 2026-12-01T10:37:11 prev_run_s=229 gap_s=264 rd_sect=10414731452 wr_sect=1196688168 io_ticks_ms=7493903 d_rd_sect=84657856 d_wr_sect=3787304 d_io_ticks_ms=83525 cached_kb=17391336 mlocked_kb=64 memavail_kb=59681996 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T10:38:01 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.36 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 cons-all             short 87.2 edit 65.7 longdec32k 46.1/2631p 31412t short 21.4 edit 68.3 longdec32k 65.4/2649p 31412t short 92.7 edit 78.8 longdec32k 59.7/2516p 31412t  foreign CPU 15% [('localsearch-3', 16), ('kcompactd0', 14), ('chrome', 4)]  gpu 2051/1249 MHz 65C 145W gtt 127M cpu 2605MHz 77C igpu 0%/vcn 0% fclk 0
+REGIME-RECOVERED cons-all: first start prefill 2614 / load 0.62 GiB/s (paused 10:36:36), second start prefill 2631 / load 0.96 GiB/s
+rep 1 cons-all: slow start (more than 8.75% below the arm's other starts): run again
+SETTLE 20 after a 209 s run
+STARTDIAG 2026-12-01T10:41:05 prev_run_s=209 gap_s=234 rd_sect=10499350900 wr_sect=1200444040 io_ticks_ms=7558542 d_rd_sect=84619448 d_wr_sect=3755872 d_io_ticks_ms=64639 cached_kb=17406896 mlocked_kb=64 memavail_kb=59683656 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T10:41:55 loaded 33.02 GiB at 0.95 GiB/s rate=0.95
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.4 s (0.97 GiB/s; stopped; waited 9.2 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 cons-all             short 87.6 edit 78.2 longdec32k 62.9/2628p 31412t short 82.8 edit 75.8 longdec32k 64.4/2644p 31412t short 82.0 edit 86.5 longdec32k 61.1/2636p 31412t  foreign CPU 15% [('localsearch-3', 22), ('chrome', 5), ('kcompactd0', 4)]  gpu 2005/1249 MHz 65C 158W gtt 127M cpu 2697MHz 78C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 183 s run
+STARTDIAG 2026-12-01T10:44:33 prev_run_s=183 gap_s=208 rd_sect=10584006164 wr_sect=1204200176 io_ticks_ms=7593071 d_rd_sect=84655264 d_wr_sect=3756136 d_io_ticks_ms=34529 cached_kb=17555172 mlocked_kb=64 memavail_kb=59677224 nvme_temp_c=53 compact_stall_d=0
+STARTLOAD 2026-12-01T10:45:23 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 cons-unset           short 91.5 edit 71.9 longdec32k 63.3/2638p 31412t short 86.7 edit 70.0 longdec32k 65.5/2651p 31412t short 87.7 edit 72.2 longdec32k 62.9/2641p 31412t  foreign CPU 15% [('kcompactd0', 20), ('localsearch-3', 12), ('kworker/18:2-events_freezable', 3)]  gpu 2044/1249 MHz 66C 162W gtt 127M cpu 2827MHz 77C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 184 s run
+STARTDIAG 2026-12-01T10:48:02 prev_run_s=184 gap_s=209 rd_sect=10668629492 wr_sect=1207956576 io_ticks_ms=7627119 d_rd_sect=84623328 d_wr_sect=3756400 d_io_ticks_ms=34048 cached_kb=17494984 mlocked_kb=64 memavail_kb=59689688 nvme_temp_c=53 compact_stall_d=0
+STARTLOAD 2026-12-01T10:48:52 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 base                 short 87.7 edit 73.1 longdec32k 62.8/2639p 31412t short 86.8 edit 75.5 longdec32k 69.6/2649p 31412t short 85.3 edit 74.3 longdec32k 67.3/2646p 31412t  foreign CPU 15% [('kcompactd0', 13), ('localsearch-3', 8), ('kworker/1:0-events', 8)]  gpu 2042/1249 MHz 65C 159W gtt 127M cpu 2777MHz 77C igpu 0%/vcn 0% fclk 0
+
+outlier rule robust: 2 slow starts left out (more than 8.75% below the arm's reference start on a case; a robust run repeats them), 0 passes dropped (|x - median| > 3.5 x max(1.4826 MAD, 2.5% of the median) within arm, case and request slot, >= 3 values; the pass goes whole)
+  cons-all             rep 1 attempt 0 slow start (means): short 61.9, edit 74.9, longdec32k 60.4
+  cons-all             rep 1 attempt 1 slow start (means): short 67.1, edit 70.9, longdec32k 57.1
+
+block of 3 passes per start: intervals widened by sqrt(design effect 1.90) (1 + (passes - 1) x 0.45, the start-shared share of the noise)
+
+summary (decode tok/s; prompt tok/s for long* but longdec*; mean +- 95% interval over clean runs, or the quietest attempt)
+  short  base                     89.0 +-   4.8  (n=6)
+                              drafts accepted 0.85
+  short  cons-unset               88.2 +-   6.6  (n=6)   vs base:  -0.9% +-  7.4%  -> no difference
+                              drafts accepted 0.83
+  short  cons-all                 86.4 +-   5.7  (n=6)   vs base:  -2.9% +-  3.6%  -> no difference
+                              drafts accepted 0.86
+  edit   base                     74.5 +-   1.6  (n=6)
+                              drafts accepted 0.94
+  edit   cons-unset               72.9 +-   3.1  (n=6)   vs base:  -2.0% +-  5.3%  -> no difference
+                              drafts accepted 0.94
+  edit   cons-all                 79.6 +-   5.7  (n=6)   vs base:  +6.9% +-  7.8%  -> no difference
+                              drafts accepted 0.94
+  longdec32k base                     66.4 +-   3.2  (n=6)
+  longdec32k cons-unset               64.2 +-   1.4  (n=6)   vs base:  -3.3% +-  4.2%  -> no difference
+  longdec32k cons-all                 62.3 +-   3.6  (n=6)   vs base:  -6.2% +-  6.3%  -> no difference
+
+generated text vs base (identical = exact: no quality gate needed; long* cases are not compared: unique prompt prefix per request)
+  cons-unset           DIFFERENT text -> lossy or placement-dependent: quality gate
+  cons-all             DIFFERENT text -> lossy or placement-dependent: quality gate
+CONFIRM_DONE rc=0

@@ -1,0 +1,249 @@
+{
+ "src/kernels/cuda/sampler.cu": {
+  "coupled_merge_kernel<0>": {
+   "instr": 1372,
+   "f64": 183,
+   "vgpr": 26,
+   "sgpr": 52,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "coupled_merge_kernel<1>": {
+   "instr": 1142,
+   "f64": 0,
+   "vgpr": 21,
+   "sgpr": 30,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "coupled_penalize_kernel": {
+   "instr": 175,
+   "f64": 0,
+   "vgpr": 11,
+   "sgpr": 22,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "coupled_stage_kernel": {
+   "instr": 81,
+   "f64": 0,
+   "vgpr": 7,
+   "sgpr": 17,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "sampler_kernel<0>": {
+   "instr": 1783,
+   "f64": 330,
+   "vgpr": 37,
+   "sgpr": 66,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "sampler_kernel<1>": {
+   "instr": 1490,
+   "f64": 0,
+   "vgpr": 37,
+   "sgpr": 42,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "sampler_one_block_kernel<0,0>": {
+   "instr": 1550,
+   "f64": 182,
+   "vgpr": 25,
+   "sgpr": 48,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "sampler_one_block_kernel<0,1>": {
+   "instr": 1327,
+   "f64": 0,
+   "vgpr": 24,
+   "sgpr": 38,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "sampler_one_block_kernel<1,0>": {
+   "instr": 2471,
+   "f64": 182,
+   "vgpr": 59,
+   "sgpr": 48,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "sampler_one_block_kernel<1,1>": {
+   "instr": 2244,
+   "f64": 0,
+   "vgpr": 59,
+   "sgpr": 40,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "sampler_split_merge_kernel<0>": {
+   "instr": 1252,
+   "f64": 182,
+   "vgpr": 25,
+   "sgpr": 48,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "sampler_split_merge_kernel<1>": {
+   "instr": 1024,
+   "f64": 0,
+   "vgpr": 19,
+   "sgpr": 24,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "sampler_split_part_kernel": {
+   "instr": 4343,
+   "f64": 0,
+   "vgpr": 105,
+   "sgpr": 54,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "spec_draft_merge_kernel<0>": {
+   "instr": 1134,
+   "f64": 92,
+   "vgpr": 20,
+   "sgpr": 55,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "spec_draft_merge_kernel<1>": {
+   "instr": 1018,
+   "f64": 0,
+   "vgpr": 20,
+   "sgpr": 32,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "spec_verify_merge_kernel<0,0>": {
+   "instr": 2084,
+   "f64": 126,
+   "vgpr": 19,
+   "sgpr": 60,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "spec_verify_merge_kernel<0,1>": {
+   "instr": 1954,
+   "f64": 0,
+   "vgpr": 19,
+   "sgpr": 59,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "spec_verify_merge_kernel<1,0>": {
+   "instr": 2120,
+   "f64": 127,
+   "vgpr": 19,
+   "sgpr": 61,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "spec_verify_merge_kernel<1,1>": {
+   "instr": 1988,
+   "f64": 0,
+   "vgpr": 19,
+   "sgpr": 60,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "staged_split_merge_kernel<0>": {
+   "instr": 1354,
+   "f64": 182,
+   "vgpr": 30,
+   "sgpr": 41,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "staged_split_merge_kernel<1>": {
+   "instr": 1122,
+   "f64": 0,
+   "vgpr": 30,
+   "sgpr": 18,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "staged_split_part_kernel": {
+   "instr": 1915,
+   "f64": 0,
+   "vgpr": 80,
+   "sgpr": 19,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  }
+ },
+ "src/kernels/cuda/router_top10.cu": {
+  "router_top10_f32_kernel": {
+   "instr": 674,
+   "f64": 0,
+   "vgpr": 18,
+   "sgpr": 26,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "router_top10_fast_f32_kernel": {
+   "instr": 915,
+   "f64": 0,
+   "vgpr": 47,
+   "sgpr": 26,
+   "scratch": 0,
+   "spill": 0,
+   "clone": true
+  },
+  "router_top10_fast_kernel<0>": {
+   "instr": 1108,
+   "f64": 145,
+   "vgpr": 47,
+   "sgpr": 49,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "router_top10_fast_kernel<1>": {
+   "instr": 959,
+   "f64": 102,
+   "vgpr": 47,
+   "sgpr": 48,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  },
+  "router_top10_kernel": {
+   "instr": 740,
+   "f64": 55,
+   "vgpr": 23,
+   "sgpr": 48,
+   "scratch": 0,
+   "spill": 0,
+   "clone": false
+  }
+ }
+}

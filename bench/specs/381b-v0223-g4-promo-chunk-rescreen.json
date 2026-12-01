@@ -1,0 +1,46 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead B12 / A7 (LEADS.md Part B, ProMoE chunked cancellable promotions), exact. STRATA_PROMO_CHUNK=<bytes>: the async adaptive tier copies a promotion in chunks, one per swap per window, and cancels a swap whose incoming expert was not routed while the evicted one was. Needs --adapt-async 1 and the arena (the engine log says 'STRATA_PROMO_CHUNK=... off (...)' otherwise, then the arm equals plus-adapt-async). The arm plus-adapt-async is the control: the chunk effect is plus-promo-chunk-* minus plus-adapt-async. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g4), not run. [Rescreen run 2 (PC session 2026-11-29): promo-chunk-64k (screen run 1 long64k +49.5 edit -38.8 by the table) and adapt-async (edit +6.7), each in an early and a late slot, bases between.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-promo-chunk-64k": {
+   "args": {
+    "--adapt-async": "1"
+   },
+   "env": {
+    "STRATA_PROMO_CHUNK": "65536"
+   }
+  },
+  "plus-adapt-async": {
+   "args": {
+    "--adapt-async": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-adapt-async-r": {
+   "args": {
+    "--adapt-async": "1"
+   }
+  },
+  "plus-promo-chunk-64k-r": {
+   "args": {
+    "--adapt-async": "1"
+   },
+   "env": {
+    "STRATA_PROMO_CHUNK": "65536"
+   }
+  },
+  "base-late": {}
+ }
+}

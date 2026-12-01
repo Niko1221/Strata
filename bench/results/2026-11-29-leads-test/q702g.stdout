@@ -1,0 +1,18 @@
+scoring plain (a) ...
+scoring plain (b) ...
+scoring plus-defer-top2-fold1 ...
+scoring plus-defer-top2 ...
+plus-defer-top2-fold1    INCONCLUSIVE
+      0
+     ],
+     "events_p": 1.0,
+     "event_rule": "PASS",
+     "verdict": "INCONCLUSIVE"
+    }
+plus-defer-top2          PASS
+      0
+     ],
+     "events_p": 0.33333,
+     "event_rule": "PASS",
+     "verdict": "PASS"
+    }

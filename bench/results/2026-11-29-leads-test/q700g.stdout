@@ -1,0 +1,26 @@
+scoring plain (a) ...
+scoring plain (b) ...
+scoring plus-defer ...
+scoring plus-adapt-overlap ...
+scoring plus-defer-and-overlap ...
+plus-defer               PASS
+      0
+     ],
+     "events_p": 1.0,
+     "event_rule": "PASS",
+     "verdict": "PASS"
+    }
+plus-adapt-overlap       PASS
+      0
+     ],
+     "events_p": 1.0,
+     "event_rule": "PASS",
+     "verdict": "PASS"
+    }
+plus-defer-and-overlap   PASS
+      0
+     ],
+     "events_p": 1.0,
+     "event_rule": "PASS",
+     "verdict": "PASS"
+    }

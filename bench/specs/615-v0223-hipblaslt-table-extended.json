@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "long100k"
+ ],
+ "reps": 1,
+ "note": "HIPBLASLT TABLE COVERAGE (one screen): the 100401 table has bucket rows only up to T 8192 (bf16 10240 x 2560 at 128..8192; f16 rows at 4096 / 8192), and closest() uses the nearest bucket, so a 32768-token chunk (the gfx11 bare --prefill auto ceiling) runs the T 8192 solution. Arm plus-table-32k = a 10.0 table re-tuned with tune_hipblaslt --tokens 8192,16384,32768 on the same ROCm 10.0 runtime (stage in MOD_PLAN.md; output tune100/gfx1100-hipblaslt-100401.txt, version 100401 so it loads). HCD_EXACT note: the gfx1100 table gives the HC down projection (N 320, K 10240, bf16) solution 1036, never 1176 / 1177 (those are the gfx1151 table), so STRATA_HCD_EXACT cannot act on this card; PF_HCDOWN is the usable path (spec 612). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the cold-start prefill floor of specs 506b / 602: a start whose cold long64k prefill is under 2000 tok/s or whose pack loads under 0.8 GiB/s is paused and redone). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge the prompt rate of long64k and long100k and the decode of short and edit against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Binary: the box builds branch port/v0223-prefill (commands in MOD_PLAN.md, section Prefill regression hunt) into leads-test/build-prefill; every arm runs that one binary, base = no env, so the default path is the control. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "plus-table-32k": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_HIPBLASLT_TUNING": "/home/dan/clone-of-d/pancake-box/leads-test/tune100/gfx1100-hipblaslt-100401.txt",
+    "STRATA_HIPBLASLT_WARN_MISSING": "1"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

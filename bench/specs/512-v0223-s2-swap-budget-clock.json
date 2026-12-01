@@ -1,0 +1,57 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z2 S2: the s600 all-on arm lost 12 percent of long64k decode while its single flags lost 4, 5 and gained 1. Code-level suspect (generate.cpp adapt(), swap_budget.hpp): STRATA_ADAPT_SWAPS_AUTO's hill climb takes a sample at every adapt() round as `now - the last round`, covering `adapt_every` decode windows; the first round of a request, and the ONE blocking round of STRATA_PROMPT_TAIL after the prompt, therefore count the idle time and the whole prompt read (seconds at 64K) as decode windows, which swamps the mean of its 32-round period, so a trial is judged by chance and the budget thrashes. Placement only, so no output changes. STRATA_SWAP_BUDGET_CLOCK=1 (new, default off, needs STRATA_ADAPT_SWAPS_AUTO=1) restarts the clock at every request and leaves the prompt-tail round out of the samples; ctest swap_budget_test shows the same gap flips a trial without it. Arms: the auto budget alone and with the fix, auto + prompt tail (W 64, as s600) alone and with the fix. A fix that works shows the clock arms at or above their no-fix twins on longdec32k and long64k decode; no difference means the suspect is not the cause (then the s600 interaction is GR_DOWN_PF: add an arm with STRATA_GR_DOWN_PF=2). Proof: the clock arms print `STRATA_SWAP_BUDGET_CLOCK=1: the swap budget's window clock restarts`. NEEDS A REBUILT ENGINE. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2-3 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN. Owner policy (rule 14): a SINGLE-RUN SCREEN, no confirm design; a BAD or flat result is skipped, only a POSITIVE one goes further. Arms: base, the all-on pair without and with the clock fix (plus-tail-auto, plus-tail-auto-clock), base-late.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-tail-auto": [
+   "STRATA_PROMPT_TAIL: \\d+-token prompt"
+  ],
+  "plus-tail-auto-clock": [
+   "STRATA_SWAP_BUDGET_CLOCK=1: the swap budget's window clock restarts",
+   "STRATA_PROMPT_TAIL: \\d+-token prompt"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-tail-auto": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64"
+   }
+  },
+  "plus-tail-auto-clock": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_ADAPT_SWAPS_AUTO": "1",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_SWAP_BUDGET_CLOCK": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

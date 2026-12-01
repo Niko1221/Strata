@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z3 E1: HSA_ENABLE_INTERRUPT=0 makes the ROCr runtime detect completion signals by memory polling instead of hardware interrupts (ROCr environment variables page: the switch for signal detection; no benchmark of it for our stream waits is known, the gain is [unverified]). Our decode alternates short GPU bursts with host waits (combine_cpu and wait_flag are top kernels of the decode profile, MOD_PLAN.md section 10), so any wake-up latency per hipStreamSynchronize / hipEventSynchronize is paid many times per window. Cost: a core spins; the CPU pool is the bottleneck, so read short and edit decode first and check that the arm does not lose on longdec64k. Screen (AGENTS.md flag testing protocol): ONE variable, run 1, one rep, base before and base-late after, one warm-up start; the arm is judged against the mean of the two base starts and a start in the slow box state is discarded and redone. Run on the box when it is idle (stop pancake.service only with no client): ABTEST_PREREAD=2 python tools/pancake/abtest.py bench/specs/540-v0223-z3-hsa-enable-interrupt0.json --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-540-v0223-z3-hsa-enable-interrupt0.jsonl . Exact (no engine change, no output change): text may differ run to run (rule 6). Written by the survey session (branch port/v0223-engines-survey), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-hsa-interrupt0": {
+   "env": {
+    "HSA_ENABLE_INTERRUPT": "0"
+   }
+  },
+  "base-late": {}
+ }
+}

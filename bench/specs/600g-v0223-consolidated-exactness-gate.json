@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": false,
+ "cases": [
+  "short",
+  "edit"
+ ],
+ "reps": 1,
+ "note": "Exactness gate of the consolidated build with every exact positive on (cons-all: GR_DOWN_PF=2, PROMPT_TAIL + W64, ADAPT_SWAPS_AUTO) against the plain upstream v0.2.23 binary (leads-test/plain-v0223, T-1673): quality_gate.py token forcing; a safety check, the switches are exact by construction.",
+ "arms": {
+  "plain": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "cons-all": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  }
+ }
+}

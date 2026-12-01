@@ -1,0 +1,48 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_ADAPT_OVERLAP=1 (upstream v0.2.23, engine 0.1.43; generate.cpp adapt_overlap()): the adaptive tier's copies land while the next decode window already runs, in layer order, and each layer's landing is told to the verify window (agate.landed): this is the same idea as the old line's STRATA_ADAPT_LAYERWAIT (android-imdad caa9b00115), which is therefore NOT ported separately (LEADS.md Z14). Exact (placement and timing only). Needs the adaptive tier: --adapt-every 1 --adapt-swaps 32 in all arms; the overlap is refused on Windows HIP and runs only on a single GPU with a plain RAM arena: the engine log line about the overlap says whether it ran (proof pattern 'adapt'). Arms: plus-adapt-overlap. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Screen: one run, judge against the mean of the two base starts. Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-adapt-overlap": [
+   "adapt"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  },
+  "base": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  },
+  "plus-adapt-overlap": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   },
+   "env": {
+    "STRATA_ADAPT_OVERLAP": "1"
+   }
+  },
+  "base-late": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  }
+ }
+}

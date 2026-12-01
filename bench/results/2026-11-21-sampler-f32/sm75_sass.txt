@@ -1,0 +1,34 @@
+src/kernels/cuda/sampler.cu (sm_75): 18 kernels at 4e01e4e1e, 27 now, IDENTICAL default kernels
+  kernel                                        instr   f64  reg  stack  local
+  coupled_merge_kernel<0>                        1720   308   56      0      0
+  coupled_merge_kernel<1>                        1856     0   55      0      0
+  coupled_penalize_kernel                         648     0   56      0      0
+  coupled_stage_kernel                             56     0   10      0      0
+  sampler_greedy_cluster_kernel                     8     0    4      0      0
+  sampler_greedy_kernel<0,0>                      752     0   54      0      0
+  sampler_greedy_kernel<0,1>                     4312     0   64      0      0
+  sampler_greedy_kernel<1,0>                      816     0   52      0      0
+  sampler_greedy_kernel<1,1>                     4376     0   64      0      0
+  sampler_kernel<0>                              2112   327   60      0      0
+  sampler_kernel<1>                              1904     0   61      0      0
+  sampler_one_block_kernel<0,0>                  2176   262   55      0      0
+  sampler_one_block_kernel<0,1>                  2112     0   56      0      0
+  sampler_one_block_kernel<1,0>                  1552   262   32      0      0
+  sampler_one_block_kernel<1,1>                  1592     0   31      0      0
+  sampler_split_merge_kernel<0>                  1760   338   46      0      0
+  sampler_split_merge_kernel<1>                  1640     0   46      0      0
+  sampler_split_part_kernel                      8120     0   80      0      0
+  spec_draft_merge_kernel<0>                     1656   228   54      0      0
+  spec_draft_merge_kernel<1>                     1576     0   55      0      0
+  spec_verify_merge_kernel<0,0>                  2504   346   46      0      0
+  spec_verify_merge_kernel<0,1>                  2248     0   47      0      0
+  spec_verify_merge_kernel<1,0>                  2520   348   46      0      0
+  spec_verify_merge_kernel<1,1>                  2264     0   47      0      0
+  staged_split_merge_kernel<0>                   1576   262   56      0      0
+  staged_split_merge_kernel<1>                   1608     0   54      0      0
+  staged_split_part_kernel                        832     0   80      0      0
+src/kernels/cuda/router_top10.cu (sm_75): 1 kernels at 4e01e4e1e, 3 now, IDENTICAL default kernels
+  kernel                                        instr   f64  reg  stack  local
+  router_top10_f32_kernel                        1264     0   34      0      0
+  router_top10_fast_f32_kernel                   1304     0   49      0      0
+  router_top10_kernel                            1400   258   39      0      0

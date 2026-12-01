@@ -1,0 +1,42 @@
+plain: starting server (attempt 1)
+STARTDIAG 2026-12-01T17:13:33 prev_run_s=NA gap_s=NA rd_sect=22450121444 wr_sect=1245790056 io_ticks_ms=15253609 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=19613684 mlocked_kb=64 memavail_kb=59443664 nvme_temp_c=53 compact_stall_d=NA
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T17:14:46 loaded 33.02 GiB at 0.58 GiB/s rate=0.58
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.23 59.7 s (0.61 GiB/s; stopped; waited 9.5 s for the arena)
+  plain rep 1/2: 18/18 ok, 33 s
+  plain rep 2/2: 18/18 ok, 25 s
+plus-defer: starting server (attempt 1)
+STARTDIAG 2026-12-01T17:15:57 prev_run_s=138 gap_s=144 rd_sect=22533631668 wr_sect=1245796304 io_ticks_ms=15312182 d_rd_sect=83510224 d_wr_sect=6248 d_io_ticks_ms=58573 cached_kb=19169868 mlocked_kb=64 memavail_kb=59562824 nvme_temp_c=62 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T17:17:36 loaded 33.02 GiB at 0.44 GiB/s rate=0.44
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 77.2 s (0.47 GiB/s; stopped; waited 16.5 s for the arena)
+  plus-defer rep 1/2: 18/18 ok, 33 s
+  plus-defer rep 2/2: 18/18 ok, 24 s
+plus-adapt-overlap: starting server (attempt 1)
+STARTDIAG 2026-12-01T17:18:43 prev_run_s=161 gap_s=166 rd_sect=22617134468 wr_sect=1245797208 io_ticks_ms=15396741 d_rd_sect=83502800 d_wr_sect=904 d_io_ticks_ms=84559 cached_kb=19116104 mlocked_kb=64 memavail_kb=59536968 nvme_temp_c=62 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T17:20:13 loaded 33.02 GiB at 0.48 GiB/s rate=0.48
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 72.4 s (0.50 GiB/s; stopped; waited 13.4 s for the arena)
+  plus-adapt-overlap rep 1/2: 18/18 ok, 25 s
+  plus-adapt-overlap rep 2/2: 18/18 ok, 23 s
+plus-defer-and-overlap: starting server (attempt 1)
+STARTDIAG 2026-12-01T17:21:10 prev_run_s=142 gap_s=147 rd_sect=22700612364 wr_sect=1245798080 io_ticks_ms=15461226 d_rd_sect=83477896 d_wr_sect=872 d_io_ticks_ms=64485 cached_kb=19150716 mlocked_kb=64 memavail_kb=59548532 nvme_temp_c=60 compact_stall_d=0
+STARTLOAD 2026-12-01T17:22:00 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 36.8 s (0.99 GiB/s; stopped; waited 9.4 s for the arena)
+  plus-defer-and-overlap rep 1/2: 18/18 ok, 23 s
+  plus-defer-and-overlap rep 2/2: 18/18 ok, 22 s
+
+arm                     runs     success (95% Wilson) tool valid t_success med s/success  vs base
+plain                     36 100.0% [90.4, 100.0]     100.0%          1.5s      1.6s
+                       time-AUC 0.537 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 11.1% / 61.1% / 91.7% / 100.0%)
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-defer                36 100.0% [90.4, 100.0]     100.0%          1.5s      1.6s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.546 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 63.9% / 91.7% / 100.0%)  vs base +0.009 [-0.068, +0.077]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-adapt-overlap        36 100.0% [90.4, 100.0]     100.0%          1.3s      1.3s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.622 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 94.4% / 100.0% / 100.0%)  vs base +0.085 [+0.039, +0.140]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-defer-and-overlap    36 100.0% [90.4, 100.0]     100.0%          1.3s      1.2s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.642 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 94.4% / 100.0% / 100.0%)  vs base +0.105 [+0.056, +0.162]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+verdict: success non-inferior within 5 pts, tool-call validity within 3 pts; paired by task, bootstrap over tasks and repetitions

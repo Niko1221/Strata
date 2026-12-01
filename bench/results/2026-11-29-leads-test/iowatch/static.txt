@@ -1,0 +1,22 @@
+Tue Dec  1 02:08:12 PM EET 2026
+== mounts
+/dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw,relatime 0 0
+/dev/nvme0n1p5 /home/dan/clone-of-d ntfs3 rw,relatime,uid=1000,gid=1000,dmask=0022,fmask=0022,acl,iocharset=utf8,prealloc 0 0
+ntfs3 rw,relatime,uid=1000,gid=1000,dmask=0022,fmask=0022,acl,iocharset=utf8,prealloc
+== block
+128
+[none] mq-deadline 
+-rwxr-xr-x 1 dan dan 39225954592 Oct  9 14:46 /home/dan/clone-of-d/Strata-data/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
+== big io procs (own)
+    PID ELAPSED   RSS COMMAND         COMMAND
+ 784107      39 531060 clang-23       /opt/rocm/core-10.0/lib/llvm/bin/clang-23 -cc1 -triple amdgcn-amd-amdhsa -aux-triple x86_64-unknown-linux-gnu -O
+ 783590      46 399672 clang-23       /opt/rocm/core-10.0/lib/llvm/bin/clang-23 -cc1 -triple amdgcn-amd-amdhsa -aux-triple x86_64-unknown-linux-gnu -O
+ 782972      52 383652 clang-23       /opt/rocm/core-10.0/lib/llvm/bin/clang-23 -cc1 -triple amdgcn-amd-amdhsa -aux-triple x86_64-unknown-linux-gnu -O
+   6344   39865 365736 claude         /home/dan/.local/bin/claude --permission-mode auto
+ 786471       3 357164 cc1plus        /usr/libexec/gcc/x86_64-linux-gnu/15/cc1plus -quiet -I /home/dan/clone-of-d/pancake-box/leads-test/defwt/engine/
+   3438   39881 324992 gnome-shell    /usr/bin/gnome-shell --mode=ubuntu
+   7832   39833 319792 chrome         /snap/chromium/3583/usr/lib/chromium-browser/chrome --password-store=basic --gtk-version=3 --disable-features=TF
+   8053   39833 316012 chrome         /snap/chromium/3583/usr/lib/chromium-browser/chrome --type=gpu-process --gpu-recent-crash-count=0 --ozone-platfo
+ 786490       2 204512 clang-23       /opt/rocm/core-10.0/lib/llvm/bin/clang-23 -cc1 -triple amdgcn-amd-amdhsa -aux-triple x86_64-unknown-linux-gnu -O
+ 786483       3 203800 clang-23       /opt/rocm/core-10.0/lib/llvm/bin/clang-23 -cc1 -triple amdgcn-amd-amdhsa -aux-triple x86_64-unknown-linux-gnu -O
+   8057   39833 188624 node           /home/dan/.nvm/versions/node/v22.22.0/bin/node /home/dan/.cache/uv/archive-v0/toY3wcaa2-ODeqaM/lib/python3.13/si

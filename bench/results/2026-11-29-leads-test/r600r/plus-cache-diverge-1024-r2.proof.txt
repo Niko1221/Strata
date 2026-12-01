@@ -1,0 +1,6 @@
+strata serve: divergence checkpoint at 10312 (read from 8782, prompt 11273)
+strata serve: divergence checkpoint at 12450 (read from 10312, prompt 13220)
+strata serve: divergence checkpoint at 8779 (read from 0, prompt 9397)
+strata serve: divergence checkpoint at 14527 (read from 12450, prompt 15315)
+strata serve: divergence checkpoint at 16304 (read from 14527, prompt 17389)
+strata serve: divergence checkpoint at 17356 (read from 16304, prompt 17614)

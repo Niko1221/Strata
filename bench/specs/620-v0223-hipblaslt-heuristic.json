@@ -1,0 +1,44 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "long100k"
+ ],
+ "reps": 1,
+ "note": "STRATA_HIPBLASLT_HEURISTIC (LEADS.md Part T T3; LAST-BIT DIFFERENCES POSSIBLE: the quality gate decides if the screen is positive). Where no tuning table row serves a prompt GEMM, the call asks hipBLASLt's own heuristic (ROCm 10.2: the Origami retune of the gfx1100 fp16 / bf16 GEMMs) for its algorithm instead of falling back to hipBLASEx. The switch only acts when the table is missing, does not load (wrong hipBLASLt version) or lacks the shape; the arms therefore point STRATA_HIPBLASLT_TUNING at a file that does not exist (/home/dan/clone-of-d/pancake-box/leads-test/tune100/no-such-table.txt), which makes the table fail to load and the engine log say 'cannot open tuning file; using hipBLASEx' followed by the HEURISTIC line. Arms: base = the table (10.0 build, preset as is); ref-no-table = same binary, nonexistent table, switch off (hipBLASEx: the loss a missing table costs, T-096); plus-heuristic = nonexistent table + STRATA_HIPBLASLT_HEURISTIC=1 on the 10.0 runtime (what the 10.0 heuristic gives without any table); r102-heuristic = the 10.2 build (spec 614's build-prefill-r102), nonexistent table + HEURISTIC=1 (what the Origami heuristic gives, the case of T3). PROOF LINES in the engine log: 'STRATA_HIPBLASLT_HEURISTIC: no tuning table (...)' once at start and up to 8 'STRATA_HIPBLASLT_HEURISTIC: dtype=.. T=.. N=.. K=.. ldy=.. -> solution N' lines (a plus arm without them is INERT: the table loaded after all, check the path); r102 arms also need 'ROCM_ROOT /opt/rocm/core-10.2' from abtest. Only a positive prompt result on long64k / long100k goes to the token-forcing gate (quality_gate.py) before anything else. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl. SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm; base / plus / base-late; BAD or flat is skipped. NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "ref-no-table": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_HIPBLASLT_TUNING": "/home/dan/clone-of-d/pancake-box/leads-test/tune100/no-such-table.txt",
+    "STRATA_HIPBLASLT_WARN_MISSING": "1"
+   }
+  },
+  "plus-heuristic": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_HIPBLASLT_TUNING": "/home/dan/clone-of-d/pancake-box/leads-test/tune100/no-such-table.txt",
+    "STRATA_HIPBLASLT_HEURISTIC": "1"
+   }
+  },
+  "r102-heuristic": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill-r102/strata",
+   "env": {
+    "STRATA_ROCM_ROOT": "/opt/rocm/core-10.2",
+    "STRATA_HIPBLASLT_TUNING": "/home/dan/clone-of-d/pancake-box/leads-test/tune100/no-such-table.txt",
+    "STRATA_HIPBLASLT_HEURISTIC": "1"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

@@ -1,0 +1,51 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G7 part A (conversation cache and park; exact, they move work between requests, so the short / edit / long cases show little unless the harness reuses a conversation: read the engine log lines 'divergence checkpoint', the park trace and the turn times, not only tok/s). X8 STRATA_MSG_CKPT_TAIL=4096 (checkpoint in front of the last message), X12 STRATA_CACHE_DIVERGE=1024 (checkpoint where a prompt leaves a known conversation), X12 STRATA_PARK_BOUNCE=1 (park copy through two pinned 4 MiB buffers, no zero fill), X13 STRATA_PARK_NOFILL=1 (no zero fill), X14 STRATA_CLASS_POLICY=1 and =2 (the traffic-class table: 1 = refuse to park dead classes, 2 = also evict them first). The park arms need the conversation cache on (the stock preset has it). Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g7), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-msg-ckpt-tail-4096": {
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096"
+   }
+  },
+  "plus-cache-diverge-1024": {
+   "env": {
+    "STRATA_CACHE_DIVERGE": "1024"
+   }
+  },
+  "base-m1": {},
+  "plus-park-bounce": {
+   "env": {
+    "STRATA_PARK_BOUNCE": "1"
+   }
+  },
+  "plus-park-nofill": {
+   "env": {
+    "STRATA_PARK_NOFILL": "1"
+   }
+  },
+  "base-m2": {},
+  "plus-class-policy-1": {
+   "env": {
+    "STRATA_CLASS_POLICY": "1"
+   }
+  },
+  "plus-class-policy-2": {
+   "env": {
+    "STRATA_CLASS_POLICY": "2"
+   }
+  },
+  "base-late": {}
+ }
+}

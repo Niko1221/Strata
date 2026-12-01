@@ -1,0 +1,28 @@
+case long64k: 204873 chars, sha1 9c3c90f0e7a7, target 64000 tokens (a unique run line is prepended to every request)
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T11:03:20 prev_run_s=NA gap_s=NA rd_sect=10839368420 wr_sect=1225079408 io_ticks_ms=7745332 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=14982152 mlocked_kb=64 memavail_kb=59684140 nvme_temp_c=53 compact_stall_d=NA
+STARTLOAD 2026-12-01T11:04:08 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 35.1 s (1.03 GiB/s; stopped; waited 9.5 s for the arena)
+  long64k: 65214 prompt tokens by count_tokens (target 64000)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 edit 74.1 long64k 46.2/2280p 65196t longdec32k 67.6/2595p 31408t edit 93.6 long64k 50.9/2680p 65196t longdec32k 74.8/2519p 31408t edit 92.9 long64k 54.0/2637p 65196t longdec32k 69.4/2585p 31408t  foreign CPU 11% [('kcompactd0', 13), ('localsearch-3', 11), ('chrome', 5)]  gpu 2010/1249 MHz 63C 189W gtt 127M cpu 2522MHz 76C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 222 s run
+STARTDIAG 2026-12-01T11:07:27 prev_run_s=222 gap_s=247 rd_sect=10926198324 wr_sect=1230442312 io_ticks_ms=7782073 d_rd_sect=86829904 d_wr_sect=5362904 d_io_ticks_ms=36741 cached_kb=15215492 mlocked_kb=64 memavail_kb=59699028 nvme_temp_c=50 compact_stall_d=0
+PREFETCH: no engine process found under the server: nothing prefetched
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T11:08:50 loaded 33.02 GiB at 1.09 GiB/s rate=1.09
+  long64k: 65214 prompt tokens by count_tokens (target 64000)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-warm            edit 73.6 long64k 44.6/2204p 65196t longdec32k 63.6/2594p 31408t edit 75.7 long64k 53.5/2684p 65196t longdec32k 70.7/1225p 31409t edit 93.4 long64k 50.0/2678p 65197t longdec32k 70.1/2576p 31409t  foreign CPU 9% [('localsearch-3', 13), ('chrome', 3), ('kworker/u133:4-KFD IH', 1)]  gpu 2011/1249 MHz 66C 189W gtt 127M cpu 2469MHz 78C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 272 s run
+STARTDIAG 2026-12-01T11:12:24 prev_run_s=272 gap_s=297 rd_sect=11080369532 wr_sect=1235803808 io_ticks_ms=7876387 d_rd_sect=154171208 d_wr_sect=5361496 d_io_ticks_ms=94314 cached_kb=15289992 mlocked_kb=64 memavail_kb=59697528 nvme_temp_c=54 compact_stall_d=0
+PREFETCH: no engine process found under the server: nothing prefetched
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T11:13:47 loaded 33.02 GiB at 1.09 GiB/s rate=1.09
+  long64k: 65214 prompt tokens by count_tokens (target 64000)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 1 plus-warm            edit 72.0 long64k 50.0/2285p 65197t longdec32k 65.2/2594p 31409t edit 94.3 long64k 51.9/2683p 65197t longdec32k 71.9/2527p 31409t edit 91.2 long64k 53.9/2677p 65197t longdec32k 72.4/2582p 31409t  foreign CPU 9% [('localsearch-3', 19), ('chrome', 5), ('claude', 2)]  gpu 2008/1249 MHz 66C 188W gtt 127M cpu 2497MHz 78C igpu 0%/vcn 0% fclk 0
+SETTLE 20 after a 258 s run
+STARTDIAG 2026-12-01T11:17:07 prev_run_s=258 gap_s=283 rd_sect=11234529628 wr_sect=1241165016 io_ticks_ms=7936615 d_rd_sect=154160096 d_wr_sect=5361208 d_io_ticks_ms=60228 cached_kb=15241076 mlocked_kb=64 memavail_kb=59688724 nvme_temp_c=47 compact_stall_d=0
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.53 35.5 s (1.03 GiB/s; eof; waited 9.5 s for the arena)
+CONFIRM_DONE rc=124

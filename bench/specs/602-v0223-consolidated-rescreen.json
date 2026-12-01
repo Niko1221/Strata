@@ -1,0 +1,47 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "long64k",
+  "longdec64k",
+  "longdec32k"
+ ],
+ "reps": 15,
+ "note": "RESCREEN s602 of the consolidated v0.2.23 branch without X16 (port/v0223-consolidated 1d6c0aeec, build-cons2) vs plain v0.2.23 (coordinator order 2026-12-01 after s600/T-1746): arms plain, PROMPT_TAIL+W64, GR_DOWN_PF=2, ADAPT_SWAPS_AUTO, all-on; cases edit, long64k decode, longdec64k decode, longdec32k decode; --block 3 --reps 15 = 5 rounds = 5 independent engine starts per arm x 3 passes, rounds A..E then reversed on odd rounds (position balanced); judge from paired per-round differences vs plain, first pass of a start dropped where first/third run low. Questions: is the all-on -12% long64k decode of s600 real, does GR_DOWN_PF=2 hold its +3..+6% at longdec64k (T-1702/T-1726).",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "cons-gr-down-pf2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2"
+   }
+  },
+  "cons-prompt-tail": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64"
+   }
+  },
+  "cons-swaps-auto": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  },
+  "cons-all": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  }
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "long64k",
+  "short"
+ ],
+ "reps": 12,
+ "note": "STARTUP WARM (first-pass effect, packres T-1006 repeat): the first long64k pass of every start ran about 15% below passes 2 and 3 (2280 / 2204 / 2285 vs 2680 tok/s) and the first edit decode 20% lower, with or without a warm pack; when short and edit ran before long64k (spec 600) the first read was fast. STRATA_STARTUP_WARM=1 (terminal/serve/startup_warm.py) sends a 64-token and a 4096-token throw-away prompt before the server prints ready; plus-warm-32k reads a 32768-token one (about 13 s of start time) to warm the 32K chunk shapes. Cases in the order edit, long64k, short: the FIRST request of each start is an edit, then the cold long64k, so the first-pass columns of the harness are the thing measured (judge pass 1 of every start; passes 2 and 3 are the control). 4 engine starts per arm (--block 3 --reps 12), not a single-run screen, because the effect is a first-request effect that one start can hide; owner policy still applies: BAD or flat is skipped. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the cold-start prefill floor of specs 506b / 602: a start whose cold long64k prefill is under 2000 tok/s or whose pack loads under 0.8 GiB/s is paused and redone). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge the prompt rate of long64k and long100k and the decode of short and edit against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Binary: the box builds branch port/v0223-prefill (commands in MOD_PLAN.md, section Prefill regression hunt) into leads-test/build-prefill; every arm runs that one binary, base = no env, so the default path is the control. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "plus-warm": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_STARTUP_WARM": "1"
+   }
+  },
+  "plus-warm-32k": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_STARTUP_WARM": "1",
+    "STRATA_STARTUP_WARM_TOKENS": "32768"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

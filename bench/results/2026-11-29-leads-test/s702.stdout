@@ -1,0 +1,100 @@
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T17:23:09 prev_run_s=NA gap_s=NA rd_sect=22784088748 wr_sect=1245799080 io_ticks_ms=15488009 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=19067556 mlocked_kb=64 memavail_kb=59551860 nvme_temp_c=58 compact_stall_d=NA
+STARTLOAD 2026-12-01T17:23:58 loaded 33.02 GiB at 1.00 GiB/s rate=1.00
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.42 35.8 s (1.02 GiB/s; stopped; waited 9.6 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 edit 68.3 edit 92.8 longdec32k 75.5/1860p 31452t  foreign CPU 12% [('localsearch-3', 15), ('chrome', 3), ('python', 1)]  gpu 2059/1249 MHz 61C 159W gtt 127M cpu 3080MHz 76C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE base: SLOW box state (cold 64K prefill 1860, pack load 1.0 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:24:59 prev_run_s=94 gap_s=110 rd_sect=22869480852 wr_sect=1245799936 io_ticks_ms=15519397 d_rd_sect=85392104 d_wr_sect=856 d_io_ticks_ms=31388 cached_kb=19076764 mlocked_kb=64 memavail_kb=59556824 nvme_temp_c=57 compact_stall_d=0
+STARTLOAD 2026-12-01T17:25:49 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 36.9 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 edit 69.2 edit 89.8 longdec32k 74.0/1824p 31452t  foreign CPU 17% [('localsearch-3', 13), ('kcompactd0', 8), ('chrome', 2)]  gpu 1930/1249 MHz 60C 137W gtt 127M cpu 2942MHz 77C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-PAUSE base: SLOW box state (cold 64K prefill 1824, pack load 0.96 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:26:49 prev_run_s=95 gap_s=110 rd_sect=22954773116 wr_sect=1245800592 io_ticks_ms=15552076 d_rd_sect=85292264 d_wr_sect=656 d_io_ticks_ms=32679 cached_kb=18911660 mlocked_kb=64 memavail_kb=59537048 nvme_temp_c=57 compact_stall_d=0
+STARTLOAD 2026-12-01T17:27:39 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 36.9 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base                 edit 67.5 edit 93.3 longdec32k 74.5/1819p 31452t  foreign CPU 15% [('localsearch-3', 8), ('kcompactd0', 7), ('kworker/21:2-events', 3)]  gpu 1927/1249 MHz 60C 142W gtt 127M cpu 2614MHz 77C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-STILL-SLOW base: first start prefill 1860 / load 1.0 GiB/s (paused 17:24:44), second start prefill 1819 / load 0.96 GiB/s
+STARTDIAG 2026-12-01T17:28:30 prev_run_s=95 gap_s=100 rd_sect=23040086716 wr_sect=1245801120 io_ticks_ms=15584775 d_rd_sect=85313600 d_wr_sect=528 d_io_ticks_ms=32699 cached_kb=18898396 mlocked_kb=64 memavail_kb=59483204 nvme_temp_c=58 compact_stall_d=0
+STARTLOAD 2026-12-01T17:29:20 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.27 36.8 s (0.99 GiB/s; stopped; waited 9.6 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2      edit 79.7 edit 106.1 longdec32k 81.7/1863p 31452t  foreign CPU 14% [('localsearch-3', 19), ('chrome', 3), ('gnome-shell', 1)]  gpu 2059/1249 MHz 60C 161W gtt 127M cpu 2781MHz 77C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE plus-defer-top2: SLOW box state (cold 64K prefill 1863, pack load 0.97 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:30:20 prev_run_s=95 gap_s=110 rd_sect=23125405620 wr_sect=1245801784 io_ticks_ms=15617157 d_rd_sect=85318904 d_wr_sect=664 d_io_ticks_ms=32382 cached_kb=19001932 mlocked_kb=64 memavail_kb=59551408 nvme_temp_c=57 compact_stall_d=0
+STARTLOAD 2026-12-01T17:31:10 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.31 36.8 s (0.99 GiB/s; stopped; waited 9.6 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2      edit 78.3 edit 101.8 longdec32k 76.6/1835p 31452t  foreign CPU 14% [('localsearch-3', 19), ('chrome', 5), ('python', 1)]  gpu 2039/1249 MHz 61C 168W gtt 127M cpu 2819MHz 75C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE plus-defer-top2: SLOW box state (cold 64K prefill 1835, pack load 0.96 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:32:10 prev_run_s=95 gap_s=110 rd_sect=23210726428 wr_sect=1245802424 io_ticks_ms=15649763 d_rd_sect=85320808 d_wr_sect=640 d_io_ticks_ms=32606 cached_kb=18974248 mlocked_kb=64 memavail_kb=59555328 nvme_temp_c=57 compact_stall_d=0
+STARTLOAD 2026-12-01T17:33:00 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.38 36.9 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2      edit 78.2 edit 103.9 longdec32k 73.4/1816p 31452t  foreign CPU 14% [('kcompactd0', 13), ('localsearch-3', 5), ('kworker/0:2-events', 4)]  gpu 2052/1249 MHz 60C 166W gtt 127M cpu 2527MHz 76C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-STILL-SLOW plus-defer-top2: first start prefill 1863 / load 0.97 GiB/s (paused 17:30:05), second start prefill 1816 / load 0.96 GiB/s
+STARTDIAG 2026-12-01T17:33:51 prev_run_s=95 gap_s=100 rd_sect=23296046300 wr_sect=1245803072 io_ticks_ms=15682373 d_rd_sect=85319872 d_wr_sect=648 d_io_ticks_ms=32610 cached_kb=18980460 mlocked_kb=64 memavail_kb=59538380 nvme_temp_c=57 compact_stall_d=0
+STARTLOAD 2026-12-01T17:34:41 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.34 36.9 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2-fold1 edit 78.5 edit 103.9 longdec32k 78.8/1802p 31452t  foreign CPU 17% [('kcompactd0', 21), ('localsearch-3', 5), ('kworker/4:0-events_freezable', 4)]  gpu 2035/1249 MHz 60C 162W gtt 127M cpu 2685MHz 74C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-PAUSE plus-defer-top2-fold1: SLOW box state (cold 64K prefill 1802, pack load 0.97 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:35:41 prev_run_s=95 gap_s=110 rd_sect=23381363268 wr_sect=1245803752 io_ticks_ms=15714787 d_rd_sect=85316968 d_wr_sect=680 d_io_ticks_ms=32414 cached_kb=18805396 mlocked_kb=64 memavail_kb=59560404 nvme_temp_c=56 compact_stall_d=0
+STARTLOAD 2026-12-01T17:36:31 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.38 36.9 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2-fold1 edit 75.8 edit 106.4 longdec32k 80.5/1864p 31452t  foreign CPU 14% [('localsearch-3', 20), ('chrome', 3), ('gnome-shell', 1)]  gpu 2051/1249 MHz 60C 169W gtt 127M cpu 2875MHz 76C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE plus-defer-top2-fold1: SLOW box state (cold 64K prefill 1864, pack load 0.97 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:37:32 prev_run_s=96 gap_s=111 rd_sect=23466679052 wr_sect=1245804392 io_ticks_ms=15747212 d_rd_sect=85315784 d_wr_sect=640 d_io_ticks_ms=32425 cached_kb=19010740 mlocked_kb=64 memavail_kb=59554944 nvme_temp_c=56 compact_stall_d=0
+STARTLOAD 2026-12-01T17:38:22 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.45 37.0 s (0.99 GiB/s; stopped; waited 9.4 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 plus-defer-top2-fold1 edit 77.6 edit 102.2 longdec32k 53.2/1207p 31452t  foreign CPU 13% [('localsearch-3', 20), ('chrome', 3), ('claude', 1)]  gpu 2051/1249 MHz 60C 169W gtt 127M cpu 2704MHz 76C igpu 0%/vcn 0% fclk 0
+REGIME-STILL-SLOW plus-defer-top2-fold1: first start prefill 1802 / load 0.97 GiB/s (paused 17:35:26), second start prefill 1207 / load 0.96 GiB/s
+STARTDIAG 2026-12-01T17:39:23 prev_run_s=105 gap_s=111 rd_sect=23552000340 wr_sect=1245804976 io_ticks_ms=15792023 d_rd_sect=85321288 d_wr_sect=584 d_io_ticks_ms=44811 cached_kb=19055872 mlocked_kb=64 memavail_kb=59548700 nvme_temp_c=56 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T17:40:59 loaded 33.02 GiB at 0.45 GiB/s rate=0.45
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.38 76.4 s (0.48 GiB/s; stopped; waited 14.5 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base-late            edit 62.6 edit 76.4 longdec32k 56.6/1143p 31453t  foreign CPU 13% [('localsearch-3', 14), ('kcompactd0', 12), ('chrome', 4)]  gpu 2011/1249 MHz 59C 154W gtt 127M cpu 2720MHz 76C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-PAUSE base-late: SLOW box state (cold 64K prefill 1143, pack load 0.45 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+SETTLE 20 after a 158 s run
+STARTDIAG 2026-12-01T17:42:37 prev_run_s=158 gap_s=194 rd_sect=23637311356 wr_sect=1245805912 io_ticks_ms=15884637 d_rd_sect=85311016 d_wr_sect=936 d_io_ticks_ms=92614 cached_kb=19027588 mlocked_kb=64 memavail_kb=59561916 nvme_temp_c=54 compact_stall_d=0
+STARTLOAD 2026-12-01T17:43:27 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.25 36.8 s (0.99 GiB/s; stopped; waited 9.6 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base-late            edit 67.0 edit 92.7 longdec32k 71.9/1860p 31453t  foreign CPU 14% [('localsearch-3', 16), ('chrome', 4), ('python', 1)]  gpu 1945/1249 MHz 59C 149W gtt 127M cpu 2667MHz 76C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE base-late: SLOW box state (cold 64K prefill 1860, pack load 0.96 GiB/s; limits 1900 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T17:44:28 prev_run_s=96 gap_s=111 rd_sect=23722595420 wr_sect=1245806568 io_ticks_ms=15917019 d_rd_sect=85284064 d_wr_sect=656 d_io_ticks_ms=32382 cached_kb=18982236 mlocked_kb=64 memavail_kb=59522700 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T17:45:18 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.23 36.8 s (0.98 GiB/s; stopped; waited 9.6 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+rep 0 base-late            edit 64.6 edit 87.3 longdec32k 74.2/1838p 31453t  foreign CPU 15% [('kcompactd0', 10), ('localsearch-3', 7), ('chrome', 1)]  gpu 2043/1249 MHz 60C 146W gtt 127M cpu 3198MHz 77C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-STILL-SLOW base-late: first start prefill 1143 / load 0.45 GiB/s (paused 17:42:02), second start prefill 1838 / load 0.96 GiB/s
+
+summary (decode tok/s; prompt tok/s for long* but longdec*; mean +- 95% interval over clean runs, or the quietest attempt)
+  edit   base                     80.5 +- 155.7  (n=2)
+                              drafts accepted 0.95
+  edit   plus-defer-top2          92.9 +- 167.8  (n=2)   vs base: +15.3% +- 15.0%  -> better
+                              drafts accepted 0.92
+  edit   plus-defer-top2-fold1     91.1 +- 194.5  (n=2)   vs base: +13.1% +- 48.1%  -> no difference
+                              drafts accepted 0.95
+  edit   base-late                79.8 +- 163.3  (n=2)   vs base:  -0.9% +-  9.5%  -> no difference
+                              drafts accepted 0.94
+  longdec32k base                     75.5 +-   nan  (n=1)
+  longdec32k plus-defer-top2          81.7 +-   nan  (n=1)   vs base:  +8.2% +-  nan%  -> no difference
+  longdec32k plus-defer-top2-fold1     80.5 +-   nan  (n=1)   vs base:  +6.6% +-  nan%  -> no difference
+  longdec32k base-late                71.9 +-   nan  (n=1)   vs base:  -4.8% +-  nan%  -> no difference
+
+generated text vs base (identical = exact: no quality gate needed; long* cases are not compared: unique prompt prefix per request)
+  plus-defer-top2      DIFFERENT text -> lossy or placement-dependent: quality gate
+  plus-defer-top2-fold1 identical on every case -> exact
+  base-late            identical on every case -> exact
+
+screen verdict (promote: > 0% on a case and no case below -3%; else drop)
+  base drift (late base run vs early): edit -0.9%  longdec32k -4.8%
+  plus-defer-top2      edit +15.8%  longdec32k +10.9%  -> PROMOTE to confirm
+  plus-defer-top2-fold1 edit +13.6%  longdec32k +9.2%  -> PROMOTE to confirm
+SCREEN_DONE rc=0 prefill-min=1900

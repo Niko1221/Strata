@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": false,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-qsa-skip-short": {
+   "env": {
+    "STRATA_QSA_SKIP_SHORT": "1"
+   }
+  },
+  "plus-qsa-skip-short-below1024": {
+   "env": {
+    "STRATA_QSA_SKIP_SHORT": "1",
+    "STRATA_QSA_SKIP_BELOW": "1024"
+   }
+  },
+  "base-m1": {}
+ },
+ "note": "LEADS.md Part S lead S10, now wired (TEST_LEDGER.md T-1616, T-1617): STRATA_QSA_SKIP_SHORT=1 gives a solo verify window whose every row is within the exactness bound (n_kv <= 2051; STRATA_QSA_SKIP_BELOW lowers the bound) a third captured graph variant without the indexer query, block scores and top-k; the attention reads the identity table. EXACT by the kernel parity qsa_skip_identity_parity (every n_kv 1..2051, 3 top-k kernels, 3 score modes, 0 mismatches on sm_75) - the text must equal the base's. Acts only while the whole window is within 2051 cells: the short case (and the first part of edit) only; a long case is past the bound and runs the plain graphs (inert). Expected under +0.5% (LEADS.md S10: +1.1..+1.5% below 2K tokens at the radiance tree, 36 dependent launches a step). Check the engine log shows the third variant being captured (capture count) else the arm is inert. Screen (AGENTS.md flag testing protocol): base = the v0.2.23 stock preset, one arm per flag added on top of it, a base start after every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g5), NOT RUN, NOT MEASURED. Stop pancake.service first. [PC session 2026-11-29: case long3k added as the slow-start canary (cold prefill about 980 tok/s fast, 730 slow); specs with only short / edit had no regime floor.]",
+ "prefill": true,
+ "drift_check": true
+}

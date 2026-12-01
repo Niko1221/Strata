@@ -1,0 +1,43 @@
+DEFCHECK_DONE
+-12-01T14:10:24 prev_run_s=NA gap_s=NA rd_sect=16375556692 wr_sect=1245215488 io_ticks_ms=11344262 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=19985112 mlocked_kb=64 memavail_kb=59514476 nvme_temp_c=44 compact_stall_d=NA
+STARTLOAD 2026-12-01T14:11:13 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 35.8 s (1.02 GiB/s; stopped; waited 9.6 s for the arena)
+rep 0 base                 short 106.6 short 112.0  foreign CPU 10% [('localsearch-3', 9), ('chrome', 1), ('kswapd0', 1)]  gpu 2056/1249 MHz 55C 171W gtt 123M cpu 3335MHz 54C igpu 0%/vcn 0% fclk 0
+STARTDIAG 2026-12-01T14:11:39 prev_run_s=70 gap_s=75 rd_sect=16458946900 wr_sect=1245314536 io_ticks_ms=11369666 d_rd_sect=83390208 d_wr_sect=99048 d_io_ticks_ms=25404 cached_kb=19234216 mlocked_kb=64 memavail_kb=59592308 nvme_temp_c=53 compact_stall_d=0
+STARTLOAD 2026-12-01T14:12:30 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.22 36.7 s (0.99 GiB/s; stopped; waited 9.5 s for the arena)
+rep 0 check                short 99.2 short 106.2  foreign CPU 11% [('localsearch-3', 10), ('chrome', 4), ('python3', 1)]  gpu 2064/1249 MHz 55C 167W gtt 123M cpu 3457MHz 55C igpu 0%/vcn 0% fclk 0
+STARTDIAG 2026-12-01T14:12:56 prev_run_s=71 gap_s=76 rd_sect=16542142044 wr_sect=1245315088 io_ticks_ms=11396510 d_rd_sect=83195144 d_wr_sect=552 d_io_ticks_ms=26844 cached_kb=19316780 mlocked_kb=64 memavail_kb=59574660 nvme_temp_c=56 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T14:14:24 loaded 33.02 GiB at 0.46 GiB/s rate=0.46
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.22 74.6 s (0.49 GiB/s; stopped; waited 9.6 s for the arena)
+rep 0 base-late            short 89.7 short 112.0  foreign CPU 12% [('localsearch-3', 14), ('chrome', 2), ('systemd', 1)]  gpu 2063/1249 MHz 55C 160W gtt 123M cpu 3490MHz 53C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE base-late: SLOW box state (cold 64K prefill None, pack load 0.46 GiB/s; limits 0 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T14:15:07 prev_run_s=113 gap_s=131 rd_sect=16625342988 wr_sect=1245315872 io_ticks_ms=11466127 d_rd_sect=83200944 d_wr_sect=784 d_io_ticks_ms=69617 cached_kb=19239164 mlocked_kb=64 memavail_kb=59576720 nvme_temp_c=55 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T14:16:50 loaded 33.02 GiB at 0.42 GiB/s rate=0.42
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 83.0 s (0.44 GiB/s; stopped; waited 14.1 s for the arena)
+rep 0 base-late            short 99.7 short 105.2  foreign CPU 12% [('localsearch-3', 10), ('chrome', 2), ('python3', 2)]  gpu 2066/1249 MHz 55C 167W gtt 123M cpu 3898MHz 54C igpu 0%/vcn 0% fclk 0
+REGIME-PAUSE base-late: SLOW box state (cold 64K prefill None, pack load 0.42 GiB/s; limits 0 tok/s / 0.8 GiB/s): idle 10 s with the pack read into the page cache, then this base runs again
+STARTDIAG 2026-12-01T14:17:32 prev_run_s=127 gap_s=144 rd_sect=16708531332 wr_sect=1245316584 io_ticks_ms=11546492 d_rd_sect=83188344 d_wr_sect=712 d_io_ticks_ms=80365 cached_kb=19346816 mlocked_kb=64 memavail_kb=59580104 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T14:18:22 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.39 36.8 s (0.99 GiB/s; stopped; waited 9.4 s for the arena)
+rep 0 base-late            short 95.1 short 99.9  foreign CPU 70% [('snapd', 79), ('kcompactd0', 8), ('localsearch-3', 7)]  gpu 2005/1249 MHz 55C 149W gtt 123M cpu 3514MHz 65C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+REGIME-RECOVERED base-late: first start prefill None / load 0.46 GiB/s (paused 14:14:50), second start prefill None / load 0.96 GiB/s
+
+summary (decode tok/s; prompt tok/s for long* but longdec*; mean +- 95% interval over clean runs, or the quietest attempt)
+  short  base                    109.3 +-  34.3  (n=2)
+                              drafts accepted 0.71
+  short  check                   102.7 +-  44.5  (n=2)   vs base:  -6.0% +-  9.3%  -> no difference
+                              drafts accepted 0.72
+  short  base-late               100.8 +- 141.7  (n=2)   vs base:  -7.7% +- 98.3%  -> no difference
+                              drafts accepted 0.73
+
+generated text vs base (identical = exact: no quality gate needed; long* cases are not compared: unique prompt prefix per request)
+  check                DIFFERENT text -> lossy or placement-dependent: quality gate
+  base-late            DIFFERENT text -> lossy or placement-dependent: quality gate
+
+screen verdict (promote: > 0% on a case and no case below -3%; else drop)
+  base drift (late base run vs early): short -7.7%  -> ORDER EFFECT (more than 5%): arms are judged against the mean of both base runs, treat every PROMOTE below as unconfirmed
+  check                short -2.3%  -> drop
+SCREEN_DONE rc=0 prefill-min=0

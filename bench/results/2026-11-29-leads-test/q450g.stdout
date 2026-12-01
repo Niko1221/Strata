@@ -1,0 +1,10 @@
+scoring plain (a) ...
+scoring plain (b) ...
+scoring ok-all ...
+ok-all                   PASS
+      0
+     ],
+     "events_p": 1.0,
+     "event_rule": "PASS",
+     "verdict": "PASS"
+    }

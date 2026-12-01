@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead X20 (LEADS.md Part X, Andgihat 2f7fc48aa4): STRATA_DF2_VITERBI=1, DFlash2's candidate selector takes the globally best path through the 16 candidates of each draft step (Viterbi) instead of the best one per step (the fork has it on by default; here off). Exact output (the verify checks every draft; ctest dflash2_select_viterbi), acceptance may move, the selector costs 16x more bilinear products per step. The stock preset drafts with DFlash2. The fork's tree-attention verification (--caddtree) is not ported. Read the engine's accept rate line beside the speed. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-df2-viterbi": {
+   "env": {
+    "STRATA_DF2_VITERBI": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

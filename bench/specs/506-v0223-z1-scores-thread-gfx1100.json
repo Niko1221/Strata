@@ -1,0 +1,28 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z Z1 (Xolotl docs/AMD_HIP.md, the upstream Strata scorer, MIT; already in v0.2.23: engine/src/kernels/cuda/qsa_select.cu): STRATA_SCORES_THREAD=1 runs the exact four-lanes-per-query block scorer of the prompt path on gfx1100 (gfx12 has it by default; gfx1100 only on request). Exact: bitwise the warp scorer's scores (ctest qsa_scores_gfx1100_parity --full, run it on the box first). The kernel only fires from 16385 live key blocks (idx_block 4: a prompt of about 65.5K tokens or more) and nq >= 64, so long100k and longdec128k (120000 tokens) are the cases; the lead's numbers are the AUTHORS' on one RX 7900 XTX (+10-13% at 131K prompt tokens, +22% at 240K; ours is the 131072 context, so 120K is the top). STRATA_SCORES_THREAD_TRACE=1 in the arm makes the engine print its one proof line. Proof: python tools/pancake/proof_check.py <this spec> plus-scores-thread <engine log>. Judge on the prompt tok/s of long100k and longdec128k (the read) and the base-late drift. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "long100k",
+  "longdec128k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-scores-thread": [
+   "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-scores-thread": {
+   "env": {
+    "STRATA_SCORES_THREAD": "1",
+    "STRATA_SCORES_THREAD_TRACE": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

@@ -1,0 +1,40 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Y Y4 (liedwardtw c6b7500f46, a config sweep, no code): on their ik2 engine prefill chunk 16384 with ctx 131072 read +7.3% over the daily 640K / 7168 pair, everything above chunk 16384 collapsed. Ours: the preset's --prefill auto is 8192 chunks (6144 on Windows); --prefill 4096 / 12288 and --prefill auto:16384 (auto takes chunks up to 16384) and 16384 with a smaller --max-context 65536 are the arms. Exact (a config pair): the prompt rate on edit and long64k is the number, with the 'prompt N tokens = ... read in X ms' lines; a chunk that does not fit the expert cache stops the start with 'a N-token prompt chunk does not fit' (read it: that arm is a refusal, not a loss). No proof key: the arm is a command-line value, its work-dir config shows it. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-prefill-4096": {
+   "args": {
+    "--prefill": "4096"
+   }
+  },
+  "plus-prefill-12288": {
+   "args": {
+    "--prefill": "12288"
+   }
+  },
+  "base-m1": {},
+  "plus-prefill-auto-16384": {
+   "args": {
+    "--prefill": "auto:16384"
+   }
+  },
+  "plus-prefill-auto-16384-ctx64k": {
+   "args": {
+    "--prefill": "auto:16384",
+    "--max-context": "65536"
+   }
+  },
+  "base-late": {}
+ }
+}

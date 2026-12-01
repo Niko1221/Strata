@@ -1,0 +1,50 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec32k"
+ ],
+ "reps": 5,
+ "note": "FINAL COMPARISON of the consolidated v0.2.23 branch (port/v0223-consolidated bcd8264dc, built in leads-test/conswt) on the box (PC session 2026-12-01, owner order): plain upstream v0.2.23 (leads-test/plain-v0223, T-1673) = the base arm, the consolidated build with every switch unset (must equal plain), each exact positive alone (STRATA_GR_DOWN_PF=2, T-1702; STRATA_PROMPT_TAIL + _W=64, T-1672 / T-1688; STRATA_ADAPT_SWAPS_AUTO, T-1669 / T-1688) and all three together; the cache switches run in the replay spec 600r. Run: abtest.py --tier confirm --block 3 --warmup 1 --outlier robust --reclaim-max 3 --reps 5. Judge on the clean rows; exactness by the parity ctests and the q600g gate.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "cons-unset": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "cons-gr-down-pf2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2"
+   }
+  },
+  "cons-prompt-tail": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata",
+   "env": {
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64"
+   }
+  },
+  "cons-swaps-auto": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata",
+   "env": {
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  },
+  "cons-all": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  }
+ }
+}

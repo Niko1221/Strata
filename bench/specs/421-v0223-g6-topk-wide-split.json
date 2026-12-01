@@ -1,0 +1,35 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Leads X2 and X7 (LEADS.md Part X), the decode top-k of the QSA select, both exact (identical ids; ctest qsa_scores_gfx1100_topk_split, qsa_topk_parity_wide_scan1 / 2). X2 STRATA_TOPK_SPLIT=1 (destroyor 2ddb4a58d3: on HIP the split over many CTAs runs for a window of 1-6 queries; author: verify window at 200K cells 27.03 -> 25.4 ms, gfx1100). X7 STRATA_TOPK_WIDE_SCAN=1 (tka3220: the wide kernel's digit by a parallel suffix scan, MI100 84 -> 51 us per call at 32K) and =2 (also 16 keys per thread in registers); the wide kernel runs past the register kernel's reach, i.e. long contexts (longdec64k). Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-topk-split": {
+   "env": {
+    "STRATA_TOPK_SPLIT": "1"
+   }
+  },
+  "plus-topk-wide-scan1": {
+   "env": {
+    "STRATA_TOPK_WIDE_SCAN": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-topk-wide-scan2": {
+   "env": {
+    "STRATA_TOPK_WIDE_SCAN": "2"
+   }
+  },
+  "base-late": {}
+ }
+}

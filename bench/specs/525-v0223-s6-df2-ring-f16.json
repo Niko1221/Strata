@@ -1,0 +1,42 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Single-run screen (rule 14) of STRATA_DF2_RING_F16=1, the fp16 K/V ring of the DFlash2 drafter (LEADS.md Part Z2 S6 rank 4): half the ring bytes the attention streams each block. The drafts can change slightly (K and V are rounded when stored), the output cannot (the target verifies every token): drift_check stays on and the rows must be byte-equal to base in the greedy cases; the signal is tokens per window (acceptance) and the drafter ms of STRATA_DECODE_TIMING at 32k and 64k context. The attention kernel parity (bitwise against an fp32 ring of the rounded values) is dflash2_attn_bench.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-df2-ring-f16": [
+   "strata dflash2: STRATA_DF2_RING_F16=1"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-df2-ring-f16": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DF2_RING_F16": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

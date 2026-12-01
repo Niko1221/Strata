@@ -1,0 +1,18 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": false,
+ "prefill": true,
+ "drift_check": true,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "arms": {
+  "base": {
+   "env": {
+    "STRATA_GR_DOWN_PF": "2"
+   }
+  }
+ },
+ "note": "Kernel-trace probe (PC session 2026-11-30, T-1702): one short request of the v0.2.23 preset under rocprofv3 --kernel-trace, with STRATA_GR_DOWN_PF=2; the kernel names of the two traces show whether the staged down projection with PF tiles in flight runs in the engine."
+}

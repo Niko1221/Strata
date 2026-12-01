@@ -1,0 +1,31 @@
+src/kernels/cuda/sampler.cu: default kernels IDENTICAL to 4e01e4e1e
+  kernel                                        instr   f64  vgpr  sgpr scratch spill
+  coupled_merge_kernel<0>                        1372   183    26    52       0     0
+  coupled_merge_kernel<1> [f32 clone]            1142     0    21    30       0     0
+  coupled_penalize_kernel                         175     0    11    22       0     0
+  coupled_stage_kernel                             81     0     7    17       0     0
+  sampler_kernel<0>                              1783   330    37    66       0     0
+  sampler_kernel<1> [f32 clone]                  1490     0    37    42       0     0
+  sampler_one_block_kernel<0,0>                  1550   182    25    48       0     0
+  sampler_one_block_kernel<0,1> [f32 clone]      1327     0    24    38       0     0
+  sampler_one_block_kernel<1,0>                  2471   182    59    48       0     0
+  sampler_one_block_kernel<1,1> [f32 clone]      2244     0    59    40       0     0
+  sampler_split_merge_kernel<0>                  1252   182    25    48       0     0
+  sampler_split_merge_kernel<1> [f32 clone]      1024     0    19    24       0     0
+  sampler_split_part_kernel                      4343     0   105    54       0     0
+  spec_draft_merge_kernel<0>                     1134    92    20    55       0     0
+  spec_draft_merge_kernel<1> [f32 clone]         1018     0    20    32       0     0
+  spec_verify_merge_kernel<0,0>                  2084   126    19    60       0     0
+  spec_verify_merge_kernel<0,1> [f32 clone]      1954     0    19    59       0     0
+  spec_verify_merge_kernel<1,0>                  2120   127    19    61       0     0
+  spec_verify_merge_kernel<1,1> [f32 clone]      1988     0    19    60       0     0
+  staged_split_merge_kernel<0>                   1354   182    30    41       0     0
+  staged_split_merge_kernel<1> [f32 clone]       1122     0    30    18       0     0
+  staged_split_part_kernel                       1915     0    80    19       0     0
+src/kernels/cuda/router_top10.cu: default kernels IDENTICAL to 4e01e4e1e
+  kernel                                        instr   f64  vgpr  sgpr scratch spill
+  router_top10_f32_kernel [f32 clone]             674     0    18    26       0     0
+  router_top10_fast_f32_kernel [f32 clone]        915     0    47    26       0     0
+  router_top10_fast_kernel<0>                    1108   145    47    49       0     0
+  router_top10_fast_kernel<1>                     959   102    47    48       0     0
+  router_top10_kernel                             740    55    23    48       0     0

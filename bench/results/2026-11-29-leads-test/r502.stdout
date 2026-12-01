@@ -1,0 +1,251 @@
+replay plan: synthetic multiturn (S: 10 turns 9K -> 20K with transient last messages, side requests that park it, dead-family one-shots, twin T)
+  29 requests: 12 agent turns, 17 side requests (4 decodes, 13 prefill probes, 0 of them repeat an earlier text); token counts: estimate, ~3.2 characters per token (FileNotFoundError: [Errno 2] No such file or directory: '<STRATA_DATA>/packs/iq2_xs/tokenizer/vocab.json')
+  conversation S: 10 turns, 9,000 -> 19,800 tokens
+  conversation T: 2 turns, 9,600 -> 10,900 tokens
+  side requests: 80-3,000 tokens, max_new 4-24
+  prompt tokens sent: 199,320 (agent 164,500, side 34,820); output cap total 532
+  sizing check (estimate, placeholder replies): max |built - recorded| = 33 tokens over 29 requests (0.0 s)
+
+    #   gap   kind   conv turn  prompt  built  max_new think  rec.reused rec.prompt_s rec.wall_s  note
+    0   1.0 agent     S    0    9000   9001      32 off          -          -          -  new conversation (cold)
+    1   1.0 probe    s0    0    2500   2500       4 off          -          -          -  
+    2   1.0 agent     S    1   10200  10233      32 off          -          -          -  
+    3   1.0 probe    s1    0    2500   2500       4 off          -          -          -  
+    4   1.0 probe    s2    0    3000   2999       4 off          -          -          -  
+    5   1.0 decode   s3    0      80     80      24 off          -          -          -  
+    6   1.0 agent     S    2   11400  11432      32 off          -          -          -  
+    7   1.0 probe    s4    0    2500   2500       4 off          -          -          -  
+    8   1.0 agent     S    3   12600  12633      32 off          -          -          -  
+    9   1.0 probe    s5    0    2500   2500       4 off          -          -          -  
+   10   1.0 probe    s6    0    3000   2999       4 off          -          -          -  
+   11   1.0 decode   s7    0      80     80      24 off          -          -          -  
+   12   1.0 agent     S    4   13800  13833      32 off          -          -          -  
+   13   1.0 probe    s8    0    2500   2500       4 off          -          -          -  
+   14   1.0 agent     S    5   15000  15033      32 off          -          -          -  
+   15   1.0 probe    s9    0    2500   2500       4 off          -          -          -  
+   16   1.0 probe   s10    0    3000   2999       4 off          -          -          -  
+   17   1.0 decode  s11    0      80     80      24 off          -          -          -  
+   18   1.0 agent     T    0    9600   9600      32 off          -          -          -  new conversation (cold)
+   19   1.0 agent     T    1   10900  10900      32 off          -          -          -  
+   20   1.0 agent     S    6   16200  16233      32 off          -          -          -  
+   21   1.0 probe   s12    0    2500   2499       4 off          -          -          -  
+   22   1.0 agent     S    7   17400  17432      32 off          -          -          -  
+   23   1.0 probe   s13    0    2500   2499       4 off          -          -          -  
+   24   1.0 probe   s14    0    3000   2999       4 off          -          -          -  
+   25   1.0 decode  s15    0      80     80      24 off          -          -          -  
+   26   1.0 agent     S    8   18600  18633      32 off          -          -          -  
+   27   1.0 probe   s16    0    2500   2499       4 off          -          -          -  
+   28   1.0 agent     S    9   19800  19833      32 off          -          -          -  
+
+  expected per arm (model: cold 0.41 ms/token >= 8K, 0.64 below, 90-110 tok/s decode): every agent turn warm 2.8 min, every interleaved agent turn cold 3.5 min (prompt time 43 vs 86 s; gaps 29 s, server start ~90 s)
+  expected total: 3 arm(s) x 1 rep(s) ~ 10 min (upper estimate)
+
+rep 0 arm base (attempt 0)
+STARTDIAG 2026-12-01T03:35:40 prev_run_s=NA gap_s=NA rd_sect=681378380 wr_sect=73345840 io_ticks_ms=510372 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=17143644 mlocked_kb=64 memavail_kb=59854624 nvme_temp_c=58 compact_stall_d=NA
+STARTLOAD 2026-12-01T03:36:28 loaded 33.02 GiB at 1.02 GiB/s rate=1.02
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 35.3 s (1.03 GiB/s; stopped; waited 9.1 s for the arena)
+  token count: the server counts -212 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/29] agent    S#0    8789 tok (plan   9000) reused      0 prompt   5.7 s ttft   5.8 s decode  68.6 tok/s wall   6.2 s []
+  [  2/29] side    s0#0    2378 tok (plan   2500) reused      0 prompt   2.4 s ttft   2.4 s decode  44.1 tok/s wall   2.5 s [parked 8820 (344 MiB)]
+  [  3/29] agent    S#1   10308 tok (plan  10200) reused   8820 prompt   2.0 s ttft   2.1 s decode  74.9 tok/s wall   2.5 s [parked 2381 (257 MiB); restored 8820 (live, 36 ms)]
+  [  4/29] side    s1#0    3502 tok (plan   2500) reused      0 prompt   2.6 s ttft   2.6 s decode  48.3 tok/s wall   2.7 s [parked 10339 (478 MiB)]
+  [  5/29] side    s2#0    2816 tok (plan   3000) reused      0 prompt   2.5 s ttft   2.6 s decode  80.5 tok/s wall   2.6 s [parked 3505 (272 MiB)]
+  [  6/29] side    s3#0      15 tok (plan     80) reused      0 prompt   0.2 s ttft   0.3 s decode  73.8 tok/s wall   0.6 s [parked 2819 (263 MiB)]
+  [  7/29] agent    S#2   11272 tok (plan  11400) reused   8782 prompt   2.4 s ttft   2.4 s decode  92.8 tok/s wall   2.8 s [parked 38 (225 MiB); spilled]
+  [  8/29] side    s4#0    2439 tok (plan   2500) reused      0 prompt   2.7 s ttft   2.7 s decode  58.0 tok/s wall   2.8 s [parked 11303 (491 MiB); spilled]
+  [  9/29] agent    S#3   12447 tok (plan  12600) reused   8782 prompt   3.1 s ttft   3.2 s decode 110.5 tok/s wall   3.4 s [parked 2442 (258 MiB); spilled]
+  [ 10/29] side    s5#0    3488 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  54.1 tok/s wall   3.1 s [parked 12478 (507 MiB); spilled]
+  [ 11/29] side    s6#0    2399 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  45.8 tok/s wall   2.5 s [parked 3491 (272 MiB)]
+  [ 12/29] side    s7#0      86 tok (plan     80) reused      0 prompt   0.6 s ttft   0.6 s decode  72.7 tok/s wall   1.0 s [parked 2402 (257 MiB); spilled]
+  [ 13/29] agent    S#4   13216 tok (plan  13800) reused   8782 prompt   2.8 s ttft   2.9 s decode 117.2 tok/s wall   3.1 s [parked 109 (226 MiB); spilled]
+  [ 14/29] side    s8#0    2761 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  60.2 tok/s wall   3.0 s [parked 13247 (517 MiB); spilled]
+  [ 15/29] agent    S#5   14537 tok (plan  15000) reused   8782 prompt   3.3 s ttft   3.3 s decode 135.8 tok/s wall   3.4 s [parked 2764 (262 MiB); spilled]
+  [ 16/29] side    s9#0    4279 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  59.3 tok/s wall   3.0 s [parked 14556 (535 MiB); spilled]
+  [ 17/29] side   s10#0    2812 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  45.9 tok/s wall   2.5 s [parked 4282 (283 MiB)]
+  [ 18/29] side   s11#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  46.1 tok/s wall   0.7 s [parked 2815 (263 MiB); spilled]
+  [ 19/29] agent    T#0    9397 tok (plan   9600) reused      0 prompt   4.1 s ttft   4.1 s decode  71.2 tok/s wall   4.6 s [parked 39 (225 MiB); spilled]
+  [ 20/29] agent    T#1   10951 tok (plan  10900) reused   9428 prompt   1.6 s ttft   1.7 s decode  99.4 tok/s wall   2.0 s []
+  [ 21/29] agent    S#6   15308 tok (plan  16200) reused   8782 prompt   3.7 s ttft   3.7 s decode 118.8 tok/s wall   3.9 s [parked 10982 (486 MiB); spilled]
+  [ 22/29] side   s12#0    3483 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  59.4 tok/s wall   3.2 s [parked 15326 (545 MiB); spilled]
+  [ 23/29] agent    S#7   16305 tok (plan  17400) reused   8782 prompt   3.7 s ttft   3.7 s decode 133.7 tok/s wall   3.9 s [parked 3486 (272 MiB); spilled]
+  [ 24/29] side   s13#0    4280 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  55.9 tok/s wall   3.2 s [parked 16323 (559 MiB)]
+  [ 25/29] side   s14#0    3022 tok (plan   3000) reused      0 prompt   2.9 s ttft   2.9 s decode  89.5 tok/s wall   2.9 s [parked 4283 (283 MiB); spilled]
+  [ 26/29] side   s15#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  54.0 tok/s wall   0.7 s [parked 3025 (266 MiB); spilled]
+  [ 27/29] agent    S#8   17374 tok (plan  18600) reused   8782 prompt   4.2 s ttft   4.2 s decode 126.1 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 28/29] side   s16#0    4849 tok (plan   2500) reused      0 prompt   3.5 s ttft   3.6 s decode  59.7 tok/s wall   3.6 s [parked 17391 (573 MiB); spilled]
+  [ 29/29] agent    S#9   17470 tok (plan  19800) reused   8782 prompt   3.9 s ttft   3.9 s decode 162.5 tok/s wall   4.0 s [parked 4852 (290 MiB); spilled]
+  PROOF base:   27 engine log line(s) match /conversation cache: parked \d+ tokens/
+  PROOF base:    1 engine log line(s) match /conversation cache: restored \d+ tokens/
+rep 0 base: prompt 78.5 s (agent 40.6), turn 84.6 s, cold re-reads 0 (0.0 s), min avail 17.01 GiB, peak RSS 40.18 GiB, foreign CPU 11%
+
+rep 0 arm plus-cache-stats (attempt 0)
+STARTDIAG 2026-12-01T03:38:29 prev_run_s=164 gap_s=169 rd_sect=766373324 wr_sect=87826472 io_ticks_ms=549632 d_rd_sect=84994944 d_wr_sect=14480632 d_io_ticks_ms=39260 cached_kb=17086732 mlocked_kb=64 memavail_kb=59851096 nvme_temp_c=51 compact_stall_d=0
+STARTLOAD 2026-12-01T03:39:19 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.23 37.2 s (0.97 GiB/s; stopped; waited 9.2 s for the arena)
+  token count: the server counts -212 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/29] agent    S#0    8789 tok (plan   9000) reused      0 prompt   5.7 s ttft   5.8 s decode  69.1 tok/s wall   6.2 s []
+  [  2/29] side    s0#0    2378 tok (plan   2500) reused      0 prompt   2.4 s ttft   2.4 s decode  44.4 tok/s wall   2.5 s [parked 8820 (344 MiB)]
+  [  3/29] agent    S#1   10308 tok (plan  10200) reused   8820 prompt   2.0 s ttft   2.0 s decode  78.0 tok/s wall   2.4 s [parked 2381 (257 MiB); restored 8820 (live, 37 ms)]
+  [  4/29] side    s1#0    3502 tok (plan   2500) reused      0 prompt   2.6 s ttft   2.6 s decode  46.7 tok/s wall   2.7 s [parked 10339 (478 MiB)]
+  [  5/29] side    s2#0    2816 tok (plan   3000) reused      0 prompt   2.5 s ttft   2.6 s decode  85.3 tok/s wall   2.6 s [parked 3505 (272 MiB)]
+  [  6/29] side    s3#0      15 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  74.7 tok/s wall   0.5 s [parked 2819 (263 MiB)]
+  [  7/29] agent    S#2   11273 tok (plan  11400) reused   8782 prompt   2.4 s ttft   2.5 s decode 125.9 tok/s wall   2.7 s [parked 38 (225 MiB); spilled]
+  [  8/29] side    s4#0    2439 tok (plan   2500) reused      0 prompt   2.7 s ttft   2.7 s decode  12.6 tok/s wall   3.0 s [parked 11304 (491 MiB); spilled]
+  [  9/29] agent    S#3   12453 tok (plan  12600) reused   8782 prompt   2.7 s ttft   2.7 s decode 120.5 tok/s wall   3.0 s [parked 2442 (258 MiB); spilled]
+  [ 10/29] side    s5#0    3480 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  59.8 tok/s wall   3.1 s [parked 12484 (507 MiB); spilled]
+  [ 11/29] side    s6#0    2400 tok (plan   3000) reused      0 prompt   2.3 s ttft   2.4 s decode  45.5 tok/s wall   2.4 s [parked 3483 (272 MiB)]
+  [ 12/29] side    s7#0      89 tok (plan     80) reused      0 prompt   0.6 s ttft   0.6 s decode  79.3 tok/s wall   0.9 s [parked 2403 (257 MiB); spilled]
+  [ 13/29] agent    S#4   13224 tok (plan  13800) reused   8782 prompt   2.8 s ttft   2.8 s decode 115.9 tok/s wall   3.1 s [parked 112 (226 MiB); spilled]
+  [ 14/29] side    s8#0    2756 tok (plan   2500) reused      0 prompt   2.8 s ttft   2.8 s decode  59.4 tok/s wall   2.8 s [parked 13255 (517 MiB); spilled]
+  [ 15/29] agent    S#5   14546 tok (plan  15000) reused   8782 prompt   3.3 s ttft   3.3 s decode 127.9 tok/s wall   3.5 s [parked 2759 (262 MiB); spilled]
+  [ 16/29] side    s9#0    4266 tok (plan   2500) reused      0 prompt   2.9 s ttft   3.0 s decode  60.2 tok/s wall   3.0 s [parked 14577 (535 MiB); spilled]
+  [ 17/29] side   s10#0    2812 tok (plan   3000) reused      0 prompt   2.2 s ttft   2.2 s decode  47.3 tok/s wall   2.3 s [parked 4269 (283 MiB)]
+  [ 18/29] side   s11#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  47.9 tok/s wall   0.7 s [parked 2815 (263 MiB); spilled]
+  [ 19/29] agent    T#0    9397 tok (plan   9600) reused      0 prompt   3.9 s ttft   3.9 s decode  71.9 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 20/29] agent    T#1   10933 tok (plan  10900) reused   9428 prompt   1.6 s ttft   1.7 s decode  69.6 tok/s wall   2.0 s []
+  [ 21/29] agent    S#6   15336 tok (plan  16200) reused   8782 prompt  14.3 s ttft  14.3 s decode 128.3 tok/s wall  14.6 s [parked 10959 (486 MiB); spilled]
+  [ 22/29] side   s12#0    3474 tok (plan   2500) reused      0 prompt  22.8 s ttft  22.8 s decode  60.0 tok/s wall  22.8 s [parked 15367 (546 MiB); spilled]
+  [ 23/29] agent    S#7   16325 tok (plan  17400) reused   8782 prompt   8.5 s ttft   8.6 s decode 133.6 tok/s wall   8.8 s [parked 3477 (272 MiB); spilled]
+  [ 24/29] side   s13#0    4266 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  88.1 tok/s wall   3.2 s [parked 16356 (559 MiB)]
+  [ 25/29] side   s14#0    3017 tok (plan   3000) reused      0 prompt   2.8 s ttft   2.8 s decode  89.3 tok/s wall   2.9 s [parked 4269 (283 MiB); spilled]
+  [ 26/29] side   s15#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  53.5 tok/s wall   0.7 s [parked 3020 (266 MiB); spilled]
+  [ 27/29] agent    S#8   17390 tok (plan  18600) reused   8782 prompt   4.4 s ttft   4.4 s decode 133.1 tok/s wall   4.6 s [parked 39 (225 MiB); spilled]
+  [ 28/29] side   s16#0    4827 tok (plan   2500) reused      0 prompt   3.5 s ttft   3.5 s decode  59.7 tok/s wall   3.6 s [parked 17421 (574 MiB); spilled]
+  [ 29/29] agent    S#9   17497 tok (plan  19800) reused   8782 prompt   3.9 s ttft   3.9 s decode 131.6 tok/s wall   4.1 s [parked 4830 (290 MiB); spilled]
+  PROOF plus-cache-stats:   27 engine log line(s) match /conversation cache: parked \d+ tokens.*\(\d+\.\d\d GB/s\)/
+  PROOF plus-cache-stats:    1 engine log line(s) match /conversation cache: restored \d+ tokens.*\(\d+\.\d\d GB/s\)/
+rep 0 plus-cache-stats: prompt 112.5 s (agent 55.6), turn 119.1 s, cold re-reads 0 (0.0 s), min avail 16.9 GiB, peak RSS 40.18 GiB, foreign CPU 11%  NOISY
+
+rep 0 arm plus-cache-stats (attempt 1)
+STARTDIAG 2026-12-01T03:41:57 prev_run_s=203 gap_s=208 rd_sect=851349132 wr_sect=102308064 io_ticks_ms=625697 d_rd_sect=84975808 d_wr_sect=14481592 d_io_ticks_ms=76065 cached_kb=17042192 mlocked_kb=64 memavail_kb=59833728 nvme_temp_c=59 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T03:43:07 loaded 33.02 GiB at 0.62 GiB/s rate=0.62
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.25 57.1 s (0.63 GiB/s; stopped; waited 9.0 s for the arena)
+  token count: the server counts -212 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/29] agent    S#0    8789 tok (plan   9000) reused      0 prompt   8.8 s ttft   8.8 s decode  61.1 tok/s wall   9.3 s []
+  [  2/29] side    s0#0    2378 tok (plan   2500) reused      0 prompt   3.3 s ttft   3.3 s decode  56.2 tok/s wall   3.4 s [parked 8820 (344 MiB)]
+  [  3/29] agent    S#1   10308 tok (plan  10200) reused   8820 prompt   2.0 s ttft   2.0 s decode  59.8 tok/s wall   2.5 s [parked 2381 (257 MiB); restored 8820 (live, 37 ms)]
+  [  4/29] side    s1#0    3502 tok (plan   2500) reused      0 prompt   3.7 s ttft   3.7 s decode  51.4 tok/s wall   3.7 s [parked 10339 (478 MiB)]
+  [  5/29] side    s2#0    2816 tok (plan   3000) reused      0 prompt   3.3 s ttft   3.3 s decode  80.2 tok/s wall   3.4 s [parked 3505 (272 MiB)]
+  [  6/29] side    s3#0      15 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  64.1 tok/s wall   0.6 s [parked 2819 (263 MiB)]
+  [  7/29] agent    S#2   11273 tok (plan  11400) reused   8782 prompt  24.1 s ttft  24.2 s decode 119.0 tok/s wall  24.3 s [parked 38 (225 MiB); spilled]
+  [  8/29] side    s4#0    2439 tok (plan   2500) reused      0 prompt   2.6 s ttft   2.6 s decode  48.3 tok/s wall   2.7 s [parked 11294 (490 MiB); spilled]
+  [  9/29] agent    S#3   12451 tok (plan  12600) reused   8782 prompt   2.8 s ttft   2.8 s decode 111.6 tok/s wall   2.9 s [parked 2442 (258 MiB); spilled]
+  [ 10/29] side    s5#0    3482 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  58.1 tok/s wall   3.1 s [parked 12469 (506 MiB); spilled]
+  [ 11/29] side    s6#0    2400 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  45.6 tok/s wall   2.5 s [parked 3485 (272 MiB)]
+  [ 12/29] side    s7#0      89 tok (plan     80) reused      0 prompt   0.6 s ttft   0.7 s decode  80.4 tok/s wall   0.9 s [parked 2403 (257 MiB); spilled]
+  [ 13/29] agent    S#4   13220 tok (plan  13800) reused   8782 prompt   2.8 s ttft   2.8 s decode  71.0 tok/s wall   2.9 s [parked 112 (226 MiB); spilled]
+  [ 14/29] side    s8#0    2758 tok (plan   2500) reused      0 prompt   3.3 s ttft   3.4 s decode  53.9 tok/s wall   3.4 s [parked 13223 (517 MiB); spilled]
+  [ 15/29] agent    S#5   14540 tok (plan  15000) reused   8782 prompt   3.3 s ttft   3.3 s decode 121.5 tok/s wall   3.4 s [parked 2761 (262 MiB); spilled]
+  [ 16/29] side    s9#0    4273 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  54.4 tok/s wall   3.0 s [parked 14557 (535 MiB); spilled]
+  [ 17/29] side   s10#0    2811 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  47.0 tok/s wall   2.5 s [parked 4276 (283 MiB)]
+  [ 18/29] side   s11#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  44.8 tok/s wall   0.7 s [parked 2814 (263 MiB); spilled]
+  [ 19/29] agent    T#0    9397 tok (plan   9600) reused      0 prompt   3.9 s ttft   3.9 s decode  76.0 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 20/29] agent    T#1   10951 tok (plan  10900) reused   9428 prompt   1.6 s ttft   1.7 s decode  86.1 tok/s wall   2.0 s []
+  [ 21/29] agent    S#6   15317 tok (plan  16200) reused   8782 prompt   3.4 s ttft   3.4 s decode 114.8 tok/s wall   3.5 s [parked 10982 (486 MiB); spilled]
+  [ 22/29] side   s12#0    3475 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  60.2 tok/s wall   3.2 s [parked 15334 (545 MiB); spilled]
+  [ 23/29] agent    S#7   16310 tok (plan  17400) reused   8782 prompt   3.9 s ttft   4.0 s decode 123.1 tok/s wall   4.1 s [parked 3478 (272 MiB); spilled]
+  [ 24/29] side   s13#0    4277 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  55.9 tok/s wall   3.2 s [parked 16327 (559 MiB)]
+  [ 25/29] side   s14#0    3021 tok (plan   3000) reused      0 prompt   2.9 s ttft   3.0 s decode  87.9 tok/s wall   3.0 s [parked 4280 (283 MiB); spilled]
+  [ 26/29] side   s15#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  45.2 tok/s wall   0.7 s [parked 3024 (266 MiB); spilled]
+  [ 27/29] agent    S#8   17386 tok (plan  18600) reused   8782 prompt   4.2 s ttft   4.2 s decode 120.4 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 28/29] side   s16#0    4837 tok (plan   2500) reused      0 prompt   3.5 s ttft   3.5 s decode  61.0 tok/s wall   3.6 s [parked 17403 (573 MiB); spilled]
+  [ 29/29] agent    S#9   17476 tok (plan  19800) reused   8782 prompt   4.1 s ttft   4.1 s decode 120.0 tok/s wall   4.2 s [parked 4840 (290 MiB); spilled]
+  PROOF plus-cache-stats:   27 engine log line(s) match /conversation cache: parked \d+ tokens.*\(\d+\.\d\d GB/s\)/
+  PROOF plus-cache-stats:    1 engine log line(s) match /conversation cache: restored \d+ tokens.*\(\d+\.\d\d GB/s\)/
+rep 0 plus-cache-stats: prompt 105.7 s (agent 64.8), turn 111.6 s, cold re-reads 0 (0.0 s), min avail 16.96 GiB, peak RSS 40.16 GiB, foreign CPU 11%  NOISY
+
+rep 0 arm base-m1 (attempt 0)
+STARTDIAG 2026-12-01T03:45:35 prev_run_s=214 gap_s=219 rd_sect=936267132 wr_sect=116787224 io_ticks_ms=711764 d_rd_sect=84918000 d_wr_sect=14479160 d_io_ticks_ms=86067 cached_kb=17147860 mlocked_kb=64 memavail_kb=59797676 nvme_temp_c=52 compact_stall_d=0
+STARTLOAD 2026-12-01T03:46:25 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.25 37.2 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  token count: the server counts -212 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/29] agent    S#0    8789 tok (plan   9000) reused      0 prompt   6.0 s ttft   6.0 s decode  69.1 tok/s wall   6.5 s []
+  [  2/29] side    s0#0    2378 tok (plan   2500) reused      0 prompt   2.2 s ttft   2.3 s decode  44.4 tok/s wall   2.3 s [parked 8820 (344 MiB)]
+  [  3/29] agent    S#1   10308 tok (plan  10200) reused   8820 prompt   1.9 s ttft   2.0 s decode  76.5 tok/s wall   2.4 s [parked 2381 (257 MiB); restored 8820 (live, 36 ms)]
+  [  4/29] side    s1#0    3502 tok (plan   2500) reused      0 prompt   2.6 s ttft   2.6 s decode  45.9 tok/s wall   2.7 s [parked 10339 (478 MiB)]
+  [  5/29] side    s2#0    2816 tok (plan   3000) reused      0 prompt   2.5 s ttft   2.6 s decode  79.5 tok/s wall   2.6 s [parked 3505 (272 MiB)]
+  [  6/29] side    s3#0      15 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  73.9 tok/s wall   0.6 s [parked 2819 (263 MiB)]
+  [  7/29] agent    S#2   11274 tok (plan  11400) reused   8782 prompt   2.4 s ttft   2.4 s decode 125.1 tok/s wall   2.7 s [parked 38 (225 MiB); spilled]
+  [  8/29] side    s4#0    2437 tok (plan   2500) reused      0 prompt   2.5 s ttft   2.5 s decode  58.1 tok/s wall   2.6 s [parked 11305 (491 MiB); spilled]
+  [  9/29] agent    S#3   12457 tok (plan  12600) reused   8782 prompt   2.7 s ttft   2.8 s decode 131.6 tok/s wall   3.0 s [parked 2440 (258 MiB); spilled]
+  [ 10/29] side    s5#0    3475 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  60.1 tok/s wall   3.0 s [parked 12488 (507 MiB); spilled]
+  [ 11/29] side    s6#0    2403 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  45.8 tok/s wall   2.5 s [parked 3478 (272 MiB)]
+  [ 12/29] side    s7#0      86 tok (plan     80) reused      0 prompt   0.6 s ttft   0.6 s decode  75.9 tok/s wall   0.9 s [parked 2406 (257 MiB); spilled]
+  [ 13/29] agent    S#4   13229 tok (plan  13800) reused   8782 prompt   2.9 s ttft   3.0 s decode 123.3 tok/s wall   3.2 s [parked 109 (226 MiB); spilled]
+  [ 14/29] side    s8#0    2756 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.1 s decode  59.4 tok/s wall   3.1 s [parked 13255 (517 MiB); spilled]
+  [ 15/29] agent    S#5   14555 tok (plan  15000) reused   8782 prompt   3.3 s ttft   3.3 s decode 120.9 tok/s wall   3.5 s [parked 2759 (262 MiB); spilled]
+  [ 16/29] side    s9#0    4256 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  59.6 tok/s wall   3.0 s [parked 14576 (535 MiB); spilled]
+  [ 17/29] side   s10#0    2814 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.4 s decode  47.0 tok/s wall   2.5 s [parked 4259 (282 MiB)]
+  [ 18/29] side   s11#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  41.8 tok/s wall   0.8 s [parked 2817 (263 MiB); spilled]
+  [ 19/29] agent    T#0    9397 tok (plan   9600) reused      0 prompt   3.9 s ttft   3.9 s decode  75.1 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 20/29] agent    T#1   10944 tok (plan  10900) reused   9428 prompt   1.6 s ttft   1.8 s decode  59.9 tok/s wall   2.2 s []
+  [ 21/29] agent    S#6   15325 tok (plan  16200) reused   8782 prompt  14.0 s ttft  14.0 s decode 121.0 tok/s wall  14.2 s [parked 10975 (486 MiB); spilled]
+  [ 22/29] side   s12#0    3476 tok (plan   2500) reused      0 prompt   9.7 s ttft   9.7 s decode  57.4 tok/s wall   9.8 s [parked 15346 (545 MiB); spilled]
+  [ 23/29] agent    S#7   16320 tok (plan  17400) reused   8782 prompt   3.7 s ttft   3.7 s decode 126.1 tok/s wall   3.9 s [parked 3479 (272 MiB); spilled]
+  [ 24/29] side   s13#0    4269 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  56.0 tok/s wall   3.2 s [parked 16341 (559 MiB)]
+  [ 25/29] side   s14#0    3020 tok (plan   3000) reused      0 prompt   2.9 s ttft   2.9 s decode  88.1 tok/s wall   3.0 s [parked 4272 (283 MiB); spilled]
+  [ 26/29] side   s15#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  40.3 tok/s wall   0.8 s [parked 3023 (266 MiB); spilled]
+  [ 27/29] agent    S#8   17393 tok (plan  18600) reused   8782 prompt   4.2 s ttft   4.2 s decode 143.8 tok/s wall   4.3 s [parked 39 (225 MiB); spilled]
+  [ 28/29] side   s16#0    4823 tok (plan   2500) reused      0 prompt   3.5 s ttft   3.5 s decode  60.8 tok/s wall   3.6 s [parked 17413 (573 MiB); spilled]
+  [ 29/29] agent    S#9   17490 tok (plan  19800) reused   8782 prompt   4.0 s ttft   4.1 s decode 139.1 tok/s wall   4.2 s [parked 4826 (290 MiB); spilled]
+  PROOF base-m1:    1 engine log line(s) match /conversation cache: restored \d+ tokens/
+rep 0 base-m1: prompt 94.8 s (agent 50.7), turn 101.1 s, cold re-reads 0 (0.0 s), min avail 16.98 GiB, peak RSS 40.18 GiB, foreign CPU 11%  NOISY
+
+rep 0 arm base-m1 (attempt 1)
+STARTDIAG 2026-12-01T03:48:45 prev_run_s=185 gap_s=190 rd_sect=1021246180 wr_sect=131268096 io_ticks_ms=769990 d_rd_sect=84979048 d_wr_sect=14480872 d_io_ticks_ms=58226 cached_kb=17212752 mlocked_kb=64 memavail_kb=59809340 nvme_temp_c=56 compact_stall_d=2
+STARTLOAD 2026-12-01T03:49:35 loaded 33.02 GiB at 0.97 GiB/s rate=0.97
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.27 37.2 s (0.98 GiB/s; stopped; waited 9.0 s for the arena)
+  token count: the server counts -212 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/29] agent    S#0    8789 tok (plan   9000) reused      0 prompt   5.7 s ttft   5.8 s decode  68.8 tok/s wall   6.2 s []
+  [  2/29] side    s0#0    2378 tok (plan   2500) reused      0 prompt   2.2 s ttft   2.3 s decode  47.6 tok/s wall   2.3 s [parked 8820 (344 MiB)]
+  [  3/29] agent    S#1   10308 tok (plan  10200) reused   8820 prompt   2.0 s ttft   2.0 s decode  79.6 tok/s wall   2.4 s [parked 2381 (257 MiB); restored 8820 (live, 36 ms)]
+  [  4/29] side    s1#0    3502 tok (plan   2500) reused      0 prompt   2.6 s ttft   2.6 s decode  44.7 tok/s wall   2.7 s [parked 10339 (478 MiB)]
+  [  5/29] side    s2#0    2816 tok (plan   3000) reused      0 prompt   2.5 s ttft   2.5 s decode  79.4 tok/s wall   2.6 s [parked 3505 (272 MiB)]
+  [  6/29] side    s3#0      15 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  74.8 tok/s wall   0.5 s [parked 2819 (263 MiB)]
+  [  7/29] agent    S#2   11271 tok (plan  11400) reused   8782 prompt   2.3 s ttft   2.3 s decode 104.1 tok/s wall   2.5 s [parked 38 (225 MiB); spilled]
+  [  8/29] side    s4#0    2440 tok (plan   2500) reused      0 prompt   2.8 s ttft   2.8 s decode  55.3 tok/s wall   2.8 s [parked 11289 (490 MiB); spilled]
+  [  9/29] agent    S#3   12449 tok (plan  12600) reused   8782 prompt   3.0 s ttft   3.0 s decode 128.5 tok/s wall   3.2 s [parked 2443 (258 MiB); spilled]
+  [ 10/29] side    s5#0    3485 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  59.3 tok/s wall   3.1 s [parked 12467 (506 MiB); spilled]
+  [ 11/29] side    s6#0    2400 tok (plan   3000) reused      0 prompt   2.4 s ttft   2.5 s decode  45.1 tok/s wall   2.5 s [parked 3488 (272 MiB)]
+  [ 12/29] side    s7#0      86 tok (plan     80) reused      0 prompt   0.6 s ttft   0.7 s decode  80.6 tok/s wall   0.9 s [parked 2403 (257 MiB); spilled]
+  [ 13/29] agent    S#4   13218 tok (plan  13800) reused   8782 prompt   3.0 s ttft   3.0 s decode 123.3 tok/s wall   3.1 s [parked 109 (226 MiB); spilled]
+  [ 14/29] side    s8#0    2761 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  59.5 tok/s wall   3.0 s [parked 13236 (517 MiB); spilled]
+  [ 15/29] agent    S#5   14546 tok (plan  15000) reused   8782 prompt   3.3 s ttft   3.3 s decode 128.1 tok/s wall   3.5 s [parked 2764 (262 MiB); spilled]
+  [ 16/29] side    s9#0    4270 tok (plan   2500) reused      0 prompt   3.0 s ttft   3.0 s decode  57.8 tok/s wall   3.0 s [parked 14564 (535 MiB); spilled]
+  [ 17/29] side   s10#0    2814 tok (plan   3000) reused      0 prompt   2.6 s ttft   2.7 s decode  45.8 tok/s wall   2.7 s [parked 4273 (283 MiB)]
+  [ 18/29] side   s11#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  50.0 tok/s wall   0.7 s [parked 2817 (263 MiB); spilled]
+  [ 19/29] agent    T#0    9397 tok (plan   9600) reused      0 prompt   4.0 s ttft   4.0 s decode  75.3 tok/s wall   4.4 s [parked 39 (225 MiB); spilled]
+  [ 20/29] agent    T#1   10951 tok (plan  10900) reused   9428 prompt   1.6 s ttft   1.7 s decode 112.3 tok/s wall   1.9 s []
+  [ 21/29] agent    S#6   15312 tok (plan  16200) reused   8782 prompt   3.3 s ttft   3.4 s decode 122.0 tok/s wall   3.5 s [parked 10982 (486 MiB); spilled]
+  [ 22/29] side   s12#0    3481 tok (plan   2500) reused      0 prompt   3.2 s ttft   3.2 s decode  56.6 tok/s wall   3.2 s [parked 15329 (545 MiB); spilled]
+  [ 23/29] agent    S#7   16311 tok (plan  17400) reused   8782 prompt   3.8 s ttft   3.8 s decode 116.2 tok/s wall   4.0 s [parked 3484 (272 MiB); spilled]
+  [ 24/29] side   s13#0    4276 tok (plan   2500) reused      0 prompt   3.1 s ttft   3.1 s decode  60.0 tok/s wall   3.2 s [parked 16328 (559 MiB)]
+  [ 25/29] side   s14#0    3021 tok (plan   3000) reused      0 prompt   2.9 s ttft   2.9 s decode  88.1 tok/s wall   2.9 s [parked 4279 (283 MiB); spilled]
+  [ 26/29] side   s15#0      16 tok (plan     80) reused      0 prompt   0.2 s ttft   0.2 s decode  48.7 tok/s wall   0.7 s [parked 3024 (266 MiB); spilled]
+  [ 27/29] agent    S#8   17391 tok (plan  18600) reused   8782 prompt   4.3 s ttft   4.3 s decode 117.3 tok/s wall   4.5 s [parked 39 (225 MiB); spilled]
+  [ 28/29] side   s16#0    4827 tok (plan   2500) reused      0 prompt   3.5 s ttft   3.5 s decode  61.2 tok/s wall   3.6 s [parked 17408 (573 MiB); spilled]
+  [ 29/29] agent    S#9   17484 tok (plan  19800) reused   8782 prompt   3.9 s ttft   3.9 s decode  78.2 tok/s wall   4.3 s [parked 4830 (290 MiB); spilled]
+  PROOF base-m1:    1 engine log line(s) match /conversation cache: restored \d+ tokens/
+rep 0 base-m1: prompt 78.2 s (agent 40.2), turn 84.0 s, cold re-reads 0 (0.0 s), min avail 16.98 GiB, peak RSS 40.18 GiB, foreign CPU 12%  NOISY
+
+per arm run (prompt time = the server's prompt_ms, restores included)
+  arm                    rep prompt_s  agent_s  side_s  turn_s  cold re-reads (s)  first(s)   parked/restored  skip-park  min avail GiB  peak RSS GiB  budget
+  base                     0     78.5     40.6    37.9    84.6    0 (   0.0)   2 (9.8)     27/1             0         17.0          40.2   5888 MiB / 4 slots (auto)
+  plus-cache-stats         0    105.7     64.8    40.8   111.6    0 (   0.0)   2 (12.7)     27/1             0         17.0          40.2   5888 MiB / 4 slots (auto)  NOISY
+  base-m1                  0     78.2     40.2    38.0    84.0    0 (   0.0)   2 (9.7)     27/1             0         17.0          40.2   5888 MiB / 4 slots (auto)  NOISY
+
+verdict vs base (total prompt time; paired by rep, 95% interval when reps >= 2)
+  plus-cache-stats         +27.2 s (+34.6%) prompt time, turn time +27.0 s, cold re-reads 0 vs 0  (one rep: deltas only)
+  base-m1                   -0.3 s ( -0.4%) prompt time, turn time -0.6 s, cold re-reads 0 vs 0  (one rep: deltas only)
+PROOF base rep 0: 27 line(s) /conversation cache: parked \d+ tokens/
+PROOF base rep 0: 1 line(s) /conversation cache: restored \d+ tokens/
+PROOF plus-cache-stats rep 0: 27 line(s) /conversation cache: parked \d+ tokens.*\(\d+\.\d\d GB/s\)/
+PROOF plus-cache-stats rep 0: 1 line(s) /conversation cache: restored \d+ tokens.*\(\d+\.\d\d GB/s\)/
+PROOF base-m1 rep 0: 1 line(s) /conversation cache: restored \d+ tokens/
+REPLAY_DONE rc=0

@@ -1,0 +1,35 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Leads X1 and X9 (LEADS.md Part X, fork scan run 8), prefill side, both exact. X1 STRATA_PF_PREFETCH=N (tka3220: staged prefill chunks copy each layer's likely experts, most used by --expert-profile, ahead under the attention half; the author saw +14 / +15 / +16 / +11% prompt at 1.1K / 2K / 4K / 6K, MI100 PCIe 3; N = 64 and 128 are two arms of the one flag; STRATA_PF_PREFETCH_DIV scales N down at short chunks). X9 STRATA_PF_DEQSIDE=1 (bsorensen110: HIP prefill dequant on a side stream, double buffered; never run on HIP by the author, so read the engine log for a dequant-side line and run ctest gemm_dequant_side_parity first). Judge prompt tok/s of edit and long64k; decode is not touched. Needs the stock preset's --expert-profile. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g6), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-pf-prefetch-64": {
+   "env": {
+    "STRATA_PF_PREFETCH": "64"
+   }
+  },
+  "plus-pf-prefetch-128": {
+   "env": {
+    "STRATA_PF_PREFETCH": "128"
+   }
+  },
+  "base-m1": {},
+  "plus-pf-deqside": {
+   "env": {
+    "STRATA_PF_DEQSIDE": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

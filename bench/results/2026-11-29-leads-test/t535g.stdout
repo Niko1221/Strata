@@ -1,0 +1,36 @@
+  WARNING: only 19 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+plain: starting server (attempt 1)
+STARTDIAG 2026-12-01T20:12:22 prev_run_s=NA gap_s=NA rd_sect=27592188540 wr_sect=1281825928 io_ticks_ms=18579550 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=19774300 mlocked_kb=64 memavail_kb=59413948 nvme_temp_c=62 compact_stall_d=NA
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.53 71.3 s (0.51 GiB/s; eof; waited 19.1 s for the arena)
+STARTLOAD 2026-12-01T20:14:01 loaded 33.02 GiB at 0.46 GiB/s rate=0.46
+  plain rep 1/2: 18/18 ok, 33 s
+  plain rep 2/2: 18/18 ok, 22 s
+  WARNING: only 14 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+plus-ecap0-from5: starting server (attempt 1)
+STARTDIAG 2026-12-01T20:15:09 prev_run_s=162 gap_s=167 rd_sect=27674940804 wr_sect=1281832184 io_ticks_ms=18651899 d_rd_sect=82752264 d_wr_sect=6256 d_io_ticks_ms=72349 cached_kb=16920840 mlocked_kb=64 memavail_kb=59456808 nvme_temp_c=60 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T20:16:51 loaded 33.02 GiB at 0.44 GiB/s rate=0.44
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 79.3 s (0.46 GiB/s; stopped; waited 17.7 s for the arena)
+  plus-ecap0-from5 rep 1/2: 18/18 ok, 26 s
+  plus-ecap0-from5 rep 2/2: 18/18 ok, 20 s
+  WARNING: only 13 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+plus-mtp-lookup12-ecap0-from9: starting server (attempt 1)
+STARTDIAG 2026-12-01T20:17:48 prev_run_s=154 gap_s=159 rd_sect=27757594820 wr_sect=1281832984 io_ticks_ms=18729398 d_rd_sect=82654016 d_wr_sect=800 d_io_ticks_ms=77499 cached_kb=16922548 mlocked_kb=64 memavail_kb=59444268 nvme_temp_c=62 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T20:19:02 loaded 33.02 GiB at 0.62 GiB/s rate=0.62
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 56.6 s (0.64 GiB/s; stopped; waited 14.0 s for the arena)
+  plus-mtp-lookup12-ecap0-from9 rep 1/2: 18/18 ok, 27 s
+  plus-mtp-lookup12-ecap0-from9 rep 2/2: 18/18 ok, 23 s
+
+arm                     runs     success (95% Wilson) tool valid t_success med s/success  vs base
+plain                     36 100.0% [90.4, 100.0]     100.0%          1.5s      1.5s
+                       time-AUC 0.683 (horizon 5 s; success within 25% / 50% / 75% / 100% of it: 33.3% / 91.7% / 97.2% / 100.0%)
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-ecap0-from5          36 100.0% [90.4, 100.0]     100.0%          1.4s      1.3s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.733 (horizon 5 s; success within 25% / 50% / 75% / 100% of it: 30.6% / 100.0% / 100.0% / 100.0%)  vs base +0.050 [-0.004, +0.116]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-mtp-lookup12-ecap0-from9    36 100.0% [90.4, 100.0]     100.0%          1.5s      1.4s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.713 (horizon 5 s; success within 25% / 50% / 75% / 100% of it: 36.1% / 97.2% / 100.0% / 100.0%)  vs base +0.030 [-0.020, +0.091]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+verdict: success non-inferior within 5 pts, tool-call validity within 3 pts; paired by task, bootstrap over tasks and repetitions

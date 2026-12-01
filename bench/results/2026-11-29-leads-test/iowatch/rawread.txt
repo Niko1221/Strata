@@ -1,0 +1,78 @@
+Tue Dec  1 03:00:40 PM EET 2026
+readahead 128 temp_mC 57850
+== pack gguf, direct, 3 offsets x 4 repeats (order: off1 off2 off3 per repeat)
+15:00:43 pack skip=100 498 MB/s (2.16 s) temp_mC=54850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 2.14889 s, 500 MB
+15:00:45 pack skip=1100 523 MB/s (2.05 s) temp_mC=54850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 2.04847 s, 524 MB
+15:00:45 pack skip=2100 3793 MB/s (0.28 s) temp_mC=53850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.276908 s, 3.9 G
+15:00:45 pack skip=100 3496 MB/s (0.31 s) temp_mC=52850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.30089 s, 3.6 GB
+15:00:46 pack skip=1100 3706 MB/s (0.29 s) temp_mC=53850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.283165 s, 3.8 G
+15:00:46 pack skip=2100 3796 MB/s (0.28 s) temp_mC=55850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.276611 s, 3.9 G
+15:00:46 pack skip=100 3513 MB/s (0.31 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.299224 s, 3.6 G
+15:00:46 pack skip=1100 3607 MB/s (0.30 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.291417 s, 3.7 G
+15:00:47 pack skip=2100 3771 MB/s (0.28 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.278806 s, 3.9 G
+15:00:47 pack skip=100 3519 MB/s (0.31 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.299004 s, 3.6 G
+15:00:48 pack skip=1100 3705 MB/s (0.29 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.283488 s, 3.8 G
+15:00:48 pack skip=2100 3807 MB/s (0.28 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.275351 s, 3.9 G
+== second file (Qwen3.6 22 GB, same disk), direct
+15:00:50 q36 skip=100 508 MB/s (2.11 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 2.10632 s, 510 MB
+15:00:52 q36 skip=600 501 MB/s (2.14 s) temp_mC=55850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 2.13535 s, 503 MB
+15:00:55 q36 skip=1100 334 MB/s (3.21 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 3.20389 s, 335 MB
+15:00:56 q36 skip=100 3745 MB/s (0.29 s) temp_mC=55850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.280378 s, 3.8 G
+15:00:56 q36 skip=600 3897 MB/s (0.28 s) temp_mC=53850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.269204 s, 4.0 G
+15:00:56 q36 skip=1100 3919 MB/s (0.27 s) temp_mC=55850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.267414 s, 4.0 G
+15:00:57 q36 skip=100 3702 MB/s (0.29 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.283578 s, 3.8 G
+15:00:57 q36 skip=600 3670 MB/s (0.29 s) temp_mC=56850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.286425 s, 3.8 G
+15:00:57 q36 skip=1100 3934 MB/s (0.27 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.266822 s, 4.0 G
+15:00:58 q36 skip=100 3707 MB/s (0.29 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.283818 s, 3.8 G
+15:00:58 q36 skip=600 3951 MB/s (0.27 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.265915 s, 4.1 G
+15:00:58 q36 skip=1100 3862 MB/s (0.28 s) temp_mC=57850 1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.271715 s, 4.0 G
+== buffered 2 GiB read of the pack (page-cache path), no iflag
+15:00:59 buffered skip=2190 3884 MB/s (0.55 s) 2147483648 bytes (2.1 GB, 2.0 GiB) copied, 0.546273 s, 3.9 G
+== second buffered 2 GiB read, other offset
+15:01:00 buffered skip=1700 1683 MB/s (1.28 s)
+== sysfs
+nvme0/model: KINGSTON SNVS2000G                      
+nvme0/state: live
+nvme0/queue_count: 9
+nvme0/numa_node: -1
+nvme0/address: 0000:22:00.0
+nvme0/transport: pcie
+nvme0/serial: 50026B77844ABDFE    
+nvme0/firmware_rev: S8442105
+address
+cntlid
+cntrltype
+dctype
+dev
+device
+firmware_rev
+hmb
+hwmon0
+kato
+model
+ng0n1
+numa_node
+nvme0n1
+passthru_err_log_enabled
+power
+queue_count
+quirks
+rescan_controller
+reset_controller
+serial
+sqsize
+state
+subsysnqn
+subsystem
+transport
+uevent
+temp1_alarm 0
+temp1_crit 89850
+temp1_input 54850
+temp1_label Composite
+temp1_max 84850
+temp1_min -273150
+255
+128
+0
+RAWREAD_DONE

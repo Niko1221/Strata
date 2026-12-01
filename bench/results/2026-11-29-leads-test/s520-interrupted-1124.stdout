@@ -1,0 +1,19 @@
+case longdec32k: 102473 chars, sha1 378b3e8c2bbb, target 32000 tokens (a unique run line is prepended to every request)
+case longdec64k: 204873 chars, sha1 9c3c90f0e7a7, target 64000 tokens (a unique run line is prepended to every request)
+STARTDIAG 2026-12-01T11:19:07 prev_run_s=NA gap_s=NA rd_sect=11317810028 wr_sect=1241165800 io_ticks_ms=7962996 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=20713956 mlocked_kb=64 memavail_kb=59690696 nvme_temp_c=47 compact_stall_d=NA
+STARTLOAD 2026-12-01T11:19:56 loaded 33.02 GiB at 1.01 GiB/s rate=1.01
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 36.1 s (1.01 GiB/s; stopped; waited 9.1 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+  longdec64k: 65214 prompt tokens by count_tokens (target 64000)
+rep 0 warmup               edit 69.5 edit 113.1 longdec32k 54.7/2111p 31411t longdec64k 77.4/2687p 65199t short 77.5 short 100.2  foreign CPU 12% [('localsearch-3', 33), ('chrome', 4), ('systemd', 1)]  gpu 2045/1249 MHz 61C 178W gtt 127M cpu 2743MHz 76C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+SETTLE 20 after a 133 s run
+STARTDIAG 2026-12-01T11:21:46 prev_run_s=133 gap_s=158 rd_sect=11403779124 wr_sect=1241166576 io_ticks_ms=7997986 d_rd_sect=85969096 d_wr_sect=776 d_io_ticks_ms=34990 cached_kb=17379320 mlocked_kb=64 memavail_kb=59700344 nvme_temp_c=48 compact_stall_d=0
+STARTLOAD 2026-12-01T11:22:36 loaded 33.02 GiB at 0.95 GiB/s rate=0.95
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.4 s (0.97 GiB/s; stopped; waited 9.0 s for the arena)
+  longdec32k: 31426 prompt tokens by count_tokens (target 32000)
+  longdec64k: 65214 prompt tokens by count_tokens (target 64000)
+rep 0 base                 edit 69.2 edit 121.8 longdec32k 58.6/2116p 31411t longdec64k 81.7/2669p 65199t short 85.5 short 90.6  foreign CPU 13% [('kcompactd0', 32), ('localsearch-3', 10), ('kworker/0:0-events', 4)]  gpu 2044/1249 MHz 61C 177W gtt 127M cpu 2836MHz 78C igpu 0%/vcn 0% fclk 0  NOISY -> repeat
+SETTLE 20 after a 134 s run
+STARTDIAG 2026-12-01T11:24:25 prev_run_s=134 gap_s=159 rd_sect=11489711012 wr_sect=1241167472 io_ticks_ms=8034456 d_rd_sect=85931888 d_wr_sect=896 d_io_ticks_ms=36470 cached_kb=17353772 mlocked_kb=64 memavail_kb=59667348 nvme_temp_c=48 compact_stall_d=0
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 0.00 0.0 s: the engine was ready or gone before its arena was pinned
+SCREEN_DONE rc=124 prefill-min=1900

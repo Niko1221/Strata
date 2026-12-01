@@ -1,0 +1,84 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "[TRIMMED 2026-12-01: base-m1 dropped, base + base-late bracket] LEADS.md Part Z2 S6 (technique survey, rank 1): the prompt-lookup / suffix candidates beside the DFlash2 drafter on the edit workload. The tree already has the machinery with DFlash2 (generate.cpp: `--lookup-max-t N` windows, clamped to the drafter's 8 rows by `dflash2_lookup_cap`; `--suffix-draft N`, default 3, the suffix-automaton drafts; a long suffix match defers the next round's DFlash2 draft, `spec::df2_lookup_skip_min`, `window_rule.hpp`), but `default_lookup_max_t` returns 0 under DFlash2 (lookup_default.hpp) and the lookup default was taken out of the shipped presets on 2026-11-21 (T-1020), so no DFlash2 screen of it exists: the +8.8 +-6.8 percent edit gain of T-126 / T-127 and pr-nv2's +11..14 percent on rewrites were measured with MTP. Lossless (the target verifies every drafted token; a longer window costs verify rows, a shorter one costs acceptance). Arms: lookup windows up to 8 rows, suffix drafting off (0), a longer suffix match (6), and lookup 8 with suffix 6. STRATA_DECODE_TIMING=1 in every arm gives tokens per window and the draft / verify ms split per request; edit is the case that decides, short and longdec32k / longdec64k must not lose. Proof: python tools/pancake/proof_check.py <this spec> <arm> <engine log> (the `strata decode timing:` line). No engine change. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2-3 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "short",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "base": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-lookup-max-t-8": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-suffix-draft-0": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-suffix-draft-6": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-lookup-8-suffix-6": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "base-late": [
+   "strata decode timing: \\d+ windows"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-lookup-max-t-8": {
+   "args": {
+    "--lookup-max-t": "8"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-suffix-draft-0": {
+   "args": {
+    "--suffix-draft": "0"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-suffix-draft-6": {
+   "args": {
+    "--suffix-draft": "6"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-lookup-8-suffix-6": {
+   "args": {
+    "--lookup-max-t": "8",
+    "--suffix-draft": "6"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

@@ -245,12 +245,34 @@ Licence: MIT, like upstream (`LICENSE`: Copyright (c) 2026 Niko1221 and the Stra
 - **nicejunjie** (Junjie Li) and the Strata-rdna3 contributors: the RDNA3 wave32 kernels (`RDNA_Q6K`, `GR_RDNA*`, `RDNA_MMVQ_WAVE`,
   `COMBINE_CPU`, `WAIT_FUSE`, `ROUTE_PUBLISH`); commits are listed in README-PANCAKE.md section 5.
 - **jmnargi** (Strata-V100, MIT; upstream PR 3545): the verify-window expert cap that `STRATA_VERIFY_ECAP` adapts.
+- **sangharshadhyeta** (Strata-HotRod, MIT; commits `8423fd685`, `5e13e762c`, `cb59a8130`): the idea of `STRATA_MTP_SLOTS` (a few of the drafter's experts in VRAM, the rest read exactly from pinned host memory); written fresh on v0.2.23, no code copied.
+- **hcharbonnier** (radiance-rdna3, Apache-2.0; PR 496 and commit `4d68a01a0`): the ideas of `STRATA_QSA_SKIP_SHORT` (skip the QSA indexer launches below the exactness bound) and the FP16 GDN snapshot state behind `STRATA_SNAP_STATE_F16` / `STRATA_SNAP_STATE_F16_DISK`; written fresh, no code copied.
 - **miskahm** (upstream commit `7984688e3`): the gfx1100 hipBLASLt 100401 table.
+- **tka3220** (Strata-MI100, MIT, commit `5fe026bf88`): the prefill expert copy-ahead behind `STRATA_PF_PREFETCH`, the many-block
+  argmax + top-probability pick behind `STRATA_DRAFT_PICK` / `STRATA_VERIFY_PICK`, the LDS GDN a/b projection behind
+  `STRATA_GDN_AB_LDS` and the suffix-scan top-k digit behind `STRATA_TOPK_WIDE_SCAN` (code ported by hand onto v0.2.23; LEADS.md Part X X1, X4, X6, X7).
+- **destroyor** (Strata, MIT, commit `2ddb4a58d3`): `STRATA_TOPK_SPLIT` on HIP (the split top-k compiled for gfx11; LEADS.md Part X X2).
+- **unimatrix099** (Strata, MIT, commits `a96600d40f`, `cfcab9f32e`): the HIP kernels of `STRATA_SELECT_LONG` (decode scorer, split pick,
+  fused select; LEADS.md Part X X3).
+- **bsorensen110** (Strata, MIT, commits `f259e0a6f3`, `29a79c756f`, `5a215b678d`, `6b15173569`): `STRATA_PF_DEQSIDE` (the HIP gate),
+  `STRATA_ATTN_MERGE_U` and `STRATA_ATTN_LANECELL_BATCH` (code), and the 128-cell decode chunk behind `STRATA_ATTN_CHUNK_WIDTH` (the idea,
+  rewritten onto v0.2.23's attention kernels; LEADS.md Part X X9, X15).
+- **havok2-htwo** (Xananthium/Strata-Concurrent, MIT, commit `88f62d4cf5`): `STRATA_GR_DOWN_PF` (LEADS.md Part X X19).
+- **Andgihat** (Strata-Extended, MIT, commit `2f7fc48aa4`): the Viterbi candidate selector behind `STRATA_DF2_VITERBI` (LEADS.md Part X X20; the
+  tree-attention verification of the same fork is not ported).
 - **bramvanoploo** (strata-performance-setup, MIT): the list of host settings behind `host_tune.sh` (no code copied).
 - **jesdga95** (basalt, MIT), **merbanan** (upstream PRs 4040, 4039) and Niko1221's commits `9d3c8c366`, `03627326d`: the grammar path,
   the 16-row windows and `--lookup-max-t`, ported onto `updated-strata-rdna3`.
+- **warpfront** (hipfire, Apache-2.0, `notices/HIPFIRE-APACHE-2.0.txt`): the n-gram copy lane behind `STRATA_LOOKUP_COPYLANE` (`engine/include/strata/spec/copy_lane.hpp` and its test, ported from the pancake work line; LEADS.md Part P L1) and the prompt-shape idea behind `STRATA_PROMPT_NL_NORMALIZE` (idea only).
+- **Xananthium** (Strata-Concurrent, MIT): `STRATA_MSG_CKPT_TAIL` (message_cut, f86b18302c). **ElXreno** (MIT): the resident-copy huge-page idea behind `STRATA_RESIDENT_THP` (2ec8d23b87) and the window-graph / batch-MTP row fixes (20e3ea4b79, 88cfc12d67). **QuinnData** (MIT): `STRATA_DRAFT_AHEAD`, `STRATA_CACHE_DIVERGE`, `STRATA_PARK_BOUNCE` (80aa020223). **tka3220** (Strata-MI100, MIT): `STRATA_PARK_NOFILL` and the idea of `STRATA_NO_PCIE_PASS` (5fe026bf88). **TwoAnts** (MIT): the traffic-class table behind `STRATA_CLASS_POLICY` (ab6e6edfe8). **Altena-Works** (exstrata, MIT): `STRATA_DENSE_ARENA` (8e8c162d01). **Andgihat** (Strata-Extended, MIT): the blocking foresight take behind `STRATA_FS_TAKE_BLOCK` (e6fb5aa770). **KhaledElzarw** (strata-qwen3.8-flash, MIT): the code / tool-call draft vocabulary, `terminal/data/draft_vocab_en_code.bin` and `terminal/tools/vocab_corpus.py` (b81206d6b9). **Damir Lukina** (D.L. AI - Strata, MIT with attribution requirement): the q36 argmax and `--hybrid-rows` fixes (d5ba8b3333). **bsorensen110** (MIT): the `gr_write_norm_rs` sum-order and HIP FP-contraction fixes (c0d54e3aa3, ce16a1c5f2). **chynggi** (MIT): the idle-unload thread fix and the tokenizer merge keys (b72271d574, 44e9c53f97). LEADS.md Part X lists each commit.
 - **pancake-strata** (rocktboy1982): the pool phase fusion, the per-row ECAP form and its window gate, the learned profile, the tuned
   flags, flag_diag, the status page, the host scripts, the build script and the measurements.
+- **sangharshadhyeta** (Strata-HotRod, MIT, commit `fd41f7174`): the idea of `STRATA_PROMPT_TAIL`, written fresh on v0.2.23.
+- **Xananthium** (Strata-Concurrent, MIT, commits `f86b18302c`, `88f62d4cf5` via havok2-htwo): `STRATA_MSG_CKPT_TAIL` (message_cut) and `STRATA_GR_DOWN_PF`.
+- **QuinnData** (MIT, commit `33f58886e8`): `STRATA_CACHE_DIVERGE`.
+- **KhaledElzarw** (strata-qwen3.8-flash, MIT, commit `b81206d6b9`): the code / tool-call draft vocabulary, `terminal/data/draft_vocab_en_code.bin` and `terminal/tools/vocab_corpus.py`.
+- **bsorensen110** (MIT, commit `41a7a00ac0`): the idea of `STRATA_CPU_REDUCE_MISS`. **tka3220** (Strata-MI100, MIT, commit `5fe026bf88`): the idea behind `gemv_variant_bench`. **ILG2021** (MIT, commit `3f2818332f`): `STRATA_Q36_REQUANT_DOWN`.
+- **liedwardtw** (MIT, commits `8d05f651cc`, `74fd8f4b00`, `30017d88e3`): the ideas of `STRATA_SNAPSHOT_PIN`, `STRATA_CACHE_STATS` and `STRATA_INK_DSPARK`; no code copied.
 
 The work line credits every other project it studied or took from (Strata forks, upstream pull requests, papers) in section 9 of the
 [`port/rdna3-decode` README](https://github.com/rocktboy1982/pancake-strata/blob/port/rdna3-decode/README.md) and in [LEADS.md](LEADS.md).

@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part X X16 (bsorensen110 41a7a00ac0): STRATA_CPU_REDUCE_MISS=1. In a decode window of 2 to 8 tokens with CPU experts, the host sums each token's CPU rows (router-weighted, one [token][n_embd] sum, include/strata/core/xr_reduce.hpp) after the pool returns; the combine kernel adds the GPU's rows in order, then the sum, then the shared expert. The GPU wait for the host sum is BOUNDED (STRATA_CPU_REDUCE_WAIT_MS, default 50 ms of GPU clocks): on a miss the kernel combines from the raw CPU rows, counts it, and the engine logs 'the host sum did not reach the GPU' at the next window: a missing sum never hangs and never changes a value. Not bitwise: the CPU rows are added as one weighted sum, equal to the plain combine within float rounding (ctest xr_reduce_test, native_moe_cpu_sum_test); text may differ run to run on this model anyway (AGENTS.md rule 6). It does not need STRATA_PCIE_BALANCE (the lead does) and is not taken with it, with STRATA_COMBINE_CPU, STRATA_VERIFY_DEVICE_HITS, a device plan or all-resident windows (those windows keep the plain combine). Expected gain: 0.3 percent by the lead's reading (the host spin was the risk); the arm must at least equal base. Proof: python tools/pancake/proof_check.py <this spec> plus-cpu-reduce-miss <engine log>: the first line is printed once the first window with CPU rows ran; a log line 'did not reach the GPU' means the cap fired (read how often: more than a few windows in a run means the cap is too tight or the host is stalled). Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-cpu-reduce-miss": [
+   "STRATA_CPU_REDUCE_MISS=1: the CPU rows of a window are reduced on the host"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-cpu-reduce-miss": {
+   "env": {
+    "STRATA_CPU_REDUCE_MISS": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

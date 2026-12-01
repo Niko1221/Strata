@@ -1,0 +1,30 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G2 part A (decode attention schedule; BITWISE by qsa_merge_daily_parity chunk kernel 4 and the _split_grid / _split_occ ctests). STRATA_ATTN_SPLIT_OCC (O9 / Part V #13: split target = workgroups resident at once) and STRATA_QSA_SPLIT_GRID=168 (O9 base: about 168 workgroups, 2 per CU of the 84-CU RX 7900 XT). The qsa_merge_daily_parity --bench-split harness gives the kernel-level BAB first. Decode-heavy cases matter (longdec64k). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g2; spec number provisional, renumber at merge), not run. [Rescreen run 2 of plus-qsa-split-grid-168 (screen run 1 s370: edit +3.1 short +1.5 by the harness table); order base, arm, base, arm again, base (position balanced). PC session 2026-11-29.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-qsa-split-grid-168": {
+   "env": {
+    "STRATA_QSA_SPLIT_GRID": "168"
+   }
+  },
+  "base-m1": {},
+  "plus-qsa-split-grid-168-r": {
+   "env": {
+    "STRATA_QSA_SPLIT_GRID": "168"
+   }
+  },
+  "base-late": {}
+ }
+}

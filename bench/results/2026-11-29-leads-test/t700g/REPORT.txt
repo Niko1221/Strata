@@ -1,0 +1,14 @@
+arm                     runs     success (95% Wilson) tool valid t_success med s/success  vs base
+plain                     36 100.0% [90.4, 100.0]     100.0%          1.5s      1.6s
+                       time-AUC 0.537 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 11.1% / 61.1% / 91.7% / 100.0%)
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-defer                36 100.0% [90.4, 100.0]     100.0%          1.5s      1.6s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.546 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 63.9% / 91.7% / 100.0%)  vs base +0.009 [-0.068, +0.077]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-adapt-overlap        36 100.0% [90.4, 100.0]     100.0%          1.3s      1.3s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.622 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 94.4% / 100.0% / 100.0%)  vs base +0.085 [+0.039, +0.140]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+plus-defer-and-overlap    36 100.0% [90.4, 100.0]     100.0%          1.3s      1.2s  success  +0.0 pts [ +0.0,  +0.0] PASS; validity  +0.0 [ +0.0,  +0.0] PASS  => PASS
+                       time-AUC 0.642 (horizon 3 s; success within 25% / 50% / 75% / 100% of it: 13.9% / 94.4% / 100.0% / 100.0%)  vs base +0.105 [+0.056, +0.162]
+                       by kind: code_edit 100% (n=16)  tool_call 100% (n=14)  qa 100% (n=6)
+verdict: success non-inferior within 5 pts, tool-call validity within 3 pts; paired by task, bootstrap over tasks and repetitions

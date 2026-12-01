@@ -1,0 +1,60 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z2 S6 rank 4: the DFlash2 step micro-cuts (bsorensen110 13989903e8). A decode screen cannot see a step of microseconds in a tens-of-ms round (noise 3-6 percent): RUN THE MICRO-BENCH STAGE FIRST (tools/pancake/box_chains/df2-microbench.v1.sh: dflash2_small_bench on the idle card, 200 repetitions three times, prints every drafter kernel in microseconds and checks the variants bitwise) and run this screen only if a variant gains at least 0.35 ms per block there (1 percent of a 35 ms round). Arms: STRATA_DF2_SELQ_REUSE=1 (the selector projection reads the rows the last layer's fused norm kernel already quantized: one launch fewer, the same bytes) and STRATA_DF2_TOPK_REG=1 (the top-k with candidates in registers, bitwise the same output; on the GTX 1660 Ti it was SLOWER, 161 against 123 us). STRATA_DF2_GEMM_NCOLS=1 (coded for the rows kernels the Q4_0 pack and the generic table pick, bitwise the same outputs, the micro-bench prints each size) is the third arm. Not coded, with the reason: the Q6_K pruned-head pack (our head is IQ4_XS, type 23, 1,360 B a row: no effect), the fp16 ring (86ddc13cc5 is a merge repair of a larger series; the ring is about 85 MB a block and fp16 would save about 42 MB = 0.07 ms: below the bar; design in LEADS.md). Lossless: the target verifies every token and both variants are bitwise the same drafts. Owner policy (rule 14): a SINGLE-RUN SCREEN, no confirm design; a BAD or flat result is skipped. Proof: the log lines of `STRATA_DF2_HEAD_LOG=1` do not cover these; the proof is the micro-bench's `bitwise identical` lines and the engine log's `strata dflash2: STRATA_DF2_* ...` line printed at bind. NEEDS A REBUILT ENGINE. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-df2-selq-reuse": [
+   "strata dflash2: STRATA_DF2_SELQ_REUSE=1"
+  ],
+  "plus-df2-topk-reg": [
+   "strata dflash2: STRATA_DF2_TOPK_REG=1"
+  ],
+  "plus-df2-gemm-ncols": [
+   "strata dflash2: STRATA_DF2_GEMM_NCOLS=1"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-df2-selq-reuse": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DF2_SELQ_REUSE": "1"
+   }
+  },
+  "plus-df2-topk-reg": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DF2_TOPK_REG": "1"
+   }
+  },
+  "plus-df2-gemm-ncols": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DF2_GEMM_NCOLS": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

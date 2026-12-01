@@ -1,0 +1,20 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "CPU pool thread layout on the Ryzen 9 5950X (16 cores, 2 CCDs, SMT on, 32 logical processors). Default (--pool-workers 0): one worker per physical core except the host core, and the host thread joins the drain (16 threads on 16 cores, the SMT siblings idle; the engine start-up line names the plan). Arms: plus-pool-smt32 = --pool-cores 1-31 (every logical processor except cpu 0, the host core: the SMT siblings of the pool cores join, 31 workers); plus-pool-ccd0 = --pool-cores 1-7 (workers on one CCD only: no cross-CCD hop, but one CCD's memory link). CHECK `lscpu -e` on the box first: the numbering assumed is cpu i and cpu i+16 are SMT siblings and cpus 0-7 are CCD 0 (the Linux Zen 3 default); fix the lists if it differs. No code: the flags exist (--pool-cores, STRATA_POOL_CORES). Moves threads only, never a result (exact). Fork evidence (svgop/Strata F-454, another CPU: SMT workers made each expert 9% slower, decode -2.7 to -4.3%): the smt32 arm is expected to lose; the one-CCD arm is the open question. Earlier evidence on the 5700G (8 cores): 12 workers 110.8 against 111.7 base (T-202), workers 4, 5, 6 slower than the default (T-195); never measured on the 5950X. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Proof: the engine's pool start-up line lists the workers (proof_check.py). Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": ["short", "edit", "longdec32k", "longdec64k"],
+ "reps": 1,
+ "proof": {
+  "plus-pool-smt32": ["pool"],
+  "plus-pool-ccd0": ["pool"]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-pool-smt32": {"args": {"--pool-cores": "1-31"}},
+  "plus-pool-ccd0": {"args": {"--pool-cores": "1-7"}},
+  "base-late": {}
+ }
+}

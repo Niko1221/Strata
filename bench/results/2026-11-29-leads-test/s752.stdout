@@ -1,0 +1,182 @@
+replay plan: synthetic followups
+  8 requests: 8 agent turns, 0 side requests (0 decodes, 0 prefill probes, 0 of them repeat an earlier text); token counts: estimate, ~3.2 characters per token (FileNotFoundError: [Errno 2] No such file or directory: '<STRATA_DATA>/packs/iq2_xs/tokenizer/vocab.json')
+  conversation S: 8 turns, 9,000 -> 15,786 tokens
+  prompt tokens sent: 101,448 (agent 101,448, side 0); output cap total 256
+  sizing check (estimate, placeholder replies): max |built - recorded| = 2 tokens over 8 requests (0.0 s)
+
+    #   gap   kind   conv turn  prompt  built  max_new think  rec.reused rec.prompt_s rec.wall_s  note
+    0   1.0 agent     S    0    9000   9001      32 off          -          -          -  new conversation (cold)
+    1   1.0 agent     S    1   10574  10574      32 off          -          -          -  
+    2   1.0 agent     S    2   10676  10676      32 off          -          -          -  
+    3   1.0 agent     S    3   11226  11226      32 off          -          -          -  
+    4   1.0 agent     S    4   14264  14263      32 off          -          -          -  
+    5   1.0 agent     S    5   14430  14430      32 off          -          -          -  
+    6   1.0 agent     S    6   15492  15490      32 off          -          -          -  
+    7   1.0 agent     S    7   15786  15786      32 off          -          -          -  
+
+  expected per arm (model: cold 0.41 ms/token >= 8K, 0.64 below, 90-110 tok/s decode): every agent turn warm 1.8 min, every interleaved agent turn cold 1.8 min (prompt time 9 vs 9 s; gaps 8 s, server start ~90 s)
+  expected total: 4 arm(s) x 1 rep(s) ~ 7 min (upper estimate)
+  WARNING: only 19 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm base (attempt 0)
+STARTDIAG 2026-12-01T19:29:48 prev_run_s=NA gap_s=NA rd_sect=26600691404 wr_sect=1281784568 io_ticks_ms=17845818 d_rd_sect=NA d_wr_sect=NA d_io_ticks_ms=NA cached_kb=17411840 mlocked_kb=64 memavail_kb=59454436 nvme_temp_c=52 compact_stall_d=NA
+STARTLOAD 2026-12-01T19:30:41 loaded 33.02 GiB at 1.02 GiB/s rate=1.02
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 36.2 s (1.00 GiB/s; stopped; waited 13.4 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  57.8 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   2.6 s ttft   2.6 s decode  40.9 tok/s wall   3.4 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.9 s ttft   0.9 s decode 105.7 tok/s wall   1.2 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.2 s ttft   1.2 s decode 120.7 tok/s wall   1.4 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode 116.4 tok/s wall   2.7 s []
+  [  6/8] agent    S#5   14425 tok (plan  14430) reused  14363 prompt   1.6 s ttft   1.7 s decode  88.1 tok/s wall   1.7 s []
+  [  7/8] agent    S#6   15497 tok (plan  15492) reused  14431 prompt   1.6 s ttft   1.6 s decode  82.5 tok/s wall   1.7 s []
+  [  8/8] agent    S#7   15767 tok (plan  15786) reused  15503 prompt   0.8 s ttft   0.9 s decode  83.0 tok/s wall   0.9 s []
+  PROOF base:    0 engine log line(s) match /strata timeline: engine req=\d+ .* floor=1024 short_read=64 walk=/   <-- 0: the switch did not run, INERT
+rep 0 base: prompt 16.4 s (agent 16.4), turn 18.9 s, cold re-reads 0 (0.0 s), min avail 17.79 GiB, peak RSS 39.15 GiB, foreign CPU 22%  NOISY
+  WARNING: only 14 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm base (attempt 1)
+STARTDIAG 2026-12-01T19:31:17 prev_run_s=84 gap_s=89 rd_sect=26683988676 wr_sect=1281785192 io_ticks_ms=17872522 d_rd_sect=83297272 d_wr_sect=624 d_io_ticks_ms=26704 cached_kb=17367856 mlocked_kb=64 memavail_kb=59469868 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T19:32:11 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 35.94 36.9 s (0.97 GiB/s; stopped; waited 13.7 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.3 s ttft   5.4 s decode  57.8 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   1.9 s ttft   2.0 s decode  82.9 tok/s wall   2.3 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode  96.3 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.2 s ttft   1.2 s decode 141.8 tok/s wall   1.4 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.5 s decode 112.6 tok/s wall   2.7 s []
+  [  6/8] agent    S#5   14424 tok (plan  14430) reused  14358 prompt   1.9 s ttft   2.0 s decode 121.7 tok/s wall   2.0 s []
+  [  7/8] agent    S#6   15494 tok (plan  15492) reused  14430 prompt   1.6 s ttft   1.6 s decode 112.7 tok/s wall   1.7 s []
+  [  8/8] agent    S#7   15768 tok (plan  15786) reused  15500 prompt   0.9 s ttft   0.9 s decode  48.8 tok/s wall   1.0 s []
+  PROOF base:    0 engine log line(s) match /strata timeline: engine req=\d+ .* floor=1024 short_read=64 walk=/   <-- 0: the switch did not run, INERT
+rep 0 base: prompt 15.9 s (agent 15.9), turn 18.0 s, cold re-reads 0 (0.0 s), min avail 17.75 GiB, peak RSS 39.15 GiB, foreign CPU 23%  NOISY
+  WARNING: only 14 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm plus-stream-min-256 (attempt 0)
+STARTDIAG 2026-12-01T19:32:46 prev_run_s=84 gap_s=89 rd_sect=26767217132 wr_sect=1281786032 io_ticks_ms=17900970 d_rd_sect=83228456 d_wr_sect=840 d_io_ticks_ms=28448 cached_kb=17280900 mlocked_kb=64 memavail_kb=59456828 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T19:33:41 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 38.2 s (0.95 GiB/s; stopped; waited 13.4 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  57.5 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   2.2 s ttft   2.2 s decode  83.2 tok/s wall   2.6 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode  95.3 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.3 s ttft   1.4 s decode 148.0 tok/s wall   1.6 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode 111.2 tok/s wall   2.6 s []
+  [  6/8] agent    S#5   14425 tok (plan  14430) reused  14357 prompt   1.6 s ttft   1.7 s decode 121.7 tok/s wall   1.7 s []
+  [  7/8] agent    S#6   15496 tok (plan  15492) reused  14431 prompt   1.5 s ttft   1.6 s decode 112.9 tok/s wall   1.6 s []
+  [  8/8] agent    S#7   15770 tok (plan  15786) reused  15502 prompt   1.2 s ttft   1.2 s decode  81.4 tok/s wall   1.3 s []
+  PROOF plus-stream-min-256:    8 engine log line(s) match /strata timeline: engine req=\d+ .* floor=256 short_read=64 walk=/
+rep 0 plus-stream-min-256: prompt 16.4 s (agent 16.4), turn 18.3 s, cold re-reads 0 (0.0 s), min avail 17.77 GiB, peak RSS 39.11 GiB, foreign CPU 16%  NOISY
+  WARNING: only 13 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm plus-stream-min-256 (attempt 1)
+STARTDIAG 2026-12-01T19:34:16 prev_run_s=85 gap_s=90 rd_sect=26850453148 wr_sect=1281786688 io_ticks_ms=17929792 d_rd_sect=83236016 d_wr_sect=656 d_io_ticks_ms=28822 cached_kb=17237968 mlocked_kb=64 memavail_kb=59424488 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T19:35:10 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.25 37.1 s (0.98 GiB/s; stopped; waited 13.5 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  57.3 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   2.0 s ttft   2.0 s decode  80.9 tok/s wall   2.4 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode 111.5 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.3 s ttft   1.3 s decode 124.8 tok/s wall   1.6 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode  78.4 tok/s wall   2.5 s []
+  [  6/8] agent    S#5   14431 tok (plan  14430) reused  14338 prompt   0.6 s ttft   0.6 s decode  88.6 tok/s wall   0.7 s []
+  [  7/8] agent    S#6   15484 tok (plan  15492) reused  14437 prompt   1.9 s ttft   1.9 s decode  91.3 tok/s wall   2.0 s []
+  [  8/8] agent    S#7   15781 tok (plan  15786) reused  15490 prompt   1.2 s ttft   1.2 s decode  93.7 tok/s wall   1.3 s []
+  PROOF plus-stream-min-256:    8 engine log line(s) match /strata timeline: engine req=\d+ .* floor=256 short_read=64 walk=/
+rep 0 plus-stream-min-256: prompt 15.4 s (agent 15.4), turn 17.3 s, cold re-reads 0 (0.0 s), min avail 17.79 GiB, peak RSS 39.1 GiB, foreign CPU 11%  NOISY
+  WARNING: only 12 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm plus-stream-min-512 (attempt 0)
+STARTDIAG 2026-12-01T19:35:46 prev_run_s=84 gap_s=89 rd_sect=26933686444 wr_sect=1281787504 io_ticks_ms=17958424 d_rd_sect=83233296 d_wr_sect=816 d_io_ticks_ms=28632 cached_kb=17346936 mlocked_kb=64 memavail_kb=59436964 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T19:36:41 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.28 38.2 s (0.95 GiB/s; stopped; waited 13.4 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  58.7 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   2.0 s ttft   2.0 s decode  84.0 tok/s wall   2.4 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode  98.1 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   2.2 s ttft   2.2 s decode 142.0 tok/s wall   2.4 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode  68.7 tok/s wall   2.5 s []
+  [  6/8] agent    S#5   14431 tok (plan  14430) reused  14338 prompt   0.6 s ttft   0.6 s decode 114.2 tok/s wall   0.7 s []
+  [  7/8] agent    S#6   15484 tok (plan  15492) reused  14437 prompt   1.5 s ttft   1.5 s decode 109.4 tok/s wall   1.6 s []
+  [  8/8] agent    S#7   15781 tok (plan  15786) reused  15490 prompt   0.9 s ttft   0.9 s decode 122.6 tok/s wall   1.0 s []
+  PROOF plus-stream-min-512:    8 engine log line(s) match /strata timeline: engine req=\d+ .* floor=512 short_read=64 walk=/
+rep 0 plus-stream-min-512: prompt 15.6 s (agent 15.6), turn 17.4 s, cold re-reads 0 (0.0 s), min avail 17.78 GiB, peak RSS 39.13 GiB, foreign CPU 19%  NOISY
+  WARNING: only 11 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm plus-stream-min-512 (attempt 1)
+STARTDIAG 2026-12-01T19:37:16 prev_run_s=85 gap_s=90 rd_sect=27016925260 wr_sect=1281788112 io_ticks_ms=17987178 d_rd_sect=83238816 d_wr_sect=608 d_io_ticks_ms=28754 cached_kb=17356420 mlocked_kb=64 memavail_kb=59432180 nvme_temp_c=55 compact_stall_d=0
+STARTLOAD 2026-12-01T19:38:10 loaded 33.02 GiB at 0.96 GiB/s rate=0.96
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.33 37.2 s (0.98 GiB/s; stopped; waited 13.4 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  57.9 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   2.0 s ttft   2.0 s decode  83.5 tok/s wall   2.4 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode 125.1 tok/s wall   0.9 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.3 s ttft   1.3 s decode 147.9 tok/s wall   1.5 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode  69.8 tok/s wall   2.5 s []
+  [  6/8] agent    S#5   14431 tok (plan  14430) reused  14338 prompt   1.4 s ttft   1.4 s decode 107.9 tok/s wall   1.5 s []
+  [  7/8] agent    S#6   15484 tok (plan  15492) reused  14437 prompt   1.5 s ttft   1.5 s decode 112.4 tok/s wall   1.6 s []
+  [  8/8] agent    S#7   15781 tok (plan  15786) reused  15490 prompt   0.9 s ttft   0.9 s decode 114.8 tok/s wall   1.0 s []
+  PROOF plus-stream-min-512:    8 engine log line(s) match /strata timeline: engine req=\d+ .* floor=512 short_read=64 walk=/
+rep 0 plus-stream-min-512: prompt 15.6 s (agent 15.6), turn 17.3 s, cold re-reads 0 (0.0 s), min avail 17.74 GiB, peak RSS 39.13 GiB, foreign CPU 19%  NOISY
+  WARNING: only 15 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+  waiting for a quiet machine: load 0.00, foreign CPU 11% [('localsearch-3', 5), ('kcompactd0', 4), ('chrome', 1)], reclaim 4.2%
+  quiet after 10 s
+
+rep 0 arm plus-short-read-128 (attempt 0)
+STARTDIAG 2026-12-01T19:38:51 prev_run_s=85 gap_s=95 rd_sect=27100163892 wr_sect=1281788656 io_ticks_ms=18015829 d_rd_sect=83238632 d_wr_sect=544 d_io_ticks_ms=28651 cached_kb=17288936 mlocked_kb=64 memavail_kb=59422160 nvme_temp_c=53 compact_stall_d=0
+STARTLOAD 2026-12-01T19:39:46 loaded 33.02 GiB at 0.95 GiB/s rate=0.95
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.22 38.2 s (0.95 GiB/s; stopped; waited 13.4 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   5.4 s ttft   5.4 s decode  57.1 tok/s wall   5.9 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   3.0 s ttft   3.0 s decode  83.3 tok/s wall   3.4 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode 102.2 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.2 s ttft   1.2 s decode 150.6 tok/s wall   1.4 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   2.4 s ttft   2.4 s decode  69.1 tok/s wall   2.5 s []
+  [  6/8] agent    S#5   14431 tok (plan  14430) reused  14338 prompt   2.6 s ttft   2.6 s decode 113.6 tok/s wall   2.7 s []
+  [  7/8] agent    S#6   15484 tok (plan  15492) reused  14437 prompt   2.0 s ttft   2.0 s decode 114.2 tok/s wall   2.1 s []
+  [  8/8] agent    S#7   15781 tok (plan  15786) reused  15490 prompt   0.9 s ttft   0.9 s decode 111.8 tok/s wall   1.0 s []
+  PROOF plus-short-read-128:    0 engine log line(s) match /strata timeline: engine req=\d+ .* floor=1024 short_read=128 walk=/   <-- 0: the switch did not run, INERT
+rep 0 plus-short-read-128: prompt 18.1 s (agent 18.1), turn 19.9 s, cold re-reads 0 (0.0 s), min avail 17.69 GiB, peak RSS 39.16 GiB, foreign CPU 17%  NOISY
+  WARNING: only 19 GiB of free RAM in 2 MiB blocks (the arena locks 33 GiB): this run may be slow or killed while loading - 'sudo tools/pancake/os_tune.sh compact' (or 'install' once)
+
+rep 0 arm plus-short-read-128 (attempt 1)
+STARTDIAG 2026-12-01T19:40:26 prev_run_s=88 gap_s=95 rd_sect=27183393116 wr_sect=1281789216 io_ticks_ms=18050167 d_rd_sect=83229224 d_wr_sect=560 d_io_ticks_ms=34338 cached_kb=17202792 mlocked_kb=64 memavail_kb=59409980 nvme_temp_c=55 compact_stall_d=0
+SLOWLOAD waiting for the engine: not ready, elapsed 60 s
+STARTLOAD 2026-12-01T19:42:07 loaded 33.02 GiB at 0.44 GiB/s rate=0.44
+PREFETCH Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf 36.20 80.4 s (0.45 GiB/s; stopped; waited 16.6 s for the arena)
+  token count: the server counts -176 vs the local count (thinking off); corrected from here on
+  conversation cache: 5888 MiB / 4 slots (auto)
+  [  1/8] agent    S#0    8825 tok (plan   9000) reused      0 prompt   7.5 s ttft   7.6 s decode  55.4 tok/s wall   8.1 s []
+  [  2/8] agent    S#1   10462 tok (plan  10574) reused   8856 prompt   3.0 s ttft   3.0 s decode  46.2 tok/s wall   3.7 s []
+  [  3/8] agent    S#2   10652 tok (plan  10676) reused  10493 prompt   0.7 s ttft   0.7 s decode  98.2 tok/s wall   1.0 s []
+  [  4/8] agent    S#3   11204 tok (plan  11226) reused  10683 prompt   1.2 s ttft   1.2 s decode 121.8 tok/s wall   1.4 s []
+  [  5/8] agent    S#4   14332 tok (plan  14264) reused  11235 prompt   3.8 s ttft   3.8 s decode  68.6 tok/s wall   3.9 s []
+  [  6/8] agent    S#5   14431 tok (plan  14430) reused  14338 prompt   2.7 s ttft   2.7 s decode 108.9 tok/s wall   2.8 s []
+  [  7/8] agent    S#6   15484 tok (plan  15492) reused  14437 prompt   1.7 s ttft   1.7 s decode 114.4 tok/s wall   1.7 s []
+  [  8/8] agent    S#7   15781 tok (plan  15786) reused  15490 prompt   0.9 s ttft   0.9 s decode 106.1 tok/s wall   1.0 s []
+  PROOF plus-short-read-128:    0 engine log line(s) match /strata timeline: engine req=\d+ .* floor=1024 short_read=128 walk=/   <-- 0: the switch did not run, INERT
+rep 0 plus-short-read-128: prompt 21.4 s (agent 21.4), turn 23.7 s, cold re-reads 0 (0.0 s), min avail 17.76 GiB, peak RSS 39.15 GiB, foreign CPU 15%  NOISY
+
+per arm run (prompt time = the server's prompt_ms, restores included)
+  arm                    rep prompt_s  agent_s  side_s  turn_s  cold re-reads (s)  first(s)   parked/restored  skip-park  min avail GiB  peak RSS GiB  budget
+  base                     0     15.9     15.9     0.0    18.0    0 (   0.0)   1 (5.3)      0/0             0         17.8          39.1   5888 MiB / 4 slots (auto)  NOISY
+  plus-stream-min-256      0     15.4     15.4     0.0    17.3    0 (   0.0)   1 (5.4)      0/0             0         17.8          39.1   5888 MiB / 4 slots (auto)  NOISY
+  plus-stream-min-512      0     15.6     15.6     0.0    17.3    0 (   0.0)   1 (5.4)      0/0             0         17.7          39.1   5888 MiB / 4 slots (auto)  NOISY
+  plus-short-read-128      0     21.4     21.4     0.0    23.7    0 (   0.0)   1 (7.5)      0/0             0         17.8          39.1   5888 MiB / 4 slots (auto)  NOISY
+
+verdict vs base (total prompt time; paired by rep, 95% interval when reps >= 2)
+  plus-stream-min-256       -0.5 s ( -3.1%) prompt time, turn time -0.7 s, cold re-reads 0 vs 0  (one rep: deltas only)
+  plus-stream-min-512       -0.4 s ( -2.3%) prompt time, turn time -0.7 s, cold re-reads 0 vs 0  (one rep: deltas only)
+  plus-short-read-128       +5.5 s (+34.5%) prompt time, turn time +5.7 s, cold re-reads 0 vs 0  (one rep: deltas only)
+PROOF base rep 0: 0 line(s) /strata timeline: engine req=\d+ .* floor=1024 short_read=64 walk=/  INERT
+PROOF plus-stream-min-256 rep 0: 8 line(s) /strata timeline: engine req=\d+ .* floor=256 short_read=64 walk=/
+PROOF plus-stream-min-512 rep 0: 8 line(s) /strata timeline: engine req=\d+ .* floor=512 short_read=64 walk=/
+PROOF plus-short-read-128 rep 0: 0 line(s) /strata timeline: engine req=\d+ .* floor=1024 short_read=128 walk=/  INERT
+REPLAY_DONE rc=0
