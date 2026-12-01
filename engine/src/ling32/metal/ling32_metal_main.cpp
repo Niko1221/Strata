@@ -898,6 +898,30 @@ static int run_jobs(Engine& E, const Opts& o, Ling32File& f) {
     return 0;
 }
 
+#ifdef L32_EMBED
+#include "l32_embedded.inc"
+// the MSL sources are embedded in the binary (build_mac.sh): written once to <TMPDIR>/strata-ling32-kernels-<hash>/ and compiled from there
+static std::string kernels_dir(const std::string& req) {
+    if (!req.empty() && req != ".") return req;
+    uint64_t h = 1469598103934665603ull;
+    for (const auto& f : l32_emb_files)
+        for (unsigned long i = 0; i < f.size; ++i) h = (h ^ f.data[i]) * 1099511628211ull;
+    const char* tmp = std::getenv("TMPDIR");
+    const std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/strata-ling32-kernels-" + fmt("%016llx", (unsigned long long)h);
+    std::filesystem::create_directories(dir);
+    for (const auto& f : l32_emb_files) {
+        const std::string p = dir + "/" + f.name;
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) == f.size) continue;
+        std::ofstream(p + ".tmp", std::ios::binary).write(reinterpret_cast<const char*>(f.data), std::streamsize(f.size));
+        std::filesystem::rename(p + ".tmp", p, ec);
+    }
+    return dir;
+}
+#else
+static std::string kernels_dir(const std::string& req) { return req; }
+#endif
+
 int main(int argc, char** argv) {
     Opts o;
     for (int i = 1; i < argc; ++i) {
@@ -974,6 +998,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    o.kernels = kernels_dir(o.kernels);
     if (o.model.empty() && !o.bench_gemv) { std::fprintf(stderr, "usage: ling32-metal --model F.strata (--jobs J --out DIR | --ids 1,2,3 --gen N) [--kernels DIR] [--ctx N] [--chunk N]\n"); return 2; }
     std::string err;
     Ling32File f;
@@ -1042,7 +1067,15 @@ int main(int argc, char** argv) {
         if (!mtp_init(E, o.mtp, o.spec_k, err)) { std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
-    if (o.warm) E.warm(!o.mtp.empty());
+    if (o.warm) {
+        E.warm(!o.mtp.empty());
+        const double tw = now_s();   // the first command buffer wires the 77 GiB expert buffer (~9 s): do it before the first request
+        const int tok0 = 1000;
+        E.reset();
+        E.forward(&tok0, 1, 1, err);
+        E.reset();
+        std::fprintf(stderr, "ling32-metal: first command buffer (wiring) %.1f s\n", now_s() - tw);
+    }
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
         l32m_serve::g_out = fdopen(dup(1), "w");
         dup2(2, 1);
