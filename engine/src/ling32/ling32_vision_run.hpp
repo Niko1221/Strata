@@ -73,7 +73,8 @@ struct MmPrompt {
 
 // ids: the prompt with either the expanded runs or ONE <|image_pad|> per picture.  Encodes every picture (in prompt order = the order of o.images).
 inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::vector<int>& ids_in, int D, MmPrompt& mp, std::string& err, bool log = true) {
-    const VisionCfg& c = vr.cfg();
+    VisionCfg c = vr.cfg();
+    if (o.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, o.max_pixels);
     if (c.out_dim != D) { err = "vision output width " + std::to_string(c.out_dim) + " != model width " + std::to_string(D); return false; }
     std::vector<PreparedImage> ims(o.images.size());
     std::vector<int> tok;
@@ -82,6 +83,8 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
         if (!vision_prepare_file(c, o.images[i], ims[i], err)) return false;
         tok.push_back(ims[i].tokens());
         grids.push_back({ims[i].gh, ims[i].gw});
+        if (log && vr.backend() == "cpu" && ims[i].tokens() > 1000)   // measured on 12 threads (z440): 196 tokens 4 s, 2040 tokens 110 s
+            std::printf("note: %s is a large picture (%d embeddings) for the CPU encoder; --vision-max-pixels N lowers the budget, --vision-device gpu needs 24 GB or more\n", o.images[i].c_str(), ims[i].tokens());
     }
     // one placeholder per picture (the chat template's <|vision_start|><|image_pad|><|vision_end|>): expand like the processor; a prompt that already carries the full runs is used as it is
     size_t pads = 0, runs = 0;

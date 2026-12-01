@@ -87,6 +87,7 @@ struct VisionRunOpts {
     double idle_s = 120.0;            // GPU encoder: unload the weights after this many idle seconds (0 = never)
     int threads = 0;                  // CPU encoder threads (0 = all)
     int device = 0;
+    int64_t max_pixels = 0;           // > 0: smaller picture budget than the model's 4194304 (a user choice; the default keeps the model's own processor)
     int newline_id = 198;             // token appended after <|vision_end|> when the prompt carries ONE placeholder per picture (the processor's "\n"); -1 = none
     std::vector<std::string> images;
 };

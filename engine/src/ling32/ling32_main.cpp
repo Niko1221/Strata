@@ -657,6 +657,7 @@ int main(int argc, char** argv) {
         else if (a == "--vision-idle") o.vis.idle_s = std::atof(nx().c_str());
         else if (a == "--vision-threads") o.vis.threads = std::atoi(nx().c_str());
         else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") o.vis.max_pixels = std::atoll(nx().c_str());
         else if (a == "--vision-hold") o.vision_hold = std::atof(nx().c_str());
         else if (a == "--vision-dump") o.vision_dump = nx();
         else if (a == "--mm-runs") o.mm_runs = nx();
