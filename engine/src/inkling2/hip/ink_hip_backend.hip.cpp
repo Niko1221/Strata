@@ -12795,6 +12795,43 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                         sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                     k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (c_.n_head == c_.n_kv * 3) &&
+                           strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE", true)) {
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    const int m_blks = (B + 3) / 4;
+                    if (is_swa) {
+                        if (is_fp8) {
+                            k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    } else {
+                        if (is_fp8) {
+                            k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                                q, rbias, sinks, d_tm, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                        k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                    }
                 } else if (is_fp8) {
                     k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, d_tm, pos_dev,
@@ -14827,6 +14864,43 @@ private:
                     kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                     sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+            } else if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (c_.n_head == c_.n_kv * 3) &&
+                       strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE", true)) {
+                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                const int m_blks = (B + 3) / 4;
+                if (is_swa) {
+                    if (is_fp8) {
+                        k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                            q, rbias, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    } else {
+                        k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 8><<<dim3(c_.n_kv, m_blks, 8), 256, 0, stream_>>>(
+                            q, rbias, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    }
+                    k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                } else {
+                    if (is_fp8) {
+                        k3_flash_gqa_tree_splitkv_part_halo<true, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                            q, rbias, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    } else {
+                        k3_flash_gqa_tree_splitkv_part_halo<false, 3, 4, 16><<<dim3(c_.n_kv, m_blks, 16), 256, 0, stream_>>>(
+                            q, rbias, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    }
+                    k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                }
             } else if (is_fp8) {
                 k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, d_tm, pos_dev,

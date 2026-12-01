@@ -877,6 +877,241 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
     }
 }
 
+// GQA + Multi-Token Grouped Split-KV Tree Attention for Strix Point / Strix Halo (gfx1150 / gfx1151):
+// Loads each committed prefix KV token ONCE across GQA_G query heads x up to BM_MAX tree tokens (up to 12x less KV DRAM!).
+// Grid: (n_kv_heads, (M + BM_MAX - 1) / BM_MAX, KSPLITS), Block: 256 (8 waves)
+template <bool FP8_KV, int GQA_G, int BM_MAX, int KSPLITS>
+__global__ void __launch_bounds__(256) k3_flash_gqa_tree_splitkv_part_halo(
+    const float* __restrict__ Q,            // [M, n_q_heads, 128]
+    const float* __restrict__ rel_bias,     // nullptr or [M, n_q_heads, max_rel]
+    const float* __restrict__ sink_logit,   // nullptr or [M, n_q_heads]
+    const TreeMetaDev* __restrict__ tmeta,
+    const int32_t* __restrict__ pos,        // [M]
+    const int32_t* __restrict__ page_table, // [max_slots, max_pages_per_slot]
+    int max_pages_per_slot,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    const half_t* __restrict__ tree_k,      // [kTreeMaxM, n_kv_heads * 128]
+    const half_t* __restrict__ tree_v,      // [kTreeMaxM, n_kv_heads * 128]
+    float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int wave = threadIdx.x >> 5;      // 0..7
+    const int lane = threadIdx.x & 31;
+    const int kvh = blockIdx.x;
+    const int m_base = blockIdx.y * BM_MAX;
+    const int sp = blockIdx.z;
+    if (kvh >= n_kv_heads || m_base >= M || sp >= KSPLITS) return;
+    const int m_cnt = (M - m_base < BM_MAX) ? (M - m_base) : BM_MAX;
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const int d0 = lane * 4;
+    const int qh_base = kvh * GQA_G;
+    const int slot = tmeta->slot;
+    const int base_pos = tmeta->base_pos;
+    const float scale = rsqrtf(128.0f) * kLog2e;
+
+    __shared__ alignas(16) float4 sQ[BM_MAX][GQA_G][32]; // 6,144 B for BM_MAX=4, GQA_G=3
+    if (wave < m_cnt) {
+        const int gm = m_base + wave;
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(gm) * n_q_heads + (qh_base + g)) * 128 + d0);
+            sQ[wave][g][lane] = make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
+        }
+    }
+    __syncthreads();
+
+    int cur_pos[BM_MAX];
+    int k_start_m[BM_MAX];
+    int k_lo = base_pos;
+    int max_cur_pos = 0;
+#pragma unroll
+    for (int mi = 0; mi < BM_MAX; ++mi) {
+        if (mi < m_cnt) {
+            const int cp = pos[m_base + mi];
+            cur_pos[mi] = cp;
+            if (cp > max_cur_pos) max_cur_pos = cp;
+            const int ks = (swa_window > 0 && cp >= swa_window) ? (cp - swa_window + 1) : 0;
+            k_start_m[mi] = ks;
+            if (ks < k_lo) k_lo = ks;
+        } else {
+            cur_pos[mi] = 0;
+            k_start_m[mi] = base_pos;
+        }
+    }
+
+    float o0[BM_MAX][GQA_G], o1[BM_MAX][GQA_G], o2[BM_MAX][GQA_G], o3[BM_MAX][GQA_G];
+    float max_l[BM_MAX][GQA_G], sum_exp[BM_MAX][GQA_G];
+#pragma unroll
+    for (int mi = 0; mi < BM_MAX; ++mi) {
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            o0[mi][g] = 0.0f; o1[mi][g] = 0.0f; o2[mi][g] = 0.0f; o3[mi][g] = 0.0f;
+            if (mi < m_cnt && sp == 0 && wave == 0 && sink_logit) {
+                max_l[mi][g] = sink_logit[static_cast<size_t>(m_base + mi) * n_q_heads + (qh_base + g)] * kLog2e;
+                sum_exp[mi][g] = 1.0f;
+            } else {
+                max_l[mi][g] = -1e30f;
+                sum_exp[mi][g] = 0.0f;
+            }
+        }
+    }
+
+    const int elems = n_kv_heads * 128;
+    const int kv_off = kvh * 128 + d0;
+    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
+
+    auto load_kv = [&](size_t tok_base, float& k0, float& k1, float& k2, float& k3,
+                       float& v0, float& v1, float& v2, float& v3) {
+        const size_t base = tok_base * elems + kv_off;
+        if constexpr (FP8_KV) {
+            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
+            const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
+            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
+            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
+            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
+            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
+            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
+            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
+            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
+            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+        } else {
+            const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
+            const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
+            h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
+            h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+        }
+    };
+
+    auto update_mi = [&](int mi, int kp, bool check_rb,
+                         float k0, float k1, float k2, float k3,
+                         float v0, float v1, float v2, float v3) {
+        const int dist = cur_pos[mi] - kp;
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            const float4 qv = sQ[mi][g][lane];
+            float sc = wave32_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+            if (check_rb && rel_bias && dist >= 0 && dist < max_rel) {
+                sc += rel_bias[(static_cast<size_t>(m_base + mi) * n_q_heads + (qh_base + g)) * max_rel + dist] * kLog2e;
+            }
+            const float nm = fmaxf(max_l[mi][g], sc);
+            const float alpha = exp2f(max_l[mi][g] - nm);
+            const float beta  = exp2f(sc - nm);
+            o0[mi][g] = fmaf(o0[mi][g], alpha, beta * v0);
+            o1[mi][g] = fmaf(o1[mi][g], alpha, beta * v1);
+            o2[mi][g] = fmaf(o2[mi][g], alpha, beta * v2);
+            o3[mi][g] = fmaf(o3[mi][g], alpha, beta * v3);
+            sum_exp[mi][g] = fmaf(sum_exp[mi][g], alpha, beta);
+            max_l[mi][g] = nm;
+        }
+    };
+
+    // 1. Committed prefix [k_lo, base_pos - 1]
+    if (swa_window <= 0) {
+        const int n_pages = (base_pos + 63) >> 6;
+        const int pg_chunk = (n_pages + KSPLITS - 1) / KSPLITS;
+        const int pg_beg = sp * pg_chunk;
+        const int pg_end = min(n_pages, pg_beg + pg_chunk);
+        for (int pg = pg_beg; pg < pg_end; ++pg) {
+            const int kb = pg * 64;
+            const int t_end = min(64, base_pos - kb);
+            const size_t tok_pg_base = static_cast<size_t>(pt_row[pg]) * 64;
+            const bool pg_has_rb = (rel_bias != nullptr) && ((max_cur_pos - (kb + t_end - 1)) < max_rel);
+            for (int t = wave; t < t_end; t += 8) {
+                float k0, k1, k2, k3, v0, v1, v2, v3;
+                load_kv(tok_pg_base + static_cast<size_t>(t), k0, k1, k2, k3, v0, v1, v2, v3);
+                const int kp = kb + t;
+#pragma unroll
+                for (int mi = 0; mi < BM_MAX; ++mi) {
+                    if (mi < m_cnt) update_mi(mi, kp, pg_has_rb, k0, k1, k2, k3, v0, v1, v2, v3);
+                }
+            }
+        }
+    } else if (base_pos > k_lo) {
+        const int total_kv = base_pos - k_lo;
+        const int chunk = (total_kv + KSPLITS - 1) / KSPLITS;
+        const int sp_beg = k_lo + sp * chunk;
+        const int sp_end = min(base_pos, sp_beg + chunk);
+        for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
+            const int ring_p = kp % swa_ring;
+            const size_t tok_base = static_cast<size_t>(pt_row[ring_p >> 6]) * 64 + (ring_p & 63);
+            float k0, k1, k2, k3, v0, v1, v2, v3;
+            load_kv(tok_base, k0, k1, k2, k3, v0, v1, v2, v3);
+#pragma unroll
+            for (int mi = 0; mi < BM_MAX; ++mi) {
+                if (mi < m_cnt && kp >= k_start_m[mi]) {
+                    update_mi(mi, kp, true, k0, k1, k2, k3, v0, v1, v2, v3);
+                }
+            }
+        }
+    }
+
+    // 2. Tree ancestors j in [0..M-1] (only sp == 0 && wave == 0)
+    if (sp == 0 && wave == 0) {
+        for (int j = 0; j < M; ++j) {
+            const size_t tbase = static_cast<size_t>(j) * elems + kv_off;
+            const uint2 kw = *reinterpret_cast<const uint2*>(tree_k + tbase);
+            const uint2 vw = *reinterpret_cast<const uint2*>(tree_v + tbase);
+            float k0, k1, k2, k3, v0, v1, v2, v3;
+            h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
+            h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+            const int pj = pos[j];
+#pragma unroll
+            for (int mi = 0; mi < BM_MAX; ++mi) {
+                if (mi < m_cnt && (((tmeta->mask[m_base + mi] >> j) & 1u) != 0u)) {
+                    update_mi(mi, pj, true, k0, k1, k2, k3, v0, v1, v2, v3);
+                }
+            }
+        }
+    }
+
+    // 3. Reduce 8 waves -> 1 partial per (m, qh, sp), one mi at a time to keep LDS tiny (~12 KB)
+    __shared__ float s_max[GQA_G][8];
+    __shared__ float s_sum[GQA_G][8];
+    __shared__ alignas(16) float4 s_o[GQA_G][8][32];
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int g = 0; g < GQA_G; ++g) {
+            if (lane == 0) { s_max[g][wave] = max_l[mi][g]; s_sum[g][wave] = sum_exp[mi][g]; }
+            s_o[g][wave][lane] = make_float4(o0[mi][g], o1[mi][g], o2[mi][g], o3[mi][g]);
+        }
+        __syncthreads();
+        if (wave < GQA_G) {
+            const int g = wave;
+            float gmax = -1e30f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_max[g][w]);
+            float tot_s = 0.0f;
+            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (s_sum[g][w] > 0.0f) {
+                    const float wt = exp2f(s_max[g][w] - gmax);
+                    tot_s += wt * s_sum[g][w];
+                    const float4 p = s_o[g][w][lane];
+                    r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                    r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+                }
+            }
+            float* dst = partials + ((static_cast<size_t>(m_base + mi) * n_q_heads + (qh_base + g)) * KSPLITS + sp) * 130;
+            *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
+            if (lane == 0) {
+                dst[128] = (tot_s > 0.0f) ? (gmax * kLn2) : -1e30f;
+                dst[129] = tot_s;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // =================================================================================================
 // 3. Zero-Logits-D2H Batched Unembed Greedy Argmax (M <= 16 in ONE Read of W_unemb -> 64 B D2H!)
 // =================================================================================================
