@@ -562,8 +562,8 @@ public:
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
     bool supports_batched_dspark() const noexcept override {
-        // The default set runs the batched multi-slot drafter as 0.2.23 did (p620: without it the DFlash 2 default is 17% slower in steady C64 decode than base 8db8753d5); EXACT does not.
-        if (r9700_ != nullptr) return !r9700_->cfg.exact && r9700_->cfg.spec_opt && max_slots_ > 1;
+        // The default set runs the 0.2.23 batched multi-slot drafter step (copied from base 8db8753d5; it needs the candidate rows); p620: without it the DFlash 2 default is 17% slower in steady C64 decode than base. EXACT does not.
+        if (r9700_ != nullptr) return !r9700_->cfg.exact && r9700_->cfg.spec_opt && max_slots_ > 1 && (r9700_v2() || r9700_->cfg.cand_rows);
         return halo_ && halo_->cfg.c64_spec && !halo_->cfg.exact_mode && has_dspark_;
     }
 
@@ -849,8 +849,8 @@ public:
                 if (!r9700_->cfg.exact && !r9700_->cfg.fast_kernels) {
                     if (r9700::detail::env_set("STRATA_INK_R9700_CAND")) r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + " (STRATA_INK_R9700_CAND written out)";
                     else {
-                        r9700_->cfg.cand_rows = r9700_->cfg.v2 || opts.parallel > 4;   // v2: a fast switch set by hand keeps them on, as before
-                        r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (opts.parallel > 4 ? " (more than 4 slots)" : " (1 to 4 slots)");
+                        r9700_->cfg.cand_rows = r9700_->cfg.v2 || opts.parallel > 1;   // v2: a fast switch set by hand keeps them on, as before
+                        r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (opts.parallel > 1 ? " (2 or more slots: the batched drafter step needs them)" : " (one slot)");
                     }
                 } else {
                     r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (r9700_->cfg.exact ? " (EXACT)" : " (fast kernel set)");
@@ -6398,11 +6398,131 @@ public:
     }
 
     // Opt-in R9700 Multi-Slot Batched Speculative Step (C2..C64: DFlash 2 batch draft / PLD lookahead + 1-pass batched verify & rollback!)
+    // The 0.2.23 batched multi-slot drafter step, copied unchanged from base 8db8753d5: PLD drafts, one batched verify through forward_batch_cand, ShortConv snapshot and rollback.
+    // The default set (no fast kernel set) runs this one, as 0.2.23 did; the fast kernel set runs dspark_spec_step_batched_r9700 below. It needs the candidate rows (CAND).
+    int dspark_spec_step_batched_r9700_023(
+        const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
+        int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
+        int max_stride, std::string& err) {
+        if (!r9700_ || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
+        if (r9700_->bspec_cool_rem > 0) {
+            --r9700_->bspec_cool_rem;
+            return 0;
+        }
+        // Require uniform K=1..2 lookahead across active slots when PLD hits >= 50% of slots!
+        const int K = std::min(r9700_->cfg.bspec_k, std::min(max_stride - 1, 2));
+        if (K < 1) return 0;
+        for (int p = 0; p < n_slots; ++p) {
+            const int s = slots[p];
+            if (s < 0 || s >= max_slots_ || !slots_[s].allocated) return 0;
+            if (max_emit[p] < 1 + K || anchor_pos[p] + 1 + K >= slots_[s].max_ctx) return 0;
+        }
+        std::vector<int32_t> drafts(static_cast<size_t>(n_slots) * K, 0);
+        int hits = 0;
+        for (int p = 0; p < n_slots; ++p) {
+            const int s = slots[p];
+            int32_t tmp[4]{};
+            const int got = (s < static_cast<int>(r9700_->pld.size()))
+                ? r9700_->pld[s].find_continuation(anchor_pos[p], anchor_toks[p], K, tmp) : 0;
+            if (got >= 1) ++hits;
+            for (int k = 0; k < K; ++k) drafts[static_cast<size_t>(p) * K + k] = (k < got) ? tmp[k] : anchor_toks[p];
+        }
+        if (hits * 2 < n_slots) return 0;  // fall back cleanly to M=1 graphed C64 decode when no PLD matches!
+
+        const int L = 1 + K;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int D = c_.hidden;
+        if (!r9700_->ensure_bspec_cap(n_slots, c_.n_visits, kv_dim, D)) return 0;
+
+        // 1. Snapshot all P slots' ShortConv state in 2 launches!
+        std::vector<int32_t> h_slots(slots, slots + n_slots);
+        (void)hipMemcpyAsync(r9700_->d_bspec_slots.dev_ptr, h_slots.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+        r9700::k_r9700_bspec_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_k.dev_ptr), reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_v.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), n_slots, max_slots_, c_.n_visits, kv_dim);
+        r9700::k_r9700_bspec_sconv_snapshot_pair<<<dim3((D + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_attn.dev_ptr), reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_mlp.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), n_slots, max_slots_, c_.n_visits, D);
+
+        // 2. Pack P * L contiguous slot-major StepBatch and run ONE batched verify via forward_batch_cand!
+        StepBatch batch;
+        batch.capture_taps = has_dspark_;
+        for (int p = 0; p < n_slots; ++p) {
+            batch.push(slots[p], anchor_pos[p], anchor_toks[p], true);
+            for (int k = 0; k < K; ++k) {
+                batch.push(slots[p], anchor_pos[p] + 1 + k, drafts[static_cast<size_t>(p) * K + k], true);
+            }
+        }
+        if (batch_token_cap(batch) < n_slots * L) return 0;
+        r9700_->bspec_rec_active = true;
+        r9700_->bspec_rec_P = n_slots;
+        r9700_->bspec_rec_L = L;
+        CandRows cands;
+        const bool ok = forward_batch_cand(batch, cands, err);
+        r9700_->bspec_rec_active = false;
+        if (!ok || cands.rows != n_slots * L) return -1;
+
+        // 3. Exact greedy verification per slot & 2-launch multi-slot ShortConv rollback!
+        std::vector<int32_t> h_keeps(n_slots, 1);
+        int total_emitted = 0;
+        for (int p = 0; p < n_slots; ++p) {
+            int acc = 0;
+            for (int k = 0; k < L; ++k) {
+                const int row = p * L + k;
+                const int32_t pred = cands.idx[static_cast<size_t>(row) * kInkCandidates];
+                out_emitted[static_cast<size_t>(p) * max_stride + acc] = pred;
+                ++acc;
+                if (k < K && pred != drafts[static_cast<size_t>(p) * K + k]) break;
+            }
+            out_n_emit[p] = acc;
+            if (out_drafted) out_drafted[p] = K;
+            h_keeps[p] = acc;
+            total_emitted += acc;
+            const int s = slots[p];
+            slots_[s].seq_len = anchor_pos[p] + acc;
+            slots_[s].dspark_len = std::min(slots_[s].dspark_len, anchor_pos[p] + acc);
+            if (s < static_cast<int>(r9700_->pld.size())) {
+                r9700_->pld[s].record(anchor_pos[p], anchor_toks[p]);
+                for (int k = 0; k < acc; ++k) {
+                    r9700_->pld[s].record(anchor_pos[p] + 1 + k, out_emitted[static_cast<size_t>(p) * max_stride + k]);
+                }
+            }
+        }
+        (void)hipMemcpyAsync(r9700_->d_bspec_keeps.dev_ptr, h_keeps.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+        r9700::k_r9700_bspec_sconv_rollback_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_k.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_k.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_v.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_v.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), reinterpret_cast<const int32_t*>(r9700_->d_bspec_keeps.dev_ptr),
+            n_slots, max_slots_, c_.n_visits, kv_dim);
+        r9700::k_r9700_bspec_sconv_rollback_pair<<<dim3((D + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_attn.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_attn.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_mlp.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_mlp.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), reinterpret_cast<const int32_t*>(r9700_->d_bspec_keeps.dev_ptr),
+            n_slots, max_slots_, c_.n_visits, D);
+        const float avg_acc = static_cast<float>(total_emitted) / static_cast<float>(n_slots);
+        r9700_->bspec_ema_acc = 0.70f * r9700_->bspec_ema_acc + 0.30f * avg_acc;
+        if (r9700_->bspec_ema_acc < 1.45f) {
+            r9700_->bspec_cool_rem = 16;
+            r9700_->bspec_ema_acc = 1.65f;
+        }
+        return total_emitted;
+    }
+
     int dspark_spec_step_batched_r9700(
         const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
         int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
         int max_stride, std::string& err) {
         if (r9700_->cfg.exact || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
+        if (!r9700_v2()) {   // the default set: the 0.2.23 step
+            if (!r9700_->cfg.cand_rows) return 0;
+            return dspark_spec_step_batched_r9700_023(slots, anchor_toks, anchor_pos, max_emit, n_slots, out_emitted, out_n_emit, out_drafted, max_stride, err);
+        }
         if (r9700_->bspec_cool_rem > 0) {
             --r9700_->bspec_cool_rem;
             return 0;

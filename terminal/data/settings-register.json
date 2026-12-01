@@ -14818,31 +14818,31 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8597,
+     "line": 8717,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8799,
+     "line": 8919,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9704,
+     "line": 9824,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11794,
+     "line": 11914,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12229,
+     "line": 12349,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15183,13 +15183,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7769,
+     "line": 7889,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7769,
+     "line": 7889,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15548,25 +15548,25 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11169,
+     "line": 11289,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11169,
+     "line": 11289,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12905,
+     "line": 13025,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12905,
+     "line": 13025,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17711,7 +17711,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14438,
+     "line": 14558,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17744,7 +17744,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7891,
+     "line": 8011,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18039,7 +18039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14439,
+     "line": 14559,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18429,8 +18429,8 @@
    "first_commit": "318ff6b8b0",
    "first_date": "2026-11-30",
    "since": null,
-   "last_commit": "3d0668197c",
-   "last_date": "2026-11-30",
+   "last_commit": "ccefbe96ed",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Opt-in fast kernel set of the card (--fast-kernels; Terminal: strata launch --fast-kernels). On a verified Radeon AI PRO R9700 it turns on the whole R9700 fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384); answers differ slightly. Never the default. Any other GPU: one line, nothing changes.",
@@ -20255,11 +20255,11 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "3d0668197c",
-   "last_date": "2026-11-30",
+   "last_commit": "ccefbe96ed",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows only above 4 slots, prefill step 8192 for one slot, 2048 for 2 to 4, 512 for 5 and more or when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
+   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows from 2 slots up, prefill step 8192 for one slot, 2048 for 2 to 4, 512 for 5 and more or when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20292,7 +20292,7 @@
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). In the default (0.2.23) set it is off at 1 to 4 slots (it cost 1.6 percent of DFlash 2 decode with identical tokens) and on above 4 slots (it is worth 7 to 9 percent at 64 users); on in the fast kernel set (--fast-kernels); =1 or =0 written out always wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
+   "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). In the default (0.2.23) set it is off at one slot (it cost 1.6 percent of DFlash 2 decode with identical tokens) and on at 2 and more slots (the batched drafter step needs it; it is worth 9 percent at 64 users); on in the fast kernel set (--fast-kernels); =1 or =0 written out always wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20304,7 +20304,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6428,
+     "line": 6548,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20337,7 +20337,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6424,
+     "line": 6544,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20403,7 +20403,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6432,
+     "line": 6552,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20461,8 +20461,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "3d0668197c",
-   "last_date": "2026-11-30",
+   "last_commit": "ccefbe96ed",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -20508,8 +20508,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "3d0668197c",
-   "last_date": "2026-11-30",
+   "last_commit": "ccefbe96ed",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Prefill chunk of the R9700 kernels. Default set: 8192 for one slot, 2048 for 2 to 4, 512 for 5 and more, and 512 whenever the free VRAM after start-up is under the big step's extra scratch (5.7 GiB at 8192, scaled) plus 2 GiB; the engine logs the choice once. Fast kernel set: 16384 for one slot, 2048 for 2 and more. A value written out always wins, up to 16384.",
@@ -21078,13 +21078,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14224,
+     "line": 14344,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14230,
+     "line": 14350,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21150,7 +21150,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8800,
+     "line": 8920,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21249,7 +21249,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7776,
+     "line": 7896,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21777,7 +21777,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11204,
+     "line": 11324,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21843,7 +21843,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9705,
+     "line": 9825,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21909,13 +21909,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9706,
+     "line": 9826,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12230,
+     "line": 12350,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -23825,7 +23825,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14214,
+     "line": 14334,
      "backend": "hip",
      "fn": "getenv"
     }
