@@ -7,6 +7,7 @@ if(STRATA_BUILD_TESTS)
 
   function(strata_clean_p2_test name)
     add_executable(${name} ${ARGN})
+    target_compile_features(${name} PRIVATE cxx_std_20)
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_cp2_dir})
     target_compile_definitions(${name} PRIVATE STRATA_CLEAN_P2_DATA="${_cp2_data}")
     if(NOT MSVC)

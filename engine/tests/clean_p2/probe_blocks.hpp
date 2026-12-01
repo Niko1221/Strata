@@ -51,7 +51,7 @@ inline const std::vector<std::vector<int>>& iq3xxs_grid() {
     }
     return g;
 }
-inline int ksign(int v7, int j) { return ((v7 | ((__builtin_popcount(v7) & 1) << 7)) >> j) & 1; }
+inline int ksign(int v7, int j) { int p = 0; for (int b = 0; b < 7; ++b) p ^= (v7 >> b) & 1; return ((v7 | (p << 7)) >> j) & 1; }
 static const int kKV[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 struct ProbeRow {
