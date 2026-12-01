@@ -198,7 +198,7 @@ struct Ling32Engine::StageCtx {
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
                   alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
-        ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, sizeof(unsigned int)), "cudaMemset", err);
+        ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
         if (!ok) return false;
         ok = cu(cudaMalloc(&actp, N * c.top_k * c.I_moe * sizeof(float)), "cudaMalloc", err);
         for (int s = 0; ok && s < 2; ++s) {
@@ -336,7 +336,7 @@ struct Ling32Engine::StageCtx {
         const int H = c.H, hd = c.hd;
         Act a = make_act(h, N, D, false, 0);
         gemv(K.qkvfg, a, N, proj, 5 * C, false);
-        const bool fbeta = N == 1 && E.opt.fuse_router && E.opt.fuse_kda && !(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && (hd == 128 || hd == 64);   // the beta logit is computed inside the step kernel
+        const bool fbeta = N <= 16 && E.opt.fuse_router && E.opt.fuse_kda && !(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && (hd == 128 || hd == 64);   // the beta logit is computed inside the step kernel
         if (!fbeta) gpu::gemv_f32(K.b_proj, H, D, h, N, beta, st);
         mark(L_KDA_PROJ);
         float *sn = nullptr, *he = nullptr;
@@ -407,7 +407,7 @@ struct Ling32Engine::StageCtx {
         const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_;   // the grouped tensor-core path does not know the tiers' passes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
-        if (fr) gpu::router_fused(x, m.layers[il].post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, st);   // rmsnorm + gate + routing, one launch
+        if (fr) gpu::router_fused(x, m.layers[il].post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
         if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
         const cudaStream_t main_st = st;
         // branch A (st2 when dual): the FWHT-128 of the routed experts' input first (the routed GEMMs wait for it), then the shared expert (S8_K on the plain activation, no FWHT)
@@ -565,7 +565,7 @@ struct Ling32Engine::StageCtx {
         if (!h_ready) gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
         h_ready = false;
         if (L.is_mla) mla_layer(il, N, pos0); else kda_layer(il, N);
-        const bool fr = L.is_moe && N == 1 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);   // decode: post_ln rmsnorm + gate + routing in one kernel
+        const bool fr = L.is_moe && N <= 16 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);   // decode: post_ln rmsnorm + gate + routing in one kernel
         if (!fr) gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
         if (L.is_moe) moe_ffn(il, N, fr); else dense_ffn(il, N);
     }

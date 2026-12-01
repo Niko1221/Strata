@@ -101,7 +101,7 @@ void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, fl
 // Fused decode router (N = 1): rmsnorm + fp32 gate GEMV + ALF-LB top-8 in one launch, bit-identical to the three kernels. router_fused_ok: the shapes it supports (Ling-3.2-Air).
 bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group);
 void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
-                  float* out_w, cudaStream_t s);
+                  float* out_w, int N, cudaStream_t s);   // N <= 16 tokens: token t uses row t of x / cur / the outputs; the counter array needs N entries
 extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests); 0 (default): the one-block-per-token kernel with the same results
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);

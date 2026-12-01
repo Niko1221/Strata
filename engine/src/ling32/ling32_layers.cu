@@ -124,10 +124,10 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
 #pragma unroll
     for (int d = 0; d < HD; ++d) s[d] = Sh[static_cast<size_t>(d) * HD + v];
     const float a_exp = expf(A_log[h]);
-    if (bw) {   // N == 1: this head's beta logit = row h of b_proj . h, in the arithmetic of gemv_f32_kernel (warp 0: float4 per lane, ascending, butterfly)
-        if (v < 32) {
+    for (int t = 0; t < N; ++t) {
+        if (bw && v < 32) {   // this head's beta logit of token t = row h of b_proj . h_t, in the arithmetic of gemv_f32_kernel (warp 0: float4 per lane, ascending, butterfly); the barriers of block_sum below order it
             const float4* wr = reinterpret_cast<const float4*>(bw + static_cast<size_t>(h) * Dm);
-            const float4* xr = reinterpret_cast<const float4*>(hv);
+            const float4* xr = reinterpret_cast<const float4*>(hv + static_cast<size_t>(t) * Dm);
             float acc = 0.0f;
             for (int i = v; i < (Dm >> 2); i += 32) {
                 const float4 w = wr[i];
@@ -138,9 +138,6 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
             for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
             if (v == 0) sbeta = acc;
         }
-        __syncthreads();
-    }
-    for (int t = 0; t < N; ++t) {
         float y[3];
 #pragma unroll
         for (int which = 0; which < 3; ++which) {
@@ -592,9 +589,9 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
 //   * 8 rows of the gate matrix per block, one warp per row, all 20 weight float4 of a lane loaded up front (memory-level parallelism) and summed in the same order as gemv_f32_kernel;
 //   * the last block to finish (atomic counter, self-resetting) routes: group scores, top groups, top-8 by warp argmax rounds, weights.
 constexpr int RF_D = 2560, RF_E = 512, RF_KV = RF_D / 128;
-__global__ void __launch_bounds__(256) router_fused_kernel(const float* __restrict__ x, const float* __restrict__ gamma, float eps, float* __restrict__ cur, const float* __restrict__ gate_w,
-                                                           const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* __restrict__ out_idx,
-                                                           float* __restrict__ out_w) {
+__global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const float* __restrict__ gamma, float eps, float* cur, const float* __restrict__ gate_w,
+                                                           const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
+                                                           float* out_w) {
     __shared__ __align__(16) float ys[RF_D];
     __shared__ float part[32];
     __shared__ float sig[RF_E], sc[RF_E];
@@ -603,6 +600,15 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* __restri
     __shared__ int keep_mask, s_last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int row = blockIdx.x * 8 + warp;
+    {   // token blockIdx.y: every pointer of the single-token kernel moved to its row
+        const int tk = blockIdx.y;
+        x += static_cast<size_t>(tk) * RF_D;
+        cur += static_cast<size_t>(tk) * RF_D;
+        rlog += static_cast<size_t>(tk) * RF_E;
+        counter += tk;
+        out_idx += tk * 8;
+        out_w += tk * 8;
+    }
     float4 w[RF_KV];
     const float4* wr = reinterpret_cast<const float4*>(gate_w + static_cast<size_t>(row) * RF_D);
 #pragma unroll
@@ -979,7 +985,6 @@ void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const
 
 void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const float* kw, const float* vw, float* hist, const float* beta_raw, const float* A_log, const float* dt_bias,
                     const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, cudaStream_t s, float* snap, float* hist_ext, int ext_len, const float* b_proj, const float* hvec, int Dm) {
-    if (N != 1) b_proj = nullptr;
     if (hd == 128) kda_step_fused_kernel<128><<<H, 128, 0, s>>>(S, proj, ps, qw, kw, vw, hist, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H, snap, hist_ext, ext_len, b_proj, hvec, Dm);
     else if (hd == 64) kda_step_fused_kernel<64><<<H, 64, 0, s>>>(S, proj, ps, qw, kw, vw, hist, beta_raw, A_log, dt_bias, o_norm, lower_bound, eps, out, N, H, snap, hist_ext, ext_len, b_proj, hvec, Dm);
     else { std::fprintf(stderr, "ling32: KDA head dim %d is not built (64, 128)\n", hd); std::abort(); }
@@ -1068,8 +1073,8 @@ void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, fl
 bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group) { return D == RF_D && E == RF_E && n_group == 8 && top_n == 8 && topk_group >= 1 && topk_group <= 4; }
 
 void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
-                  float* out_w, cudaStream_t s) {
-    router_fused_kernel<<<RF_E / 8, 256, 0, s>>>(x, gamma, eps, cur, gate_w, sel_bias, rlog, counter, topk_group, scale, out_idx, out_w);
+                  float* out_w, int N, cudaStream_t s) {
+    router_fused_kernel<<<dim3(RF_E / 8, N), 256, 0, s>>>(x, gamma, eps, cur, gate_w, sel_bias, rlog, counter, topk_group, scale, out_idx, out_w);
 }
 
 int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
