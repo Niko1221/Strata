@@ -300,6 +300,8 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
+    int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
+    mtl::Buffer xh, xl;
     std::map<std::string, mtl::Pipeline> pipes;
     // work buffers
     mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
@@ -335,9 +337,10 @@ struct Engine {
         max_ctx = max_ctx_;
         cx.kernel_dir = kdir;
         cx.ggml_common_path.clear();
-        lib = cx.compile({"ling32_core.metal"}, prelude_for(c));
-        const size_t N = Nmax;
+        lib = cx.compile({"ling32_core.metal", "ling32_mpp.metal"}, prelude_for(c));
+        const size_t N = Nmax + 128;   // rows padded: the matmul tiles read and write whole 64-row tiles
         ids = cx.alloc(N * 4); dlt = cx.alloc(N * D * 4);
+        { const size_t Kmax = std::max<size_t>({size_t(D), size_t(C), size_t(c.I_dense), size_t(c.I_shared), size_t(c.H) * c.vhead}); xh = cx.alloc(N * Kmax * 2); xl = cx.alloc(N * Kmax * 2); }
         pos = cx.alloc(16);
         x = cx.alloc(N * D * 4); h = cx.alloc(N * D * 4); cur = cx.alloc(N * D * 4); fa = cx.alloc(N * D * 4);
         proj = cx.alloc(N * 5 * C * 4); qn = cx.alloc(N * C * 4); kn = cx.alloc(N * C * 4); vc = cx.alloc(N * C * 4); ko = cx.alloc(N * C * 4);
@@ -418,6 +421,11 @@ struct Engine {
     Ref R(const mtl::Buffer& b, size_t off = 0) { return {&b, off}; }
 
     void gemv(Tape& t, const Mat& W, Ref in, int N, Ref out, int out_stride, bool acc) {
+        if (mm_min > 0 && N >= mm_min && !acc && W.rows % 64 == 0 && W.cols % 64 == 0 && out_stride == W.rows && (W.code == 4 || W.code == 5 || W.code == 6 || W.code == 8)) {
+            t.add("x_to_half", {B(in), B(R(xh)), B(R(xl)), I(N * W.cols)}, (N * W.cols + 255) / 256, 1, 1, 256);
+            t.add(fmt("mm_dense_%d_%d", W.code, mm_terms), {B(ar(W.off)), B(R(xh)), B(R(xl)), B(out), I(W.rows), I(W.cols), I(N)}, W.rows / 64, (N + 63) / 64, 1, 128);
+            return;
+        }
         const int NT = N <= 1 ? 1 : N <= 4 ? 4 : 16;
         t.add(fmt("gemv_sk_%d_%d", W.code, NT), {B(ar(W.off)), B(in), B(out), I(W.rows), I(W.cols), I(N), I(out_stride), I(acc ? 1 : 0)}, (W.rows + 3) / 4, (N + NT - 1) / NT, 1, 128);
     }
@@ -618,6 +626,7 @@ struct Opts {
     bool prefault = true, check = false;
     std::string dump;
     bool profile = false, bench_gemv = false;
+    int mm_min = 0, mm_terms = 2;
     int bench_prompt = 0;
 };
 
@@ -750,6 +759,8 @@ int main(int argc, char** argv) {
         else if (a == "--check") o.check = true;
         else if (a == "--dump") o.dump = nx();
         else if (a == "--profile") o.profile = true;
+        else if (a == "--mm-min") o.mm_min = std::atoi(nx().c_str());
+        else if (a == "--mm-terms") o.mm_terms = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -764,7 +775,7 @@ int main(int argc, char** argv) {
     if (o.bench_gemv) {
         cx.kernel_dir = o.kernels;
         cx.ggml_common_path.clear();
-        const int lib = cx.compile({"ling32_core.metal"}, Engine::prelude_for(Cfg{}));
+        const int lib = cx.compile({"ling32_core.metal", "ling32_mpp.metal"}, Engine::prelude_for(Cfg{}));
         {   // dispatch overhead: n tiny dependent kernels with / without a barrier between them
             mtl::Pipeline p = cx.pipeline(lib, "copy_u32");
             mtl::Buffer a = cx.alloc(4096), b = cx.alloc(4096);
@@ -801,7 +812,7 @@ int main(int argc, char** argv) {
         Engine E0(cx, m0);
         cx.kernel_dir = o.kernels;
         cx.ggml_common_path.clear();
-        E0.lib = cx.compile({"ling32_core.metal"}, Engine::prelude_for(f.cfg()));
+        E0.lib = cx.compile({"ling32_core.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
                                           "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
@@ -814,6 +825,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms;
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (!o.jobs.empty()) return run_jobs(E, o, f);

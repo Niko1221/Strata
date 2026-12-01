@@ -32,7 +32,7 @@ inline float tg_max(float v, threadgroup float* sm, uint tid, uint nthreads) {
 
 // ------------------------------------------------------------------------------------------------ S_K row dot
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload `pl` (even byte address) as floats (the code's centre already removed)
-template <int CODE>
+template <int CODE, bool CENTER = true>
 inline void sk_load8(device const uchar* pl, int idx0, thread float* q) {
     if (CODE == 8) {
         device const ushort* p = (device const ushort*)(pl + idx0);
@@ -55,7 +55,7 @@ inline void sk_load8(device const uchar* pl, int idx0, thread float* q) {
         }
         const float half_ = CODE == 2 ? 1.5f : 3.5f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) q[j] -= half_;
+        for (int j = 0; j < 8; ++j) if (CENTER) q[j] -= half_;
         return;
     }
     device const ushort* p = (device const ushort*)(pl + (idx0 >> 1));
@@ -78,8 +78,11 @@ inline void sk_load8(device const uchar* pl, int idx0, thread float* q) {
     }
     const float half_ = CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : 31.5f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) q[j] -= half_;
+    for (int j = 0; j < 8; ++j) if (CENTER) q[j] -= half_;
 }
+
+template <int CODE>
+inline void sk_load8_raw(device const uchar* pl, int idx0, thread float* q) { sk_load8<CODE, false>(pl, idx0, q); }
 
 inline float sk_eff(device const uchar* blk, int g) {
     const float Dh = float(as_type<half>(*(device const ushort*)blk));
