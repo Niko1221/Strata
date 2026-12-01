@@ -3669,6 +3669,24 @@ std::atomic<bool> g_prompt_stop_req{false};
 // when experts spill (their share is left out, as a tail skip does: opt-in, changes the output).
 void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
     if (!peer.valid() || !peer.autonomous()) return;
+    // B3 of the PR 7310 review: on a pair with an sm_89 primary (2x RTX 4090, CUDA 12.8) the autonomous window never gets past its graph captures.
+    // The mode was written and measured with an sm_120 primary only, so it stays off elsewhere (and on HIP) unless a tester forces it.
+    {
+        const char* force = std::getenv("STRATA_PEER_AUTONOMOUS_FORCE");
+        int dev = 0, major = 0;
+        bool sm120 = false;
+#if !defined(STRATA_USE_HIP)
+        sm120 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12;
+#endif
+        if (!sm120 && !(force != nullptr && std::atoi(force) != 0)) {
+            peer.set_autonomous(false);
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: it is only enabled when the main card is sm_120 (Blackwell); "
+                                 "the normal peer path runs instead (STRATA_PEER_AUTONOMOUS_FORCE=1 overrides, for testers)\n");
+            return;
+        }
+        if (!sm120)
+            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_FORCE=1: the autonomous window runs on a main card that is not sm_120 (it hung at start on 2x RTX 4090)\n");
+    }
     const char* lossy = std::getenv("STRATA_PEER_AUTONOMOUS_LOSSY");
     if (lossy != nullptr && std::atoi(lossy) != 0) {
         std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_LOSSY=1: experts on neither card are left out of every window\n");

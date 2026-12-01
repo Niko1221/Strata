@@ -366,8 +366,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         autonomous_ = false;
     }
     if (auto_env) {
-        std::fprintf(stderr, "strata peer: autonomous mode %s (p2p=%d, direct=%d)\n",
-                     autonomous_ ? "ENABLED" : "disabled", (int) p2p_, (int) direct_mode());
+        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS requested: buffers %s (p2p=%d, direct=%d); the main card and the experts decide below\n",
+                     autonomous_ ? "ready" : "not available", (int) p2p_, (int) direct_mode());
     }
     return true;
 }
@@ -389,8 +389,9 @@ void PeerExperts::set_target_flag(volatile uint32_t* h_flag) {
             (void) cudaGetLastError();
             d_target_flag_ = nullptr;
         } else {
-            std::fprintf(stderr, "strata peer: direct hardware flag handoff enabled (d_target_flag_=%p)\n",
-                         (void*) d_target_flag_);
+            static const bool ds = [] { const char* e = std::getenv("STRATA_PEER_DIRECT_SIGNAL"); return e != nullptr && std::atoi(e) != 0; }();
+            if (ds)   // (the mapped flag is bound whenever a peer exists; it is only signalled with STRATA_PEER_DIRECT_SIGNAL=1)
+                std::fprintf(stderr, "strata peer: direct hardware flag handoff enabled (d_target_flag_=%p)\n", (void*) d_target_flag_);
         }
     }
 }
