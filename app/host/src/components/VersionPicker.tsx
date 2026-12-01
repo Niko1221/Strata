@@ -3,7 +3,7 @@ import { tr } from '../lib/i18n';
 import { Icon } from './ui';
 import { FloatingMenu } from './FloatingMenu';
 import { cx } from '../lib/format';
-import { versionNote, orderInklingSizes, type CatalogVersion } from '../lib/native-catalog';
+import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQwen36Sizes, type CatalogVersion } from '../lib/native-catalog';
 import { nvfp4Version } from '../lib/native-names';
 import { fitOn, recommendedVersions, versionFit, versionGroups, type CacheChoice, type FitHardware, type PcPick } from '../lib/native-fit';
 
@@ -15,13 +15,14 @@ export function versionName(v: CatalogVersion): string {
     case 'unsloth': return `Unsloth ${v.model}`;
     case 'nvfp4': return tr(nvfp4Version(v.model)?.name ?? v.model);
     case 'coder': return `Coder ${v.model}`;
-    case 'inkling-2-mini': return /^UD-/i.test(v.model) ? `Unsloth ${v.model}` : /^GSQ-RCO-/i.test(v.model) ? `GSQ-RCO ${v.model.replace(/^GSQ-RCO-/i, '')}` : v.model;
+    case 'ornith': return `Ornith ${v.model}`;
+    case 'inkling-2-mini': return /^GSQ-RCO-/i.test(v.model) ? `GSQ-RCO ${v.model.replace(/^GSQ-RCO-/i, '')}` : v.model;
     default: return v.model;
   }
 }
 
 /** Who made a version (Details only): the family name of the quantization, a proper name in every language. */
-const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4' };
+const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4', qwen36: 'Unsloth', ornith: 'Ornith AI' };
 const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : MAKERS[v.sourceFamily]);
 
 const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
@@ -31,6 +32,11 @@ function plainVersionHint(v: CatalogVersion): string {
   if (note) return note;
   if (v.custom) return 'Local files';
   const m = v.model.toUpperCase();
+  if (v.sourceFamily === 'inkling-2-mini' && /^UD-/i.test(m)) return 'Unsloth GGUF · High accuracy';
+  if (v.sourceFamily === 'inkling-2-mini' && /^GSQ-RCO-/i.test(m)) return 'GSQ-RCO GGUF · Balanced speed & quality';
+  if (/^SQ-128\b/.test(m)) return 'Closest to full model';
+  if (/^SQ-96\b/.test(m)) return 'Balanced quality & memory';
+  if (/^SQ-64\b/.test(m)) return 'Smaller memory footprint';
   if (/^SQ-20\b/.test(m)) return 'Highest quality pack';
   if (/^SQ-15\b/.test(m)) return 'Balanced quality & speed';
   if (/^SQ-10\b/.test(m)) return 'Compact & fast pack';
@@ -74,22 +80,28 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   useEffect(() => setDetails(detailsOpen), [detailsOpen]);
   const selected = versions.find(v => v.id === selectedId);
   // Where the recommended ones are shown outside the menu, the menu holds only the others.
-  // For Inkling-2-Mini, keep the primary native .strata builds (SQ-20/SQ-15/SQ-10, hardware-recommended first) at the top,
-  // with the direct-download Unsloth GGUF quants cleanly selectable under More versions.
   const rows = recommendedVersions(versions, pick);
-  const inklingNative = versions.some(v => v.sourceFamily === 'inkling-2-mini' && !/^UD-/i.test(v.model))
-    ? versions
-        .filter(v => v.sourceFamily === 'inkling-2-mini' && !/^UD-/i.test(v.model))
-        .sort((a, b) => Number(!!b.inkling?.recommended) - Number(!!a.inkling?.recommended))
-    : [];
   const apart = new Set(showRecommended ? [] : rows.map(x => x.v.id));
-  const recommendedIds = rows.length ? rows.map(x => x.v.id) : inklingNative.map(v => v.id);
-  // Inkling-2-Mini: one list in the owner's order (Strata packs, GSQ-RCO IQ3_S, Unsloth UD-Q4_K_XL; a quant that is no longer offered only while installed), the pick for this PC first inside the Strata packs.
+  const recommendedIds = rows.map(x => x.v.id);
+  // Inkling-2-Mini: SQ-20 first, GSQ-RCO IQ3_S second, UD-Q4_K_XL third at the top; SQ-15, SQ-10 and any custom/legacy builds folded under More versions.
   const inklingList = versions.length > 0 && versions.every(v => v.sourceFamily === 'inkling-2-mini')
     ? orderInklingSizes(versions.filter(v => !apart.has(v.id)).map(v => ({ ...v, installed: v.installed || !!downloaded?.has(v.id) })))
-        .sort((a, b) => Number(/^SQ-/i.test(b.model) && !!b.inkling?.recommended) - Number(/^SQ-/i.test(a.model) && !!a.inkling?.recommended))
     : null;
-  const { top, more } = inklingList ? { top: inklingList as CatalogVersion[], more: [] as CatalogVersion[] } : versionGroups(versions, apart, downloaded, recommendedIds);
+  const hy4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'hy4-flash')
+    ? orderHy4Sizes(versions.filter(v => !apart.has(v.id)))
+    : null;
+  const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
+    ? orderQwen36Sizes(versions.filter(v => !apart.has(v.id)))
+    : null;
+  const { top, more } = inklingList
+    ? (showRecommended
+        ? { top: inklingList.filter(v => !v.custom && isInklingPrimary(v.model)) as CatalogVersion[], more: inklingList.filter(v => v.custom || !isInklingPrimary(v.model)) as CatalogVersion[] }
+        : { top: inklingList as CatalogVersion[], more: [] as CatalogVersion[] })
+    : hy4List
+      ? { top: hy4List as CatalogVersion[], more: [] as CatalogVersion[] }
+      : qwen36List
+        ? { top: qwen36List as CatalogVersion[], more: [] as CatalogVersion[] }
+        : versionGroups(versions, apart, downloaded, recommendedIds);
   const shown = selected && !apart.has(selected.id) ? selected : undefined;
   // The folded part opens by itself when it holds the chosen version or when there is nothing above it.
   const [moreOpen, setMoreOpen] = useState(false);
