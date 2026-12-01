@@ -1007,7 +1007,7 @@ static void table_mode() {
         {"attn_output (32 heads)", 8, 3072, 8192}, {"attn_output (64 heads)", 8, 3072, 16384},
         {"shexp gate/up, routed_down", 8, 1536, 3072}, {"shexp down, routed_up", 8, 3072, 1536},
         {"dense ffn gate/up", 8, 13824, 3072}, {"dense ffn down", 8, 3072, 13824}, {"engram_kv", 8, 1536 * 10, 1536},
-        {"(Q4_K 1536x1536, int8 path serves it)", 12, 1536, 1536}, {"(Q6_K 1536x1536, int8 path serves it)", 14, 1536, 1536},
+        {"(Q4_K 1536x1536)", 12, 1536, 1536}, {"(Q6_K 1536x1536)", 14, 1536, 1536},
     };
     const int T = 1024, samples = 300;
     const char* fam[] = {"gaussian", "heavy t(2.5)"};

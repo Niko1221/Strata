@@ -9,6 +9,8 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/device.hpp"
+#include "own/host_alloc.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -1236,12 +1238,7 @@ int mla_splits(int n_head, int n_tok, int n_kv_reserved, int head_group = 1) {
         return v != nullptr ? std::atoi(v) : -1;
     }();
     if (override_to >= 1) return override_to < kMaxSplit ? override_to : kMaxSplit;
-    static const int sms = [] {
-        int dev = 0, n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return 1;
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 1;
-        return n > 0 ? n : 1;
-    }();
+    const int sms = strata::hy4_flash::own::sm_count();
     const long long rows = (long long) ((n_head + head_group - 1) / head_group) * n_tok;
     if (rows <= 0) return 1;
     const long long want = 13ll * sms;
@@ -1254,12 +1251,7 @@ int mla_splits(int n_head, int n_tok, int n_kv_reserved, int head_group = 1) {
 }
 
 int mla_sm_count() {
-    static const int sms = [] {
-        int dev = 0, n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return 1;
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 1;
-        return n > 0 ? n : 1;
-    }();
+    const int sms = strata::hy4_flash::own::sm_count();
     return sms;
 }
 
@@ -1313,13 +1305,7 @@ bool mla_mma_usable(int kv_lora, int n_rot, int n_head, bool kv_fp16) {
         const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_MMA");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    static const bool sm80 = [] {
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
-            return false;
-        return major >= 8;
-    }();
+    const bool sm80 = strata::hy4_flash::own::compute_major() >= 8;   // per device, not the first one asked
     return want && sm80 && kv_fp16 && kv_lora == kMmaV && n_rot == kMmaRot && n_head % kMmaH == 0;
 #endif
 }
@@ -2895,7 +2881,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         if (rc == cudaSuccess) rc = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
         if (rc != cudaSuccess) {
             std::size_t mfree = 0, mtot = 0;
-            cudaMemGetInfo(&mfree, &mtot);
+            strata::hy4_flash::own::mem_info(&mfree, &mtot);
             cudaGetLastError();
             throw std::runtime_error(std::string("latent_moe: reading the routed expert ids back: ") +
                                      cudaGetErrorString(rc) + " (" +

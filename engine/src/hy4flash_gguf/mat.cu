@@ -94,6 +94,7 @@ struct MatCtx {
     std::int64_t widest_row = 0, want_weight_elems = 0;
     bool gemm_deferred = false;        ///< the arena, the scratch and the handle are not allocated yet
     bool ok = false;
+    int device = -1;                   ///< the CUDA device this context was built on
     long overflow = 0;                 ///< preps that did not fit the arena (reported once)
     bool overflow_said = false;
 
@@ -118,6 +119,10 @@ bool build_gemm(MatCtx* mc, void* stream, std::string& err);
 /// STRATA_HY4_FLASH_DENSE_MMQ=0 turns it off; on by default where it is available. Read in three places now -
 /// the allocation decision, the staging decision and the product itself - so it is declared here.
 bool dense_mmq_on();
+
+/// The int8 activation images (and the buffers that go with them) are only needed when some dense projection can take the int8 prompt GEMM.
+/// Dense Q8_0 goes to cuBLAS (pgemm::dense_fits), so by default nothing is allocated for them.
+bool int8_images_wanted() { return MMQ::built() && dense_mmq_on() && MMQ::dense_int8_possible(); }
 
 /// One per thread. A forward pass is serial within an engine and the context survives chunks on purpose:
 /// `Gemm::init_external` builds a cuBLAS handle, and the dequantisation scratch is tens of MB.
@@ -175,6 +180,11 @@ bool build_gemm(MatCtx* mc, void* stream, std::string& err) {
 MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elems, void* stream,
                 std::string& err) {
     std::unique_ptr<MatCtx>& slot = ctx_slot();
+    {   // a context belongs to the device it was built on (its arenas, cuBLAS handle and scratch are that device's)
+        int cur = 0;
+        cudaGetDevice(&cur);
+        if (slot != nullptr && slot->device != cur) slot.reset();
+    }
     const std::size_t want_f16 = (std::size_t) widest_row * (std::size_t) chunk_max;
     if (slot != nullptr && slot->ok && slot->gemm_deferred && slot->chunk_max >= chunk_max &&
         slot->widest_row >= widest_row && slot->want_weight_elems >= weight_elems) {
@@ -206,6 +216,7 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
         return nullptr;
     }
     slot.reset(new MatCtx());
+    cudaGetDevice(&slot->device);
     MatCtx* mc = slot.get();
     mc->stream = stream;
     mc->chunk_max = chunk_max;
@@ -213,7 +224,7 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
     mc->want_weight_elems = weight_elems;
 
     // Determine MMQ coverage before allocating fallback workspace.
-    if (MMQ::built() && dense_mmq_on()) {
+    if (int8_images_wanted()) {
         constexpr int kQ8Images = 6;
         mc->q8_cap = kQ8Images * MMQ::q8_bytes((std::int64_t) chunk_max, widest_row);
         const bool have = cudaMalloc(&mc->q8, mc->q8_cap) == cudaSuccess &&
@@ -266,7 +277,7 @@ std::size_t mat_ctx_owned_bytes() {
 
 std::size_t mat_ctx_plan_bytes(int tokens, std::int64_t widest_row, std::int64_t weight_elems) {
     if(tokens<=gemm_t())return 0;
-    const std::size_t q8=MMQ::built()&&dense_mmq_on()
+    const std::size_t q8=int8_images_wanted()
         ?6*MMQ::q8_bytes(tokens,widest_row)+(std::size_t)tokens*4+8:0;
     return q8+(std::size_t)tokens*widest_row*8*2+(std::size_t)weight_elems*2+(32u<<20);
 }
@@ -517,7 +528,7 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
 
 bool mat_ctx_require_prefill(MatCtx* mc, void* stream, std::string& err) {
     if(!mc || !mc->ok || mc->stream!=stream){err="planned prefill: matrix context unavailable";return false;}
-    if(MMQ::built() && dense_mmq_on() && !mc->q8){err="planned prefill: Q8 workspace allocation failed";return false;}
+    if(int8_images_wanted() && !mc->q8){err="planned prefill: Q8 workspace allocation failed";return false;}
     if(!mc->cublas){
         cublasHandle_t h=nullptr;
         auto rc=cublasCreate(&h);

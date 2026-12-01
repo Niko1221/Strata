@@ -1,6 +1,7 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
+#include "own/device.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
@@ -110,7 +111,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         incoming.splice(incoming.end(), entries_, donor);
     }
     bool park = capture && need <= budget_ - held;
-    if (park || !incoming.empty()) checked(cudaDeviceSynchronize());
+    if (park || !incoming.empty()) checked(strata::hy4_flash::own::device_sync());
     if (park) {
         while (entries_.size() >= slots_ || used_ > budget_ - held - need) {
             used_ -= entries_.front().bytes;

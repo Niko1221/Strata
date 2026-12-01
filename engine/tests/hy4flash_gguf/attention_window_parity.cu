@@ -3,6 +3,7 @@
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/device.hpp"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -153,6 +154,14 @@ void run(const char* name, int nope, int kr, int rot, int vh, int heads, int kt,
 }
 int main() {
     int devices = 0; if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    // STRATA_HY4_FLASH_DEVICE=N runs the whole test on device N (the engine option, applied the way run() applies it).
+    if (const char* dv = std::getenv("STRATA_HY4_FLASH_DEVICE")) {
+        const int d = std::atoi(dv);
+        if (d < 0 || d >= devices) { std::printf("STRATA_HY4_FLASH_DEVICE=%s is not a device\n", dv); return 2; }
+        strata::hy4_flash::own::set_selected_device(d);
+        if (cudaSetDevice(d) != cudaSuccess) return 2;
+        std::printf("attention_window_parity on device %d\n", d);
+    }
     try {
         strata::kernels::pdl_scope() = strata::kernels::pdl_supported();
         cudaStream_t stream; ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));

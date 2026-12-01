@@ -518,22 +518,15 @@ int device_cc(int dev) {
     return v;
 }
 
-/// The lowest compute capability over the visible devices, 0 when there is none.
-int min_cc() {
-    static const int v = [] {
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) {
-            cudaGetLastError();
-            return 0;
-        }
-        int lo = 1000;
-        for (int d = 0; d < n && d < kMaxDev; ++d) {
-            const int c = device_cc(d);
-            if (c < lo) lo = c;
-        }
-        return lo == 1000 ? 0 : lo;
-    }();
-    return v;
+/// The compute capability of the CURRENT device (0 when it cannot be read). Per device, not the minimum over the visible ones: a device that
+/// is not the engine's must not switch the prompt GEMM off for the one that is.
+int cur_cc() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return device_cc(dev);
 }
 
 bool type_ok(int t) { return t == kTypeQ8_0 || t == kTypeQ4_K || t == kTypeQ6_K; }
@@ -592,20 +585,25 @@ int pick_cfg(std::int64_t w_rows, std::int64_t rows_typ) {
 
 }  // namespace
 
-bool built() { return min_cc() >= 61; }
+bool built() { return cur_cc() >= 61; }
 
 bool supported(int t) { return type_ok(t); }
 
-bool fits(int t, std::int64_t w_rows) { return type_ok(t) && w_rows > 0 && w_rows <= (1ll << 24) && min_cc() >= 61; }
+bool fits(int t, std::int64_t w_rows) { return type_ok(t) && w_rows > 0 && w_rows <= (1ll << 24) && cur_cc() >= 61; }
+
+static bool dense_force_int8() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PGEMM_DENSE_INT8");
+        return e != nullptr && *e != 0 && *e != 0x30;
+    }();
+    return v;
+}
+
+bool dense_int8_possible() { return dense_force_int8(); }
 
 bool dense_fits(int t, std::int64_t w_rows, std::int64_t w_cols) {
     if (!fits(t, w_rows) || w_cols <= 0) return false;
-    if (t != kTypeQ8_0) return true;
-    static const bool force_int8 = [] {
-        const char* v = std::getenv("STRATA_PGEMM_DENSE_INT8");
-        return v != nullptr && *v != 0 && *v != 0x30;
-    }();
-    return force_int8;
+    return dense_force_int8();
 }
 
 std::size_t q8_bytes(std::int64_t rows, std::int64_t cols) {
@@ -658,7 +656,7 @@ bool Context::can_run(const Product& p) const {
     if (reinterpret_cast<std::uintptr_t>(p.w) & 1) return false;
     if (p.expert_bytes & 1) return false;
     if (reinterpret_cast<std::uintptr_t>(p.xq) & 3) return false;
-    return min_cc() >= 61;
+    return cur_cc() >= 61;
 }
 
 Context::Context() = default;

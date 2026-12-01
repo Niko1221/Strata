@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
 #include "pgemm/prompt_gemm.hpp"
+#include "own/host_alloc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -199,7 +200,7 @@ MoeCtx* moe_ctx() {
     if (s == nullptr) {
         s.reset(new MoeCtx());
         s->mctx = std::make_unique<MMQ::Context>();
-        if (cudaHostAlloc((void**) &s->pinned, 64, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc((void**) &s->pinned, 64, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
             s.reset();
             return nullptr;
         }
@@ -416,7 +417,7 @@ std::vector<MoeBatchPlan> moe_prepare_batches(const std::vector<int32_t>& ids,
         if (store.host) cudaFreeHost(store.host);
         store.dev = store.host = nullptr; store.bytes = 0;
         if (cudaMalloc(&store.dev, need) != cudaSuccess ||
-            cudaHostAlloc(&store.host, need, cudaHostAllocDefault) != cudaSuccess)
+            cudaHostAlloc(&store.host, need, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess)
             throw std::runtime_error("MoE plan: metadata allocation failed");
         store.bytes = need;
     }
