@@ -438,9 +438,15 @@ def os_info() -> dict:
     return {"name": name or sysinfo.system(), "version": sysinfo.release()}
 
 
+def in_checkout(folder: Path = ROOT) -> bool:
+    """Whether `folder` is in a git checkout: `.git` in it or in the folder above (since the 0.2.16 layout the runner
+    lives in terminal/, one level under the repository root)."""
+    return (folder / ".git").exists() or (folder.parent / ".git").exists()
+
+
 def git_commit(folder: Path = ROOT) -> str | None:
     """The full commit of this checkout, or the COMMIT file a release archive carries; None for neither."""
-    if (folder / ".git").exists():
+    if in_checkout(folder):
         out = run_cmd(["git", "-C", str(folder), "rev-parse", "HEAD"]).strip().lower()
         if HEX40.match(out):
             return out
@@ -482,7 +488,7 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
     drivers = [{"name": "gpu-driver", "version": machine["driver"]}] if machine.get("driver") else []
     block = {"os": os_info(), "drivers": drivers or None, "runtime": runtime or None,
              "strata_commit": commit, "engine_version": engine_version,
-             "build_kind": "source" if (ROOT / ".git").exists() else "release",
+             "build_kind": "source" if in_checkout() else "release",
              "runner_commit": commit, "build_options": build_options}
     if not drivers:
         why.add("/software/drivers", "no GPU driver version was reported by the local tools")
