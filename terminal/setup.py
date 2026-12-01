@@ -12901,6 +12901,14 @@ def main() -> int:
             f"{'START-HERE.bat' if WIN else './setup.sh'} --calibrate tries again")
     if a.no_start:
         return 0
+    # offered only when someone answers (--yes asks nothing), default no (owner 2026-12-01: the MTP drafter stays off by default; a new system may
+    # measure it): tools/pancake/drafter_probe.py starts the engine three times (~10-15 min), asks what the computer is mostly used for and writes
+    # "drafting" (and --lookup-max-t 12) into THIS run config only when MTP wins by its table; present only in a checkout that has the harness
+    _probe = ROOT.parent / "tools" / "pancake" / "drafter_probe.py"
+    if not a.yes and sys.stdin.isatty() and _probe.is_file() and ask(
+            "Test whether the MTP drafter helps on this computer? It measures a code edit and a long document twice (about 10-15 minutes, "
+            "a rough test) and sets the drafter in this run config from the result; the default stays DFlash 2", ["y", "n"], "n", a.yes) == "y":
+        subprocess.call([sys.executable, str(_probe), "--config", str(cfg_path), "--port", str(port), "--apply"])
     # offered only when someone answers (--yes asks nothing), default no; the benchmark starts its own server and stops it
     if not a.yes and sys.stdin.isatty() and ask(
             "Run a quick benchmark now? It measures this install for about 10 minutes and writes a report you can share "
