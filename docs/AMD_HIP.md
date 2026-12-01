@@ -862,15 +862,30 @@ The prototype matched 32 greedy IDs on a 4,096-token real prompt and had mean KL
 100% top-1 agreement over 599 synthetic positions. Clocks drifted in the other runs; smaller batches,
 other formats, long-context numerical parity, and other GPUs need testing.
 
-**Inkling-2-Mini Strix Point prefill and opt-in XDNA 2 NPU offload (gfx1150 + aie2p).** On a Radeon 890M
-(16 CU, 33.5 W STAPM, 64 GB RAM) with `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` and FP16 KV, Strix Halo GPU prefill
-optimizations (fused W13->SiTU->Q8_G32 epilogue, `BM=128` W2, fused `loop_ctrl` down projection via
-`STRATA_INK_HALO_FUSED_CTRL=1`) moved 4,096-token prefill from 9.08 s (451.1 tok/s) to 8.11 s (505.1 tok/s)
-and 16,384-token prefill from 42.24 s (387.9 tok/s) to 35.90 s (456.3 tok/s), with `ref600.bin` mean KLD
-0.003908 (94.82% top-1; default non-halo path 0.001974, 95.99% top-1). With opt-in concurrent XDNA 2 NPU
-MoE W13 offload (`STRATA_INK_NPU=1 STRATA_INK_NPU_W4A8=1`, 24/128 experts, bidirectional zero-copy via
-`hipHostRegister` on `amdxdna` BOs), 4,096-token prefill reached 7.67 s (533.7 tok/s); sustained 16,384-token
-prefill was 36.29 s (451.5 tok/s, 8/8 greedy token match) due to the shared 33.5 W STAPM power limit.
+**Inkling-2-Mini Strix Point prefill, decode, and opt-in XDNA 2 NPU offload (gfx1150 + aie2p).** On a
+Radeon 890M (16 CU, 33.5 W STAPM, 64 GB RAM) with `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`, FP16 KV, and
+`--gen 128`, same-day `--bench` runs comparing `origin/main` (`4560d0379`, default path) against this branch
+(`d3d306574`, `STRATA_INK_STRIXHALO=1`, including fused `loop_ctrl` down projection, GQA-grouped SWA split-KV
+decode, and GQA + multi-token grouped split-KV DFlash 2 tree verify):
+
+| Prompt | `origin/main` (`4560d0379`) Prefill / Plain / DFlash 2 | This branch (`STRATA_INK_STRIXHALO=1`) Prefill / Plain / DFlash 2 | Speedup (Prefill / Plain / DFlash 2) |
+|---:|---|---|---|
+| 1,024 | 229.5 / 7.6 / 7.5 tok/s | 422.5 / 14.6 / 25.2 tok/s | 1.84x / 1.92x / 3.36x |
+| 4,096 | 204.9 / 7.4 / 7.2 tok/s | 505.8 / 14.9 / 29.4 tok/s | 2.47x / 2.01x / 4.08x |
+| 16,384 | 162.0 / 6.6 / 6.5 tok/s | 418.8 / 12.8 / 21.7 tok/s | 2.59x / 1.94x / 3.34x |
+| 32,768 | 134.2 / 5.7 / 5.7 tok/s | 376.0 / 11.8 / 17.1 tok/s | 2.80x / 2.07x / 3.00x |
+
+On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
+reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
+0.003908 (94.82% top-1; default non-halo path 0.001974, 95.99% top-1) and 16/16 greedy token parity on
+DFlash 2 tree verify. With opt-in concurrent XDNA 2 NPU MoE W13 offload
+(`STRATA_INK_NPU=1 STRATA_INK_NPU_W4A8=1`, 24/128 experts, bidirectional zero-copy via `hipHostRegister` on
+`amdxdna` BOs), real-document 4,096-token prefill reached 533.7 tok/s (7.67 s), `--bench` 4,096 with DFlash 2
+reached 503.2 tok/s prefill / 23.3 tok/s decode, and `--bench` 16,384 reached 430.2 tok/s (38.08 s);
+real-document 16,384 was 451.5 tok/s (36.29 s, 8/8 greedy token match) due to the shared 33.5 W STAPM limit.
+`--kv fp8` halves KV RAM (`ref600.bin` mean KLD 0.004441, 94.66% top-1) but is slower on `gfx1150`
+(4K: 485.2 / 13.4 / 25.6 tok/s; 32K: 296.3 / 9.3 / 16.7 tok/s) because FP8 unpacks in software ALU.
+Clocks were unlocked and other GPUs or non-GSQ-RCO formats were not tested.
 
 ## Opt-in XDNA 2 NPU offload setup and kernel compilation (Linux / Fedora)
 
