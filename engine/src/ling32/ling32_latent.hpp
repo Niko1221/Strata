@@ -55,7 +55,7 @@ inline LatentQ8Planes latent_q8_planes(void* base, int max_ctx, int kv_lora = 51
 }
 
 // Study switches (EngineOptions::emul_lat / emul_pe): an fp32 cache whose values are rounded through a smaller format before they are stored, so the
-// arithmetic of every other step stays that of the exact default.  0 = exact.  lat: 1 fp16, 2 Q8_0 (block of 32, fp16 scale), 3 bf16, 4 / 5 / 6 the same block scheme with 10 / 12 / 14-bit integers (sensitivity runs).  pe: 1 fp16, 3 bf16.
+// arithmetic of every other step stays that of the exact default.  0 = exact.  lat: 1 fp16, 2 Q8_0 (block of 32, fp16 scale), 3 bf16, 4 / 5 / 6 / 7 the same block scheme with 10 / 12 / 14 / 16-bit integers, 8 / 9 / 10 Q8_0 after a Hadamard rotation of the latent (blocks of 128 / 512 / 512, 10 with scale blocks of 128) (sensitivity runs).  pe: 1 fp16, 3 bf16.
 inline bool emul_parse(const std::string& spec, int* lat, int* pe) {   // "lat=q8,pe=f16"
     *lat = 0; *pe = 0;
     size_t i = 0;
@@ -66,7 +66,7 @@ inline bool emul_parse(const std::string& spec, int* lat, int* pe) {   // "lat=q
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) return false;
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-        int code = v == "f32" ? 0 : v == "f16" ? 1 : v == "q8" ? 2 : v == "bf16" ? 3 : v == "q10" ? 4 : v == "q12" ? 5 : v == "q14" ? 6 : -1;
+        int code = v == "f32" ? 0 : v == "f16" ? 1 : v == "q8" ? 2 : v == "bf16" ? 3 : v == "q10" ? 4 : v == "q12" ? 5 : v == "q14" ? 6 : v == "q16" ? 7 : v == "rot128q8" ? 8 : v == "rot512q8" ? 9 : v == "rot512q8b128" ? 10 : -1;
         if (code < 0) return false;
         if (k == "lat") *lat = code;
         else if (k == "pe") *pe = code;

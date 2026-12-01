@@ -107,6 +107,7 @@ __global__ void __launch_bounds__(kThreads, (SPLIT || MT > 1 ? 1 : 2)) mla_tc_ke
 
     uint32_t qh[MT][9][4], ql[MT][9][4];
     Loader<CT, kTcCS> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
 #pragma unroll
         for (int m = 0; m < MT; ++m)

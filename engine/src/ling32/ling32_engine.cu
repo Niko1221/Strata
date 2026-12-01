@@ -65,6 +65,7 @@ struct Ling32Engine::StageCtx {
     size_t S_sz = 0, hist_sz = 0;
     int n_kda = 0;
     std::vector<void*> cache;                   // per layer fp16 [max_ctx, 576] (null for KDA layers)
+    std::vector<void*> cache2;                  // study (opt.age_recent > 0): the older, rounded copy of every latent cache (fp32)
     // lookahead
     static constexpr int kRing = 6;
     float* snap[kRing] = {};
@@ -329,6 +330,12 @@ struct Ling32Engine::StageCtx {
             cache.resize(c.n_layers + 1, nullptr);
             if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
         }
+        if (o.age_recent > 0) {   // study: the second (rounded) cache of every MLA layer
+            if (o.latent != LatentFmt::F32) { err = "--age-mix needs the fp32 latent cache (the older copy is an emulation)"; return false; }
+            cache2.assign(cache.size(), nullptr);
+            for (size_t il = 0; il < cache.size(); ++il)
+                if (cache[il] && !cu(cudaMalloc(&cache2[il], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (older latent cache)", err)) return false;
+        }
         // MoE routing capture for the lookahead statistics
         h_ridx.assign(c.n_layers, nullptr);
         h_rw.assign(c.n_layers, nullptr);
@@ -379,11 +386,17 @@ struct Ling32Engine::StageCtx {
         cudaDeviceSynchronize();
     }
 
+    void zero_cache() {   // L32-LONG: every latent cache zeroed (fake_context)
+        for (auto* p : cache) if (p) cudaMemset(p, 0, latent_layer_bytes(E.opt.latent, E.opt.max_ctx, c.kv_lora, c.rope));
+        cudaDeviceSynchronize();
+    }
+
     void destroy() {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
         f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
+        for (auto*& p : cache2) if (p) { cudaFree(p); p = nullptr; }
         for (auto e : evp) cudaEventDestroy(e);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
         graphs.clear();
@@ -466,12 +479,15 @@ struct Ling32Engine::StageCtx {
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
         mark(L_MLA_PROJ);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st,
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.age_recent > 0 ? 0 : E.opt.emul_lat, E.opt.age_recent > 0 ? 0 : E.opt.emul_pe, E.opt.rope_fp32, st,
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
+        if (E.opt.age_recent > 0)
+            gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
             gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
-                               (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
+                               (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st,
+                               E.opt.age_recent > 0 ? cache2[il] : nullptr, E.opt.age_recent);
         else
             gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent == LatentFmt::F32, st);
         mark(L_MLA_ATT);
@@ -770,6 +786,18 @@ void Ling32Engine::destroy() {
         delete p_;
         p_ = nullptr;
     }
+}
+
+// Decode-cost studies at a context nobody wants to prefill (256K on a 100 tok/s prefill box): an empty KDA state, all-zero latent caches and the position set to n.  The attention reads
+// the same bytes and runs the same kernels as at a real position n; the values are zeros (uniform softmax), so this measures cost, never quality.
+void Ling32Engine::fake_context(int n) {
+    reset();
+    if (p_)
+        for (auto& sp : p_->stages) {
+            gpu::DeviceGuard dg(sp->device);
+            sp->zero_cache();
+        }
+    pos_ = ckpt_pos_ = n;
 }
 
 void Ling32Engine::reset() {

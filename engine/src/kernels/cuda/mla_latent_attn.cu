@@ -43,6 +43,7 @@ struct DevArgs {
     const float* q_abs; const float* q_rope;
     int64_t qa_tok, qa_head, qr_tok, qr_head;
     const void* lat; const void* scales; const void* pe;   // pe == nullptr: k_pe interleaved after c_lat in the lat row
+    const void* lat_old; int recent;                       // study switch: slots below n_kv - recent come from lat_old (fp32 caches)
     int64_t lat_stride, scale_stride, pe_stride;
     const int* page_table; int page_size; int64_t pt_tok;
     int kv_base, n_kv; const int* kv_base_dev; const int* n_kv_dev; int n_kv_dev_stride;
@@ -149,6 +150,7 @@ template <int CT, int CS = kW> struct Loader;
 template <int CS> struct Loader<0, CS> {  // f32
     static constexpr int NU = 9;  // 16 * 144 float4 / 256 threads
     float4 r[NU];
+    int old_below = 0;            // study switch (a.lat_old): rows below this come from the second cache
     __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
 #pragma unroll
         for (int u = 0; u < NU; ++u) {
@@ -156,9 +158,10 @@ template <int CS> struct Loader<0, CS> {  // f32
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (pr >= 0) {
                 const float* src;
-                if (c < 128) src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
+                const void* lb = pr < old_below ? a.lat_old : a.lat;
+                if (c < 128) src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + c * 4;
                 else if (a.pe) src = static_cast<const float*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 128) * 4;
-                else src = static_cast<const float*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
+                else src = static_cast<const float*>(lb) + static_cast<int64_t>(pr) * a.lat_stride + kR + (c - 128) * 4;
                 v = __ldg(reinterpret_cast<const float4*>(src));
             }
             r[u] = v;
@@ -381,6 +384,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         __syncthreads();
     }
     Loader<CT> ld;
+    if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
     if (nonempty) {
         ld.issue(a, Prow, tid);
         ld.commit(Cs, tid);
@@ -884,7 +888,7 @@ void fill_dev(const MlaLatentArgs& a, const Chosen& c, bool direct, bool zero_em
     const Resolved rs = resolve_strides(a);
     d->q_abs = a.q_abs; d->q_rope = a.q_rope;
     d->qa_tok = a.qa_tok; d->qa_head = a.qa_head; d->qr_tok = a.qr_tok; d->qr_head = a.qr_head;
-    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe;
+    d->lat = a.lat; d->scales = a.lat_scales; d->pe = a.pe; d->lat_old = a.lat_old; d->recent = a.recent;
     d->lat_stride = rs.lat_stride; d->scale_stride = rs.scale_stride; d->pe_stride = rs.pe_stride;
     d->page_table = a.page_table; d->page_size = a.page_size; d->pt_tok = a.pt_tok;
     d->kv_base = a.kv_base; d->kv_base_dev = a.kv_base_dev; d->n_kv = a.n_kv; d->n_kv_dev = a.n_kv_dev; d->n_kv_dev_stride = a.n_kv_dev_stride;

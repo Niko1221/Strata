@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <random>
 #include <string>
@@ -235,6 +236,7 @@ int main(int argc, char** argv) {
                 if (mla_latent_plan(a, &p) != cudaSuccess) { std::printf("%-8d %-4s plan failed\n", ctx, fmt.c_str()); continue; }
                 const int pos0 = ctx - 1;
                 CK(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice));
+                CK(cudaMemset(dctx, 0, static_cast<size_t>(H) * R * 4));
                 cudaEvent_t e0, e1;
                 cudaEventCreate(&e0); cudaEventCreate(&e1);
                 for (int i = 0; i < 3; ++i) CK(mla_latent_attn(a, 0));
@@ -254,7 +256,19 @@ int main(int argc, char** argv) {
                 char pl[64];
                 std::snprintf(pl, sizeof pl, "%s%s", p.name, p.tensor_core ? " (tc)" : "");
                 const double mb = static_cast<double>(row_bytes) * ctx / 1e6;
-                std::printf("%-8d %-4s %6d %-22s %9.4f %10.1f %9.1f   (mean %.4f ms)\n", ctx, fmt.c_str(), p.n_split, pl, best, mb, mb / best, sum / reps);
+                CK(cudaDeviceSynchronize());
+                // independent check of the event timing: 10 back-to-back calls, host clock around a full synchronise
+                CK(cudaMemsetAsync(dws + (1 << 20), 1, 192u << 20, 0));
+                CK(cudaDeviceSynchronize());
+                const auto w0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 10; ++r) CK(mla_latent_attn(a, 0));
+                CK(cudaDeviceSynchronize());
+                const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() / 10.0;
+                std::vector<float> hout(static_cast<size_t>(H) * R);
+                CK(cudaMemcpy(hout.data(), dctx, hout.size() * 4, cudaMemcpyDeviceToHost));
+                double chk = 0;
+                for (float v : hout) chk += std::fabs(v);   // a launch that did nothing leaves the zeros memset below: caught here
+                std::printf("%-8d %-4s %6d %-22s %9.4f %10.1f %9.1f   (mean %.4f ms, host wall of 10 calls %.4f ms = %.1f GB/s)  sum|ctx| %.4f\n", ctx, fmt.c_str(), p.n_split, pl, best, mb, mb / best, sum / reps, wall_ms, mb / wall_ms, chk);
                 cudaEventDestroy(e0); cudaEventDestroy(e1);
             }
         }

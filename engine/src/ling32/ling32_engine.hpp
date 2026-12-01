@@ -29,6 +29,7 @@ struct EngineOptions {
     // emul_lat / emul_pe: study switches, an fp32 cache whose stored values are rounded through a smaller format (ling32_latent.hpp emul_parse); 0 = exact.
     LatentFmt latent = LatentFmt::F32;
     int emul_lat = 0, emul_pe = 0;
+    int age_recent = 0;            // study (--age-mix N): the newest N positions of every query read the exact fp32 cache, older ones a copy rounded by emul_lat / emul_pe (a second fp32 cache)
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call
@@ -78,6 +79,7 @@ public:
     void destroy();
 
     void reset();                       // empty context: position 0, zero KDA state and conv history
+    void fake_context(int n);           // L32-LONG: position n with zeroed caches and state, no prefill (decode-cost studies only)
     int pos() const { return pos_; }
     int checkpoint_pos() const { return ckpt_pos_; }   // the position of the last checkpoint() (-1: none)
     // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].

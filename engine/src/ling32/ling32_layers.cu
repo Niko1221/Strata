@@ -631,9 +631,47 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
         }
         return;
     }
+    if (fmt == 0 && emul_lat >= 8) {   // study: Hadamard rotation (blocks of 128 / 512) before the block quantisation; the cache holds the rotated-quantised-unrotated values (the same numbers a rotated query would see)
+        __shared__ float rv[512], rsc[16];
+        const int n = emul_lat == 8 ? 128 : 512, bs = emul_lat == 10 ? 128 : 32;
+        for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] = cr[i] * r * ln[i];
+        __syncthreads();
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int h = 1; h < n; h <<= 1) {   // fast Walsh-Hadamard transform, in place, 256 butterflies per stage
+                const int p = threadIdx.x, b = p / (n / 2), q = p % (n / 2), i = b * n + (q / h) * 2 * h + (q % h), j = i + h;
+                if (p < kv_lora / 2) { const float u = rv[i], v = rv[j]; rv[i] = u + v; rv[j] = u - v; }
+                __syncthreads();
+            }
+            const float nrm = rsqrtf(static_cast<float>(n));
+            for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] *= nrm;
+            __syncthreads();
+            if (pass == 0) {   // quantise in the rotated domain: blocks of bs, fp16 scale amax / 127
+                if (threadIdx.x < kv_lora / bs) {
+                    float am = 0.0f;
+                    for (int k = 0; k < bs; ++k) am = fmaxf(am, fabsf(rv[threadIdx.x * bs + k]));
+                    rsc[threadIdx.x] = __half2float(__float2half_rn(am / 127.0f));
+                }
+                __syncthreads();
+                for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) {
+                    const float d = rsc[i / bs];
+                    rv[i] = d > 0.0f ? fminf(fmaxf(rintf(rv[i] / d), -127.0f), 127.0f) * d : 0.0f;
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) static_cast<float*>(cache)[cl + i] = rv[i];
+        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+            float c, s;
+            rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
+            const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
+            static_cast<float*>(cache)[cl + kv_lora + 2 * j] = pe_round(xe * c - xo * s, emul_pe);
+            static_cast<float*>(cache)[cl + kv_lora + 2 * j + 1] = pe_round(xo * c + xe * s, emul_pe);
+        }
+        return;
+    }
     // Q8 planes, or an fp32 cache with rounded values (study): the latent goes through blocks of 32 (one warp lane each)
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    const int qmax_emul = emul_lat == 2 ? 127 : emul_lat == 4 ? 511 : emul_lat == 5 ? 2047 : 8191;
+    const int qmax_emul = emul_lat == 2 ? 127 : emul_lat == 4 ? 511 : emul_lat == 5 ? 2047 : emul_lat == 6 ? 8191 : 32767;
     for (int b = wid; b < kv_lora / 32; b += nw) {
         const int i = b * 32 + lane;
         const float v = cr[i] * r * ln[i];
@@ -1427,6 +1465,12 @@ void mla_attn(const float* qabs, const float* q, const void* cache, const int* d
     mla_attn_kernel<<<dim3(N, H), kAttBlk, (kv_lora + rope + kAttBlk) * sizeof(float), s>>>(qabs, q, cache, d_pos0, ctx, H, nope, rope, kv_lora, scale, cache_f32 ? 1 : 0);
 }
 
+// study (age-mixed cache): the same rows as mla_prep writes, rounded by emul_lat / emul_pe, into a second fp32 cache; no query work
+void mla_prep_old(const float* ckv, int cs, const float* ln, void* cache_old, const int* d_pos0, int N, int nope, int rope, int kv_lora, double theta, float eps, int max_ctx, int emul_lat, int emul_pe,
+                  bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) {
+    mla_prep_kernel<<<dim3(N, 1), 256, 0, s>>>(nullptr, ckv, cs, ln, cache_old, d_pos0, 0, nope, rope, kv_lora, theta, eps, 0, max_ctx, emul_lat, emul_pe, rope_f32 ? 1 : 0, d_mpos, d_rdelta);
+}
+
 static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope,
                                                     int kv_lora, float scale, LatentFmt fmt, int max_ctx, int mode) {
     namespace sk = strata::kernels;
@@ -1464,8 +1508,9 @@ size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora
 }
 
 void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, LatentFmt fmt,
-                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s) {
+                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old, int recent) {
     strata::kernels::MlaLatentArgs a = mla_fast_args(qabs, q, cache, d_pos0, ctx, N, H, nope, rope, kv_lora, scale, fmt, max_ctx, mode);
+    if (cache_old) { a.lat_old = cache_old; a.recent = recent; }
     a.workspace = ws; a.workspace_bytes = ws_bytes;
     const cudaError_t e = strata::kernels::mla_latent_attn(a, s);
     if (e != cudaSuccess) { std::fprintf(stderr, "ling32: mla_latent_attn failed: %s\n", cudaGetErrorString(e)); std::abort(); }

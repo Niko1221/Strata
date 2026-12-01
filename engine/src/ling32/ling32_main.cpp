@@ -165,8 +165,10 @@ struct RunOpts {
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
-    int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
+    bool mla_kernel_set = false;        // --mla-kernel given on the command line (else a reserved context of 64K+ picks the tensor-core split kernel where it exists)
+    int mla_kernel = 1;                // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     LatentFmt latent = LatentFmt::F32; // --latent f32|f16|q8 (default f32, the exact cache; q8 = int8 + fp16 block scales, 672 B per position and layer)
+    int age_recent = 0;                // --age-mix N: the newest N positions exact, older ones rounded by --latent-emul (study)
     int emul_lat = 0, emul_pe = 0;     // --latent-emul lat=q8,pe=f16: study rounding of an fp32 cache (ling32_latent.hpp)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
@@ -684,7 +686,11 @@ int cmd_run(const RunOpts& o) {
     eo.latent = o.latent;
     eo.emul_lat = o.emul_lat;
     eo.emul_pe = o.emul_pe;
+    eo.age_recent = o.age_recent;
     eo.mla_kernel = o.mla_kernel;
+    // L32-LONG: reserved contexts of 64K and more decode with the tensor-core split kernel where it exists (sm_80+): measured 1.30x faster at 256K on a PRO 6000 (f32 cache), the same accuracy class as
+    // the scalar kernel (golden KL / top-1 equal to the digits shown in P8-LONGCTX-RESULTS.md); below 64K, and with an explicit --mla-kernel, nothing changes.
+    if (!o.mla_kernel_set && o.mla_kernel == 1 && o.ctx >= 65536) eo.mla_kernel = default_mla_prefill_kernel(o.device);
     eo.mla_prefill_kernel = o.mla_prefill_kernel;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -917,6 +923,34 @@ int cmd_run(const RunOpts& o) {
             if (line.find('{') == std::string::npos) continue;
             const json::JVal j = json::json_parse(line);
             const std::string id = j.at("id").str();
+            if (const json::JVal* fc = j.get("fake_ctx")) {   // {"id","fake_ctx":N,"gen":G}: G greedy decode steps at position N with zeroed caches, no prefill (cost only, see Ling32Engine::fake_context)
+                const int n = static_cast<int>(fc->i());
+                const int g = j.get("gen") ? static_cast<int>(j.at("gen").i()) : 32;
+                E.fake_context(n);
+                if (store) store->reset_stats();
+                std::vector<float> last;
+                int next = 1000;
+                std::vector<double> step_ms;
+                bool nan = false;
+                const double td = now_s();
+                for (int i = 0; i < g; ++i) {
+                    const double tb = now_s();
+                    if (!E.forward(&next, 1, 1, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+                    step_ms.push_back((now_s() - tb) * 1000.0);
+                    float bv = last[0];
+                    next = 0;
+                    for (int v = 0; v < V; ++v) { nan = nan || !std::isfinite(last[v]); if (last[v] > bv) { bv = last[v]; next = v; } }
+                }
+                const double t_gen = now_s() - td;
+                std::vector<double> sm = step_ms;
+                std::sort(sm.begin(), sm.end());
+                const double med = sm.empty() ? 0.0 : sm[sm.size() / 2];
+                std::printf("job %-14s fake context %7d: %d decode steps in %.2f s = %.2f tok/s (median step %.1f ms = %.2f tok/s)%s\n", id.c_str(), n, g, t_gen, g / std::max(1e-9, t_gen), med, med > 0 ? 1000.0 / med : 0.0, nan ? "  NaN/Inf" : "");
+                if (o.profile) std::printf("%s", E.profile_report().c_str());
+                if (store) std::printf("%s\n", store->report().c_str());
+                ++n_jobs;
+                continue;
+            }
             std::vector<int> prompt, cont;
             for (const auto& v : j.at("prompt_ids").a) prompt.push_back(static_cast<int>(v.i()));
             if (const json::JVal* c = j.get("cont_ids")) for (const auto& v : c->a) cont.push_back(static_cast<int>(v.i()));
@@ -1066,6 +1100,9 @@ int cmd_run(const RunOpts& o) {
                 if (part == "lat32") { e2.latent = LatentFmt::F32; e2.emul_lat = e2.emul_pe = 0; }
                 else if (part == "lat16") e2.latent = LatentFmt::F16;
                 else if (part == "latq8") e2.latent = LatentFmt::Q8;
+                else if (part.rfind("age", 0) == 0 && part.size() > 3 && std::isdigit(static_cast<unsigned char>(part[3]))) e2.age_recent = std::atoi(part.c_str() + 3);   // age512: the newest 512 positions exact, older ones through the el- / ep- rounding of the same config
+                else if (part == "mlasimt") e2.mla_kernel = 1;   // decode / verify MLA kernel: scalar fp32 (the default) or the tensor-core split (about fp32 accuracy; a different summation order)
+                else if (part == "mlatc") e2.mla_kernel = 2;
                 else if (part.rfind("el-", 0) == 0 || part.rfind("ep-", 0) == 0) {   // el-q8 / ep-f16: an fp32 cache with rounded latent / rope values (study)
                     int cl = 0, cp = 0;
                     if (!emul_parse(std::string(part[1] == 'l' ? "lat=" : "pe=") + part.substr(3), &cl, &cp)) { std::fprintf(stderr, "strata-ling32: bad config part '%s'\n", part.c_str()); return 2; }
@@ -1415,9 +1452,10 @@ int main(int argc, char** argv) {
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") { const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8, not '%s'\n", v.c_str()); return 2; } }
+        else if (a == "--age-mix") o.age_recent = std::atoi(nx().c_str());
         else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) { std::fprintf(stderr, "strata-ling32: --latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '%s'\n", v.c_str()); return 2; } }
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
-        else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
+        else if (a == "--mla-kernel") { o.mla_kernel_set = true; const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }
         else if (a == "--mtp") o.mtp_file = nx();
