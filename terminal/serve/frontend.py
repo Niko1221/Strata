@@ -2823,8 +2823,13 @@ class OutputParser:
                         and not after.startswith(FUNC_START)):
                     self.unread += 1
                 if kind in ("param", "json", "missing"):
-                    if i and self.buf[:i].strip():
-                        out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                    raw_lead = self.buf[:i]
+                    if i and raw_lead.strip():
+                        stripped = raw_lead.rstrip("\n")
+                        self._json_lead = raw_lead[len(stripped):] if kind == "json" else ""
+                        out.append(Event("content", self._track(stripped)))
+                    else:
+                        self._json_lead = raw_lead if kind == "json" else ""
                     rest = self.buf[i + len(CALL_START):]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
@@ -2894,8 +2899,10 @@ class OutputParser:
                 if i < 0:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
+                    self.unread += 1
+                    out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]

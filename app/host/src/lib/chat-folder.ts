@@ -8,6 +8,25 @@ const folders = new Map<string, ChatFolder | null>();
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
 const emit = () => listeners.forEach(fn => fn());
+const INITIAL_FOLDER_KEY = 'strata.folder.initially-chosen';
+
+export function hasInitiallyChosenFolder(): boolean {
+  try { return typeof localStorage !== 'undefined' && localStorage.getItem(INITIAL_FOLDER_KEY) === '1'; }
+  catch { return false; }
+}
+
+function markFolderInitiallyChosen() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(INITIAL_FOLDER_KEY) !== '1') {
+      localStorage.setItem(INITIAL_FOLDER_KEY, '1');
+      emit();
+    }
+  } catch { /* ignore storage quota/privacy errors */ }
+}
+
+export function useFolderInitiallyChosen(): boolean {
+  return useSyncExternalStore(subscribe, hasInitiallyChosenFolder, () => false);
+}
 
 export function readFolder(raw: unknown): ChatFolder | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -17,6 +36,7 @@ export function readFolder(raw: unknown): ChatFolder | null {
 }
 
 function put(chatId: string, folder: ChatFolder | null) {
+  if (folder) markFolderInitiallyChosen();
   if (JSON.stringify(folders.get(chatId) ?? null) === JSON.stringify(folder) && folders.has(chatId)) return;
   folders.set(chatId, folder); emit();
 }
@@ -35,10 +55,11 @@ export async function loadFolder(chatId: string) {
 }
 
 /** Ask the system for a folder (null when the person closes the dialog), then make it this chat's. */
-export async function chooseChatFolder(chatId: string): Promise<'chosen' | 'cancelled'> {
+export async function chooseChatFolder(chatId: string | (() => string)): Promise<'chosen' | 'cancelled'> {
   const picked = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };
   if (!picked.path) return 'cancelled';
-  await setChatFolder(chatId, picked.path);
+  const id = typeof chatId === 'function' ? chatId() : chatId;
+  await setChatFolder(id, picked.path);
   return 'chosen';
 }
 

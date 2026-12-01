@@ -320,7 +320,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
+                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
@@ -5328,6 +5329,23 @@ class Service:
                 return r
             time.sleep(0.25)
 
+    def _clear_prompt_caches(self) -> None:
+        prompts = getattr(self, "prompts", None)
+        if prompts is not None:
+            lock = getattr(prompts, "lock", None)
+            entries = getattr(prompts, "entries", None)
+            if entries is not None:
+                if lock is not None:
+                    with lock:
+                        entries.clear()
+                else:
+                    entries.clear()
+        for attr in ("tok", "tokenizer"):
+            tok = getattr(self, attr, None)
+            clear = getattr(tok, "clear_caches", None)
+            if callable(clear):
+                clear()
+
     def unload(self, idle_for: float | None = None) -> str:
         """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
         with idle_for: one ran more recently than that) or "unsupported"."""
@@ -5338,6 +5356,7 @@ class Service:
         try:
             if not self.engine.alive():
                 self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
+                self._clear_prompt_caches()
                 return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
@@ -5348,6 +5367,7 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             self.vision_held = False
+            self._clear_prompt_caches()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -5465,16 +5485,34 @@ class Service:
             reading = self.status.get("busy") and self.status.get("first_token") is None
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
+    @staticmethod
+    def _bounded_pretty_json(obj, limit: int = 262144) -> tuple[str, bool]:
+        parts: list[str] = []
+        total = 0
+        stop_at = limit + 1
+        for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(obj):
+            if not chunk:
+                continue
+            need = stop_at - total
+            if len(chunk) >= need:
+                parts.append(chunk[:need])
+                total += need
+                break
+            parts.append(chunk)
+            total += len(chunk)
+        raw = "".join(parts)
+        return (raw[:limit], True) if total > limit else (raw, False)
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
             return None
-        raw = json.dumps(req, ensure_ascii=False, indent=2)
+        inp, inp_truncated = self._bounded_pretty_json(req)
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.model,
                   "started_at": time.time(), "state": "queued", "stream": bool(req.get("stream")),
                   "response_format": (req.get("response_format") or {}).get("type")
                   if isinstance(req.get("response_format"), dict) else None,
-                  "input": raw[:262144], "input_truncated": len(raw) > 262144,
+                  "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
@@ -5917,6 +5955,9 @@ class Service:
                 max_new = room
             elif max_new > room:
                 floor = fit_floor(ctx)
+                req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
+                if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
+                    floor = max(floor, min(req_floor, max(floor, ctx // 4)))
                 if self.fit_max_tokens and room < floor:
                     # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                     # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
@@ -6212,10 +6253,9 @@ class Service:
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
-        # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
-        # family keeps sending the text as it is)
+        # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
-                                   and self.parser_cls is OutputParser))
+                                   and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
         def cut(evs):
@@ -6612,7 +6652,8 @@ class Service:
                             prompt = prompt + seg
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
-                                and not cancel.is_set() and not repeated and not looped and parser.state != "reasoning"
+                                and not cancel.is_set() and not repeated and not looped
+                                and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
                                 and (stops is None or (stops.hit is None and not stops.held))):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
@@ -6625,10 +6666,21 @@ class Service:
                                 names = [x for x in markup_names(hold.text) if x not in declared]
                                 kind = "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
-                                note = tool_retry_note(kind, names[:3], declared, near)
-                                extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                                                        + (forced_text or ""), parse_special=True)
+                                retry_form = ("inkling" if self.parser_cls is InklingOutputParser
+                                              else "hy4" if self.parser_cls is Hy4OutputParser
+                                              else "json" if issubclass(self.parser_cls, JsonOutputParser)
+                                              else "xml")
+                                note = tool_retry_note(kind, names[:3], declared, near, form=retry_form)
+                                if self.inkling:
+                                    extra = self.tok.encode(
+                                        inkling_dialect.END_MSG + "<|message_user|><|content_text|>" + note
+                                        + inkling_dialect.END_MSG + inkling_dialect.MSG_MODEL + (forced_text or ""),
+                                        parse_special=True,
+                                    )
+                                else:
+                                    extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                            + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
@@ -7557,15 +7609,19 @@ def make_handler(svc: Service):
                 error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
                 obj = {"type": "error", **obj, "error": error, "request_id": request_id}
                 headers = {**(headers or {}), "request-id": request_id}
+            body = json.dumps(obj, ensure_ascii=False).encode()
             if self.record is not None:
+                if len(body) > 1_048_576:
+                    raw = body[:1_048_576].decode("utf-8", errors="replace")
+                    resp_text, resp_truncated = raw[:262144], True
+                else:
+                    resp_text, resp_truncated = svc._bounded_pretty_json(obj)
                 with svc.status_lock:
                     self.record["http_status"] = code
-                    raw = json.dumps(obj, ensure_ascii=False, indent=2)
-                    self.record.update(response=raw[:262144], response_truncated=len(raw) > 262144)
+                    self.record.update(response=resp_text, response_truncated=resp_truncated)
                     for key in ("error", "usage", "timings"):
                         if key in obj:
                             self.record[key] = obj[key]
-            body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             for k, v in (headers or {}).items():
@@ -8471,9 +8527,14 @@ def make_handler(svc: Service):
                         with svc.status_lock:
                             for name, value in (("output", content), ("reasoning", reasoning)):
                                 if value:
-                                    combined = self.record[name] + value
-                                    self.record[name] = combined[:262144]
-                                    self.record[name + "_truncated"] |= len(combined) > 262144
+                                    cur = self.record[name]
+                                    if len(cur) >= 262144:
+                                        self.record[name + "_truncated"] = True
+                                    elif len(cur) + len(value) > 262144:
+                                        self.record[name] = cur + value[:262144 - len(cur)]
+                                        self.record[name + "_truncated"] = True
+                                    else:
+                                        self.record[name] += value
                             if usage:
                                 self.record["usage"] = usage
                             if timings:

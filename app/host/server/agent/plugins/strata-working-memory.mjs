@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { parseArguments } from '../events.mjs';
 
 export const name = 'strata-working-memory';
@@ -37,7 +39,7 @@ function referencedPaths(paths, texts) {
 
 /** A small view of the current session's durable events. Never carry raw command lines,
  * file contents, model reasoning, or a tool's stdout into the working brief. */
-export function workingBrief(log, jobs = [], currentDirections = []) {
+export function workingBrief(log, jobs = [], currentDirections = [], externalChanges = []) {
   if (!Array.isArray(log)) return '';
   const requests = [];
   const calls = new Map();
@@ -85,7 +87,7 @@ export function workingBrief(log, jobs = [], currentDirections = []) {
     }
   }
 
-  if (outcomes.size === 0 && calls.size === 0 && openTasks.length === 0 && jobs.length === 0) return '';
+  if (outcomes.size === 0 && calls.size === 0 && openTasks.length === 0 && jobs.length === 0 && externalChanges.length === 0) return '';
   const recent = [...outcomes.values()].reverse();
   const fileOutcomes = recent.filter(outcome => FILE_TOOLS.has(outcome.tool) && outcome.target);
   const paths = [...new Set(fileOutcomes.map(outcome => pathKey(outcome.target)))];
@@ -100,6 +102,7 @@ export function workingBrief(log, jobs = [], currentDirections = []) {
     const row = '\n' + label + ' ' + JSON.stringify(value);
     if (Buffer.byteLength(rows.join('\n') + row, 'utf8') <= MAX_BRIEF_BYTES) rows.push(row.slice(1));
   };
+  for (const change of externalChanges.slice(0, 4)) add('External file change on disk', change);
   for (const request of requests) add('Prior user request', request);
   for (const item of openTasks) {
     add('Open task', { text: clip(item.content, 160), status: item.status, seq: checklist.seq, at: checklist.at });
@@ -117,6 +120,72 @@ export function workingBrief(log, jobs = [], currentDirections = []) {
   return rows.join('\n');
 }
 
+const XML_READ_BLOCK = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n([\s\S]*?)<\/content>/u;
+
+function extractObservedFile(data) {
+  if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
+    const rawLines = Array.isArray(data.meta.lines)
+      ? data.meta.lines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''))
+      : null;
+    return { path: data.meta.path, lines: rawLines };
+  }
+  const content = data?.message?.content;
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      const m = XML_READ_BLOCK.exec(part.text);
+      if (m && isAbsolute(m[1])) {
+        const numbered = [];
+        for (const rawLine of m[2].split(/\r?\n/)) {
+          const lm = /^\d+:\s?(.*)$/.exec(rawLine);
+          if (lm) numbered.push(lm[1]);
+        }
+        return { path: m[1], lines: numbered.length ? numbered : null };
+      }
+    }
+  }
+  return null;
+}
+
+/** Detect files read/written earlier in this session whose mtime moved externally between turns. */
+export function detectExternalChanges(log) {
+  if (!Array.isArray(log)) return [];
+  const seen = new Map();
+  for (const event of log.slice(-HISTORY_EVENTS)) {
+    if (event.type !== 'tool/result') continue;
+    const data = event.data ?? {};
+    if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
+    const observed = extractObservedFile(data);
+    if (!observed) continue;
+    seen.set(pathKey(observed.path), { path: observed.path, time: event.time, lines: observed.lines });
+  }
+  const changes = [];
+  for (const entry of seen.values()) {
+    try {
+      if (!existsSync(entry.path)) {
+        changes.push({ path: clip(entry.path, 200), status: 'deleted' });
+        continue;
+      }
+      const st = statSync(entry.path);
+      if (!st.isFile() || !(st.mtimeMs > entry.time + 50)) continue;
+      let diff = '';
+      if (st.size <= 65536 && entry.lines?.length) {
+        const nowLines = readFileSync(entry.path, 'utf8').split(/\r?\n/);
+        const diffs = [];
+        const max = Math.max(entry.lines.length, nowLines.length);
+        for (let i = 0; i < max && diffs.length < 6; i++) {
+          if (entry.lines[i] !== nowLines[i]) {
+            diffs.push(`L${i + 1}: ${clip(nowLines[i] ?? '(removed)', 90)}`);
+          }
+        }
+        diff = diffs.join(' | ');
+      }
+      changes.push({ path: clip(entry.path, 200), status: 'modified', mtime: at(st.mtimeMs), ...(diff ? { summary: clip(diff, 360) } : {}) });
+    } catch { /* ignore unreadable paths */ }
+  }
+  return changes;
+}
+
 export function apply(ctx) {
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next();
@@ -130,7 +199,8 @@ export function apply(ctx) {
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
     const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
-    const text = workingBrief(session.log, jobs, directions.map(firstText));
+    const external = detectExternalChanges(session.log);
+    const text = workingBrief(session.log, jobs, directions.map(firstText), external);
     if (!text) return decision;
     const note = {
       id: randomUUID(),

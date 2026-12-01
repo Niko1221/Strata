@@ -186,13 +186,19 @@ class Tokenizer:
         # naming a token that is not in the vocabulary, would make BPE silently produce different ids than the
         # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
+        ids_get = self.ids.get
         for i, m in enumerate(merges):
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
+            p0, p1 = parts[0], parts[1]
+            i0 = ids_get(p0)
+            i1 = ids_get(p1)
+            if i0 is None or i1 is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
+            p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
+            self.ranks[(p0, p1)] = i
         if pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
@@ -372,6 +378,11 @@ class Tokenizer:
         return [s for s in parts if s is not None]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
+    PIECE_CACHE_MAX_LEN = 256    # skip caching giant base64 / minified blobs
+
+    def clear_caches(self) -> None:
+        """Drop cached piece encodings when a model unloads."""
+        self._piece_ids.clear()
 
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
@@ -391,7 +402,7 @@ class Tokenizer:
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
+                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
         return out
