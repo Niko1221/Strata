@@ -871,3 +871,90 @@ and 16,384-token prefill from 42.24 s (387.9 tok/s) to 35.90 s (456.3 tok/s), wi
 MoE W13 offload (`STRATA_INK_NPU=1 STRATA_INK_NPU_W4A8=1`, 24/128 experts, bidirectional zero-copy via
 `hipHostRegister` on `amdxdna` BOs), 4,096-token prefill reached 7.67 s (533.7 tok/s); sustained 16,384-token
 prefill was 36.29 s (451.5 tok/s, 8/8 greedy token match) due to the shared 33.5 W STAPM power limit.
+
+## Opt-in XDNA 2 NPU offload setup and kernel compilation (Linux / Fedora)
+
+Inkling-2-Mini supports optional concurrent GPU + XDNA 2 NPU offload on Strix Point (`aie2p`, 4 columns)
+through `libhrx.so.0` (`dlopen` at runtime, no hard link dependency).
+
+### 1. Install runtime headers and configure permissions
+
+On Fedora, install the `amdxdna` XRT and HRX packages from the `abn/amd-npu` COPR:
+
+```sh
+sudo dnf copr enable abn/amd-npu
+sudo dnf install xrt-devel hrx-devel
+```
+
+Allow your user to access `/dev/accel/accel0` and pin NPU/GPU buffers in RAM:
+
+```sh
+sudo usermod -aG render "$USER"
+```
+
+Add `memlock` limits in `/etc/security/limits.d/99-amd-npu.conf`:
+
+```text
+@render soft memlock unlimited
+@render hard memlock unlimited
+```
+
+Log out and back in, then verify `id` shows `render` and `ulimit -l` prints `unlimited`.
+
+### 2. Install the `mlir-aie` and `llvm-aie` (Peano) kernel toolchain
+
+Create a Python 3.12 virtualenv outside `/tmp` (building xclbins can exceed small `tmpfs` `/tmp` mounts)
+and install the AIE2P compiler wheels:
+
+```sh
+mkdir -p "$HOME/tmp"
+python3.12 -m venv "$HOME/tmp/npu-venv"
+export TMPDIR="$HOME/tmp"
+
+"$HOME/tmp/npu-venv/bin/pip" install --upgrade pip numpy ml_dtypes
+"$HOME/tmp/npu-venv/bin/pip" install mlir_aie mlir-python-extras \
+  -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels
+"$HOME/tmp/npu-venv/bin/pip" install llvm-aie \
+  -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
+HOST_MLIR_PYTHON_PACKAGE_PREFIX=aie "$HOME/tmp/npu-venv/bin/pip" install --no-build-isolation \
+  "aie-python-extras @ git+https://github.com/makslevental/mlir-python-extras.git"
+```
+
+### 3. Compile the AIE2P xclbin and instruction binaries
+
+The AIE2P C++ core kernels and IRON MLIR generators live in `engine/src/inkling2/hip/npu/`.
+Build both the INT8 (`M=256, N=512, K=2304`) and W4A8 (`M=256, N=1024, K=2304`) binaries:
+
+```sh
+NPU_VENV="$HOME/tmp/npu-venv" \
+OUT_DIR="$HOME/tmp/ink-npu/gemm" \
+  engine/src/inkling2/hip/npu/build_npu_kernels.sh
+```
+
+This produces:
+
+- `gemm_bf16_32x128_m256_k2304.xclbin` + `insts_bf16_32x128_m256_k2304.bin` (INT8 dense `qkvrg` + MoE W13)
+- `gemm_w4a8_m256_n1024_k2304.xclbin` + `insts_w4a8_m256_n1024_k2304.bin` (W4A8 MoE W13, bidirectional zero-copy)
+
+### 4. Build and run `strata-inkling` with NPU offload
+
+Build `strata-inkling` normally (if `<hrx/hrx_runtime.h>` and `<hrx/hrx_amdxdna.h>` are present in `/usr/include`,
+NPU support is compiled in automatically and stays disabled unless `STRATA_INK_NPU=1` is set):
+
+```sh
+STRATA_INK_STRIXHALO=1 \
+STRATA_INK_NPU=1 \
+STRATA_INK_NPU_W4A8=1 \
+STRATA_INK_NPU_MOE_EXP=24 \
+STRATA_INK_NPU_DIR="$HOME/tmp/ink-npu/gemm" \
+  ./build-ink-gfx1150/strata-inkling --native /path/to/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf ...
+```
+
+Useful environment variables:
+
+- `STRATA_INK_NPU=1`: enable opt-in XDNA 2 NPU offload (default off).
+- `STRATA_INK_NPU_W4A8=1`: use the W4A8 `N=1024` MoE W13 path with GPU-packed zero-copy `bA_bo_` and `bC_bo_`.
+- `STRATA_INK_NPU_MOE_EXP=24`: number of MoE experts per layer (out of 128) offloaded to the NPU.
+- `STRATA_INK_NPU_FRAC=0.1875`: dense `qkvrg` row fraction for the INT8 path (ignored in W4A8 mode).
+- `STRATA_INK_NPU_DIR`: directory containing the compiled `.xclbin` and `.bin` files (defaults to `$HOME/tmp/ink-npu/gemm`).
+- `STRATA_INK_NPU_PROF=1`: print NPU wait/pack/execute/copy timings on exit.
