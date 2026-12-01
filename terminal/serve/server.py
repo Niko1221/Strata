@@ -832,7 +832,8 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         ctx_flag = "--max-context" if "--max-context" in args else "--context"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
-        self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+        self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
+        self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
@@ -2660,9 +2661,11 @@ class StrataEngine:
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)
         if getattr(self, "inkling_engine", False):
-            # the engine's prompt-end checkpoint: the previous prompt but its last token (ink_serve.h prompt_ckpt_prefix)
+            # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
+            # --tail-role-token (effort_position "end", the app's default) and a prompt that ends with a level turn, the prompt up to the
+            # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
-            n = len(ck) - 1
+            n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
             if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
                 return n
             return 0
