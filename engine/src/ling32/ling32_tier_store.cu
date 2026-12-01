@@ -159,7 +159,7 @@ struct ExpertStore::Impl {
     std::vector<int> item_of_eid;
 
     // prefetch
-    struct Req { int fwd, il, k, n; std::vector<int> ranked; };
+    struct Req { int fwd, il, k, n; std::vector<int> ranked; bool full = false; };   // full: a layer-major span hint (layer_hint): every non-resident expert of layer il
     bool spin_sync = false;                          // STRATA_L32_TIER_SPIN=1: the per-layer wait spins
     cudaEvent_t route_ev = nullptr;
     int pf_lead = 2;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
@@ -274,6 +274,7 @@ struct ExpertStore::Impl {
         if (so.verify && !verify(err)) return false;
         if (const char* sp = std::getenv("STRATA_L32_TIER_SPIN")) if (sp[0] == '1') spin_sync = true;
         if (const char* e = std::getenv("STRATA_L32_PF_LEAD")) pf_lead = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_L32_SPAN_HINT")) span_hint_off = std::atoi(e) == 0;
         if (const char* e = std::getenv("STRATA_L32_PF_SCAN")) pf_scan = std::max(1, std::min(std::atoi(e), 32));
         if (const char* e = std::getenv("STRATA_L32_PF_SSD_INFLIGHT")) pf_ssd_cap = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("STRATA_L32_PF_SSD_IDLE")) pf_ssd_idle = e[0] == '1';
@@ -430,7 +431,7 @@ struct ExpertStore::Impl {
     uint8_t* ring_ptr(int s) const { return ringb + static_cast<size_t>(s) * slot_bytes; }
 
     // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
-    int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr) {
+    int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr, int evict_below = 1 << 30) {
         int best = -1;
         double best_score = 1e300;
         for (int s = 0; s < static_cast<int>(dyn.size()); ++s) {
@@ -439,6 +440,7 @@ struct ExpertStore::Impl {
             double score;
             if (d.state == 0) score = -1;
             else {
+                if (d.layer >= evict_below) continue;   // a span hint only takes slots of layers that have finished (the running layer's experts stay for its later sub-chunks)
                 const bool future = (d.pf && !d.used && d.fwd == fwd_id && d.layer > cur_layer) || (d.hint_fwd == fwd_id && d.hint_layer > cur_layer);
                 const bool free_now = d.tag < step || (demand && d.tag == step && d.pass_used < pass);
                 if (!free_now) continue;
@@ -1082,7 +1084,91 @@ struct ExpertStore::Impl {
         }
     }
 
+    // L32-PREFILL: the next layer of a layer-major span.  A span of >= 128 tokens routes to nearly every expert of a layer, so every non-resident one is wanted: issue the RAM -> slot copies in expert
+    // order into slots of finished layers only, as one batch on the prefetch stream (the demand copies of the running layer later sub-chunks are few; they share the link
+    // link is idle, so the batch is one copy list on the prefetch stream).  SSD-resident experts are read into the ring (their promotion to a slot is the usual path).
+    void handle_full(const Req& r) {
+        std::vector<void*> dsts;
+        std::vector<const void*> srcs;
+        std::vector<size_t> sizes;
+        std::vector<int> slots;
+        std::vector<std::pair<int, int>> reads;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (r.fwd != fwd_id || r.il <= cur_layer) { ++S.pf_stale; return; }
+            const int base = (r.il - first_k) * E;
+            int rd_dem = 0;
+            for (const Ring& rg : ring) if (rg.state == 1 && !rg.promote) ++rd_dem;
+            for (int e = 0; e < E; ++e) {
+                const int gi = base + e;
+                const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
+                if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
+                if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
+                const bool in_host = off >= vp && off + bytes <= vp + rp;
+                if (in_host) {
+                    const int ds = alloc_dyn(false, 0, nullptr, cur_layer);
+                    if (ds < 0) { ++S.pf_no_slot; break; }
+                    Dyn& d = dyn[static_cast<size_t>(ds)];
+                    d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
+                    dyn_of[static_cast<size_t>(gi)] = ds;
+                    dsts.push_back(dyn_ptr(ds));
+                    srcs.push_back(host + (off - vp));
+                    sizes.push_back(bytes);
+                    slots.push_back(ds);
+                    S.b_h2d_prefetch += bytes;
+                    ++S.pf_issued_h2d;
+                } else {
+                    if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
+                    if (ring.empty() || pf_nossd || rd_dem > 0) continue;
+                    if (static_cast<int>(reads.size()) >= static_cast<int>(ring.size()) / 2) continue;
+                    const int rs = alloc_ring(false, 0);
+                    if (rs < 0) { ++S.pf_no_slot; continue; }
+                    Ring& rg = ring[static_cast<size_t>(rs)];
+                    rg.gi = gi; rg.state = 1; rg.promote = true; rg.tag = 0; rg.pass_used = 0; rg.fwd = r.fwd; rg.layer = r.il; rg.ev_valid = false;
+                    ring_of[static_cast<size_t>(gi)] = rs;
+                    reads.emplace_back(rs, gi);
+                    ++S.pf_issued_ssd;
+                }
+            }
+        }
+        if (!dsts.empty()) {
+            const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), pf, core::dma_batch_mode());
+            if (e != cudaSuccess) fatal(std::string("span prefetch copy: ") + cudaGetErrorString(e));
+            for (int s : slots) cudaEventRecord(dyn[static_cast<size_t>(s)].ev, pf);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int s : slots) { dyn[static_cast<size_t>(s)].ev_valid = true; dyn[static_cast<size_t>(s)].state = 2; }
+            }
+            cv.notify_all();
+        }
+        for (const auto& rd : reads) {
+            std::string e2;
+            std::lock_guard<std::mutex> lk(mu);
+            if (!submit_read(rd.first, rd.second, true, e2)) fatal(e2);
+        }
+    }
+
+    // the engine's hook (forward_span): layer `il` is the next layer of the span that will run
+    void layer_hint(int il, int n_tokens) {
+        if (il < first_k || il - first_k >= n_moe || n_tokens < so.prefill_min_batch || span_hint_off) return;
+        Req r;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            r.fwd = fwd_id;
+            ++S.pf_requests;
+        }
+        r.il = il; r.k = 0; r.n = n_tokens; r.full = true;
+        {
+            std::lock_guard<std::mutex> ql(qmu);
+            queue.push_back(std::move(r));
+            while (queue.size() > 24) queue.pop_front();
+        }
+        df.wake();
+    }
+    bool span_hint_off = false;   // STRATA_L32_SPAN_HINT=0
+
     void handle(const Req& r) {
+        if (r.full) { handle_full(r); return; }
         std::vector<void*> dsts;
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
@@ -1229,6 +1315,7 @@ void ExpertStore::set_turbo(bool on) { std::lock_guard<std::mutex> lk(p_->mu); p
 void ExpertStore::set_route_buffers(float* d_rw, float* d_ye) { p_->d_rw_route = d_rw; p_->d_ye_route = d_ye; }
 void ExpertStore::set_cpu(int n) { std::lock_guard<std::mutex> lk(p_->mu); p_->cpu_max = std::max(0, std::min(n, p_->cpu_cap)); }
 const uint8_t* const* ExpertStore::next_pass(int j, void* stream) { return p_->next_pass(j, stream); }
+void ExpertStore::layer_hint(int il, int n) { p_->layer_hint(il, n); }
 void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
 void ExpertStore::end_forward() { p_->end_forward(); }
 void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }

@@ -87,6 +87,10 @@ public:
         const uint8_t* is_embed = nullptr;
         const int* mpos = nullptr;
     };
+    // Layer-major prefill: the same arithmetic as chunks of opt.max_tokens tokens through forward() (same chunk boundaries, same N per kernel call, same state hand-over), but layer il runs over all
+    // chunks of the span before layer il + 1 starts, so a tier store streams the experts of a layer once per span instead of once per chunk.  Logits of the last n_logits (<= max_tokens) tokens.
+    // Falls back to the chunk loop for what it does not carry (speculative / MTP runs, capture).
+    bool forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
     bool forward_mm(const int* ids, int N, int n_logits, std::vector<float>* logits, const MmChunk& mm, std::string& err);
     // Text tokens after a prompt that carried pictures sit at angle position (cache row + delta); delta = max T position + 1 - prompt length (vision_mrope_positions().delta).  reset() clears it.
     void set_rope_delta(int delta);
@@ -139,6 +143,9 @@ public:
         virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
         virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }
         // the forward() boundaries (the store counts tokens, and drops predictions of an earlier forward)
+        // layer-major prefill (forward_span): called once per layer, right after the staging of layer il - 1 was enqueued, with the next MoE layer il and the number of tokens of the span; the provider may
+        // start moving its experts (nearly all of them are used by a span) while layer il - 1 computes.  Must not slow the demand copies.
+        virtual void layer_hint(int /*il*/, int /*n_tokens*/) {}
         virtual void begin_forward(int /*n_tokens*/) {}
         virtual void end_forward() {}
         // CPU co-execution of cold misses (L32-TIER; float activations only, single-token layers).  cpu_pending() after prepare(): some pairs of this layer are computed on the CPU, whose table entry

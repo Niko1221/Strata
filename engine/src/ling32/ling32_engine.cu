@@ -392,7 +392,7 @@ struct Ling32Engine::StageCtx {
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
         f(d_pos);
         f(d_rdelta); f(mm_emb); f(mm_flag); f(d_mpos);
-        f(ysh);
+        f(ysh); f(xs); f(ids_sp); f(pos_arr);
         if (st2) cudaStreamDestroy(st2);
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
@@ -550,6 +550,7 @@ struct Ling32Engine::StageCtx {
         const ExpertDesc* edesc = mt ? m.mtp.d_experts : m.d_experts;
         if (E.provider_ && !mt) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
         const uint8_t* const* slabs = mt ? m.mtp.d_slab_ptrs : (E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs);
+        if (span_n && span_first && E.provider_ && !mt) E.provider_->layer_hint(il + 1, span_n);   // the staging of this layer is enqueued: the next layer's experts may travel while it computes
         const int base = mt ? 0 : (il - c.first_k_dense) * c.n_exp;
         // CPU co-execution of cold misses (tiers): float activations and the plain kernels only
         const bool cpux = !mt && E.provider_ && E.provider_->cpu_pending();
@@ -677,6 +678,73 @@ struct Ling32Engine::StageCtx {
         const bool fr = L.is_moe && N <= 16 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);   // decode: post_ln rmsnorm + gate + routing in one kernel
         if (!fr) gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
         if (L.is_moe) moe_ffn(il, N, fr); else dense_ffn(il, N);
+    }
+
+    // ---- layer-major prefill of a whole prompt span (L32-PREFILL): the residual of every token of the span lives in xs; layer il runs over all sub-chunks before layer il + 1 starts
+    float* xs = nullptr;               // [span rows][D]
+    int* ids_sp = nullptr;             // [span rows]
+    int* pos_arr = nullptr;            // d_pos of every sub-chunk
+    size_t xs_rows = 0, pos_cap = 0;
+    int span_n = 0;                    // > 0 while run_span runs: the tokens of the span (the provider's layer hint, no lookahead)
+    bool span_first = false;           // the sub-chunk being run is the first of its layer
+    bool span_alloc(size_t rows, size_t nsub, std::string& err) {
+        if (rows > xs_rows) {
+            if (xs) cudaFree(xs);
+            if (ids_sp) cudaFree(ids_sp);
+            xs = nullptr; ids_sp = nullptr; xs_rows = 0;
+            if (!alloc(xs, rows * D, err) || !alloc(ids_sp, rows, err)) return false;
+            xs_rows = rows;
+        }
+        if (nsub > pos_cap) {
+            if (pos_arr) cudaFree(pos_arr);
+            pos_arr = nullptr; pos_cap = 0;
+            if (!alloc(pos_arr, nsub, err)) return false;
+            pos_cap = nsub;
+        }
+        return true;
+    }
+    bool run_span(const int* hids, int N, int n_logits, int pos0, std::string& err) {
+        const int sub = Nmax, ns = (N + sub - 1) / sub;
+        if (!span_alloc(static_cast<size_t>(N), static_cast<size_t>(ns), err)) return false;
+        std::vector<int> hp(static_cast<size_t>(ns));
+        for (int s = 0; s < ns; ++s) hp[static_cast<size_t>(s)] = pos0 + s * sub;
+        if (!cu(cudaMemcpy(pos_arr, hp.data(), hp.size() * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy", err) ||
+            !cu(cudaMemcpy(ids_sp, hids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy", err))
+            return false;
+        float* const x_save = x;
+        int* const dpos_save = d_pos;
+        span_n = N;
+        h_ready = false;
+        mark(L_EMBED);
+        for (int s = 0; s < ns; ++s) {
+            const int t0 = s * sub, n = std::min(sub, N - t0);
+            if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids_sp + t0, n, xs + static_cast<size_t>(t0) * D, st);
+        }
+        mark(L_EMBED);
+        for (int il = layer_first; il < layer_last; ++il)
+            for (int s = 0; s < ns; ++s) {
+                const int t0 = s * sub, n = std::min(sub, N - t0);
+                x = xs + static_cast<size_t>(t0) * D;
+                d_pos = pos_arr + s;
+                span_first = s == 0;
+                h_ready = false;
+                layer(il, n, pos0 + t0);
+                h_ready = false;
+            }
+        x = x_save;
+        d_pos = dpos_save;
+        span_n = 0;
+        span_first = false;
+        if (has_head && n_logits > 0) {
+            float* xl = xs + static_cast<size_t>(N - n_logits) * D;
+            gpu::rmsnorm(xl, m.final_norm, c.eps, h, n_logits, c.D, st);
+            Act a;
+            if (E.opt.head_q8) { gpu::quant_q8(h, q8[0], n_logits, c.D, false, st); a = {q8[0], true}; } else a = {h, false};
+            if (m.head.qp && n_logits == 1 && !a.q8) gpu::gemv_s8p1(m.head.qp, m.head.ep, m.head.rows, m.head.cols, static_cast<const float*>(a.p), logits, false, st);
+            else gpu::gemv_sk(m.head.p, m.head.code, m.head.rows, m.head.cols, a.p, a.q8, n_logits, logits, c.V, false, st);
+        }
+        mark(L_HEAD);
+        return true;
     }
 
     void capture_in(int il, int N) {
@@ -860,6 +928,46 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     if (provider_) provider_->end_forward();
     pos_ += N;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
+    if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
+    if (n_logits > N) n_logits = N;
+    const int sub = opt.max_tokens;
+    const bool carry = N > sub && !spec_on_ && !opt.capture && n_logits <= sub;
+    if (!carry) {   // the chunk loop of the caller
+        for (int t0 = 0; t0 < N; t0 += sub) {
+            const int n = std::min(sub, N - t0);
+            const bool last = t0 + n >= N;
+            if (last && n_logits > n) { err = "forward_span: the last chunk is shorter than n_logits"; return false; }
+            if (!forward(ids + t0, n, last ? n_logits : 0, last ? logits : nullptr, err)) return false;
+        }
+        return true;
+    }
+    StageCtx& I = *p_->stages.front();
+    gpu::DeviceGuard dg(I.device);
+    const Cfg& c = m_->cfg;
+    if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
+    const auto t0c = std::chrono::steady_clock::now();
+    if (provider_) provider_->begin_forward(N);
+    I.la_enabled = false;   // no lookahead predictions in a span: they are made per sub-chunk for later layers of the same sub-chunk, and the span runs layer-major
+    (void)cudaGetLastError();
+    I.mm_embed_on = I.mm_mpos_on = false;
+    I.nev = 0;
+    if (!I.run_span(ids, N, n_logits, pos_, err)) return false;
+    if (n_logits > 0 && logits) {
+        logits->resize(static_cast<size_t>(n_logits) * c.V);
+        cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
+    }
+    cudaError_t e = cudaStreamSynchronize(I.st);
+    I.prof_collect(N);
+    if (e != cudaSuccess) { err = std::string("forward_span: ") + cudaGetErrorString(e); return false; }
+    e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("forward_span: ") + cudaGetErrorString(e); return false; }
+    if (provider_) provider_->end_forward();
+    pos_ += N;
+    last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0c).count();
     return true;
 }
 

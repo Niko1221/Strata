@@ -142,6 +142,8 @@ struct RunOpts {
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
     bool tier_grouped = false;          // --tier-tc-moe: grouped tensor-core experts also in tier B / C (L32-PREFILL)
+    bool span = false;                  // --span: layer-major prefill (forward_span) in jobs mode; --span-max N tokens per span
+    int span_max = 32768;
     bool fuse_router = true;            // --no-fuse-router
     bool kda_par = true;                // --no-kda-par
     bool pdl = false;                   // --pdl
@@ -413,6 +415,17 @@ bool is_stop(const RunOpts& o, int t) { return std::find(o.stop.begin(), o.stop.
 // prefill `ids` in chunks; the logits of the last token (and all of them when `all` is given)
 bool prefill(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, std::vector<float>* all, std::vector<float>* last, std::string& err) {
     const int V = E.model().cfg.V;
+    if (o.span && !all && last) {   // layer-major spans of up to span_max tokens (multiples of the chunk: the same chunk boundaries as below)
+        const size_t smax = std::max<size_t>(o.chunk, (static_cast<size_t>(o.span_max) / o.chunk) * o.chunk);
+        for (size_t t0 = 0; t0 < ids.size(); t0 += smax) {
+            const int n = static_cast<int>(std::min<size_t>(smax, ids.size() - t0));
+            const bool is_last = t0 + n >= ids.size();
+            std::vector<float> lg;
+            if (!E.forward_span(ids.data() + t0, n, is_last ? 1 : 0, is_last ? &lg : nullptr, err)) return false;
+            if (is_last) last->assign(lg.end() - V, lg.end());
+        }
+        return true;
+    }
     for (size_t t0 = 0; t0 < ids.size(); t0 += o.chunk) {
         const int n = static_cast<int>(std::min<size_t>(o.chunk, ids.size() - t0));
         std::vector<float> lg;
@@ -1046,6 +1059,7 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
+                else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
                 else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i' || part[0] == 'l') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB
@@ -1347,6 +1361,8 @@ int main(int argc, char** argv) {
         else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
         else if (a == "--tier-tc-moe") o.tier_grouped = true;
+        else if (a == "--span") o.span = true;
+        else if (a == "--span-max") o.span_max = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
         else if (a == "--fast-jobs") o.fast_jobs = true;
