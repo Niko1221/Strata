@@ -574,7 +574,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
     static_assert(CH % 4 == 0 && HD % 8 == 0, "float4 tiles");
     constexpr int LD = HD + 4, NW = HD / 32, HH = HD / 2;
     const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
-    extern __shared__ __attribute__((aligned(16))) float dyn[];
+    extern __shared__ __align__(16) float dyn[];
     float* kE_s = dyn;
     float* qE_s = kE_s + CH * LD;
     float* k_s = qE_s + CH * LD;
