@@ -271,6 +271,22 @@ def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: f
     return {"device": "cpu", "vram_bytes": 0, "host_bytes": VISION_CPU_HOST_BYTES}
 
 
+def mtp_wanted(word: str | None, vram_gib: float | None, ram_gib: float, *, default_on: bool = False, **plan_kw) -> bool:
+    """Is the MTP sidecar in this start.  `--mtp on` / `--mtp off` (`word`) are the person's and win.  Nothing said: the family default (`ling32_family.DEFAULT_MTP`, passed as `default_on`)
+    and then the tier rule: ON only when the plan WITH the sidecar is tier A (every expert on the card); OFF in tier B and C, where the verify pass reads the experts of several tokens
+    over PCIe or from the SSD and L32-MTP measured it break-even at best (1.8-3.2 times the cost of one step).  `plan_kw` is `plan()`'s (tier, budgets, ctx, vision, gpu_cap_gib ...), so a
+    forced `--tier B` is tier B here too.  A plan that cannot be made is not a tier-A plan."""
+    if word == "on":
+        return True
+    if word == "off" or not default_on:
+        return False
+    try:
+        p = plan(vram_gib, ram_gib, mtp=True, **plan_kw)
+    except Exception:                                          # noqa: BLE001
+        return False
+    return bool(p["ok"]) and p["tier"] == "A"
+
+
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
          turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
          gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None, mtp: bool = False, mtp_variant: str = "default", spec_block: int | None = None) -> dict:

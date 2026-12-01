@@ -46,7 +46,7 @@ DRAFTERS = ("off", "dfly")
 #: (prefix reuse with MTP is in L32-MTP's branch, not yet in the integration tree), so the family default flips to ON when they say so (`DEFAULT_MTP`, one line).
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 MTP_S4_FILE = "Ling-3.2-Air-MTP-S4.strata"      # the larger one: S4 experts + S8 non-expert, exact head, 1.65 GB
-DEFAULT_MTP = False
+DEFAULT_MTP = False                             # the family default; stays False until the owner says go.  When True it still means "ON in tier A only" (ling32_fit.mtp_wanted): `--mtp on` forces it in any tier
 MTP_MODES = ("on", "off")
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
 #: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.

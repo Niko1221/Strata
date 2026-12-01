@@ -374,10 +374,13 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
             out.append(Notice("warn", f"{', '.join(chose)} {'is' if len(chose) == 1 else 'are'} for Ling-3.2-Air only and {'is' if len(chose) == 1 else 'are'} not used with this model.", ""))
         return out
     try:
-        from strata_control import ling32_fit
+        from strata_control import ling32_family, ling32_fit
+        mtp_on = ling32_fit.mtp_wanted(s.mtp, vram_gb, float(ram_gb or 0.0), default_on=ling32_family.DEFAULT_MTP, unified=unified, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
+                                       ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
+                                       vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto")
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
-                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp=(s.mtp == "on"))
+                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp=mtp_on)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     if vendor and str(vendor).lower() not in ("nvidia", "cuda"):
@@ -387,7 +390,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     elif adv["tier"] not in (None, "A"):
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
-    if s.mtp == "on":
+    if mtp_on:
         out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
         from strata_control import ling32_family
         out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))

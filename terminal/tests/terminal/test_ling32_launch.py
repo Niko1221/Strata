@@ -286,6 +286,20 @@ class Mtp(unittest.TestCase):
         other = S.check_ling32(S.LaunchSettings(family="qwen", mtp="on"), vram_gb=24, ram_gb=64)
         self.assertEqual(other, [])                                                    # --mtp on is the Qwen draft layer's flag too: it says nothing about Ling there
 
+    def test_the_tier_rule_in_the_launcher_notice(self):
+        """With the family default switched on, nothing said = a notice (and the plan with the sidecar) in tier A only; --mtp on in every tier; today's default says nothing."""
+        mtp_text = lambda: " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=96, ram_gb=128) if "multi-token" in n.text)
+        with mock.patch.object(ling32_family, "DEFAULT_MTP", True):
+            self.assertTrue(mtp_text())                                                      # tier A
+            for vram, ram in ((24, 128), (24, 16)):                                          # tiers B and C
+                none = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=vram, ram_gb=ram))
+                self.assertNotIn("multi-token", none)
+                forced = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=vram, ram_gb=ram))
+                self.assertIn("multi-token", forced)
+            off = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="off"), vram_gb=96, ram_gb=128))
+            self.assertNotIn("multi-token", off)
+        self.assertFalse(mtp_text())                                                         # the default today: off
+
     def test_the_planner_counts_it_from_the_settings(self):
         with_mtp = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=24, ram_gb=64)
         self.assertTrue(with_mtp)

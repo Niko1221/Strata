@@ -321,3 +321,30 @@ def test_advise_defaults_to_pictures_on():
     assert a["plan"]["vision"]["on"] is True and a["plan"]["vision"]["device"] == "gpu"
     assert F.advise(24, 64, vision=False)["plan"]["vision"]["on"] is False
 
+
+
+# ---- the MTP rule (coordinator, 2026-12-01): on only when the plan is tier A; tier B / C off; `--mtp on` still forces it; the family default stays OFF until the owner says go
+
+KW = {"ctx": 131072, "vision": True}
+
+
+@pytest.mark.parametrize("vram, ram, tier", [(96, 128, "A"), (24, 128, "B"), (24, 16, "C")])
+def test_mtp_wanted_by_tier_when_the_default_is_on(vram, ram, tier):
+    assert F.plan(vram, ram, mtp=True, **KW)["tier"] == tier
+    assert F.mtp_wanted(None, vram, ram, default_on=True, **KW) is (tier == "A")          # tier A: on; B and C: off
+    assert F.mtp_wanted("on", vram, ram, default_on=True, **KW) is True                   # --mtp on forces it in every tier
+    assert F.mtp_wanted("off", vram, ram, default_on=True, **KW) is False                 # --mtp off wins in tier A too
+    assert F.mtp_wanted(None, vram, ram, default_on=False, **KW) is False                 # the family default is OFF today: nothing said = off in every tier
+    assert F.mtp_wanted("on", vram, ram, default_on=False, **KW) is True
+
+
+def test_mtp_wanted_decides_by_the_plan_with_the_sidecar_and_the_forced_tier():
+    assert F.plan(90, 128, **KW)["tier"] == "A" and F.plan(90, 128, mtp=True, **KW)["tier"] == "B"      # the sidecar's 1.7 GB pushes this card out of tier A
+    assert F.mtp_wanted(None, 90, 128, default_on=True, **KW) is False
+    assert F.mtp_wanted(None, 96, 128, default_on=True, tier="B", **KW) is False                       # a forced --tier B is tier B
+    assert F.mtp_wanted(None, 8, 16, default_on=True, tier="A", **KW) is False                         # an impossible forced tier is not a tier-A plan
+
+
+def test_the_family_default_is_still_off():
+    from strata_control import ling32_family
+    assert ling32_family.DEFAULT_MTP is False
