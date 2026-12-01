@@ -762,6 +762,27 @@ int main(int argc, char** argv) {
         cx.kernel_dir = o.kernels;
         cx.ggml_common_path.clear();
         const int lib = cx.compile({"ling32_core.metal"}, Engine::prelude_for(Cfg{}));
+        {   // dispatch overhead: n tiny dependent kernels with / without a barrier between them
+            mtl::Pipeline p = cx.pipeline(lib, "copy_u32");
+            mtl::Buffer a = cx.alloc(4096), b = cx.alloc(4096);
+            for (int barrier = 0; barrier < 2; ++barrier) {
+                for (int n : {100, 1000}) {
+                    std::vector<mtl::Dispatch> ds;
+                    for (int i = 0; i < n; ++i) {
+                        mtl::Dispatch d;
+                        d.p = &p;
+                        d.args = {mtl::Arg::B(i & 1 ? a : b), mtl::Arg::B(i & 1 ? b : a), mtl::Arg::V<int>(64)};
+                        d.grid[0] = 1; d.tg[0] = 64;
+                        d.barrier = barrier != 0;
+                        ds.push_back(d);
+                    }
+                    double best = 1e9;
+                    cx.run_graph(ds);
+                    for (int r = 0; r < 8; ++r) best = std::min(best, cx.run_graph(ds));
+                    std::printf("empty dispatch chain: n %4d barrier %d: %.3f ms = %.2f us per dispatch\n", n, barrier, best * 1e3, best * 1e6 / n);
+                }
+            }
+        }
         const char* only = std::getenv("BENCH_KERNEL");
         for (int code : {4, 5, 6, 8}) {
             const std::string kn = only ? std::string(only) + "_" + std::to_string(code) + "_1" : fmt("gemv_sk_%d_1", code);
