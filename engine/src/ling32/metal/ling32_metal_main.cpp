@@ -313,6 +313,7 @@ struct Engine {
     int mla_kch = 256;     // keys per split of that kernel
     bool mla_ht4 = false;  // prefill attention with 4 heads per threadgroup (measured 2.5 times slower than one head: off)
     int mla_thr = 8192;    // contexts (position of the first row) from which the matrix-unit decode attention is used
+    float route_tol = 2e-5f;   // batches: tokens with a router near tie below this get exact logits
     bool f32_mm = true;    // that GEMV on fp32 simdgroup matrices
     bool fast_f32 = true;  // N > 16: plain fp32 GEMV for the router / beta / gate matrices
     int logits_rows = 0;   // rows of the logits buffer (0: Nmax + 128)
@@ -424,7 +425,7 @@ struct Engine {
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
                                           "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
@@ -585,7 +586,8 @@ struct Engine {
         gemv(t, L.sg, R(cur), N, R(g), c.I_shared, false);
         NB(t, N);
         gemv(t, L.su, R(cur), N, R(u), c.I_shared, false);
-        t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
+        if (N > 16 && fast_f32 && route_tol > 0.0f) t.add("alflb_route2x", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw)), B(ar(L.gate_w)), B(R(cur)), Fl(route_tol)}, N, 1, 1, 256);   // near ties: exact logits
+        else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
         if (trace_row >= 0) {
             const size_t base_w = size_t(il) * trace_stride() + D + c.n_exp;
             t.add("copy_u32", {B(R(ridx, size_t(trace_row) * c.top_k * 4)), B(R(trace, base_w * 4)), I(c.top_k)}, 1, 1, 1, 32);
@@ -806,6 +808,7 @@ struct Opts {
     int mm_tm128 = 1 << 30;
     bool mla_mma = true;
     bool fast_f32 = true;
+    float route_tol = 2e-5f;
     bool f32_mm = true;
     bool kda_mma = true;
     bool mla_mmah = true;
@@ -1003,6 +1006,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mla-mma") o.mla_mma = false;
         else if (a == "--exact-router") o.fast_f32 = false;
         else if (a == "--no-f32-mm") o.f32_mm = false;
+        else if (a == "--route-tol") o.route_tol = float(std::atof(nx().c_str()));
         else if (a == "--no-kda-mma") o.kda_mma = false;
         else if (a == "--no-mla-mmah") o.mla_mmah = false;
         else if (a == "--mla-kch") o.mla_kch = std::atoi(nx().c_str());
@@ -1130,7 +1134,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = o.moe_g; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = o.moe_g; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());

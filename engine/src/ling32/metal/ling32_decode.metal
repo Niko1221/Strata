@@ -133,6 +133,119 @@ kernel void mla_out2(device const float* ctx [[buffer(0)]], device const ushort*
     }
 }
 
+// The router for batches (prompt chunks).  The logits come from a fast fp32 matrix product (error about 1e-6); a token whose group-selection gap or whose 8th / 9th candidate gap is below
+// `tol` (a near tie that the rounding of the fast product could decide the wrong way) gets its 512 logits recomputed with the error-free dot product of gemv_f32 (bit-identical to it:
+// a simdgroup per expert, the same lane partition and compensated sums) and the selection is redone.  The selection itself is the one of alflb_route2.  grid N, 256 threads
+kernel void alflb_route2x(device const float* logits [[buffer(0)]], device const float* sel_bias [[buffer(1)]], device int* out_idx [[buffer(2)]], device float* out_w [[buffer(3)]],
+                          device const float* gate_w [[buffer(4)]], device const float* xin [[buffer(5)]], constant float& tol [[buffer(6)]],
+                          uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int E = L32_E, per = L32_E / L32_NGROUP, top_n = L32_TOPK, NCAND = L32_TOPKG * (L32_E / L32_NGROUP), K = L32_D;
+    threadgroup float lgx[E], sig[E], sc[E], scc[NCAND], gscore[L32_NGROUP], gaps[2], vlast, vnext;
+    threadgroup int eid[NCAND], chosen[L32_TOPK], glist[L32_NGROUP], flag;
+    const uint lane = tid & 31, warp = tid >> 5;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int e = int(tid); e < E; e += 256) {
+            const float lv = pass == 0 ? logits[(ulong)t * E + e] : lgx[e];
+            sig[e] = sigmoidf_(lv);
+            sc[e] = sig[e] + sel_bias[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int g = int(warp); g < L32_NGROUP; g += 8) {
+            float m1 = -FLT_MAX, m2 = -FLT_MAX;
+            for (int i = int(lane); i < per; i += 32) {
+                const float vv = sc[g * per + i];
+                if (vv > m1) { m2 = m1; m1 = vv; } else if (vv > m2) m2 = vv;
+            }
+            for (ushort o = 16; o >= 1; o >>= 1) {
+                const float b1 = simd_shuffle_xor(m1, o), b2 = simd_shuffle_xor(m2, o);
+                const float n1 = max(m1, b1);
+                m2 = max(min(m1, b1), max(m2, b2));
+                m1 = n1;
+            }
+            if (lane == 0) gscore[g] = m1 + m2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int keep = 0;
+            for (int k = 0; k < L32_TOPKG; ++k) {
+                int best = -1;
+                for (int g = 0; g < L32_NGROUP; ++g)
+                    if (!((keep >> g) & 1) && (best < 0 || gscore[g] > gscore[best])) best = g;
+                keep |= 1 << best;
+                glist[k] = best;
+            }
+            int nb = -1;   // the best group that was not kept
+            for (int g = 0; g < L32_NGROUP; ++g)
+                if (!((keep >> g) & 1) && (nb < 0 || gscore[g] > gscore[nb])) nb = g;
+            gaps[0] = nb < 0 ? INFINITY : gscore[glist[L32_TOPKG - 1]] - gscore[nb];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int c = int(tid); c < NCAND; c += 256) {
+            const int e = glist[c / per] * per + c % per;
+            eid[c] = e;
+            scc[c] = sc[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int c = int(tid); c < NCAND; c += 256) {
+            const float vv = scc[c];
+            const int e = eid[c];
+            int r = 0;
+            for (int f = 0; f < NCAND; ++f) r += (scc[f] > vv || (scc[f] == vv && eid[f] < e)) ? 1 : 0;
+            if (r < top_n) chosen[r] = e;
+            if (r == top_n - 1) vlast = vv;   // one writer each: the ranks are distinct
+            if (r == top_n) vnext = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (pass == 0) {
+            if (tid == 0) flag = (gaps[0] < tol || vlast - vnext < tol) ? 1 : 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (flag == 0) {
+                if (int(tid) < top_n) {
+                    float tot = 0.0f;
+                    for (int i = 0; i < top_n; ++i) tot += sig[chosen[i]];
+                    out_idx[(ulong)t * top_n + tid] = chosen[tid];
+                    out_w[(ulong)t * top_n + tid] = sig[chosen[tid]] * (L32_SCALE / (tot + 1e-20f));
+                }
+                return;
+            }
+            // near tie: the 512 logits of this token with the error-free dot product (the arithmetic of gemv_f32)
+            device const float4* xr = (device const float4*)(xin + (ulong)t * K);
+            for (int e = int(warp); e < E; e += 8) {
+                float s = 0.0f, c = 0.0f;
+                device const float4* wr = (device const float4*)(gate_w + (ulong)e * K);
+                for (int i = int(lane); i < (K >> 2); i += 32) {
+                    const float4 w = wr[i], xv = xr[i];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float p = w[j] * xv[j];
+                        const float er = fma(w[j], xv[j], -p);
+                        const float s2 = s + p;
+                        const float bb = s2 - s;
+                        c += ((s - (s2 - bb)) + (p - bb)) + er;
+                        s = s2;
+                    }
+                }
+                for (ushort o = 16; o >= 1; o >>= 1) {
+                    const float so = simd_shuffle_xor(s, o), co = simd_shuffle_xor(c, o);
+                    const float s2 = s + so;
+                    const float bb = s2 - s;
+                    c = (c + co) + ((s - (s2 - bb)) + (so - bb));
+                    s = s2;
+                }
+                if (lane == 0) lgx[e] = s + c;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            if (int(tid) < top_n) {
+                float tot = 0.0f;
+                for (int i = 0; i < top_n; ++i) tot += sig[chosen[i]];
+                out_idx[(ulong)t * top_n + tid] = chosen[tid];
+                out_w[(ulong)t * top_n + tid] = sig[chosen[tid]] * (L32_SCALE / (tot + 1e-20f));
+            }
+        }
+    }
+}
+
 // ALF-LB router, one threadgroup of 256 threads per token (the group scores in parallel, the top-n by rank).  Same selection as alflb_route.
 kernel void alflb_route2(device const float* logits [[buffer(0)]], device const float* sel_bias [[buffer(1)]], device int* out_idx [[buffer(2)]], device float* out_w [[buffer(3)]],
                          uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
