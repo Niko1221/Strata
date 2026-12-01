@@ -2233,6 +2233,12 @@ public:
                 if (!hip_ok(hipSetDevice(gpu0_id_), "hipSetDevice restore0 tbl", err)) return false;
             }
         }
+        {   // which expert codecs the layers have (the FP8 prompt-row MoE and the K-coalesced decode MoE run on the SF4 / MX8 layers only): one line, nothing else changes
+            int cg[4] = {0, 0, 0, 0}, cd[4] = {0, 0, 0, 0};
+            for (int il = 0; il < c_.n_phys; ++il) { ++cg[layer_gu_class_[il] & 3]; ++cd[layer_dn_class_[il] & 3]; }
+            std::fprintf(stderr, "[ink-hip] expert codec classes over %d layers: gate_up S_K %d / SF4 %d / MX8 %d / other (GGUF or mixed) %d; down S_K %d / SF4 %d / MX8 %d / other %d\n",
+                         (int)c_.n_phys, cg[0], cg[1], cg[2], cg[3], cd[0], cd[1], cd[2], cd[3]);
+        }
         if (ep2_active_) {
             std::fprintf(stderr,
                          "[ink-hip] Dual-GPU EP2 active: GPU%d (%s, %zu exp, %.2f GiB) + GPU%d (%s, %zu exp, %.2f GiB), RAM=%zu | split=%.2f p2p=%s\n",
