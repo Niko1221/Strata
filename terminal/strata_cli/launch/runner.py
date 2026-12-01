@@ -265,6 +265,8 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
+    if s.family == "ling-3.2-air" and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
+        return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
     if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
@@ -845,6 +847,15 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
         extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
         cfg.pop("mtp", None)
+        if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config key serve makes the engine flags from
+            cfg.pop("ling32_mtp", None)
+        elif s.mtp == "on" and not cfg.get("ling32_mtp"):
+            from strata_control import ling32_family
+            cargs0 = [str(a) for a in cfg.get("args") or []]
+            model0 = cargs0[cargs0.index("--model") + 1] if "--model" in cargs0[:-1] else None
+            found = ling32_family.find_mtp(model0)
+            if found is not None:
+                cfg["ling32_mtp"] = str(found)
         if isinstance(cfg.get("args"), list):                # pictures: off takes the Vision shard out of this start; gpu / cpu name the encoder's device (only with a shard to read)
             cargs = [str(a) for a in cfg["args"]]
             if s.vision in ("off", "no"):
@@ -1461,7 +1472,9 @@ class Runner:
         mtp_word = s.mtp if resolved != "off" else "off"
         if mtp_word is None and (layer_fetch or self.layer_back()):
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
-        if mtp_word in ("on", "off") and fam in modelstate.HELPER_FAMILIES:
+        if self.is_ling32():                                 # Ling-3.2-Air: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
+            mtp_word = s.mtp
+        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer

@@ -26,7 +26,7 @@ import time
 #: flag -> number of values.  The real engine's list (batch modes included) is longer; a flag it has that serve may pass is here.
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ctx": 1, "--max-context": 1, "--chunk": 1, "--device": 1, "--tc": 1, "--tc-moe": 1, "--graph": 0, "--no-graph": 0,
          "--mla-kernel": 1, "--tc-mode": 1, "--exact": 0, "--tier": 1, "--vram-budget-gib": 1, "--ram-budget-gib": 1, "--turbo-ssd": 0, "--cpu-coexec": 1, "--prefetch": 1,
-         "--map-experts": 0, "--spec": 1, "--threads": 1, "--io-qd": 1, "--stop": 1, "--script": 1, "--record": 1, "--delay": 1, "--resident-experts": 1, "--vision": 1, "--vision-device": 1, "--vision-idle": 1, "--vision-max-pixels": 1}
+         "--map-experts": 0, "--spec": 1, "--threads": 1, "--io-qd": 1, "--stop": 1, "--script": 1, "--record": 1, "--delay": 1, "--resident-experts": 1, "--vision": 1, "--vision-device": 1, "--mtp": 1, "--spec-adaptive": 0, "--spec-block": 1, "--vision-idle": 1, "--vision-max-pixels": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe", "thinking"}
 PAD_ID = int(os.environ.get("LING32_MOCK_PAD_ID") or 157157)
@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     if args[:1] == ["--info"]:                                  # `exe --info FILE --kv`: the facts serve reads before a start
         caps = caps_of(os.environ)
         if "--kv" in args:
-            say(f"arch=ling32 layers=42 vocab=157184 drafter={caps.get('drafter', 'none')} images={caps.get('images', '0')} tiers=A,B,C")
+            say(f"arch=ling32 layers=42 vocab=157184 drafter={caps.get('drafter', 'none')} images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else ""))
         else:
             say("arch=ling32 model=Ling-3.2-Air layers=42 kda=35 mla=7 dense=2 moe=40 hidden=2560 vocab=157184 experts=512 top_k=8 ctx_max=262144")
         return 0
@@ -101,12 +101,17 @@ def main(argv=None) -> int:
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
     base = os.path.basename(str(opts.get("--model") or opts.get("--native") or "mock.strata"))
     caps = caps_of(os.environ)
+    # `--spec mtp` needs `--mtp FILE` (the engine refuses a missing sidecar at load, as the real one does) and the engine's `mtp=1` capability
+    if opts.get("--spec") == "mtp" and ("--mtp" not in opts or not os.path.isfile(str(opts.get("--mtp")))):
+        say("ERR --spec mtp needs --mtp FILE (the sidecar)")
+        return 2
+    spec_word = "mtp" if opts.get("--spec") == "mtp" else "dfly" if opts.get("--spec") == "dfly" else "off"
     has_vision = "--vision" in opts and caps.get("images") == "1"
     device = str(opts.get("--vision-device") or "cpu")
     images_info = f"images=1 vision={'cpu' if device == 'auto' else device}" if has_vision else "images=0"
     say(f"INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model={base} layers=42 vocab=157184 chunk={chunk} session_reuse=1 tier={tier} "
         f"vram_ranks={nums['vram_ranks']} ram_ranks={nums['ram_ranks']} ssd_ranks={nums['ssd_ranks']} dyn_slots={nums['dyn_slots']} lookahead_k={nums['lookahead_k']} "
-        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={'dfly' if opts.get('--spec') == 'dfly' else 'off'} {images_info}")
+        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={spec_word} {images_info}")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -212,9 +217,16 @@ def main(argv=None) -> int:
         if stop.is_set() and finish != "stop":
             finish = "cancel"
         st = stat_of(os.environ)
+        accepted, offered = 0, 0
+        if spec_word == "mtp":                                  # the mock's MTP numbers: LING32_MOCK_MTP="accept=0.82 tok_per_verify=1.85 k=2 drafts=33/40"
+            mtp = dict(p.split("=", 1) for p in str(os.environ.get("LING32_MOCK_MTP") or "").split() if "=" in p)
+            st.setdefault("spec_accept", mtp.get("accept", "0.82"))
+            st.setdefault("tok_per_verify", mtp.get("tok_per_verify", "1.85"))
+            st.setdefault("spec_k", mtp.get("k", "2"))
+            accepted, offered = (int(x) for x in mtp.get("drafts", "33/40").split("/"))
         hits, lookups = (0, 0) if tier == "A" else (int(made * 40 * 0.4), made * 40)
         say("STAT " + " ".join(f"{k}={v}" for k, v in st.items()))
-        say(f"DONE {made} {ptok} {prompt_ms:.1f} {(time.monotonic() - t1) * 1000:.1f} {finish} 0 0 {reused} {hits} {lookups}")
+        say(f"DONE {made} {ptok} {prompt_ms:.1f} {(time.monotonic() - t1) * 1000:.1f} {finish} {accepted} {offered} {reused} {hits} {lookups}")
 
 
 if __name__ == "__main__":

@@ -110,7 +110,7 @@ def post_sse(url, body, timeout=30.0):
 
 
 class Harness:
-    def __init__(self, tmp: Path, scripts: list[str], *, tier: str = "hybrid", thinking: str | None = None, env: dict | None = None, extra_args: list | None = None):
+    def __init__(self, tmp: Path, scripts: list[str], *, tier: str = "hybrid", thinking: str | None = None, env: dict | None = None, extra_args: list | None = None, cfg_extra: dict | None = None):
         self.tmp = tmp
         self.tok_dir = tmp / "tok"
         self.tok, self.ids = small_tokenizer(self.tok_dir)
@@ -133,6 +133,7 @@ class Harness:
                "host": "127.0.0.1", "port": self.port, "open_browser": False}
         if thinking:
             cfg["thinking"] = thinking
+        cfg.update(cfg_extra or {})
         self.cfg_path = tmp / "run.json"
         self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         self.env = env or {}

@@ -8003,7 +8003,8 @@ def choices_from_config(cfg_path: Path) -> dict:
                 "vision": ("yes" if "--vision" in a else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
-                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
+                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
+                **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {})}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     model = next((m for m in MODELS if m.upper() == model), model)       # (the catalog's spelling: UD-IQ4_XS-v31 has a lower-case v)
@@ -10689,11 +10690,41 @@ def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | Non
         return None
 
 
-def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None) -> tuple[list, dict]:
+def ling32_mtp_choice(a) -> bool:
+    """Is the MTP sidecar wanted: `--mtp on` yes, `--mtp off` no, nothing said: the family's default (ling32_family.DEFAULT_MTP, off until L32-MTP's sampling gate has passed and chats keep
+    their prefix)."""
+    word = getattr(a, "mtp", None)
+    return word == "on" or (word is None and ling32_family.DEFAULT_MTP)
+
+
+def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extra_dirs=()) -> Path | None:
+    """The MTP sidecar: beside the model or in the data folder's family folder, else downloaded from a configured source when its size and hash are pinned.  None (with one warning, MTP off) when it
+    is nowhere: a missing optional file never stops the install."""
+    found = ling32_family.find_mtp(model, [folder, *extra_dirs])
+    if found is not None:
+        return found
+    name = ling32_family.MTP_FILE
+    if own or ling32_family.mtp_pin(name) is None or not ling32_family.sources():
+        warn(f"{name} is not on this computer and cannot be downloaded yet (it is not published): MTP is off; put it beside the model to use it")
+        return None
+    try:
+        saved = dict(ling32_family.FILES)
+        ling32_family.FILES[name] = ling32_family.mtp_pin(name)         # the one place the sidecar's pin joins the table setup downloads and checks against
+        try:
+            return ling32_fetch(a, name, folder, False)
+        finally:
+            ling32_family.FILES.clear()
+            ling32_family.FILES.update(saved)
+    except SystemExit:
+        warn(f"{name} could not be fetched: MTP is off (run this again when a source has it)")
+        return None
+
+
+def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None, mtp: bool = False) -> tuple[list, dict]:
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
@@ -10714,6 +10745,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     if model != ling32_family.BUILD:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ling32_family.BUILD)
     ok(f"size: {model}")
+    mtp_on = ling32_mtp_choice(a)                              # the MTP sidecar: optional, off unless asked (ling32_family.DEFAULT_MTP)
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
     if hip or amd or sys.platform == "darwin" or getattr(a, "backend", None) == "sycl":
         warn("Ling-3.2-Air runs on NVIDIA cards in this version (no AMD, Intel or Mac engine yet): the engine will not start on this PC until one exists")
@@ -10752,7 +10784,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on)
     say()
     say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]
@@ -10787,7 +10819,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -10817,9 +10849,20 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if vision_device in ("gpu", "cpu"):
             args += ["--vision-device", vision_device]
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
+    mtp_path = None
+    if mtp_on:                                                   # optional: serve turns the key into `--mtp FILE --spec mtp --spec-adaptive` (the flags stay out of the arguments)
+        mtp_path = ling32_fetch_mtp(a, folder, own, paths[files[0]], [(data / "models" / ling32_family.FAMILY)])
+    if mtp_path is not None:
+        lic = ling32_family.mtp_license(mtp_path)
+        ok(f"MTP: on ({mtp_path.name}); licence {lic['spdx']}")
+        say(f"  The MTP sidecar's licence: {lic['spdx']}. {lic['attribution']}")
+    else:
+        ok("MTP: off")
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": ling32_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": ling32_family.DEFAULT_DRAFTER,
            "thinking": getattr(a, "thinking", None) or ling32_family.DEFAULT_THINKING}
+    if mtp_path is not None:
+        cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_path)
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]

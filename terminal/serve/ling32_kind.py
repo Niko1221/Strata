@@ -42,7 +42,7 @@ REFUSED = {"logprobs": "logprobs: not supported by the Ling-3.2-Air engine",
 #: deadline moves with every sign of life (the engine's log, bytes read), these are the windows (seconds) used when the config says none ("engine_ready_s").
 READY_WINDOW_S = 1800.0
 #: the keys of the STAT line, as the numbers they are
-STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify")
+STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k")
 INFO_INT_KEYS = ("vram_ranks", "ram_ranks", "ssd_ranks", "dyn_slots", "lookahead_k", "layers", "vocab", "chunk")
 _PROBES: dict = {}
 
@@ -126,6 +126,8 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
 
 
 NO_SPEC_NOTE = "Ling-3.2-Air: this engine has no drafter (DFly), so it starts without --spec"
+NO_MTP_NOTE = "Ling-3.2-Air: this engine does not take the MTP sidecar (no `mtp` in its --info --kv line), so it starts without it"
+NO_MTP_FILE_NOTE = "Ling-3.2-Air: the MTP sidecar {path} is not there, so it starts without it"
 NO_IMAGES_NOTE = "Ling-3.2-Air: this engine does not read pictures yet, so it starts without the Vision shard"
 NO_IMAGES_REPLY = ("this Ling-3.2-Air engine does not read images yet; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
 
@@ -175,6 +177,37 @@ def _spec_args(args: list, exe, cfg, announce: bool) -> list:
     return args
 
 
+def has_mtp(info: dict | None) -> bool:
+    """Does the engine say it takes the MTP sidecar: `mtp=1` in its `--info FILE --kv` line, or `mtp` among its drafters (`drafter=dfly,mtp`)."""
+    info = info or {}
+    return str(info.get("mtp")) == "1" or "mtp" in str(info.get("drafter") or "").split(",")
+
+
+def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
+    """The run config's `ling32_mtp` (the sidecar's path, written by setup / the launcher's `--mtp on`) becomes `--mtp FILE --spec mtp --spec-adaptive` (and `--spec-block K` when the config
+    names a ceiling): only when the file is there and the engine says it takes it; a `--spec` the person wrote by hand is theirs and stays (no second one).  The flags are not kept in the
+    config's arguments: Control reads `--mtp <folder>` as Flash-Next's draft layer."""
+    path = (cfg or {}).get("ling32_mtp")
+    if not path or "--mtp" in args:
+        return args
+    if not Path(str(path)).is_file():
+        if announce:
+            print("[strata] " + NO_MTP_FILE_NOTE.format(path=path), flush=True)
+        return args
+    if "--spec" in args:
+        return args
+    info = probe(exe, args, cfg) if exe else None
+    if not has_mtp(info):
+        if announce:
+            print(f"[strata] {NO_MTP_NOTE}", flush=True)
+        return args
+    out = [*args, "--mtp", str(path), "--spec", "mtp", "--spec-adaptive"]
+    block = (cfg or {}).get("ling32_spec_block")
+    if isinstance(block, int) and not isinstance(block, bool) and 1 <= block <= 8:
+        out += ["--spec-block", str(block)]
+    return out
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Ling-3.2-Air start: the config's (the launcher wrote --model, --ctx, --chunk, the fast path, --tier, the budgets, --turbo-ssd, --cpu-coexec, --map-experts),
     the options the person set by hand over them, `--pool-workers N` as `--threads N`, and nothing else.  Speculative decoding is never added here."""
@@ -201,7 +234,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
     args = _vision_args(args, exe, cfg, announce)
-    return _spec_args(args, exe, cfg, announce)
+    args = _spec_args(args, exe, cfg, announce)
+    return _mtp_args(args, exe, cfg, announce)
 
 
 def ready_window(cfg: dict | None) -> float | None:
@@ -267,9 +301,10 @@ def end_ids(tokenizer) -> set[int]:
     return ids
 
 
-def stats_view(info: dict | None, last: dict | None, stat: dict | None) -> dict:
+def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: dict | None = None) -> dict:
     """The tier facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE, STAT).  Empty-safe."""
-    info, last, stat = info or {}, last or {}, stat or {}
+    info, last, stat, totals = info or {}, last or {}, stat or {}, totals or {}
+    offered, accepted = totals.get("drafts_offered") or 0, totals.get("drafts_accepted") or 0
     hits, lookups = last.get("hits"), last.get("lookups")
     return {
         "tier": info.get("tier"),
@@ -278,6 +313,8 @@ def stats_view(info: dict | None, last: dict | None, stat: dict | None) -> dict:
         "prefetch": None if info.get("prefetch") is None else bool(int(info.get("prefetch"))),
         "turbo_ssd": None if info.get("turbo_ssd") is None else bool(int(info.get("turbo_ssd"))),
         "spec": info.get("spec"),
+        "mtp": {"on": str(info.get("spec")) == "mtp", "acceptance": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"), "k": stat.get("spec_k"),
+                "drafts_accepted_total": accepted, "drafts_offered_total": offered, "acceptance_total": round(accepted / offered, 3) if offered else None},
         "images": None if info.get("images") is None else str(info.get("images")) == "1",
         "vision": info.get("vision"),
         "last_request": {

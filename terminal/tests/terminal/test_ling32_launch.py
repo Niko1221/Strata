@@ -227,6 +227,70 @@ def runner_with_vision(word: str) -> R.Runner:
     return r
 
 
+class Mtp(unittest.TestCase):
+    """`--mtp on|off` for Ling-3.2-Air: the sidecar's path is the run config's key `ling32_mtp` (serve makes `--mtp FILE --spec mtp --spec-adaptive` from it); the flags never sit in the arguments,
+    where Control would read `--mtp <folder>` as Flash-Next's draft layer."""
+
+    def with_sidecar(self, td: str):
+        m = Path(td) / "Ling-3.2-Air-SQ-96.strata"
+        m.write_bytes(b"x")
+        side = Path(td) / ling32_family.MTP_FILE
+        side.write_bytes(b"y")
+        return {**BASE, "args": ["--model", str(m), *BASE["args"][2:]]}, side
+
+    def test_on_puts_the_sidecar_in_the_config_when_it_is_there(self):
+        with tempfile.TemporaryDirectory() as td:
+            base, side = self.with_sidecar(td)
+            cfg = R.derive_config(base, S.LaunchSettings(family="ling-3.2-air", mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertEqual(cfg["ling32_mtp"], str(side))
+            for flag in ("--mtp", "--spec", "--spec-adaptive"):
+                self.assertNotIn(flag, cfg["args"])
+            self.assertNotIn("mtp", cfg)                                             # Flash-Next's own key is never written for Ling
+            self.assertEqual(R.derive_config(base, S.LaunchSettings(family="ling-3.2-air"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log").get("ling32_mtp"), None)    # nothing said: off for now
+
+    def test_off_takes_it_out_and_on_without_a_file_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base, side = self.with_sidecar(td)
+            base = {**base, "ling32_mtp": str(side)}
+            off = R.derive_config(base, S.LaunchSettings(family="ling-3.2-air", mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn("ling32_mtp", off)
+            side.unlink()
+            none = R.derive_config({k: v for k, v in base.items() if k != "ling32_mtp"}, S.LaunchSettings(family="ling-3.2-air", mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn("ling32_mtp", none)
+
+    def test_setup_is_told_and_a_changed_choice_runs_setup_again(self):
+        r = runner_for("ling-3.2-air", model="SQ-96", context=32768, vision="off", mtp="on")
+        r._catalog = mock.Mock()
+        r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+        r.feed = None
+        r.move_data = False
+        r.existing_data_dir = lambda: None
+        r.installed_card_args = lambda: []
+        r.resolved_drafting = lambda fam: "off"                                      # Flash-Next's drafting word must not decide for Ling
+        args = r.setup_args()
+        self.assertEqual(value(args, "--mtp"), "on")
+        self.assertTrue(R.desc_matches({"context": 32768, "images": "off", "mtp": "on"}, S.LaunchSettings(family="ling-3.2-air", context=32768, vision="off", mtp="on")))
+        self.assertFalse(R.desc_matches({"context": 32768, "images": "off", "mtp": "off"}, S.LaunchSettings(family="ling-3.2-air", context=32768, vision="off", mtp="on")))
+        self.assertTrue(R.desc_matches({"context": 32768, "images": "off", "mtp": "off"}, S.LaunchSettings(family="ling-3.2-air", context=32768, vision="off")))      # nothing said: as installed
+
+    def test_the_notice_says_what_it_is_and_the_licence(self):
+        out = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=96, ram_gb=128)
+        text = " ".join(n.text for n in out)
+        self.assertIn("multi-token-prediction", text)
+        self.assertIn("36 %", text)
+        self.assertIn("MIT", text)
+        self.assertIn("inclusionAI/Ling-3.2-air", text)
+        tiered = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=8, ram_gb=16))
+        self.assertIn("only in tier A", tiered)
+        self.assertFalse(any("MTP" in n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=96, ram_gb=128)))
+        other = S.check_ling32(S.LaunchSettings(family="qwen", mtp="on"), vram_gb=24, ram_gb=64)
+        self.assertEqual(other, [])                                                    # --mtp on is the Qwen draft layer's flag too: it says nothing about Ling there
+
+    def test_the_planner_counts_it_from_the_settings(self):
+        with_mtp = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp="on"), vram_gb=24, ram_gb=64)
+        self.assertTrue(with_mtp)
+
+
 class Flags(unittest.TestCase):
     def parse(self, *argv):
         ap = argparse.ArgumentParser()
@@ -356,6 +420,37 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.model_key(), "ling-3.2-air-sq-96")
         self.assertEqual(ling32_family.build_of_model_name("ling-3.2-air"), "SQ-96")
         self.assertIsNone(ling32_family.build_of_model_name("hy4-flash-sq-96"))
+
+    def test_the_mtp_sidecar_data(self):
+        self.assertEqual((ling32_family.MTP_FILE, ling32_family.MTP_S4_FILE), ("Ling-3.2-Air-MTP.strata", "Ling-3.2-Air-MTP-S4.strata"))
+        self.assertIs(ling32_family.DEFAULT_MTP, False)                                  # flips to True when L32-MTP's sampling gate has passed and chats keep their prefix
+        self.assertEqual(ling32_family.MTP_PINS, {})                                     # sizes and hashes are not pinned until L32-MTP sends the final ones
+        self.assertIsNone(ling32_family.mtp_pin(ling32_family.MTP_FILE))
+        self.assertNotIn(ling32_family.MTP_FILE, ling32_family.FILES)                    # never downloaded, never an "official" model file
+        self.assertEqual(ling32_family.files_of(vision=False), [ling32_family.MODEL_FILE])
+        lic = ling32_family.mtp_license(None)
+        self.assertEqual(lic["spdx"], "MIT")
+        self.assertIn("inclusionAI/Ling-3.2-air", lic["attribution"])
+        self.assertIn("ff099487f6f57165e6fa9386ad61fddfafc78b76", lic["attribution"])
+        self.assertIn("MIT", ling32_family.LICENSE_NOTE)                                 # shown where the model's licence is shown
+
+    def test_the_licence_of_a_file_that_cannot_be_read_is_the_family_words(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / ling32_family.MTP_FILE
+            f.write_bytes(b"not a strata file")
+            self.assertEqual(ling32_family.mtp_license(f), ling32_family.mtp_license(None))
+
+    def test_find_mtp_takes_the_default_then_the_s4_and_checks_a_pinned_size(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = Path(d) / ling32_family.MODEL_FILE
+            self.assertIsNone(ling32_family.find_mtp(model))
+            (Path(d) / ling32_family.MTP_S4_FILE).write_bytes(b"s4")
+            self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_S4_FILE)
+            (Path(d) / ling32_family.MTP_FILE).write_bytes(b"default")
+            self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_FILE)
+            with mock.patch.dict(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: (999, "0" * 64)}):
+                self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_S4_FILE)       # the default is the wrong size: not that one
+            self.assertEqual(ling32_family.find_mtp(None, [d]).name, ling32_family.MTP_FILE)
 
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])

@@ -279,6 +279,43 @@ def test_engine_chunk_rule_and_the_launchers_use_of_it():
     assert p(96, 128, chunk=1024)["chunk"] == 1024
 
 
+# ---- the MTP sidecar (L32-MTP): resident on the card in every tier ----
+
+def test_mtp_bytes_are_the_file_plus_its_cache_ring_and_buffers():
+    # L32-MTP: the sidecar file, 2,304 B of latent cache a context token, 70 MiB of KDA snapshots a K, about 45 MB of buffers
+    got = F.mtp_bytes(32768, 4)
+    assert got == 990_724_096 + 32768 * 2304 + 4 * 70 * 2 ** 20 + 45_000_000
+    assert F.mtp_bytes(131072, 4) - F.mtp_bytes(32768, 4) == (131072 - 32768) * 2304
+    assert F.mtp_bytes(32768, 2) < got and F.mtp_bytes(32768, 4, F.MTP_S4_SIDECAR_BYTES) - got == F.MTP_S4_SIDECAR_BYTES - F.MTP_SIDECAR_BYTES
+    assert 1.3e9 < got < 1.5e9                                      # about 1.4 GB with the 32K context and the ceiling of 4
+
+
+def test_the_plan_with_mtp_costs_the_card_some_ranks_in_every_tier_and_the_pin_does_not_move():
+    for v, r in ((24, 128), (32, 64), (16, 64)):
+        off, on = p(v, r), p(v, r, mtp=True)
+        assert on["mtp"]["on"] is True and off["mtp"]["on"] is False
+        assert on["vram_fixed"] - off["vram_fixed"] == F.mtp_bytes(32768, 4)
+        assert on["vram_ranks"] <= off["vram_ranks"]
+        assert on["tier"] == off["tier"] or on["tier"] in ("B", "C")
+    assert p(24, 128, mtp=True)["vram_ranks"] < p(24, 128)["vram_ranks"]                 # a 24 GB card gives up a few hot ranks for 1.4 GB
+    assert p(96, 128, mtp=True)["tier"] == "A"
+    assert F.advise(96, 128)["plan"]["chunk"] == 4096 and F.advise(96, 128, mtp=True)["plan"]["chunk"] == 2048          # the launcher's plan (128K, pictures on): with the sidecar the engine's 4096 chunk no longer leaves every expert on the card, the half of it does
+    # unified memory carries it too
+    assert p(None, 121, unified=True, mtp=True)["tier"] == "A" and p(None, 121, unified=True, mtp=True)["mtp"]["vram_mib"] == round(F.mtp_bytes(32768, 4) / 2 ** 20)
+    # the edge of tier A moves up by the sidecar (86.3 GiB without; the sidecar and its cache are about 1.4 GB)
+    edge = F.plan_tier(int(87.0 * GIB), 128 * GIB, chunk=1024, ctx=32768)
+    assert edge["mode"] == "A" and F.plan_tier(int(87.0 * GIB), 128 * GIB, chunk=1024, ctx=32768, vision_vram=F.mtp_bytes(32768, 4) + 2 * GIB)["mode"] == "B"
+
+
+def test_advise_says_what_mtp_is_and_counts_its_download():
+    a = F.advise(96, 128, mtp=True)
+    assert F.MTP_NOTE in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)
+    assert F.MTP_NOTE_TIERED in F.advise(24, 64, mtp=True)["warnings"]
+    assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "prefix reuse" in F.MTP_NOTE      # the measured gain, and the cost nobody should be surprised by
+    assert not any("MTP" in w for w in F.advise(96, 128)["warnings"])
+    assert F.advise(96, 128, mtp=True, mtp_variant="s4")["download_gb"] == round(F.disk_gb() + 1.65, 2)
+
+
 def test_advise_defaults_to_pictures_on():
     a = F.advise(24, 64)
     assert a["plan"]["vision"]["on"] is True and a["plan"]["vision"]["device"] == "gpu"

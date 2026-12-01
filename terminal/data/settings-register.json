@@ -58564,6 +58564,53 @@
     "terminal/strata_control/ling32_fit.py": "\"--probe-cap\"",
     "terminal/setup.py": "probe_cap("
    }
+  },
+  {
+   "name": "--mtp on/off",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "off",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, MIT, next to the model): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 percent faster in tier A (DGX Spark, adaptive); no prefix reuse yet. Off for now: it flips when L32-MTP's sampling gate has passed",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "Ling-3.2-Air: on starts with its MTP sidecar",
+    "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = False"
+   }
+  },
+  {
+   "name": "ling32_mtp (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "unset",
+   "note": "the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_CONFIG_KEY = \"ling32_mtp\"",
+    "terminal/serve/ling32_kind.py": "def _mtp_args"
+   }
+  },
+  {
+   "name": "ling32_spec_block (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "4",
+   "note": "a ceiling for the adaptive K (the engine's default, the one measured, is 4)",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_SPEC_BLOCK_KEY",
+    "terminal/serve/ling32_kind.py": "ling32_spec_block"
+   }
+  },
+  {
+   "name": "--mtp FILE --spec mtp --spec-adaptive [--spec-block K]",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "off",
+   "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
+   "where": {
+    "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""
+   }
   }
  ]
 }

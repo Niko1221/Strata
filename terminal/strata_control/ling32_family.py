@@ -40,6 +40,24 @@ DEFAULT_THINKING = "off"
 #: Speculative decoding (DFly) is OFF and hidden: P3 measured no consistent gain (0.60-1.08x) with the shipped drafter.  The word exists for `--spec dfly` by hand only.
 DEFAULT_DRAFTER = "off"
 DRAFTERS = ("off", "dfly")
+#: The MTP sidecar (L32-MTP): the upstream model's own multi-token-prediction layer (layer 42), re-encoded with Strata's codecs, as a second small `.strata` file next to the model.  The
+#: engine drafts with it (`--mtp FILE --spec mtp --spec-adaptive`, INFO `spec=mtp`) and verifies in one batch: greedy output is identical to a plain run (16 of 16 golden prompts, K = 1..4
+#: and adaptive); +36 % decode (adaptive, S2 / S6 + S2 draft head) on a DGX Spark in Mode A.  Optional download.  OFF by default: the sampling gate has not passed (L32-MTP will say), and
+#: a start with it has no prefix reuse yet (every chat turn re-reads its history), so the family default flips to ON only when both are settled (`DEFAULT_MTP`, one line).
+MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
+MTP_S4_FILE = "Ling-3.2-Air-MTP-S4.strata"      # the larger one: S4 experts + S8 non-expert, exact head, 1.65 GB
+DEFAULT_MTP = False
+MTP_MODES = ("on", "off")
+#: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
+#: arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer (doctor, discovery, drafting) and would try to fetch that.
+MTP_CONFIG_KEY = "ling32_mtp"
+MTP_SPEC_BLOCK_KEY = "ling32_spec_block"         # an optional ceiling for the adaptive K (the engine's default is 4, the one measured)
+#: Sizes and hashes are NOT pinned yet: L32-MTP re-encodes the default file with an error-aware 2-bit encoder and sends the final ones with the sampling gate.  Until then the sidecar is used
+#: where it is already on the disk and is never downloaded: {file name: (bytes, sha256)}.
+MTP_PINS: dict[str, tuple[int, str]] = {}
+MTP_LICENSE = {"spdx": "MIT",
+               "attribution": ("Derived from the MTP (multi-token prediction) layer of inclusionAI/Ling-3.2-air (Hugging Face revision ff099487f6f57165e6fa9386ad61fddfafc78b76), licensed MIT "
+                               "as declared in the model card; re-encoded with Strata's codecs.")}
 #: The tiers a person can name (`--tier`), and what each is for.
 TIERS = ("auto", "A", "B", "C")
 TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "A": "everything in video memory (a card of about 88 GB or more, or a big shared-memory PC)",
@@ -62,7 +80,7 @@ FILES = {
     VISION_FILE: (869_351_424, "e09f3f9e259f23ef19c2f3a9a0043b19eade26eb491baebd623d02588fe02709"),
 }
 BUILD_ABOUT = {BUILD: "the one build, reads pictures too: runs on any PC with an NVIDIA card; how fast depends on how much of it fits your video memory and RAM (the rest is read from the SSD)"}
-LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air)"
+LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air); the optional MTP sidecar is MIT, derived from that model's own MTP layer (revision ff099487)"
 
 
 def build_file(build: str = BUILD) -> str:
@@ -149,6 +167,49 @@ def urls_for(name: str, source: dict) -> list[str]:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
     return [f"{base}/{name}"] if base else []
+
+
+def mtp_pin(name: str) -> tuple[int, str] | None:
+    """The pinned (bytes, sha256) of a sidecar file, or None while it is not pinned (it is then used where it is, never downloaded)."""
+    return MTP_PINS.get(name)
+
+
+def mtp_license(path: str | os.PathLike | None = None) -> dict:
+    """The sidecar's licence as a person is shown it: {"spdx", "attribution", "text"?, "build"?}.  Read from the file's own manifest (Section 0: top-level `license` {spdx, text, attribution}
+    and `build`) when this Python can unpack it; else the family's own words (MTP_LICENSE)."""
+    out = dict(MTP_LICENSE)
+    if path is not None:
+        try:
+            from strata_control import strata_manifest
+            head = strata_manifest.read_header(Path(path))
+            manifest = strata_manifest.read_manifest(Path(path), head)
+            lic = manifest.get("license") if isinstance(manifest.get("license"), dict) else {}
+            for key in ("spdx", "text", "attribution"):
+                if isinstance(lic.get(key), str) and lic[key].strip():
+                    out[key] = lic[key].strip()
+            if isinstance(manifest.get("build"), str):
+                out["build"] = manifest["build"]
+        except Exception:                            # noqa: BLE001 - no zstd here, a damaged file: the family's words stand
+            pass
+    return out
+
+
+def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    """The sidecar next to the model (or in one of `extra_dirs`): `Ling-3.2-Air-MTP.strata`, else the S4 one.  A file whose size is pinned is taken only at its pinned size."""
+    dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
+    for name in (MTP_FILE, MTP_S4_FILE):
+        for d in dirs:
+            p = d / name
+            try:
+                if not p.is_file():
+                    continue
+                pin = mtp_pin(name)
+                if pin is not None and p.stat().st_size != pin[0]:
+                    continue
+                return p
+            except OSError:
+                continue
+    return None
 
 
 def local_files(folder: str | os.PathLike) -> dict[str, Path]:

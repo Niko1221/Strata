@@ -377,7 +377,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         from strata_control import ling32_fit
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
                                 ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
-                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto")
+                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto", mtp=(s.mtp == "on"))
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     if vendor and str(vendor).lower() not in ("nvidia", "cuda"):
@@ -387,6 +387,10 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     elif adv["tier"] not in (None, "A"):
         out.append(Notice("warn", f"Memory tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}) on this computer: {adv['speed']}.",
                           "A card with more video memory, or more RAM, moves it up a tier." if adv["tier"] == "B" else "More RAM or video memory shortens the SSD reads; an NVMe drive matters most."))
+    if s.mtp == "on":
+        out.append(Notice("warn", ling32_fit.MTP_NOTE if adv["tier"] in ("A", None) else ling32_fit.MTP_NOTE_TIERED, "Take --mtp on away (or --mtp off) to start without it."))
+        from strata_control import ling32_family
+        out.append(Notice("warn", f"MTP sidecar licence: {ling32_family.MTP_LICENSE['spdx']}. {ling32_family.MTP_LICENSE['attribution']}", ""))
     if s.turbo_ssd:
         out.append(Notice("warn", ling32_fit.TURBO_SSD_NOTE if adv["tier"] == "C" else "--turbo-ssd changes nothing here: it only acts in tier C and this computer plans another tier.",
                           "Take the flag away to get exact answers again."))

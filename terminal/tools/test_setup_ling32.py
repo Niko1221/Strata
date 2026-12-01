@@ -169,6 +169,8 @@ class Install(unittest.TestCase):
             if kw.pop("vision_beside", False):
                 (root / ling32_family.VISION_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             igpu_cap = kw.pop("igpu_cap", None)                      # a Windows integrated GPU whose engine answers --probe-cap with this many GiB
+            if kw.pop("mtp_beside", False):
+                (root / ling32_family.MTP_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             written = {}
             says = []
             gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
@@ -232,6 +234,32 @@ class Install(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("--vision", w["cfg"]["args"])
         self.assertTrue(any(s.startswith("warn") and "pictures are off" in s for s in says))
+
+    def test_the_mtp_sidecar_is_optional_off_by_default_and_a_config_key(self):
+        _, w, says, _ = self.run_install()
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(s == "ok MTP: off" for s in says))
+        _, w, says, mine = self.run_install(mtp="on", mtp_beside=True)
+        cfg = w["cfg"]
+        self.assertEqual(cfg[ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
+        for flag in ("--mtp", "--spec", "--spec-adaptive"):
+            self.assertNotIn(flag, cfg["args"])                                  # Control reads --mtp <folder> as Flash-Next's draft layer: serve makes the flags
+        self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
+        self.assertTrue(any("The MTP sidecar's licence: MIT. Derived from the MTP" in s and "ff099487" in s for s in says))
+        _, w, says, _ = self.run_install(mtp="off", mtp_beside=True)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+
+    def test_mtp_on_without_the_file_warns_and_goes_on(self):
+        rc, w, says, _ = self.run_install(mtp="on")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says))
+
+    def test_the_plan_counts_the_sidecar(self):
+        _, w, says, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=24.0, ram=128)
+        args_on = w["cfg"]["args"]
+        _, w2, _, _ = self.run_install(vram_gb=24.0, ram=128)
+        self.assertEqual(args_on[args_on.index("--chunk") + 1], w2["cfg"]["args"][w2["cfg"]["args"].index("--chunk") + 1])      # a 24 GB card: same chunk, a few hot ranks fewer
 
     def test_the_plan_names_the_encoder_by_the_card(self):
         _, w, says, _ = self.run_install(vision_beside=True, vram_gb=16.0, ram=64)
