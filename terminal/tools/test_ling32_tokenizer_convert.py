@@ -139,3 +139,35 @@ def test_real_template_prompt_ids_equal_hf_and_end_with_the_generation_prompt(tm
             prompt = codec.render(msgs, tl, enable_thinking=thinking)
             assert prompt.endswith("<role>ASSISTANT</role>\n<think>" if thinking else "<role>ASSISTANT</role>\n<think></think>")
             assert tok.encode(prompt, parse_special=True) == hf.encode(prompt, add_special_tokens=False).ids == codec.encode(prompt)
+
+
+VISION_PROMPTS = Path(os.environ.get("LING32_VISION_PROMPTS") or r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\ling32\vision\prompts")
+PICTURE_QUESTIONS = {"circle": (1, "What color is the circle in this picture?"), "right": (1, "Which shape is on the right side of the picture, and what color is it?"),
+                     "text": (1, "What does the large text at the top of this picture say?"), "two": (2, "Describe the two pictures in one sentence each."),
+                     "triangle": (1, "Which shape is at the bottom of the picture and what color is it?")}
+
+
+@needs_real
+def test_picture_prompts_equal_the_ids_the_engine_was_gated_with(tmp_path):
+    """The prompt serve sends for a picture question (the template's `<|vision_start|><|image_pad|><|vision_end|>`, ONE pad per picture, thinking off) is the id list L32-VISION's real-model
+    serve test used (`vision/prompts/*.single.ids`, built by ling32_vision_prompt.py): the pad id is 157157 and the engine's expansion starts from exactly these."""
+    if not (VISION_PROMPTS / "circle.single.ids").is_file():
+        pytest.skip("L32-VISION's prompt ids are not on this machine (LING32_VISION_PROMPTS)")
+    import strata_tokenizer as ST
+    text = REAL.read_text(encoding="utf-8")
+    cfg = L.convert(text, TEMPLATE.read_text(encoding="utf-8"), tmp_path, eos=156895, pad=156892)
+    vocab = json.loads((tmp_path / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    tok = ST.Tokenizer(tokens, (tmp_path / "merges.txt").read_text(encoding="utf-8").split("\n"), json.loads((tmp_path / "token_type.json").read_text()), cfg["pre"],
+                       cfg["special_ids"], normalizer=cfg["normalizer"])
+    codec = L.ChatCodec(TEMPLATE.read_text(encoding="utf-8"), text)
+    for name, (n, question) in PICTURE_QUESTIONS.items():
+        want = [int(x) for x in (VISION_PROMPTS / f"{name}.single.ids").read_text().strip().split(",")]
+        msgs = [{"role": "user", "content": [{"type": "image"} for _ in range(n)] + [{"type": "text", "text": question}]}]
+        prompt = codec.render(msgs, enable_thinking=False)
+        assert prompt.count("<|vision_start|><|image_pad|><|vision_end|>") == n
+        got = tok.encode(prompt, parse_special=True)
+        assert got == want, name
+        assert got.count(157157) == n and got.count(157158) == n and got.count(157159) == n

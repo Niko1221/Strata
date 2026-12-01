@@ -376,7 +376,8 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     try:
         from strata_control import ling32_fit
         adv = ling32_fit.advise(vram_gb, float(ram_gb or 0.0), unified=unified, disk_free_gb=disk_free_gb, tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0,
-                                ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context)
+                                ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd), ctx=s.context, vision=s.vision not in ("off", "no"),
+                                vision_device=s.vision if s.vision in ("gpu", "cpu") else "auto")
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     if vendor and str(vendor).lower() not in ("nvidia", "cuda"):

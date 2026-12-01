@@ -44,8 +44,16 @@ DRAFTERS = ("off", "dfly")
 TIERS = ("auto", "A", "B", "C")
 TIER_ABOUT = {"auto": "Strata chooses from your video memory, RAM and disk", "A": "everything in video memory (a card of about 88 GB or more, or a big shared-memory PC)",
               "B": "the hot experts in video memory, the rest in RAM", "C": "hot experts in video memory, a warm part in RAM, the rest read from the SSD (slow)"}
-#: Images: the Vision shard exists (Ling-3.2-Air-Vision.strata, qwen3_moe_vit) but the engine reads no pictures yet (INFO images=0), so it is not in the default download set.
-DEFAULT_VISION = False
+#: Images are on by default (coordinator, 2026-12-01: picture input works on the real model, L32-VISION): the Vision shard (Ling-3.2-Air-Vision.strata, 869,351,424 B, the qwen3_moe_vit
+#: encoder + projector) is in the default download set and its path is in the engine's arguments (`--vision FILE`).  The engine says whether it reads pictures (`--info FILE --kv`:
+#: images=1, and `images=1 vision=cpu|gpu` in its INFO line at the start); an engine that does not starts without the option with one log line (serve/ling32_kind.py), never a failed start.
+DEFAULT_VISION = True
+#: `--vision-device auto|cpu|gpu` of the engine: auto = the GPU encoder on a card of 24 GiB or more, the CPU encoder below (the encoder's weights are 829 MiB either way).  The launcher's
+#: `--vision gpu|cpu` writes it; `on` leaves the engine's own choice.
+VISION_DEVICES = ("auto", "cpu", "gpu")
+#: the placeholder tokens the template writes for a picture: <|vision_start|> 157158, <|image_pad|> 157157, <|vision_end|> 157159.  The prompt holds ONE pad per picture; the engine reads
+#: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
+IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
 BACKENDS = ("cuda",)                  # engine backends that exist today; the others follow (HIP, Metal, SYCL: P4)
 
 #: file name -> (bytes, sha256)
@@ -53,7 +61,7 @@ FILES = {
     MODEL_FILE: (86_845_456_384, "856c29768eda280d7a2b29e593e8c74188d6e4b34aab73bc698a47e14fb06be1"),
     VISION_FILE: (869_351_424, "e09f3f9e259f23ef19c2f3a9a0043b19eade26eb491baebd623d02588fe02709"),
 }
-BUILD_ABOUT = {BUILD: "the one build: runs on any PC with an NVIDIA card; how fast depends on how much of it fits your video memory and RAM (the rest is read from the SSD)"}
+BUILD_ABOUT = {BUILD: "the one build, reads pictures too: runs on any PC with an NVIDIA card; how fast depends on how much of it fits your video memory and RAM (the rest is read from the SSD)"}
 LICENSE_NOTE = "inclusionAI's base model terms (the model card of inclusionAI/Ling-3.2-air)"
 
 

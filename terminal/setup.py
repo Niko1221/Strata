@@ -8000,7 +8000,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         ctx = a[a.index(ctx_flag) + 1] if ctx_flag in a and a.index(ctx_flag) + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
-                "vision": ("yes" if "--vision" in a else "none") if (d.get("hy4") or d.get("inkling")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                "vision": ("yes" if "--vision" in a else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
@@ -10552,8 +10552,8 @@ def hy4_tokenizer_dir(model: Path, out: Path, engine: Path | None, a=None, folde
 #: A / B / C, strata_control/ling32_fit.py).  Its own installer, install_ling32_air; files, sizes and the rule are strata_control/ling32_family.py and ling32_fit.py.
 LING32_FAMILIES = {
     ling32_family.FAMILY: {
-        "title": ling32_family.TITLE, "by": ling32_family.BY, "tag": ling32_family.TAG, "name": ling32_family.FAMILY, "arch": ling32_family.ARCH, "ling32": True, "vision": False,
-        "about": "a 104B-A7.4B mixture-of-experts model (7.4B active, thinking on or off, tool calls): one file for any PC with an NVIDIA card, from 8 GB of video memory up; "
+        "title": ling32_family.TITLE, "by": ling32_family.BY, "tag": ling32_family.TAG, "name": ling32_family.FAMILY, "arch": ling32_family.ARCH, "ling32": True, "vision": ling32_family.DEFAULT_VISION,
+        "about": "a 104B-A7.4B mixture-of-experts model (7.4B active, thinking on or off, tool calls, reads pictures): one file for any PC with an NVIDIA card, from 8 GB of video memory up; "
                  "what does not fit the card sits in RAM or is read from the SSD (slower)",
         "license": ling32_family.LICENSE_NOTE,
         "models": {ling32_family.BUILD: {"about": ling32_family.BUILD_ABOUT[ling32_family.BUILD], "ram_gb": 16}},
@@ -10662,11 +10662,38 @@ def ling32_tokenizer_dir(model: Path, out: Path, engine: Path | None, folder: Pa
     return None
 
 
-def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx) -> tuple[list, dict]:
+def ling32_vision_choice(a) -> tuple[bool, str]:
+    """(pictures on, the encoder's device word) from `--vision`: on by default (the Vision shard is in the download set), `no` / `none` leaves it out, `gpu` / `cpu` choose the encoder."""
+    word = getattr(a, "vision", None)
+    return word not in ("no", "none"), (word if word in ling32_family.VISION_DEVICES else "auto")
+
+
+def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | None:
+    """The Vision shard: beside the model, in the data folder's family folder, or downloaded from a configured source.  None (with one warning, pictures off) when it is nowhere and
+    cannot be fetched: a missing picture reader never stops the model's install."""
+    name = ling32_family.VISION_FILE
+    for d in (folder, *extra_dirs):
+        p = Path(d) / name
+        try:
+            if p.is_file() and (own or ling32_have(a, p)):
+                return p
+        except OSError:
+            pass
+    if own:
+        warn(f"{name} is not beside your file: pictures are off (put it in {folder} to read pictures)")
+        return None
+    try:
+        return ling32_fetch(a, name, folder, False)
+    except SystemExit:
+        warn(f"{name} could not be fetched: pictures are off (run this again when a source has it)")
+        return None
+
+
+def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto") -> tuple[list, dict]:
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
@@ -10687,6 +10714,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     if model != ling32_family.BUILD:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ling32_family.BUILD)
     ok(f"size: {model}")
+    vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
     if hip or amd or sys.platform == "darwin" or getattr(a, "backend", None) == "sycl":
         warn("Ling-3.2-Air runs on NVIDIA cards in this version (no AMD, Intel or Mac engine yet): the engine will not start on this PC until one exists")
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
@@ -10708,7 +10736,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     if own and getattr(a, "gguf_dir", None) and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in ling32_family.FILES:
         local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
         own_strata_check(local_native)
-    files = ling32_family.files_of(vision=False)
+    files = ling32_family.files_of(vision=False)             # the model first; the Vision shard is fetched on its own below (its absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
     left = 0.0
@@ -10720,11 +10748,20 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
             part = p.with_name(p.name + ".part")
             left += (ling32_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx)
+    if vision and not own:
+        pv = folder / ling32_family.VISION_FILE
+        if not ling32_have(a, pv):
+            left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device)
     say()
     say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]
     say(f"    video memory {p['vram_gb']:.1f} GB (experts + pool), RAM {p['ram_gb']:.1f} GB, SSD {p['ssd_gb']:.1f} GB of experts")
+    if vision:
+        v = p["vision"]
+        say(f"    pictures on: the picture reader runs on the {'graphics card (' + str(v['vram_mib']) + ' MiB of its memory, freed when idle)' if v['device'] == 'gpu' else 'processor (about ' + str(v['host_mib']) + ' MiB of RAM; a card of 24 GB or more reads on the card)'}")
+    else:
+        say("    pictures off")
     for w in adv["warnings"]:
         warn(w)
     if left and free is not None and free < left:
@@ -10763,6 +10800,15 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
 
     step(7, "writing the start script")
     args = ["--model", str(paths[files[0]])] + args_fit
+    vis_path = None
+    if vision:
+        extra = [(data / "models" / ling32_family.FAMILY)] if local_native is not None else []
+        vis_path = ling32_fetch_vision(a, folder, own, extra)
+    if vis_path is not None:                                     # the engine reads pictures with it (`--vision FILE`); the encoder's device only when the person chose
+        args += ["--vision", str(vis_path)]
+        if vision_device in ("gpu", "cpu"):
+            args += ["--vision-device", vision_device]
+    ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": ling32_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": ling32_family.DEFAULT_DRAFTER,
            "thinking": getattr(a, "thinking", None) or ling32_family.DEFAULT_THINKING}

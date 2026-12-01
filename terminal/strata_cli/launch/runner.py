@@ -321,6 +321,18 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
+    if s.family == "ling-3.2-air" or str(cfg.get("arch") or "").lower() == "ling32":     # Ling-3.2-Air: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
+        if s.context:
+            put("--ctx", str(int(s.context)))
+        if s.vision in ("off", "no"):
+            for flag in ("--vision", "--vision-device"):
+                while flag in args:
+                    at = args.index(flag)
+                    del args[at:at + (2 if at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
+        elif s.vision in ("gpu", "cpu") and "--vision" in args:
+            put("--vision-device", s.vision)
+        cfg["args"] = args
+        return cfg
     if s.context:
         put("--max-context", str(int(s.context)))
     if "--engram" in args or s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop":  # native .strata engines (strata-hy4, strata-inkling): context + Vision shard (--vision <file>)
@@ -833,6 +845,16 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         mine = ling32_fit.tier_args(tier=s.tier or "auto", vram_budget_gib=s.vram_budget or 0.0, ram_budget_gib=s.ram_budget or 0.0, turbo_ssd=bool(s.turbo_ssd))
         extra = {**extra, **{k: (v if v else "on") for k, v in _pairs(mine).items() if k not in extra}}
         cfg.pop("mtp", None)
+        if isinstance(cfg.get("args"), list):                # pictures: off takes the Vision shard out of this start; gpu / cpu name the encoder's device (only with a shard to read)
+            cargs = [str(a) for a in cfg["args"]]
+            if s.vision in ("off", "no"):
+                for flag in ("--vision", "--vision-device"):
+                    while flag in cargs:
+                        at = cargs.index(flag)
+                        del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
+                cfg["args"] = cargs
+            elif s.vision in ("gpu", "cpu") and "--vision" in cargs and "--vision-device" not in extra:
+                extra = {**extra, "--vision-device": s.vision}
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1370,6 +1392,8 @@ class Runner:
         self.resolved_vision()
         if s.vision in ("off", "no"):
             return "no"
+        if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
+            return "yes" if s.vision == "on" else s.vision
         if self.is_native_strata_family():
             return "yes"
         return "yes" if s.vision == "on" else s.vision

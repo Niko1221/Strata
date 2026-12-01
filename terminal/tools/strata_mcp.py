@@ -646,7 +646,7 @@ class Strata:
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "inkling": True}
         if self.ling32_visible():                       # inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES): its own engine program (strata-ling32); no picture reader yet
             for f, d in (getattr(s, "LING32_FAMILIES", None) or {}).items():
-                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": False, "own_path": True, "ling32": True}
+                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "ling32": True}
         return out
 
     def ling32_visible(self) -> bool:
@@ -736,7 +736,7 @@ class Strata:
                 "unified": rec["unified"], "context": inkling_fit.DEFAULT_CONTEXT, "kv_gb": inkling_fit.kv_cache_gb(),
                 "parallel_choices": list(inkling_fit.PARALLEL_CHOICES)}
 
-    def ling32_fit_row(self, build, ram, usable, ctx: int | None = None) -> dict | None:
+    def ling32_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
         """The memory tier Ling-3.2-Air gets on this PC (strata_control/ling32_fit.py, the engine's planner): tier A / B / C, where the experts go, the speed class and the
         warnings; None when the RAM is not known.  `mode` is "cross_tier_ssd" when part of the experts is read from the SSD (tier C), the word the other families use."""
         if ram is None:
@@ -750,20 +750,20 @@ class Strata:
             vram_gib, ram_gib, unified = None, float(uma.get("vram_gb") or ram) / ling32_fit.GIB_TO_GB, True
         else:
             vram_gib, ram_gib, unified = max((float(g["vram_gb"]) for g in usable), default=0.0), float(ram), False
-        adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx)
+        adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision)
         p = adv["plan"]
         return {"tier": adv["tier"], "placement": {"vram_gb": p["vram_gb"], "ram_gb": p["ram_gb"], "ssd_gb": p["ssd_gb"]}, "mode": "cross_tier_ssd" if p["mode"] == "C" else "ram_vram_zero_ssd",
-                "speed": adv["speed"], "recommended": True, "unified": unified, "context": p["ctx"], "warnings": adv["warnings"], "feasible": bool(p["ok"])}
+                "speed": adv["speed"], "recommended": True, "unified": unified, "context": p["ctx"], "warnings": adv["warnings"], "feasible": bool(p["ok"]), "vision": p["vision"]}
 
     def ling32_size(self, family, model) -> dict | None:
-        """The one build of Ling-3.2-Air as a model-table row: the download is the file (the Vision shard is not in the default set); the footprint is the experts + trunk."""
+        """The one build of Ling-3.2-Air as a model-table row: the download is the file and the Vision shard (pictures are on by default); the footprint is the experts + trunk."""
         d = (getattr(self.setup_module(), "LING32_FAMILIES", None) or {}).get(family)
         if not d or model not in d["models"]:
             return None
         from strata_control import ling32_family, ling32_fit
         foot = round((ling32_fit.rank_table().total + ling32_fit.TRUNK_BYTES) / 1e9, 1)
-        return {"about": d["models"][model]["about"], "download_gb": round(sum((ling32_family.size_of(n) or 0) for n in ling32_family.files_of(vision=False)) / 1e9, 1),
-                "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(ling32_fit.rank_table().total / 1e9, 1), "vision": False, "engine": None, "families": (family,),
+        return {"about": d["models"][model]["about"], "download_gb": round(sum((ling32_family.size_of(n) or 0) for n in ling32_family.files_of(vision=ling32_family.DEFAULT_VISION)) / 1e9, 1),
+                "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(ling32_fit.rank_table().total / 1e9, 1), "vision": ling32_family.DEFAULT_VISION, "engine": None, "families": (family,),
                 "context_fit": None, "ling32": True, "footprint_gb": foot}
 
     def hy4_size(self, family, model) -> dict | None:
@@ -1679,7 +1679,7 @@ class Strata:
                 ling = None
                 if d.get("ling32"):                           # inclusionAI Ling-3.2-Air: the engine's memory-tier planner (strata_control/ling32_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
-                    ling = self.ling32_fit_row(m, ram, usable)
+                    ling = self.ling32_fit_row(m, ram, usable)       # pictures on, the default
                     verdict = None if ling is None else ("may run slower" if ling["mode"] == "cross_tier_ssd" else "fits")
                 elif d.get("hy4"):                              # Tencent Hy4-Flash: the author's rank-cut rule (strata_control/hy4_fit.py), not the weights-against-RAM rule; the Engram shard is read from the SSD
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
@@ -1945,8 +1945,8 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
         if family in (getattr(S, "LING32_FAMILIES", None) or {}):       # Ling-3.2-Air: the one file in one folder (the Vision shard only when wanted)
             from strata_control import ling32_family
             folder = Path(models_dir) / ling32_family.FAMILY
-            for name in ling32_family.files_of(vision=bool(vision) and ling32_family.DEFAULT_VISION):
-                out.append({"path": str(folder / name), "bytes": ling32_family.size_of(name), "role": "model"})
+            for name in ling32_family.files_of(vision=bool(vision)):
+                out.append({"path": str(folder / name), "bytes": ling32_family.size_of(name), "role": "vision" if name == ling32_family.VISION_FILE else "model"})
             return out
         if family in (getattr(S, "INKLING_FAMILIES", None) or {}):      # Inkling-2-Mini: the build + optional Vision shard + the DFlash 2 file (the one drafter) in one folder
             from strata_control import inkling_family
@@ -2819,7 +2819,7 @@ class Tools:
                 md = {**md, "download_gb": 0.0}
             else:
                 have_files = ling32_family.local_files(target / "models" / ling32_family.FAMILY)
-                md = {**md, "download_gb": round(sum(ling32_family.size_of(n) / 1e9 for n in ling32_family.files_of(vision=False) if n not in have_files), 1)}
+                md = {**md, "download_gb": round(sum(ling32_family.size_of(n) / 1e9 for n in ling32_family.files_of(vision=vision != "no") if n not in have_files), 1)}
         elif md.get("inkling"):
             from strata_control import inkling_family
             if gguf_dir:
@@ -2884,7 +2884,7 @@ class Tools:
                 row = s.hy4_fit_row(model, ram, s.engine_gpus(hw))
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("ling32"):
-                row = s.ling32_fit_row(model, ram, s.engine_gpus(hw), context)
+                row = s.ling32_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("inkling"):
                 row = s.inkling_fit_row(model, ram, s.engine_gpus(hw))

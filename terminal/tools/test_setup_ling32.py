@@ -42,7 +42,7 @@ class Table(unittest.TestCase):
         self.assertEqual(list(fam["models"]), ["SQ-96"])
         self.assertEqual((fam["arch"], fam["tag"], fam["name"]), ("ling32", "ling-3.2-air-", "ling-3.2-air"))
         self.assertTrue(fam["ling32"])
-        self.assertIs(fam["vision"], False)
+        self.assertIs(fam["vision"], True)                    # pictures are on by default (L32-VISION)
         for name, (size, sha) in ling32_family.FILES.items():
             self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
             self.assertGreater(size, 10 ** 8)
@@ -166,6 +166,8 @@ class Install(unittest.TestCase):
             root = Path(d)
             mine = root / "Ling-3.2-Air-Mine.strata"
             mine.write_bytes(b"STRATA\x00\x01" + b"\x00" * 100)
+            if kw.pop("vision_beside", False):
+                (root / ling32_family.VISION_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             written = {}
             says = []
             gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
@@ -205,6 +207,33 @@ class Install(unittest.TestCase):
         self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
         self.assertTrue(any(ling32_fit.TURBO_SSD_NOTE in s for s in says))        # said before it starts: faster, may change answers
 
+    def test_pictures_are_on_by_default_when_the_vision_shard_is_there(self):
+        rc, w, says, mine = self.run_install(vision_beside=True)
+        args = w["cfg"]["args"]
+        self.assertEqual(args[args.index("--vision") + 1], str(mine.parent / ling32_family.VISION_FILE))
+        self.assertNotIn("--vision-device", args)                                # on a card of 24 GB the engine's own choice (the GPU encoder)
+        self.assertTrue(any("pictures on" in s and "graphics card" in s for s in says))
+        self.assertTrue(any(s.startswith("ok pictures: on") for s in says))
+
+    def test_gpu_and_cpu_name_the_encoder_and_no_leaves_the_shard_out(self):
+        _, w, says, _ = self.run_install(vision_beside=True, vision="cpu")
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--vision-device") + 1], "cpu")
+        _, w, says, _ = self.run_install(vision_beside=True, vision="gpu", vram_gb=12.0)
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--vision-device") + 1], "gpu")
+        _, w, says, _ = self.run_install(vision_beside=True, vision="no")
+        self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertTrue(any(s == "    pictures off" for s in says))
+
+    def test_a_missing_vision_shard_is_a_warning_not_a_stop(self):
+        rc, w, says, _ = self.run_install()                                       # the person's own file, no Vision shard beside it
+        self.assertEqual(rc, 0)
+        self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertTrue(any(s.startswith("warn") and "pictures are off" in s for s in says))
+
+    def test_the_plan_names_the_encoder_by_the_card(self):
+        _, w, says, _ = self.run_install(vision_beside=True, vram_gb=16.0, ram=64)
+        self.assertTrue(any("pictures on" in s and "processor" in s for s in says))      # under 24 GB the picture reader runs on the processor
+
     def test_a_card_that_cannot_hold_it_is_told_not_refused(self):
         rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
         self.assertEqual(rc, 0)
@@ -228,7 +257,7 @@ class ConfigAndCatalog(unittest.TestCase):
             self.assertTrue(fams["ling-3.2-air"]["ling32"])
             self.assertIn("SQ-96", s.own_size_names())
             size = s.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 86.8)
+            self.assertEqual(size["download_gb"], 87.7)                # the model and the Vision shard
             self.assertGreater(size["footprint_gb"], 82.0)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("STRATA_LING32_SHOW", None)
@@ -242,6 +271,9 @@ class ConfigAndCatalog(unittest.TestCase):
             self.assertEqual([Path(f["path"]).name for f in files], [ling32_family.MODEL_FILE])
             self.assertEqual(files[0]["bytes"], 86_845_456_384)
             self.assertEqual(Path(files[0]["path"]).parent, Path(d) / "ling-3.2-air")
+            both = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), True)             # pictures on: the Vision shard is a file of the install
+            self.assertEqual([(Path(f["path"]).name, f["role"], f["bytes"]) for f in both],
+                             [(ling32_family.MODEL_FILE, "model", 86_845_456_384), (ling32_family.VISION_FILE, "vision", 869_351_424)])
 
 
 if __name__ == "__main__":

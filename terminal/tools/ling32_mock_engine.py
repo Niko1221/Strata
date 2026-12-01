@@ -5,7 +5,12 @@ key is an ERR), records every GEN line it got in --record FILE, and replays the 
 the last one repeating).  --delay S waits between tokens (cancel tests), --ctx N (or --max-context N) is the READY value.
 
     ling32_mock_engine.py --serve --model F.strata --ctx 8192 --tier hybrid --script ids.json --record gens.txt
-    ling32_mock_engine.py --info F.strata --kv            -> arch=ling32 layers=42 vocab=157184 drafter=none images=0 tiers=A,B,C   (LING32_MOCK_CAPS="drafter=dfly" changes it)
+    ling32_mock_engine.py --info F.strata --kv            -> arch=ling32 layers=42 vocab=157184 drafter=none images=0 tiers=A,B,C   (LING32_MOCK_CAPS="drafter=dfly images=1" changes it)
+
+Pictures (the form agreed with L32-VISION, serve/ling32_kind.py): with `--vision FILE` and LING32_MOCK_CAPS "images=1" the INFO line says `images=1 vision=cpu|gpu` and a GEN line may carry one
+`image=<path>` key per picture (%20 / %25 decoded) with one placeholder id (LING32_MOCK_PAD_ID, default 157157) per picture in the ids: the mock checks the files, answers
+`IMG <i> <n>` per picture (n = LING32_MOCK_IMG_TOKENS, default 196, the 448x448 picture's count) before the first PP and counts the expanded ids (and the newline after <|vision_end|>)
+in the prompt tokens, or `ERR image: ...`.
 
 The stdout lines are the engine's: INFO engine=strata-ling32-serve-0 ... tier=A|B|C ..., READY <ctx> stop, [RESUME n], PP, T, STAT, DONE (11 fields), ERR.  The tier numbers in INFO / STAT
 come from --tier and from the LING32_MOCK_STAT environment variable ("prefetch_hit=0.4 decode_tps=61.5 ...").
@@ -21,9 +26,11 @@ import time
 #: flag -> number of values.  The real engine's list (batch modes included) is longer; a flag it has that serve may pass is here.
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ctx": 1, "--max-context": 1, "--chunk": 1, "--device": 1, "--tc": 1, "--tc-moe": 1, "--graph": 0, "--no-graph": 0,
          "--mla-kernel": 1, "--tc-mode": 1, "--exact": 0, "--tier": 1, "--vram-budget-gib": 1, "--ram-budget-gib": 1, "--turbo-ssd": 0, "--cpu-coexec": 1, "--prefetch": 1,
-         "--map-experts": 0, "--spec": 1, "--threads": 1, "--io-qd": 1, "--stop": 1, "--script": 1, "--record": 1, "--delay": 1, "--resident-experts": 1}
+         "--map-experts": 0, "--spec": 1, "--threads": 1, "--io-qd": 1, "--stop": 1, "--script": 1, "--record": 1, "--delay": 1, "--resident-experts": 1, "--vision": 1, "--vision-device": 1, "--vision-idle": 1, "--vision-max-pixels": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe", "thinking"}
+PAD_ID = int(os.environ.get("LING32_MOCK_PAD_ID") or 157157)
+IMG_TOKENS = int(os.environ.get("LING32_MOCK_IMG_TOKENS") or 196)
 END_IDS = tuple(int(x) for x in (os.environ.get("LING32_MOCK_END_IDS") or "156895,156892").split(","))     # the real ids; a test with a small vocabulary names its own
 TIERS = {"auto": "A", "vram": "A", "hybrid": "B", "nvme": "C", "a": "A", "b": "B", "c": "C"}
 
@@ -93,9 +100,13 @@ def main(argv=None) -> int:
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
     base = os.path.basename(str(opts.get("--model") or opts.get("--native") or "mock.strata"))
+    caps = caps_of(os.environ)
+    has_vision = "--vision" in opts and caps.get("images") == "1"
+    device = str(opts.get("--vision-device") or "cpu")
+    images_info = f"images=1 vision={'cpu' if device == 'auto' else device}" if has_vision else "images=0"
     say(f"INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model={base} layers=42 vocab=157184 chunk={chunk} session_reuse=1 tier={tier} "
         f"vram_ranks={nums['vram_ranks']} ram_ranks={nums['ram_ranks']} ssd_ranks={nums['ssd_ranks']} dyn_slots={nums['dyn_slots']} lookahead_k={nums['lookahead_k']} "
-        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={'dfly' if opts.get('--spec') == 'dfly' else 'off'} images=0")
+        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={'dfly' if opts.get('--spec') == 'dfly' else 'off'} {images_info}")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -141,11 +152,28 @@ def main(argv=None) -> int:
         except (ValueError, IndexError):
             say("ERR bad GEN line")
             continue
-        bad = [k for k in keys if k not in SAMPLING and k not in IGNORED]
+        images = [v.replace("%20", " ").replace("%25", "%") for k, v in pairs if k == "image"]
+        bad = [k for k in keys if k not in SAMPLING and k not in IGNORED and k != "image"]
         if bad:
             say(f"ERR unsupported key {bad[0]}")
             continue
-        ptok = len(ids)
+        if images and "--vision" not in opts:
+            say("ERR image: this engine was started without the Vision shard (--vision Ling-3.2-Air-Vision.strata)")
+            continue
+        pads = ids.count(PAD_ID)
+        if images and pads != len(images):
+            say(f"ERR image: {len(images)} files for {pads} image placeholders")
+            continue
+        if not images and pads:
+            say(f"ERR image: 0 files for {pads} image placeholders")
+            continue
+        unreadable = next((p for p in images if not os.path.isfile(p)), None)
+        if unreadable is not None:
+            say(f"ERR image: cannot read {unreadable}")
+            continue
+        ptok = len(ids) + sum(IMG_TOKENS - 1 + 1 for _ in images)          # each pad becomes IMG_TOKENS ids, and the processor's newline follows <|vision_end|>
+        for i in range(len(images)):
+            say(f"IMG {i} {IMG_TOKENS}")
         if ptok >= ctx:
             say(f"ERR prompt exceeds context ({ptok} of {ctx})")
             continue

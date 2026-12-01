@@ -33,7 +33,7 @@ import strata_tokenizer
 
 TEMPLATE = TERMINAL / "tests" / "data" / "ling32" / "chat_template.jinja"
 ROLE_END = "<|role_end|>"
-SPECIAL = ("<|endoftext|>", ROLE_END, "<role>", "</role>")
+SPECIAL = ("<|endoftext|>", ROLE_END, "<role>", "</role>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
 TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<tool_response>", "</tool_response>")
 CALL = "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>"
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city",
@@ -110,7 +110,7 @@ def post_sse(url, body, timeout=30.0):
 
 
 class Harness:
-    def __init__(self, tmp: Path, scripts: list[str], *, tier: str = "hybrid", thinking: str | None = None, env: dict | None = None):
+    def __init__(self, tmp: Path, scripts: list[str], *, tier: str = "hybrid", thinking: str | None = None, env: dict | None = None, extra_args: list | None = None):
         self.tmp = tmp
         self.tok_dir = tmp / "tok"
         self.tok, self.ids = small_tokenizer(self.tok_dir)
@@ -129,7 +129,7 @@ class Harness:
         model_file = tmp / "Ling-3.2-Air-SQ-96.strata"
         model_file.write_bytes(b"STRATA\x00\x01")
         cfg = {"exe": str(self.exe), "arch": "ling32", "tokenizer": str(self.tok_dir), "model_name": "ling-3.2-air-sq-96",
-               "args": ["--model", str(model_file), "--ctx", "32768", "--tier", tier, "--script", str(script_path), "--record", str(self.record_path)],
+               "args": ["--model", str(model_file), "--ctx", "32768", "--tier", tier, "--script", str(script_path), "--record", str(self.record_path), *(extra_args or [])],
                "host": "127.0.0.1", "port": self.port, "open_browser": False}
         if thinking:
             cfg["thinking"] = thinking
@@ -144,6 +144,7 @@ class Harness:
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
         env["LING32_MOCK_END_IDS"] = f"{self.ids[ROLE_END]},{self.ids['<|endoftext|>']}"
+        env["LING32_MOCK_PAD_ID"] = str(self.ids["<|image_pad|>"])
         env.update(self.env)
         self.proc = subprocess.Popen([sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config", str(self.cfg_path), "--host", "127.0.0.1",
                                       "--port", str(self.port), "--no-api-key"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)

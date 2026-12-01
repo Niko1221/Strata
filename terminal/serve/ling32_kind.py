@@ -13,6 +13,12 @@ The protocol is Hy4's (engine/src/hy4flash/run/hy4_serve.hip.h) plus what a tier
     per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  T <id> ...  STAT prefetch_hit=<0..1> h2d_mb_per_tok=<x> ssd_mb_per_tok=<x> decode_tps=<x> prefill_tps=<x> [spec_accept=<x> tok_per_verify=<x>]
                   DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <drafts_accepted> <drafts_offered> <reused> <hits> <lookups>
     GEN keys the engine takes: temperature top_p top_k seed (and `thinking=`, ignored); anything else is `ERR unsupported key X`.
+
+Pictures (L32-VISION, the Hy4 form): the engine started with `--vision <Ling-3.2-Air-Vision.strata>` says `images=1 vision=cpu|gpu` in its INFO line (`--info FILE --kv`: images=1).  A
+request with pictures writes each one to a file (serve/ling32_kind.write_images: normalised, upright, one unique name per request, deleted after the request) and sends one
+`image=<path>` key per picture in prompt order (spaces as %20, % as %25) with ONE <|image_pad|> in the ids per picture, exactly as the template renders it
+(`<|vision_start|><|image_pad|><|vision_end|>`); the engine reads the file, resizes it, encodes it, expands the pad to its embeddings and adds the newline the model's processor puts after
+<|vision_end|>.  It answers `IMG <i> <n_embeddings>` per picture before the first PP, or `ERR image: ...`.
 """
 from __future__ import annotations
 
@@ -120,6 +126,40 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
 
 
 NO_SPEC_NOTE = "Ling-3.2-Air: this engine has no drafter (DFly), so it starts without --spec"
+NO_IMAGES_NOTE = "Ling-3.2-Air: this engine does not read pictures yet, so it starts without the Vision shard"
+NO_IMAGES_REPLY = ("this Ling-3.2-Air engine does not read images yet; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
+
+
+def encode_path(path) -> str:
+    """A file path as the protocol's `image=` value: it ends at the next space, so a space is %20 and a percent sign %25 (the engine decodes the same two)."""
+    return str(path).replace("%", "%25").replace(" ", "%20")
+
+
+def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
+    """The picture files of one request, in prompt order, for the engine to read (the form of Hy4's: serve/hy4_kind.write_images, with a folder of its own)."""
+    import tempfile
+    from serve import hy4_kind
+    return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-ling32-images")
+
+
+def _vision_args(args: list, exe, cfg, announce: bool) -> list:
+    """`--vision FILE` (and `--vision-device`) stay in the arguments only when the engine says it reads pictures (`--info FILE --kv`: images=1): an engine that cannot starts
+    without them, with one log line, never a failed start."""
+    if "--vision" not in args:
+        return args
+    info = probe(exe, args, cfg) if exe else None
+    if (info or {}).get("images") == "1":
+        return args
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in ("--vision", "--vision-device"):
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    if announce:
+        print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    return out
 
 
 def _spec_args(args: list, exe, cfg, announce: bool) -> list:
@@ -160,6 +200,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
+    args = _vision_args(args, exe, cfg, announce)
     return _spec_args(args, exe, cfg, announce)
 
 
@@ -237,6 +278,8 @@ def stats_view(info: dict | None, last: dict | None, stat: dict | None) -> dict:
         "prefetch": None if info.get("prefetch") is None else bool(int(info.get("prefetch"))),
         "turbo_ssd": None if info.get("turbo_ssd") is None else bool(int(info.get("turbo_ssd"))),
         "spec": info.get("spec"),
+        "images": None if info.get("images") is None else str(info.get("images")) == "1",
+        "vision": info.get("vision"),
         "last_request": {
             "lookahead_hit_rate": stat.get("prefetch_hit"),
             "expert_hits": hits, "expert_lookups": lookups,

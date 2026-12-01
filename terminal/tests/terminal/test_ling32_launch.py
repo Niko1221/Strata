@@ -57,6 +57,30 @@ class Which(unittest.TestCase):
         self.assertEqual(updater._config_component_id({"args": ["--native", "C:/m/Hy4-Flash-SQ-64.strata"]}), "strata-hy4")
 
 
+class EngineVersion(unittest.TestCase):
+    """Control installs the engine component only after `strata-ling32 --version` names itself (shape_engine._test_start; `strata-ling32 0.2.24` is what L32-SPEC's aa648c8b8 prints)."""
+
+    def start(self, stdout: str, code: int = 0):
+        import subprocess
+        from strata_control import shape_engine
+        done = mock.Mock(stdout=stdout, stderr="", returncode=code)
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            result = shape_engine._test_start(Path("/x/strata-ling32"), shape="ling32")
+        self.assertEqual(run.call_args[0][0][1:], ["--version"])
+        return result
+
+    def test_the_engine_that_names_itself_is_accepted(self):
+        self.assertEqual(self.start("strata-ling32 0.2.24\n"), (True, "strata-ling32 0.2.24"))
+
+    def test_another_program_or_a_failure_is_refused(self):
+        from strata_control import shape_engine
+        self.assertEqual(self.start("strata-hy4 0.2.24\n"), (False, shape_engine.NO_SHAPE_ANSWER))
+        self.assertEqual(self.start("strata 0.2.24\n"), (False, shape_engine.NO_SHAPE_ANSWER))
+        ok, why = self.start("strata-ling32: unknown option --version\n", code=2)           # an engine before --version (f-ling32-int-serve 8735db1ab)
+        self.assertFalse(ok)
+        self.assertTrue(why)
+
+
 class Steps(unittest.TestCase):
     def test_the_flash_next_steps_are_skipped(self):
         r = runner_for("ling-3.2-air")
@@ -137,6 +161,70 @@ class Config(unittest.TestCase):
         self.assertNotIn("--tier", cfg["args"])
         self.assertNotIn("--turbo-ssd", cfg["args"])
         self.assertNotIn("thinking", cfg)
+
+
+VBASE = {**BASE, "args": BASE["args"] + ["--vision", "C:/m/Ling-3.2-Air-Vision.strata"]}
+
+
+class Pictures(unittest.TestCase):
+    """Picture input (L32-VISION): the Vision shard is in the run config's engine arguments by default; --vision off takes it out, gpu / cpu name the encoder's device."""
+
+    def test_apply_choices_uses_ctx_and_the_vision_flags_not_hy4s(self):
+        out = R.apply_choices(VBASE, S.LaunchSettings(family="ling-3.2-air", context=65536))
+        self.assertEqual(value(out["args"], "--ctx"), "65536")
+        self.assertNotIn("--max-context", out["args"])                             # the engine would refuse it
+        self.assertIn("--vision", out["args"])
+        off = R.apply_choices({**VBASE, "args": VBASE["args"] + ["--vision-device", "gpu"]}, S.LaunchSettings(family="ling-3.2-air", vision="off"))
+        self.assertNotIn("--vision", off["args"])
+        self.assertNotIn("--vision-device", off["args"])
+        self.assertNotIn("C:/m/Ling-3.2-Air-Vision.strata", off["args"])
+        self.assertEqual(value(R.apply_choices(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"], "--vision-device"), "cpu")
+        self.assertNotIn("--vision-device", R.apply_choices(BASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"])    # no shard, no device word
+
+    def test_derive_config_keeps_the_shard_by_default_and_follows_the_choice(self):
+        base = derive_with(VBASE, S.LaunchSettings(family="ling-3.2-air"))
+        self.assertEqual(value(base["args"], "--vision"), "C:/m/Ling-3.2-Air-Vision.strata")
+        self.assertNotIn("--vision-device", base["args"])
+        self.assertEqual(value(derive_with(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="gpu"))["args"], "--vision-device"), "gpu")
+        self.assertEqual(value(derive_with(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="on"))["args"], "--vision"), "C:/m/Ling-3.2-Air-Vision.strata")
+        off = derive_with(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="off"))["args"]
+        self.assertNotIn("--vision", off)
+
+    def test_setup_is_told_the_picture_word(self):
+        self.assertEqual(runner_with_vision("on").vision_word(), "yes")
+        self.assertEqual(runner_with_vision("gpu").vision_word(), "gpu")        # the encoder's device reaches setup for Ling
+        self.assertEqual(runner_with_vision("cpu").vision_word(), "cpu")
+        self.assertEqual(runner_with_vision("off").vision_word(), "no")
+
+    def test_pictures_are_on_when_nobody_chose(self):
+        r = runner_for("ling-3.2-air")
+        r._catalog = mock.Mock()
+        row = mock.Mock(images=True, family="ling-3.2-air", model="SQ-96", custom=False)
+        r._catalog.rows.return_value = [row]
+        r.s.model = "SQ-96"
+        self.assertEqual(r.resolved_vision(), "on")
+        r2 = runner_for("ling-3.2-air", model="SQ-96")
+        r2._catalog = mock.Mock()
+        r2._catalog.rows.return_value = [mock.Mock(images=False, family="ling-3.2-air", model="SQ-96", custom=False)]
+        self.assertEqual(r2.resolved_vision(), "off")
+
+    def test_the_catalog_says_pictures_work_for_ling(self):
+        from strata_cli.launch.catalog import Catalog
+        with tempfile.TemporaryDirectory() as d:
+            cat = Catalog(src=Path(__file__).resolve().parents[2], root=Path(d))
+            self.assertEqual(cat.picture_default(True, "ling-3.2-air"), "on")
+            self.assertEqual(cat.reader_state("ling-3.2-air"), "present")
+            self.assertFalse(cat.pictures_not_on_card("ling-3.2-air"))
+
+
+def derive_with(base: dict, s) -> dict:
+    return R.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+
+
+def runner_with_vision(word: str) -> R.Runner:
+    r = runner_for("ling-3.2-air", model="SQ-96", vision=word)
+    r._catalog = mock.Mock()
+    return r
 
 
 class Flags(unittest.TestCase):
@@ -249,8 +337,8 @@ class CatalogAndRows(unittest.TestCase):
             self.assertIn("ling-3.2-air", families)
             self.assertTrue(families["ling-3.2-air"].get("ling32"))
             size = cat.strata.own_size("ling-3.2-air", "SQ-96")
-            self.assertEqual(size["download_gb"], 86.8)
-            self.assertFalse(size["vision"])
+            self.assertEqual(size["download_gb"], 87.7)                # the model and the Vision shard
+            self.assertTrue(size["vision"])
             row = cat.strata.ling32_fit_row("SQ-96", 16.0, [{"vram_gb": 8.0}])
             self.assertEqual(row["tier"], "C")
             self.assertEqual(row["mode"], "cross_tier_ssd")
@@ -262,7 +350,8 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.size_of("Ling-3.2-Air-SQ-96.strata"), 86_845_456_384)
         self.assertEqual(ling32_family.size_of("Ling-3.2-Air-Vision.strata"), 869_351_424)
         self.assertEqual(ling32_family.sha256_of("Ling-3.2-Air-SQ-96.strata"), "856c29768eda280d7a2b29e593e8c74188d6e4b34aab73bc698a47e14fb06be1")
-        self.assertEqual(ling32_family.files_of(), ["Ling-3.2-Air-SQ-96.strata"])
+        self.assertEqual(ling32_family.files_of(), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata"])      # pictures are on by default
+        self.assertEqual(ling32_family.files_of(vision=False), ["Ling-3.2-Air-SQ-96.strata"])
         self.assertEqual(ling32_family.files_of("SQ-96", True), ["Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata"])
         self.assertEqual(ling32_family.model_key(), "ling-3.2-air-sq-96")
         self.assertEqual(ling32_family.build_of_model_name("ling-3.2-air"), "SQ-96")

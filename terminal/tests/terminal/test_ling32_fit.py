@@ -165,7 +165,8 @@ def test_tier_args_defaults_are_empty_and_aliases_map():
 
 def test_disk_and_download_sizes():
     assert F.FILE_BYTES == 86_845_456_384 and F.VISION_BYTES == 869_351_424
-    assert F.disk_gb() == 86.85 and F.disk_gb(vision=True) == 87.71
+    assert F.disk_gb(vision=False) == 86.85 and F.disk_gb() == 87.71 and F.disk_gb(vision=True) == 87.71      # the Vision shard is in the default set
+    assert F.advise(24, 64)["download_gb"] == 87.71 and F.advise(24, 64, vision=False)["download_gb"] == 86.85
     low = F.advise(24, 64, disk_free_gb=80)
     assert any("GB are free" in w for w in low["warnings"])
     assert not any("GB are free" in w for w in F.advise(24, 64, disk_free_gb=500)["warnings"])
@@ -174,3 +175,39 @@ def test_disk_and_download_sizes():
 def test_describe_matches_engine_text_shape():
     d = F.describe(F.plan_tier(24 * GIB, 16 * GIB, chunk=256, ctx=8192))
     assert d.startswith("tier C (card + RAM + SSD, O_DIRECT): lookahead k=4") and "VRAM 93 ranks/layer" in d and ", ring " in d and d.endswith("GiB")
+
+
+# ---- pictures (L32-VISION): the encoder's memory is in the plan ----
+
+def test_the_encoder_is_on_the_card_from_24_gib_and_on_the_cpu_below():
+    gpu = F.vision_encoder(24.0)
+    assert gpu["device"] == "gpu" and gpu["vram_bytes"] == F.VISION_WEIGHTS_BYTES + F.VISION_GPU_ACT_BYTES and gpu["host_bytes"] == 0
+    assert F.VISION_WEIGHTS_BYTES == 829 * 2 ** 20
+    cpu = F.vision_encoder(23.9)
+    assert cpu["device"] == "cpu" and cpu["vram_bytes"] == 0 and cpu["host_bytes"] == F.VISION_CPU_HOST_BYTES
+    assert F.vision_encoder(8.0, device="gpu")["device"] == "gpu" and F.vision_encoder(96.0, device="cpu")["device"] == "cpu"      # --vision gpu|cpu: the person's word
+    assert F.vision_encoder(None, unified=True, pool_gib=121.0)["device"] == "gpu" and F.vision_encoder(None, unified=True, pool_gib=16.0)["device"] == "cpu"
+
+
+def test_the_plan_with_pictures_gives_the_card_less_of_the_experts_and_the_engine_pin_does_not_move():
+    off, on = p(24, 128), p(24, 128, vision=True)
+    assert on["vision"]["device"] == "gpu" and on["vision"]["vram_mib"] == round(1.6 * 1024) and off["vision"]["on"] is False
+    assert on["vram_ranks"] < off["vram_ranks"] and off["vram_ranks"] - on["vram_ranks"] <= 10          # about 1.2 GiB = a few ranks, never a tier by itself
+    assert on["vram_fixed"] - off["vram_fixed"] == F.VISION_WEIGHTS_BYTES + F.VISION_GPU_ACT_BYTES
+    # below 24 GiB the encoder runs on the CPU: the card keeps its experts, the host memory pays about 1 GiB
+    small_off, small_on = p(16, 128), p(16, 128, vision=True)
+    assert small_on["vision"]["device"] == "cpu" and small_on["vram_ranks"] == small_off["vram_ranks"]
+    assert small_on["host_fixed"] - small_off["host_fixed"] == F.VISION_CPU_HOST_BYTES
+    # a 96 GB card still holds everything with the encoder; a card of 87 GiB (tier A from 86.3 GiB without it) needs 87.6 GiB with it
+    assert p(96, 128, vision=True)["tier"] == "A"
+    edge = F.plan_tier(int(87.0 * GIB), 128 * GIB, chunk=1024, ctx=32768)
+    assert edge["mode"] == "A" and F.plan_tier(int(87.0 * GIB), 128 * GIB, chunk=1024, ctx=32768, vision_vram=F.VISION_WEIGHTS_BYTES + F.VISION_GPU_ACT_BYTES)["mode"] == "B"
+    # the unified pool carries the encoder too
+    assert p(None, 121, unified=True, vision=True)["tier"] == "A" and p(None, 121, unified=True, vision=True)["vision"]["device"] == "gpu"
+
+
+def test_advise_defaults_to_pictures_on():
+    a = F.advise(24, 64)
+    assert a["plan"]["vision"]["on"] is True and a["plan"]["vision"]["device"] == "gpu"
+    assert F.advise(24, 64, vision=False)["plan"]["vision"]["on"] is False
+

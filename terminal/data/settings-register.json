@@ -58516,6 +58516,42 @@
    "where": {
     "terminal/tools/strata_mcp.py": "STRATA_LING32_SHOW"
    }
+  },
+  {
+   "name": "--vision on/off/gpu/cpu",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on",
+   "note": "pictures: on by default (the Vision shard Ling-3.2-Air-Vision.strata, 869 MB, is in the download set); off leaves the shard out; gpu / cpu name the picture encoder's device (the engine's --vision-device). A card of 24 GB or more reads on the card (about 1.6 GiB of its memory, freed when idle), a smaller one on the processor (about 1 GiB of RAM)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--vision\"",
+    "terminal/strata_cli/launch/runner.py": "--vision-device"
+   }
+  },
+  {
+   "name": "--vision FILE",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on",
+   "note": "the Vision shard the engine reads pictures with; setup writes it, serve takes it out when the engine does not say images=1",
+   "where": {
+    "terminal/setup.py": "\"--vision\", str(vis_path)",
+    "terminal/serve/ling32_kind.py": "NO_IMAGES_NOTE"
+   }
+  },
+  {
+   "name": "--vision-device auto/cpu/gpu",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "auto",
+   "note": "where the picture encoder runs (auto: the card from 24 GiB of device memory, the processor below); written only when --vision gpu|cpu is given",
+   "where": {
+    "terminal/setup.py": "\"--vision-device\"",
+    "terminal/strata_control/ling32_family.py": "VISION_DEVICES"
+   }
   }
  ]
 }

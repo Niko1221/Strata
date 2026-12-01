@@ -56,6 +56,12 @@ LOOKAHEAD_BYTES = int(51.25 * MIB)       # one Section-2 lookahead router set
 LATENT_BYTES_PER_TOKEN = 7 * 576 * 4     # 7 MLA layers, float32 latent cache
 VOCAB = 157184
 DEFAULT_IO_QD = 16
+# ---- pictures (L32-VISION, P5-VISION-RESULTS.md): the Vision shard's encoder + projector, measured on z440 and an RTX PRO 6000 ----
+VISION_WEIGHTS_BYTES = 829 * MIB           # BF16 weights of the encoder + projector: on the card (GPU encoder, loaded at the first picture, freed after 120 s idle) or in host memory (CPU encoder)
+VISION_GPU_MIN_GIB = 24.0                  # the engine's `vision_default_backend`: the GPU encoder from 24 GiB of device memory, the CPU encoder below
+VISION_CPU_HOST_BYTES = 1 * GIB            # host RSS with the CPU encoder: 904 MiB at 448x448, 1.34 GiB at 1920x1088 (measured); the GPU encoder's upload is transient
+VISION_GPU_TOTAL_BYTES = int(1.6 * GIB)    # what the engine subtracts from the tier planner's free VRAM for the GPU encoder (L32-VISION: weights 829 MiB + activations up to a 2040-embedding picture, 437 MiB measured, with headroom)
+VISION_GPU_ACT_BYTES = VISION_GPU_TOTAL_BYTES - VISION_WEIGHTS_BYTES   # (42 MiB of activations at 448x448; allocated per picture and freed)
 
 # ---- what the launcher adds ----
 #: the one rule for a unified-memory pool: the system, the engine's host side and the driver keep this much of it
@@ -127,7 +133,7 @@ def tier_name(mode: str) -> str:
 
 def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budget: int = 0, ram_budget: int = 0, turbo_ssd: bool = False,
               prefetch: bool = True, prefetch_width: int = -1, io_qd: int = DEFAULT_IO_QD, ctx: int = 8192, chunk: int = 256,
-              rt: RankTable | None = None, num_gpus: int = 1, turbo_threshold: float = 0.90) -> dict:
+              rt: RankTable | None = None, num_gpus: int = 1, turbo_threshold: float = 0.90, vision_vram: int = 0, vision_host: int = 0) -> dict:
     """The engine's `plan_tier`, field for field.  `tier` is the engine's word (auto, vram, hybrid, nvme); bytes in, bytes out.  Returns the plan as a dict with `ok`, `error`,
     `notes`, `mode` ("A" / "B" / "C"), `lookahead_k`, `vram_ranks`, `ram_ranks`, the byte sizes and the slot counts."""
     rt = rt or rank_table()
@@ -145,7 +151,7 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
         p["vram_budget"] = vram_total
     latent = int(ctx) * LATENT_BYTES_PER_TOKEN
     act = int(chunk) * (VOCAB * 4 + ACT_EXTRA_BYTES) + ACT_FIXED_MIB * MIB
-    p["vram_fixed"] = CUDA_CTX_MIB * MIB + CUDA_SCRATCH_MIB * MIB + TRUNK_BYTES + latent + KDA_STATE_BYTES + act + (LOOKAHEAD_BYTES if prefetch else 0)
+    p["vram_fixed"] = CUDA_CTX_MIB * MIB + CUDA_SCRATCH_MIB * MIB + TRUNK_BYTES + latent + KDA_STATE_BYTES + act + (LOOKAHEAD_BYTES if prefetch else 0) + int(vision_vram)
     margin = p["vram_budget"] // ALLOCATOR_SLACK_DIV
     free_experts = p["vram_budget"] - p["vram_fixed"] - margin if p["vram_budget"] > p["vram_fixed"] + margin else 0
     # ---- RAM
@@ -158,7 +164,7 @@ def plan_tier(vram_bytes: int, ram_bytes: int, *, tier: str = "auto", vram_budge
         ram_cap = ram_bytes
         notes.append("--ram-budget-gib is above the available RAM; using the available RAM")
     p["ram_budget"] = ram_cap
-    p["host_fixed"] = HOST_FIXED_MIB * MIB
+    p["host_fixed"] = HOST_FIXED_MIB * MIB + int(vision_host)
     ram_free = ram_cap - p["host_fixed"] if ram_cap > p["host_fixed"] else 0
     # ---- Mode A?
     if tier not in ("hybrid", "nvme") and free_experts >= rt.total:
@@ -229,12 +235,25 @@ def chunk_for(vram_gib: float | None, unified: bool = False) -> int:
     return 256 if vram_gib < 24 else (512 if vram_gib < 48 else 1024)
 
 
+def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: float | None = None, device: str = "auto") -> dict:
+    """Where the picture encoder runs and what it takes: {"device": "gpu" | "cpu", "vram_bytes", "host_bytes"}.  The engine's rule (`vision_default_backend`): the GPU encoder on a card of
+    24 GiB or more (829 MiB of weights on the card, plus the activations of a big picture), the CPU encoder below it (about 1 GiB of host memory); `device` "gpu" / "cpu" is the
+    person's choice (`--vision gpu|cpu`).  A unified-memory pool is one memory: a pool of 24 GiB or more takes the GPU encoder, and its bytes come out of the pool."""
+    size = float(pool_gib if unified and pool_gib is not None else (vram_gib or 0.0))
+    gpu = (device == "gpu") or (device != "cpu" and size >= VISION_GPU_MIN_GIB)
+    if gpu:
+        return {"device": "gpu", "vram_bytes": VISION_WEIGHTS_BYTES + VISION_GPU_ACT_BYTES, "host_bytes": 0}
+    return {"device": "cpu", "vram_bytes": 0, "host_bytes": VISION_CPU_HOST_BYTES}
+
+
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
-         turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True) -> dict:
+         turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto") -> dict:
     """The tier plan for a PC.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
     pool (what the GPU can map) and `vram_gib` is ignored.  `tier` is the person's word: auto, A, B, C (or the engine's vram / hybrid / nvme).  Returns plan_tier()'s dict plus
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
+    enc = vision_encoder(vram_gib, unified=unified, pool_gib=ram_gib, device=vision_device) if vision else None
+    ev, eh = (enc["vram_bytes"], enc["host_bytes"]) if enc else (0, 0)
     engine_tier = TIER_FLAG.get(tier, tier)
     if engine_tier not in ("auto", "vram", "hybrid", "nvme"):
         raise ValueError(f"tier must be auto, A, B or C (got {tier!r})")
@@ -243,18 +262,20 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
         ch = chunk or chunk_for(None, True)
         card_gib = max(0.0, pool - UMA_RESERVE_GIB)
         got = plan_tier(int(card_gib * GIB), 0, tier="auto" if engine_tier in ("auto", "vram") else "nvme", vram_budget=int(card_gib * GIB) if card_gib else 0,
-                        ram_budget=2 * GIB if engine_tier == "nvme" else 0, turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch)
+                        ram_budget=2 * GIB if engine_tier == "nvme" else 0, turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev + eh, vision_host=0)
         if got["mode"] != "A" and engine_tier in ("auto", "hybrid"):
             # one pool: nothing is "pinned RAM beside the card", the rest of the file is read from the SSD through the ring
-            got = plan_tier(int(card_gib * GIB), 0, tier="nvme", vram_budget=int(card_gib * GIB), ram_budget=2 * GIB, turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch)
+            got = plan_tier(int(card_gib * GIB), 0, tier="nvme", vram_budget=int(card_gib * GIB), ram_budget=2 * GIB, turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch,
+                            vision_vram=ev + eh, vision_host=0)
             got["notes"].append("one memory pool: the part of the file that does not fit it is read from the SSD")
     else:
         ch = chunk or chunk_for(vram_gib)
         got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_gib * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
-                        turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch)
+                        turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh)
     got["tier"] = got["mode"] if got["ok"] else None            # an impossible choice (--tier A on a small card) has no tier: the error says why
     got["unified"] = bool(unified)
     got["chunk"], got["ctx"] = ch, n
+    got["vision"] = {"on": bool(enc), "device": enc["device"] if enc else None, "vram_mib": round((enc or {}).get("vram_bytes", 0) / MIB), "host_mib": round((enc or {}).get("host_bytes", 0) / MIB)}
     got["vram_gb"] = round((got["vram_prefix_bytes"] + got["dyn_bytes"]) / 1e9, 2)
     got["ram_gb"] = round((got["ram_prefix_bytes"] + got["ring_bytes"]) / 1e9, 2)
     got["ssd_gb"] = round(got["ssd_bytes"] / 1e9, 2)
@@ -287,16 +308,18 @@ TURBO_SSD_NOTE = ("--turbo-ssd: faster, may change answers. In tier C the engine
                   "weight, so the same prompt can give a different reply than without it. Off unless you ask.")
 
 
-def disk_gb(vision: bool = False) -> float:
+def disk_gb(vision: bool = True) -> float:
     """Disk the download takes: the one file, and the Vision shard when wanted."""
     return round(FILE_GB + (VISION_GB if vision else 0.0), 2)
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, disk_free_gb: float | None = None, ssd_gbps: float | None = None, tier: str = "auto",
-           vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = False, backend: str = "cuda") -> dict:
-    """What the launcher shows for a PC: the plan, the speed class, the engine flags the choices need and the warnings (never a refusal).
-    Returns {"plan", "tier", "speed", "args", "warnings", "fits", "download_gb"}."""
-    p = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx)
+           vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = True, vision_device: str = "auto", backend: str = "cuda") -> dict:
+    """What the launcher shows for a PC: the plan, the speed class, the engine flags the choices need and the warnings (never a refusal).  `vision` (on by default, like the download
+    set): the picture encoder's memory is in the plan (GPU encoder: 829 MiB of weights + activations on a card of 24 GiB or more; CPU encoder: about 1 GiB of host memory) and the
+    Vision shard is in the disk need.  Returns {"plan", "tier", "speed", "args", "warnings", "fits", "download_gb"}."""
+    p = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, vision=vision,
+             vision_device=vision_device)
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
