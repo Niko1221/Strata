@@ -221,9 +221,14 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
         }
         const double t_pre = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::vector<int> out;
+        std::vector<float> margin;   // top-1 minus top-2 logit of every generated step: a divergence between two encoders at a step with a tiny margin is a rounding near-tie
         const auto td = std::chrono::steady_clock::now();
         for (int i = 0; i < gen; ++i) {
             const int next = static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin());
+            float second = -INFINITY;
+            for (int v = 0; v < V; ++v)
+                if (v != next && last[static_cast<size_t>(v)] > second) second = last[static_cast<size_t>(v)];
+            margin.push_back(last[static_cast<size_t>(next)] - second);
             out.push_back(next);
             if (next == 156895 || next == 156892) break;
             if (!E.forward(&next, 1, 1, &last, err)) return 1;
@@ -234,6 +239,8 @@ inline int run_mm_batch(Ling32Engine& E, const std::string& batch_file, const Vi
         std::printf("RUN %s: prompt %zu tokens, ready+prefill %.2f s, generated %zu tokens in %.2f s (%.1f tok/s)%s\nGEN %s:", tag.c_str(), mp.ids.size(), t_pre, out.size(), t_gen, out.size() / std::max(1e-9, t_gen),
                     bad ? "  NaN/Inf IN LOGITS" : "", tag.c_str());
         for (int t : out) std::printf(" %d", t);
+        std::printf("\nMARGIN %s:", tag.c_str());
+        for (float m : margin) std::printf(" %.4f", m);
         std::printf("\n");
         std::fflush(stdout);
     }
