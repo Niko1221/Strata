@@ -54,6 +54,8 @@ struct ExpertStore::Impl {
     size_t host_bytes = 0;
     uint8_t* dynb = nullptr;
     uint8_t* ringb = nullptr;        // pinned
+    uint8_t* ringb_dev = nullptr;    // the device-visible address of the ring (equal to ringb where the host pointer is valid on the device; the in-place reads of kind 3 use it)
+    uint8_t* host_dev = nullptr;     // the same for the warm prefix (a registered VirtualAlloc range on Windows: the device address may differ from the host one)
     const uint8_t** d_tab = nullptr; // device table [n_gi]
     std::vector<const uint8_t**> h_tab;   // pinned, one [E] window per pass
     int* h_ridx = nullptr;           // pinned
@@ -77,6 +79,7 @@ struct ExpertStore::Impl {
         int gi = -1;
         uint8_t state = 0;           // 0 free, 1 reading, 2 filled, 3 copying out (ev)
         bool promote = false, ev_valid = false;
+        int pend = 0;                // pieces of the read still outstanding (a slab read can be split into parallel pieces: STRATA_L32_SPLIT)
         double t_sub = 0;            // when the read was submitted (statistics)
         uint64_t tag = 0;
         int pass_used = 0, fwd = -1, layer = -1;
@@ -169,6 +172,8 @@ struct ExpertStore::Impl {
     int pf_ssd_cap = 0;                                   // prefetch: at most this many SSD prefetch reads unfinished (0: no limit)   STRATA_L32_PF_SSD_INFLIGHT
     int pf_verify = 0;                                    // experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
     std::atomic<bool> gated{false};                     // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
+    int io_split = 1;                                     // pieces per SSD slab read (STRATA_L32_SPLIT)
+    bool pf_ssdonly = false;                              // decode prefetch only for SSD-resident experts (the RAM tier and the card are left to the demand path)   STRATA_L32_PF_SSDONLY=1
     bool pf_nossd = false, pf_nopromote = false;         // experiments: no SSD prefetch at all (STRATA_L32_PF_NOSSD=1) / SSD prefetch reads stay in the ring, no copy to a slot (STRATA_L32_PF_NOPROMOTE=1)
     bool pf_ssd_idle = false;                            // prefetch: no SSD prefetch while a demand read is unfinished               STRATA_L32_PF_SSD_IDLE=1
     std::vector<int> pred_buf, pred_fwd;           // the last decode prediction per (predictor, layer): ranked ids, forward id
@@ -261,6 +266,12 @@ struct ExpertStore::Impl {
             host_registered = true;
             // ONE registration of the whole range: a DMA copy of a slab that straddles two separate registrations fails with "invalid argument"
             if (!cu(cudaHostRegister(host, rp, cudaHostRegisterPortable), "cudaHostRegister (warm prefix in RAM)", err)) return false;
+            {   // the address the GPU uses for this range (kind 2: slabs read in place)
+                void* dp = nullptr;
+                host_dev = cudaHostGetDevicePointer(&dp, host, 0) == cudaSuccess && dp ? static_cast<uint8_t*>(dp) : host;
+                cudaGetLastError();
+                if (!so.quiet) std::printf("tier store: warm prefix device address %s the host address\n", host_dev == host ? "equals" : "differs from");
+            }
             if (!so.quiet) std::printf("tier store: warm prefix allocated and registered in %.2f s\n", now_s() - tw0);
         }
 #else
@@ -271,6 +282,11 @@ struct ExpertStore::Impl {
         if (plan.ring_slots > 0) {
             if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&ringb), static_cast<size_t>(plan.ring_slots) * slot_bytes, cudaHostAllocPortable), "cudaHostAlloc (ring)", err)) return false;
             pinned_alloc += static_cast<uint64_t>(plan.ring_slots) * slot_bytes;
+            {
+                void* dp = nullptr;
+                ringb_dev = cudaHostGetDevicePointer(&dp, ringb, 0) == cudaSuccess && dp ? static_cast<uint8_t*>(dp) : ringb;
+                cudaGetLastError();
+            }
             ring.assign(static_cast<size_t>(plan.ring_slots), Ring{});
             for (auto& r : ring) if (!cu(cudaEventCreateWithFlags(&r.ev, cudaEventDisableTiming), "event", err)) return false;
         }
@@ -294,6 +310,8 @@ struct ExpertStore::Impl {
         if (const char* e = std::getenv("STRATA_L32_PF_SSD_IDLE")) pf_ssd_idle = e[0] == '1';
         if (const char* e = std::getenv("STRATA_L32_PF_VERIFY")) pf_verify = std::max(0, std::min(std::atoi(e), 64));
         if (const char* e = std::getenv("STRATA_L32_PF_NOSSD")) pf_nossd = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_SSDONLY")) pf_ssdonly = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_SPLIT")) io_split = std::max(1, std::min(std::atoi(e), 8));
         if (const char* e = std::getenv("STRATA_L32_PF_NOPROMOTE")) pf_nopromote = e[0] == '1';
         cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
@@ -445,6 +463,7 @@ struct ExpertStore::Impl {
     // ------------------------------------------------------------------ slots (mu held)
     uint8_t* dyn_ptr(int s) const { return dynb + static_cast<size_t>(s) * slot_bytes; }
     uint8_t* ring_ptr(int s) const { return ringb + static_cast<size_t>(s) * slot_bytes; }
+    uint8_t* ring_dptr(int s) const { return (ringb_dev ? ringb_dev : ringb) + static_cast<size_t>(s) * slot_bytes; }
 
     // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
     int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr) {
@@ -516,7 +535,18 @@ struct ExpertStore::Impl {
         ++S.ssd_reads;
         ring[static_cast<size_t>(rs)].t_sub = now_s();
         (prefetch ? S.b_ssd_prefetch : S.b_ssd_demand) += bytes;
-        return df.submit(sec4_off + off, ring_ptr(rs), static_cast<uint32_t>(bytes), static_cast<uint64_t>(rs), err);
+        int pieces = io_split > 1 ? io_split : 1;
+        uint64_t chunk = bytes;
+        if (pieces > 1) {   // parallel pieces: one 4-5 MB read has a 7 ms latency on the Strix SSD (queue depth 1); several in flight finish earlier
+            chunk = ((bytes + static_cast<uint64_t>(pieces) - 1) / static_cast<uint64_t>(pieces) + 4095) & ~4095ull;
+            pieces = static_cast<int>((bytes + chunk - 1) / chunk);
+        }
+        ring[static_cast<size_t>(rs)].pend = pieces;
+        for (int p = 0; p < pieces; ++p) {
+            const uint64_t po = static_cast<uint64_t>(p) * chunk, pl = std::min<uint64_t>(chunk, bytes - po);
+            if (!df.submit(sec4_off + off + po, ring_ptr(rs) + po, static_cast<uint32_t>(pl), static_cast<uint64_t>(rs), err)) return false;
+        }
+        return true;
     }
 
     // ------------------------------------------------------------------ the compute thread
@@ -622,7 +652,7 @@ struct ExpertStore::Impl {
             const bool stage_it = it.count >= 2 || !so.zero_copy;
             if (in_host) {
                 it.src_host = true;
-                if (!stage_it) { it.kind = 2; it.ptr = host + (it.off - vp); ++S.miss_zc_host; S.b_zc += it.bytes; }
+                if (!stage_it) { it.kind = 2; it.ptr = (host_dev ? host_dev : host) + (it.off - vp); ++S.miss_zc_host; S.b_zc += it.bytes; }
                 else { it.kind = 4; stage.push_back(static_cast<int>(i)); }
                 continue;
             }
@@ -647,7 +677,7 @@ struct ExpertStore::Impl {
                         if (!submit_read(rs, it.gi, false, e2)) fatal(e2);
                     }
                 }
-                if (rs >= 0) { it.kind = 3; it.ptr = ring_ptr(rs); it.rslot = rs; ++S.miss_zc_ssd; S.b_zc += it.bytes; continue; }
+                if (rs >= 0) { it.kind = 3; it.ptr = ring_dptr(rs); it.rslot = rs; ++S.miss_zc_ssd; S.b_zc += it.bytes; continue; }
             }
             it.kind = 4;
             stage.push_back(static_cast<int>(i));
@@ -1133,6 +1163,7 @@ struct ExpertStore::Impl {
                 if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
                 if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                 const bool in_host = off >= vp && off + bytes <= vp + rp;
+                if (in_host && pf_ssdonly && r.n == 1) continue;   // the RAM tier is cheap to stage on demand: spend the prefetch budget on the SSD part
                 if (in_host) {
                     const int ds = alloc_dyn(false, 0);
                     if (ds < 0) { ++S.pf_no_slot; break; }
@@ -1190,6 +1221,8 @@ struct ExpertStore::Impl {
         {
             std::lock_guard<std::mutex> lk(mu);
             Ring& r = ring[static_cast<size_t>(rs)];
+            if (r.pend > 1) { --r.pend; return; }   // the other pieces of this slab are still in flight
+            r.pend = 0;
             r.state = 2;
             if (r.promote) { S.rd_lat_pf_s += now_s() - r.t_sub; ++S.rd_n_pf; } else { S.rd_lat_dem_s += now_s() - r.t_sub; ++S.rd_n_dem; }
             if (r.promote && !pf_nopromote && r.fwd == fwd_id && r.layer > cur_layer && dyn_of[static_cast<size_t>(r.gi)] < 0) {
