@@ -681,14 +681,15 @@ struct InkSyMoeBuckets {
 // strictly on GPU with parallel SLM atomic histogramming (P/128 iterations/thread instead of P!) and zero host sync!
 inline void k_moe_plan_active_sg16(
     sycl::queue& q, const int* topk_idx, int P, int xmx_min,
-    InkSyMoeBuckets* bk, int* pair_list, const InkSyExpertDev* ex_layer = nullptr) {
+    InkSyMoeBuckets* bk, int* pair_list, const InkSyExpertDev* ex_layer = nullptr,
+    bool allow_gguf_xm = false) {
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int, 1> s_cnt(128, h);
         sycl::local_accessor<int, 1> s_cur(128, h);
         sycl::local_accessor<int, 1> sg_sm(8, h);
         sycl::local_accessor<int, 1> sg_xm(8, h);
         sycl::local_accessor<int, 1> sg_p(8, h);
-        h.parallel_for(NR(1, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        h.parallel_for(NR(1, 128), [s_cnt, s_cur, sg_sm, sg_xm, sg_p, P, topk_idx, ex_layer, allow_gguf_xm, xmx_min, bk, pair_list](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int e = (int)it.get_local_id(0);
             auto sg = it.get_sub_group();
             const int sgi = (int)sg.get_group_linear_id();
@@ -710,7 +711,7 @@ inline void k_moe_plan_active_sg16(
             const bool is_gguf = (ex_layer != nullptr) &&
                                  (ex_layer[e].gu_code == FMT_GGUF_RAW || ex_layer[e].dn_code == FMT_GGUF_RAW);
             const int c = owned ? s_cnt[e] : 0;
-            const int is_xm = (!is_gguf && c >= xmx_min) ? 1 : 0;
+            const int is_xm = ((!is_gguf || allow_gguf_xm) && c >= xmx_min) ? 1 : 0;
             const int is_sm = (c > 0 && !is_xm) ? 1 : 0;
             const int ex_sm = sycl::exclusive_scan_over_group(sg, is_sm, sycl::plus<int>());
             const int ex_xm = sycl::exclusive_scan_over_group(sg, is_xm, sycl::plus<int>());

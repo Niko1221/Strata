@@ -3504,6 +3504,222 @@ inline void k_b70_flash_decode_gqa3_splitk_sg16(
     });
 }
 
+// Multi-token (M = 2..16, e.g. DFlash 2 M=8 speculative verify!) 48x SLM KV-Shared Split-K FlashDecoding:
+//   - 128 WGs (16 splits x 8 KV heads = 4 WGs/Xe2 core across ALL 32 Xe2 cores!)
+//   - 256 threads/WG = 16 SG16s: sgi in 0..15 owns token m = sgi (3 GQA heads in Small-GRF registers!)
+//   - All 256 threads cooperatively stage BK=16 KV tokens into conflict-free SLM (stride 34 half4s = 8.5 KiB/WG),
+//     sharing EVERY KV cache read across all M tokens x 3 GQA heads (up to 48x DRAM traffic reduction, 24x at M=8!).
+//   - Reads pos_buf[0..M-1] on GPU -> 100% SYCL command_graph compatible!
+inline void k_b70_flash_decode_gqa48_splitk_m16_sg16(
+    const float* q_buf, const float* r_buf, const float* rel_proj_pad, const float* sinks_buf,
+    const float* gate_buf,
+    const half* k_cache_f16, const half* v_cache_f16,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const half* k_scale_fp8, const half* v_scale_fp8,
+    const int* slot_ids, const int* pos_buf,
+    float* sk_m, float* sk_l, float* sk_o, float* attn_out,
+    int M, int rel_extent, int kv_stride, int use_fp8) {
+    constexpr int N_SPLITS = 16;
+    constexpr int BK = 16;
+    const float scale = 1.0f / std::sqrt((float)INK_HD);
+
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half4, 1> sK4(BK * 34, h);
+        sycl::local_accessor<sycl::half4, 1> sV4(BK * 34, h);
+        sycl::local_accessor<int, 1> s_kmax(1, h);
+        h.parallel_for(NR2(N_SPLITS, INK_NKV, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int kh = (int)it.get_group(0);
+            const int sp = (int)it.get_group(1);
+            const int tid = (int)it.get_local_id(1);
+            auto grp = it.get_group();
+            const int sgi = tid >> 4, lane = tid & 15;
+            const bool valid_q = (sgi < M);
+            const int slot = slot_ids[0];
+            const size_t slot_base = (size_t)slot * kv_stride;
+
+            if (tid == 0) {
+                int km = 0;
+                for (int m = 0; m < M; ++m) {
+                    const int ke = pos_buf[m] + 1;
+                    if (ke > km) km = ke;
+                }
+                s_kmax[0] = km;
+            }
+            sycl::group_barrier(grp);
+            const int k_end_all = s_kmax[0];
+            const int chunk = (k_end_all + N_SPLITS - 1) / N_SPLITS;
+            const int k_lo = sp * chunk;
+            const int k_hi = sycl::min(k_end_all, k_lo + chunk);
+
+            const int qpos = valid_q ? pos_buf[sgi] : -1;
+            const float* rel_lane = rel_proj_pad + (size_t)lane * 1025;
+            const float rel_far_w = rel_lane[rel_extent];
+
+            float qv[3][8];
+            float o_acc[3][8];
+            float r_reg[3];
+            float far_bias[3];
+            float m_max[3];
+            float l_sum[3];
+#pragma unroll
+            for (int hs = 0; hs < 3; ++hs) {
+                const int head = kh * 3 + hs;
+                if (valid_q) {
+                    const float* qp = q_buf + ((size_t)sgi * INK_NH + head) * INK_HD + lane * 8;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        qv[hs][u] = qp[u] * scale;
+                        o_acc[hs][u] = 0.0f;
+                    }
+                    r_reg[hs] = r_buf[((size_t)sgi * INK_NH + head) * INK_DREL + lane];
+                    m_max[hs] = (sp == 0) ? sinks_buf[(size_t)sgi * INK_NH + head] : -1e30f;
+                    l_sum[hs] = (sp == 0) ? 1.0f : 0.0f;
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) { qv[hs][u] = 0.0f; o_acc[hs][u] = 0.0f; }
+                    r_reg[hs] = 0.0f;
+                    m_max[hs] = -1e30f;
+                    l_sum[hs] = 0.0f;
+                }
+                far_bias[hs] = sg_sum(it, r_reg[hs] * rel_far_w);
+            }
+
+            for (int kt0 = k_lo; kt0 < k_hi; kt0 += BK) {
+                const int kt_len = sycl::min(BK, k_hi - kt0);
+                // 256 threads = 16 rows (sgi) x 16 groups of 8 halfs (lane): 1 direct coalesced load per thread!
+                const int slm_idx = sgi * 34 + lane * 2;
+                if (sgi < kt_len) {
+                    const int k = kt0 + sgi;
+                    const size_t kv_off = ((slot_base + k) * INK_NKV + kh) * INK_HD + lane * 8;
+                    if (!use_fp8) {
+                        sK4[slm_idx + 0] = *reinterpret_cast<const sycl::half4*>(k_cache_f16 + kv_off + 0);
+                        sK4[slm_idx + 1] = *reinterpret_cast<const sycl::half4*>(k_cache_f16 + kv_off + 4);
+                        sV4[slm_idx + 0] = *reinterpret_cast<const sycl::half4*>(v_cache_f16 + kv_off + 0);
+                        sV4[slm_idx + 1] = *reinterpret_cast<const sycl::half4*>(v_cache_f16 + kv_off + 4);
+                    } else {
+                        const size_t soff = (slot_base + k) * INK_NKV + kh;
+                        const float ksc = (float)k_scale_fp8[soff];
+                        const float vsc = (float)v_scale_fp8[soff];
+                        const sycl::uchar8 kb = *reinterpret_cast<const sycl::uchar8*>(k_cache_fp8 + kv_off);
+                        const sycl::uchar8 vb = *reinterpret_cast<const sycl::uchar8*>(v_cache_fp8 + kv_off);
+                        sK4[slm_idx + 0] = sycl::half4((half)(e4m3_to_f32(kb[0]) * ksc), (half)(e4m3_to_f32(kb[1]) * ksc),
+                                                       (half)(e4m3_to_f32(kb[2]) * ksc), (half)(e4m3_to_f32(kb[3]) * ksc));
+                        sK4[slm_idx + 1] = sycl::half4((half)(e4m3_to_f32(kb[4]) * ksc), (half)(e4m3_to_f32(kb[5]) * ksc),
+                                                       (half)(e4m3_to_f32(kb[6]) * ksc), (half)(e4m3_to_f32(kb[7]) * ksc));
+                        sV4[slm_idx + 0] = sycl::half4((half)(e4m3_to_f32(vb[0]) * vsc), (half)(e4m3_to_f32(vb[1]) * vsc),
+                                                       (half)(e4m3_to_f32(vb[2]) * vsc), (half)(e4m3_to_f32(vb[3]) * vsc));
+                        sV4[slm_idx + 1] = sycl::half4((half)(e4m3_to_f32(vb[4]) * vsc), (half)(e4m3_to_f32(vb[5]) * vsc),
+                                                       (half)(e4m3_to_f32(vb[6]) * vsc), (half)(e4m3_to_f32(vb[7]) * vsc));
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                if (valid_q) {
+                    const int t_end = sycl::min(kt_len, qpos + 1 - kt0);
+                    const bool all_far = (t_end > 0) && ((qpos - (kt0 + t_end - 1)) >= rel_extent);
+                    for (int t = 0; t < t_end; ++t) {
+                        const int r_idx4 = t * 34 + lane * 2;
+                        const sycl::half4 k4a = sK4[r_idx4 + 0];
+                        const sycl::half4 k4b = sK4[r_idx4 + 1];
+                        const float kf[8] = {
+                            (float)k4a[0], (float)k4a[1], (float)k4a[2], (float)k4a[3],
+                            (float)k4b[0], (float)k4b[1], (float)k4b[2], (float)k4b[3]
+                        };
+                        float dt0 = 0.0f, dt1 = 0.0f, dt2 = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            dt0 += qv[0][u] * kf[u];
+                            dt1 += qv[1][u] * kf[u];
+                            dt2 += qv[2][u] * kf[u];
+                        }
+                        float sc[3] = { sg_sum(it, dt0), sg_sum(it, dt1), sg_sum(it, dt2) };
+                        if (all_far) {
+                            sc[0] += far_bias[0];
+                            sc[1] += far_bias[1];
+                            sc[2] += far_bias[2];
+                        } else {
+                            const int dist = sycl::min(qpos - (kt0 + t), rel_extent);
+                            const float rw = rel_lane[dist];
+                            sc[0] += sg_sum(it, r_reg[0] * rw);
+                            sc[1] += sg_sum(it, r_reg[1] * rw);
+                            sc[2] += sg_sum(it, r_reg[2] * rw);
+                        }
+                        const sycl::half4 v4a = sV4[r_idx4 + 0];
+                        const sycl::half4 v4b = sV4[r_idx4 + 1];
+                        const float vf[8] = {
+                            (float)v4a[0], (float)v4a[1], (float)v4a[2], (float)v4a[3],
+                            (float)v4b[0], (float)v4b[1], (float)v4b[2], (float)v4b[3]
+                        };
+#pragma unroll
+                        for (int hs = 0; hs < 3; ++hs) {
+                            const float mn = sycl::fmax(m_max[hs], sc[hs]);
+                            const float corr = sycl::exp(m_max[hs] - mn);
+                            const float p = sycl::exp(sc[hs] - mn);
+                            l_sum[hs] = l_sum[hs] * corr + p;
+                            m_max[hs] = mn;
+#pragma unroll
+                            for (int u = 0; u < 8; ++u) {
+                                o_acc[hs][u] = o_acc[hs][u] * corr + p * vf[u];
+                            }
+                        }
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+
+            if (valid_q) {
+#pragma unroll
+                for (int hs = 0; hs < 3; ++hs) {
+                    const int head = kh * 3 + hs;
+                    const size_t idx = ((size_t)sgi * INK_NH + head) * N_SPLITS + sp;
+                    if (lane == 0) {
+                        sk_m[idx] = m_max[hs];
+                        sk_l[idx] = l_sum[hs];
+                    }
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        sk_o[idx * INK_HD + lane * 8 + u] = o_acc[hs][u];
+                    }
+                }
+            }
+        });
+    });
+
+    const int total_qh = M * INK_NH;
+    const int n_wg2 = (total_qh + 7) / 8;
+    Q().parallel_for(NR((size_t)n_wg2, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int tid = (int)it.get_local_id(0);
+        const int sgi = tid >> 4, lane = tid & 15;
+        const int qh = (int)it.get_group(0) * 8 + sgi;
+        if (qh >= total_qh) return;
+
+        float gm = -1e30f;
+        for (int sp = 0; sp < N_SPLITS; ++sp) {
+            gm = sycl::fmax(gm, sk_m[(size_t)qh * N_SPLITS + sp]);
+        }
+        float gl = 0.0f;
+        float go[8] = {};
+        for (int sp = 0; sp < N_SPLITS; ++sp) {
+            const size_t idx = (size_t)qh * N_SPLITS + sp;
+            const float ms = sk_m[idx];
+            if (ms > -1e29f) {
+                const float w = sycl::exp(ms - gm);
+                gl += sk_l[idx] * w;
+                const float* sp_o = sk_o + idx * INK_HD + lane * 8;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) go[u] += sp_o[u] * w;
+            }
+        }
+        const float il = 1.0f / gl;
+        const float* gp = gate_buf + (size_t)qh * INK_HD + lane * 8;
+        float* op = attn_out + (size_t)qh * INK_HD + lane * 8;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            op[u] = (go[u] * il) / (1.0f + sycl::exp(-gp[u]));
+        }
+    });
+}
+
 // ============================================================================
 // 12. Optional --turbo / --turbo-max Kernels:
 //     (a) Fused 3-Stream Q8 Quantize + 8-Way Q8_ROW/F32 QKVRG Megakernel

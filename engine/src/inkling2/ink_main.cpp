@@ -1202,6 +1202,19 @@ int main(int argc, char** argv) {
         ink2::gguf_detail::compact_trunk_allowed() = true;
     }
 #endif
+#if defined(INKLING_ENABLE_SYCL) && !defined(INKLING_ENABLE_CUDA) && !defined(INKLING_ENABLE_HIP)
+    // One Intel Arc SYCL GPU: enable Q8_ROW GGUF trunk compaction in optional --turbo / STRATA_INK_B70_TURBO=1 / STRATA_INK_GGUF_COMPACT=1 mode
+    if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty()) {
+        const char* gc = std::getenv("STRATA_INK_GGUF_COMPACT");
+        const char* bt = std::getenv("STRATA_INK_B70_TURBO");
+        const char* ts = std::getenv("STRATA_INK_TAIL_SKIP");
+        const bool want_turbo = (bt && (bt[0] == '1' || bt[0] == 'y' || bt[0] == 'Y' || bt[0] == 't' || bt[0] == 'T')) ||
+                                (ts && (std::strcmp(ts, "turbo") == 0 || std::strcmp(ts, "turbo-max") == 0 || std::strcmp(ts, "turbo_max") == 0));
+        if ((gc && gc[0] == '1') || (want_turbo && !(gc && gc[0] == '0'))) {
+            ink2::gguf_detail::compact_trunk_allowed() = true;
+        }
+    }
+#endif
 
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);

@@ -29,6 +29,7 @@
 #include "ink_sy_intelarc_xmx.h"
 #include "ink_sy_ops.h"
 #include "ink_sy_b70_megakernels.h"
+#include "ink_sy_b70_gguf.h"
 #include "ink_sy_dflash2.h"
 #include "ink_sy_vision.h"
 
@@ -94,6 +95,10 @@ struct InkSyRunner {
     uint8_t* b_top_stg_fin = nullptr;
     std::vector<uint8_t> layer_gu_fmt;
     std::vector<uint8_t> layer_dn_fmt;
+    std::vector<uint32_t> layer_gguf_gu_type;
+    std::vector<uint32_t> layer_gguf_dn_type;
+    InkSyQ8_1_G32* b_gguf_xq = nullptr;
+    InkSyQ8_1_G32* b_gguf_hq = nullptr;
     InkSyDFlash2 df2;
 
     // DSpark persistent state
@@ -277,6 +282,9 @@ struct InkSyRunner {
         dfree(b_top_stg_v); dfree(b_top_stg_i); dfree(b_top_stg_rem); dfree(b_top_stg_fin);
         b_top_stg_v = nullptr; b_top_stg_i = nullptr; b_top_stg_rem = nullptr; b_top_stg_fin = nullptr;
         layer_gu_fmt.clear(); layer_dn_fmt.clear();
+        layer_gguf_gu_type.clear(); layer_gguf_dn_type.clear();
+        dfree(b_gguf_xq); dfree(b_gguf_hq);
+        b_gguf_xq = nullptr; b_gguf_hq = nullptr;
         use_dflash2 = false; use_fp8_kv = false; use_bf16_sc = false;
 
         for (int i = 0; i < 3; ++i) { dfree(dsp_ctx_k[i]); dfree(dsp_ctx_v[i]); dsp_ctx_k[i] = dsp_ctx_v[i] = nullptr; }
@@ -454,9 +462,9 @@ struct InkSyRunner {
         b_argmax = dalloc<int>(MB); b_taps4 = dalloc<float>(4 * MB * D);
         xq_s8_dev = dalloc<int8_t>(MB * 9216); xsc_dev = dalloc<float>(MB);
         xq3_s8_dev = dalloc<int8_t>(3ul * 16 * D); xsc3_dev = dalloc<float>(3ul * 16);
-        b_attn_sk_m = dalloc<float>(24ul * 16);
-        b_attn_sk_l = dalloc<float>(24ul * 16);
-        b_attn_sk_o = dalloc<float>(24ul * 16 * 128);
+        b_attn_sk_m = dalloc<float>(16ul * 24 * 16);
+        b_attn_sk_l = dalloc<float>(16ul * 24 * 16);
+        b_attn_sk_o = dalloc<float>(16ul * 24 * 16 * 128);
         b_tail_stats = dalloc<uint64_t>((size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW);
         dzero(b_tail_stats, (size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW * sizeof(uint64_t));
 #if INK_SY_HAS_JOINT_MATRIX
@@ -471,19 +479,43 @@ struct InkSyRunner {
         b_top_stg_fin = dalloc<uint8_t>(64ul * 32);
         layer_gu_fmt.assign((size_t)c.n_phys, 0);
         layer_dn_fmt.assign((size_t)c.n_phys, 0);
+        layer_gguf_gu_type.assign((size_t)c.n_phys, 0);
+        layer_gguf_dn_type.assign((size_t)c.n_phys, 0);
+        bool any_gguf_moe = false;
         if ((int)m.h_ed.size() >= c.n_phys * c.n_experts) {
             for (int ip = 0; ip < c.n_phys; ++ip) {
                 const uint8_t g0 = m.h_ed[(size_t)ip * c.n_experts].gu_code;
                 const uint8_t d0 = m.h_ed[(size_t)ip * c.n_experts].dn_code;
                 bool ug = true, ud = true;
-                for (int e = 1; e < c.n_experts; ++e) {
+                for (int e = 0; e < c.n_experts; ++e) {
                     const auto& ed = m.h_ed[(size_t)ip * c.n_experts + e];
+                    if (ed.gu_code == FMT_GGUF_RAW || ed.dn_code == FMT_GGUF_RAW) any_gguf_moe = true;
                     if (ed.gu_code != g0) ug = false;
                     if (ed.dn_code != d0) ud = false;
                 }
                 if (ug) layer_gu_fmt[ip] = g0;
                 if (ud) layer_dn_fmt[ip] = d0;
+                if (ug && g0 == FMT_GGUF_RAW && (int)m.expert_gguf_gu_type.size() >= (ip + 1) * c.n_experts) {
+                    const uint32_t gt0 = m.expert_gguf_gu_type[(size_t)ip * c.n_experts];
+                    bool ugt = (gt0 != 0);
+                    for (int e = 1; e < c.n_experts && ugt; ++e) {
+                        if (m.expert_gguf_gu_type[(size_t)ip * c.n_experts + e] != gt0) ugt = false;
+                    }
+                    if (ugt) layer_gguf_gu_type[ip] = gt0;
+                }
+                if (ud && d0 == FMT_GGUF_RAW && (int)m.expert_gguf_dn_type.size() >= (ip + 1) * c.n_experts) {
+                    const uint32_t dt0 = m.expert_gguf_dn_type[(size_t)ip * c.n_experts];
+                    bool udt = (dt0 != 0);
+                    for (int e = 1; e < c.n_experts && udt; ++e) {
+                        if (m.expert_gguf_dn_type[(size_t)ip * c.n_experts + e] != dt0) udt = false;
+                    }
+                    if (udt) layer_gguf_dn_type[ip] = dt0;
+                }
             }
+        }
+        if (any_gguf_moe) {
+            b_gguf_xq = dalloc<InkSyQ8_1_G32>(16ul * 72);
+            b_gguf_hq = dalloc<InkSyQ8_1_G32>(16ul * 8 * 36);
         }
         h_meta_stage = halloc<int>(4 * MB + 3 * (size_t)max_slots + 16);
         h_argmax_stage = halloc<int>(MB);
@@ -840,8 +872,8 @@ struct InkSyRunner {
                                   df2.can_skip_prefill_ingest(slot_ids, positions, M);
         const bool need_df2_ing = record_dspark_ctx && use_dflash2 && !skip_df2_ing;
         const bool b70_k = b70_kernels_enabled();
-        const bool use_splitk_m1 = b70_k && M == 1 && single_slot_fast &&
-                                   (acfg.fast || positions[0] >= b70_splitk_min_pos());
+        const bool use_splitk_dec = b70_k && M <= 16 && single_slot_fast &&
+                                    (acfg.fast || positions[M - 1] >= b70_splitk_min_pos());
         const bool can_flash_prefill = b70_k && M >= 16 && single_slot_fast &&
                                        (acfg.fast || positions[M - 1] >= b70_flash_prefill_min_pos());
         const auto& tcfg = strata::ink::ink_tail_cfg();
@@ -854,7 +886,7 @@ struct InkSyRunner {
                                    ((uint64_t)(argmax_all_small ? 1 : 0) << 7) |
                                    ((uint64_t)(M & 0xFF) << 8) |
                                    ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16) |
-                                   ((uint64_t)(use_splitk_m1 ? 1 : 0) << 24) |
+                                   ((uint64_t)(use_splitk_dec ? 1 : 0) << 24) |
                                    ((uint64_t)(tcfg.on ? 1 : 0) << 25) |
                                    ((uint64_t)(tcfg.stats ? 1 : 0) << 26);
         auto enqueue_all = [&](bool capturing) {
@@ -1107,13 +1139,22 @@ struct InkSyRunner {
                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
                 }
                 sy_prof_mark(PF_SCONV);
-                if (M == 1 && !is_swa && use_splitk_m1) {
-                    k_b70_flash_decode_gqa3_splitk_sg16(
-                        b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                        nullptr, nullptr, nullptr, nullptr,
-                        b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
-                        c.rel_extent, visit_kv_stride[visit], 0);
+                if (!is_swa && use_splitk_dec) {
+                    if (M == 1) {
+                        k_b70_flash_decode_gqa3_splitk_sg16(
+                            b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                            nullptr, nullptr, nullptr, nullptr,
+                            b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                            c.rel_extent, visit_kv_stride[visit], 0);
+                    } else {
+                        k_b70_flash_decode_gqa48_splitk_m16_sg16(
+                            b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                            nullptr, nullptr, nullptr, nullptr,
+                            b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                            M, c.rel_extent, visit_kv_stride[visit], 0);
+                    }
                 } else if (can_flash_prefill) {
                     k_b70_flash_prefill_gqa48_sg16(
                         b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
@@ -1165,13 +1206,22 @@ struct InkSyRunner {
                                             kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
                                             visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
                     sy_prof_mark(PF_SCONV);
-                    if (M == 1 && !is_swa && use_splitk_m1 && !swa_use_chunk) {
-                        k_b70_flash_decode_gqa3_splitk_sg16(
-                            b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                            b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
-                            c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    if (!is_swa && use_splitk_dec && !swa_use_chunk) {
+                        if (M == 1) {
+                            k_b70_flash_decode_gqa3_splitk_sg16(
+                                b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                                c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                        } else {
+                            k_b70_flash_decode_gqa48_splitk_m16_sg16(
+                                b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                                M, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                        }
                     } else if (can_flash_prefill) {
                         k_b70_flash_prefill_gqa48_sg16(
                             b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
@@ -1422,13 +1472,35 @@ struct InkSyRunner {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                k_moe_plan_active_sg16(Q(), b_topk_idx, P, xmx_moe_min_n(), b_moe_bk, b_moe_pairs, ex_layer);
-                k_jm_moe_gu_situ_sg16(Q(), ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, iq_grid_table_dev());
-                k_jm_moe_dn_sg16(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, b_moe_yp, iq_grid_table_dev());
-                k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
-                                   b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h);
-                k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
-                              b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, b_moe_yp);
+                const uint8_t gu_f = (ip < (int)layer_gu_fmt.size()) ? layer_gu_fmt[ip] : 0;
+                const uint8_t dn_f = (ip < (int)layer_dn_fmt.size()) ? layer_dn_fmt[ip] : 0;
+                const uint32_t g_gt = (ip < (int)layer_gguf_gu_type.size()) ? layer_gguf_gu_type[ip] : 0;
+                const uint32_t g_dt = (ip < (int)layer_gguf_dn_type.size()) ? layer_gguf_dn_type[ip] : 0;
+                const bool gguf_gu_xm_ok = (g_gt == 21u || g_gt == 22u || g_gt == 17u || g_gt == 16u || g_gt == 19u ||
+                                            g_gt == 42u || g_gt == 18u || g_gt == 12u || g_gt == 13u || g_gt == 14u ||
+                                            g_gt == 23u || g_gt == 20u || g_gt == 8u  || g_gt == 2u  || g_gt == 39u);
+                const bool gguf_dn_xm_ok = (g_dt == 42u || g_dt == 20u || g_dt == 8u || g_dt == 2u || g_dt == 39u);
+                const bool allow_gguf_xm = b70_k && (gu_f == FMT_GGUF_RAW && dn_f == FMT_GGUF_RAW && gguf_gu_xm_ok && gguf_dn_xm_ok);
+                k_moe_plan_active_sg16(Q(), b_topk_idx, P, xmx_moe_min_n(), b_moe_bk, b_moe_pairs, ex_layer, allow_gguf_xm);
+                if (allow_gguf_xm) {
+                    b70_dispatch_jm_moe_gu_gguf(Q(), g_gt, ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, iq_grid_table_dev());
+                    b70_dispatch_jm_moe_dn_gguf(Q(), g_dt, ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, b_moe_yp, iq_grid_table_dev());
+                } else {
+                    k_jm_moe_gu_situ_sg16(Q(), ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, iq_grid_table_dev());
+                    k_jm_moe_dn_sg16(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, b_moe_yp, iq_grid_table_dev());
+                }
+                if (!(b70_k && gu_f == FMT_GGUF_RAW &&
+                      b70_dispatch_moe_gu_gguf_exact(g_gt, ex_layer, b_mlp_in, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff,
+                                                     b_moe_bk->sm_ucnt, b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, M))) {
+                    k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
+                                       b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h);
+                }
+                if (!(b70_k && dn_f == FMT_GGUF_RAW &&
+                      b70_dispatch_moe_dn_gguf_exact(g_dt, ex_layer, b_topk_w, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff,
+                                                     b_moe_bk->sm_ucnt, b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, b_moe_yp, M))) {
+                    k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,
+                                  b_moe_pairs, &b_moe_bk->n_sm, max_uniq, b_moe_h, b_moe_yp);
+                }
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
 #endif
             } else if (xmx_enabled() && M >= 32) {
@@ -1474,8 +1546,37 @@ struct InkSyRunner {
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
                 const uint8_t gu_f = (ip < (int)layer_gu_fmt.size()) ? layer_gu_fmt[ip] : 0;
                 const uint8_t dn_f = (ip < (int)layer_dn_fmt.size()) ? layer_dn_fmt[ip] : 0;
-                k_b70_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, M, gu_f);
-                k_b70_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, M, dn_f);
+                const uint32_t g_gt = (ip < (int)layer_gguf_gu_type.size()) ? layer_gguf_gu_type[ip] : 0;
+                const uint32_t g_dt = (ip < (int)layer_gguf_dn_type.size()) ? layer_gguf_dn_type[ip] : 0;
+                bool gu_done = false;
+                const bool use_gguf_dp4a = acfg.fast && M <= 16 && env_truthy_arc("STRATA_INK_GGUF_DP4A");
+                if (gu_f == FMT_GGUF_RAW && g_gt != 0) {
+                    if (use_gguf_dp4a) {
+                        gu_done = b70_dispatch_moe_gu_gguf_dp4a(g_gt, ex_layer, b_mlp_in, b_gguf_xq,
+                                                                b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, M);
+                    }
+                    if (!gu_done) {
+                        gu_done = b70_dispatch_moe_gu_gguf_exact(g_gt, ex_layer, b_mlp_in,
+                                                                 b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, M);
+                    }
+                }
+                if (!gu_done) {
+                    k_b70_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, M, gu_f);
+                }
+                bool dn_done = false;
+                if (dn_f == FMT_GGUF_RAW && g_dt != 0) {
+                    if (use_gguf_dp4a) {
+                        dn_done = b70_dispatch_moe_dn_gguf_dp4a(g_dt, ex_layer, b_topk_w,
+                                                                b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_gguf_hq, b_moe_yp, M);
+                    }
+                    if (!dn_done) {
+                        dn_done = b70_dispatch_moe_dn_gguf_exact(g_dt, ex_layer, b_topk_w,
+                                                                 b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, M);
+                    }
+                }
+                if (!dn_done) {
+                    k_b70_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, M, dn_f);
+                }
                 if (!use_bf16_sc && M <= 16) {
                     sy_prof_mark(PF_MOE);
                     k_b70_moe_reduce8_sconv_add_sg16(b_moe_yp, sc_layer + InkSyModel::kSconvMlpOff, sc_hist_mlp[visit],
