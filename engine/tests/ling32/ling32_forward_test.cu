@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     eo.tc_moe_min_n = tc ? 16 : 0;   // --tc: fp16 tensor-core projections (rounding of the activations to fp16: informational like Q8 on this near-tie fixture)
     eo.head_q8 = false;
     eo.max_ctx = 1024;
-    eo.latent_fp32 = !lat16;   // --lat16: the fp16 latent cache (looser tolerances)
+    eo.latent = lat16 ? strata::ling32::LatentFmt::F16 : strata::ling32::LatentFmt::F32;   // --lat16: the fp16 latent cache (looser tolerances)
     eo.max_tokens = 64;
     eo.mla_kernel = mla_kernel;
     eo.lookahead = !trunk_only;

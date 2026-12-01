@@ -25,7 +25,10 @@ struct EngineOptions {
     // The MLA latent cache: float32 by default.  fp16 (a 2x smaller cache, the pack's plan) is NOT accurate enough on the real model: measured on the real file against the
     // golden set it costs top-1 and KL from the very first prompts (json_3 96.9 % -> 100 %, KL 2.7e-3 -> 1.7e-8 with float32); the q.k scores of the MLA layers are large, so a
     // 5e-4 relative rounding of the latent moves the softmax.  fp16 stays available as a speed option (--latent f16).
-    bool latent_fp32 = true;
+    // L32-LONG: the precision of the cache is an option (F32 = the exact default, F16, Q8 = int8 + fp16 block scales, 672 B per position and layer instead of 2304; Q8 needs a mla_kernel > 0).
+    // emul_lat / emul_pe: study switches, an fp32 cache whose stored values are rounded through a smaller format (ling32_latent.hpp emul_parse); 0 = exact.
+    LatentFmt latent = LatentFmt::F32;
+    int emul_lat = 0, emul_pe = 0;
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int max_tokens = 256;          // tokens per forward() call

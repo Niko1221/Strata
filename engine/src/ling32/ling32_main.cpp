@@ -15,6 +15,7 @@
 #include "strata/ling32/ling32_selfcheck.hpp"
 #include "strata/ling32/ling32_vision.hpp"
 #include "strata/ling32/ling32_tier_planner.hpp"
+#include "ling32_latent.hpp"
 #ifdef LING32_HAVE_CUDA
 #include "ling32_engine.hpp"
 #include "ling32_tier_store.hpp"
@@ -165,7 +166,8 @@ struct RunOpts {
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
     int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
-    bool latent_f16 = false;           // --latent f16 (default f32)
+    LatentFmt latent = LatentFmt::F32; // --latent f32|f16|q8 (default f32, the exact cache; q8 = int8 + fp16 block scales, 672 B per position and layer)
+    int emul_lat = 0, emul_pe = 0;     // --latent-emul lat=q8,pe=f16: study rounding of an fp32 cache (ling32_latent.hpp)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
     std::string layers_for;             // jobs mode: ids (comma list) whose per-layer residual at the last prompt position is written (<id>.layers.f32)
     std::string layer_out;   // --layer-out FILE: the residual after every layer at the last prompt position (float32 [layers][D]), for bisecting against the golden's layer_out_last
@@ -312,7 +314,12 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
     }
     sz.trunk_bytes = trunk + 56ull * 1048576ull;
     sz.lookahead_bytes = static_cast<uint64_t>(51.25 * 1048576.0);
-    sz.latent_bytes = static_cast<uint64_t>(o.ctx) * 7 * 576 * 4;
+    {   // the latent cache of every MLA layer (7 in Ling-3.2-Air; the MTP layer adds one when the drafter is loaded) at the chosen precision
+        int n_mla = 0;
+        for (int il = 0; il < f.cfg().n_layers; ++il) n_mla += f.cfg().is_mla(il) ? 1 : 0;
+        if (o.spec_mtp || !o.mtp_file.empty()) ++n_mla;
+        sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.ctx, f.cfg().kv_lora, f.cfg().rope);
+    }
     sz.chunk = o.chunk;
     sz.vocab = f.cfg().V;
     sz.hidden = f.cfg().D;
@@ -363,7 +370,13 @@ int cmd_plan(const RunOpts& o) {
                 (rt.prefix[1] - rt.prefix[0]) / 1048576.0, (rt.prefix[rt.n_exp] - rt.prefix[rt.n_exp - 1]) / 1048576.0);
     for (int r : {1, 23, 50, 71, 125, 178, 256, 512}) std::printf("  prefix of %3d ranks: %7.3f GiB\n", r, rt.bytes_of_ranks(r) / kGiB);
     const TierSizes sz = make_sizes(f, o);
-    std::printf("engine sizes: trunk %.2f GiB, latent cache %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
+    std::printf("engine sizes: trunk %.2f GiB, latent cache %s %.0f MiB (ctx %d), chunk %d\n", sz.trunk_bytes / kGiB, latent_name(o.latent), sz.latent_bytes / 1048576.0, o.ctx, o.chunk);
+    for (LatentFmt lf : {LatentFmt::F32, LatentFmt::F16, LatentFmt::Q8}) {   // the cache at every precision (per position of all MLA layers, and at this ctx)
+        RunOpts ol = o;
+        ol.latent = lf;
+        const TierSizes sl = make_sizes(f, ol);
+        std::printf("  latent %-3s: %6.0f B per position over all MLA layers, %8.0f MiB at ctx %d\n", latent_name(lf), static_cast<double>(sl.latent_bytes) / std::max(1, o.ctx), sl.latent_bytes / 1048576.0, o.ctx);
+    }
     auto show = [&](double vg, double rg, const RunOpts& oo) {
         TierHardware hw;
         hw.vram_bytes = static_cast<uint64_t>(vg * kGiB);
@@ -431,6 +444,20 @@ bool prefill_rows(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids
         std::vector<float> lg;
         if (!E.forward(ids.data() + t0, n, n, &lg, err)) return false;
         sink(lg.data(), n);
+    }
+    return true;
+}
+
+// like prefill_rows, but only the logits of the last `tail` prompt positions are computed and handed to the sink (long-context runs: the top-K bookkeeping of 256K rows would dominate)
+bool prefill_rows_tail(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, int tail, const std::function<void(const float*, int)>& sink, std::string& err) {
+    const size_t from = ids.size() > static_cast<size_t>(tail) ? ids.size() - static_cast<size_t>(tail) : 0;
+    for (size_t t0 = 0; t0 < ids.size(); t0 += o.chunk) {
+        const int n = static_cast<int>(std::min<size_t>(o.chunk, ids.size() - t0));
+        const size_t t1 = t0 + static_cast<size_t>(n);
+        const int nl = t1 <= from ? 0 : static_cast<int>(t1 - std::max(from, t0));
+        std::vector<float> lg;
+        if (!E.forward(ids.data() + t0, n, nl, nl > 0 ? &lg : nullptr, err)) return false;
+        if (nl > 0) sink(lg.data(), nl);
     }
     return true;
 }
@@ -654,7 +681,9 @@ int cmd_run(const RunOpts& o) {
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
     eo.capture = !o.layer_out.empty();
-    eo.latent_fp32 = !o.latent_f16;
+    eo.latent = o.latent;
+    eo.emul_lat = o.emul_lat;
+    eo.emul_pe = o.emul_pe;
     eo.mla_kernel = o.mla_kernel;
     eo.mla_prefill_kernel = o.mla_prefill_kernel;
     eo.device = o.device;
@@ -953,7 +982,8 @@ int cmd_run(const RunOpts& o) {
             };
             const bool want_layers = !o.layers_for.empty() && ("," + o.layers_for + ",").find("," + id + ",") != std::string::npos;
             E.opt.capture = want_layers;
-            if (!prefill_rows(E, o, prompt, sink, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
+            const int tail = j.get("tail") ? static_cast<int>(j.at("tail").i()) : 0;   // "tail": N = dump only the last N prompt positions (long prompts)
+            if (!(tail > 0 ? prefill_rows_tail(E, o, prompt, tail, sink, err) : prefill_rows(E, o, prompt, sink, err))) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
             const double t_pre = now_s() - ta;
             if (o.profile) std::printf("[%s: prefill of %zu tokens]\n%s", id.c_str(), prompt.size(), E.profile_report().c_str());
             if (want_layers) {
@@ -1033,8 +1063,15 @@ int cmd_run(const RunOpts& o) {
             std::string part;
             while (std::getline(ps, part, '+')) {
                 { const size_t hh = part.find('#'); if (hh != std::string::npos) part.resize(hh); }   // "pfon#2": a label, so repeated configs get their own output directories
-                if (part == "lat32") e2.latent_fp32 = true;
-                else if (part == "lat16") e2.latent_fp32 = false;
+                if (part == "lat32") { e2.latent = LatentFmt::F32; e2.emul_lat = e2.emul_pe = 0; }
+                else if (part == "lat16") e2.latent = LatentFmt::F16;
+                else if (part == "latq8") e2.latent = LatentFmt::Q8;
+                else if (part.rfind("el-", 0) == 0 || part.rfind("ep-", 0) == 0) {   // el-q8 / ep-f16: an fp32 cache with rounded latent / rope values (study)
+                    int cl = 0, cp = 0;
+                    if (!emul_parse(std::string(part[1] == 'l' ? "lat=" : "pe=") + part.substr(3), &cl, &cp)) { std::fprintf(stderr, "strata-ling32: bad config part '%s'\n", part.c_str()); return 2; }
+                    e2.latent = LatentFmt::F32;
+                    if (part[1] == 'l') e2.emul_lat = cl; else e2.emul_pe = cp;
+                }
                 else if (part == "rope32") e2.rope_fp32 = true;
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
@@ -1377,7 +1414,8 @@ int main(int argc, char** argv) {
         else if (a == "--mm-runs") o.mm_runs = nx();
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
-        else if (a == "--latent") o.latent_f16 = nx() == "f16";
+        else if (a == "--latent") { const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8, not '%s'\n", v.c_str()); return 2; } }
+        else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) { std::fprintf(stderr, "strata-ling32: --latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '%s'\n", v.c_str()); return 2; } }
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();

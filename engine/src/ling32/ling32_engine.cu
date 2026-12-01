@@ -298,9 +298,10 @@ struct Ling32Engine::StageCtx {
             ok = cu(cudaMalloc(reinterpret_cast<void**>(&q8[s]), N * Kmax / 64 * sizeof(gpu::Q8Blk)), "cudaMalloc", err) && alloc(fa[s], N * Kmax, err);
         }
         if (!ok) return false;
+        if (o.latent == LatentFmt::Q8 && o.mla_kernel <= 0) { err = "the Q8 latent cache needs the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
         if (o.mla_kernel > 0) {
-            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_kernel);
-            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent_fp32, o.mla_prefill_kernel));
+            mla_ws_bytes = gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_kernel);
+            if (o.mla_prefill_kernel > 0) mla_ws_bytes = std::max(mla_ws_bytes, gpu::mla_attn_fast_workspace(static_cast<int>(N), c.H, c.nope, c.rope, c.kv_lora, o.max_ctx, o.latent, o.mla_prefill_kernel));
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
         if (!alloc(ysh, N * D, err) || !alloc(d_pos, 1, err) || !alloc(d_rdelta, 1, err) || !cu(cudaMallocHost(reinterpret_cast<void**>(&h_pos), sizeof(int)), "pinned", err)) return false;
@@ -317,7 +318,7 @@ struct Ling32Engine::StageCtx {
         int k = 0;
         for (int il = layer_first; il < layer_last; ++il) {
             if (c.is_mla(il)) {
-                if (!cu(cudaMalloc(&cache[il], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (latent cache)", err)) return false;
+                if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
             } else {
                 S[il] = S_pool + S_sz * k;
                 hist[il] = hist_pool + hist_sz * k;
@@ -326,7 +327,7 @@ struct Ling32Engine::StageCtx {
         }
         if (m.mtp.loaded && layer_last == c.n_layers) {   // the MTP layer's own latent cache (cache[n_layers]); its buffers come with spec_init(mtp)
             cache.resize(c.n_layers + 1, nullptr);
-            if (!cu(cudaMalloc(&cache[c.n_layers], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (MTP latent cache)", err)) return false;
+            if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
         }
         // MoE routing capture for the lookahead statistics
         h_ridx.assign(c.n_layers, nullptr);
@@ -465,14 +466,14 @@ struct Ling32Engine::StageCtx {
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
         mark(L_MLA_PROJ);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent_fp32, E.opt.rope_fp32, st,
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st,
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
-            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, E.opt.max_ctx,
+            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
                                (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st);
         else
-            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent_fp32, st);
+            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent == LatentFmt::F32, st);
         mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);

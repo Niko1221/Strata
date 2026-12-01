@@ -34,7 +34,9 @@ constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
 constexpr int kPreCap = 1024;     // rows of one block resolved up front (shared-memory table)
 constexpr int kR = 512, kP = 64, kW = kR + kP;
-constexpr int kMaxSplit = 64;
+constexpr int kMaxSplit = 256;       // chunks of one call (the merge kernel loops over them)
+constexpr int kDefaultSplitCap = 64;   // the automatic rule keeps this cap for reserved lengths below kLongCtx (default arithmetic unchanged)
+constexpr int kLongCtx = 65536;        // from this reserved length the automatic rule may use up to kMaxSplit chunks (big cards at 64K+: more blocks than SMs)
 __device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
 
 struct DevArgs {
@@ -654,10 +656,10 @@ __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     for (int k = 0; k < ns; ++k) M = fmaxf(M, __ldg(a.pmd + (base + k) * 2));
     float sk = neg_inf();
     if (a.sinks) { sk = __ldg(a.sinks + h); M = fmaxf(M, sk); }
-    if (tid < ns) {
-        const float mk = __ldg(a.pmd + (base + tid) * 2);
-        wsh[tid] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
-        lsh[tid] = __ldg(a.pmd + (base + tid) * 2 + 1);
+    for (int k = tid; k < ns; k += 128) {
+        const float mk = __ldg(a.pmd + (base + k) * 2);
+        wsh[k] = (mk == neg_inf()) ? 0.0f : expf(mk - M);
+        lsh[k] = __ldg(a.pmd + (base + k) * 2 + 1);
     }
     __syncthreads();
     float L = (a.sinks && sk != neg_inf()) ? expf(sk - M) : 0.0f;
@@ -757,8 +759,8 @@ bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80
 
 // Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does ceil(units / n) units of 64 slots
 // plus a fixed cost (loading its queries, the prologue: about 0.8 of a unit); a call takes waves(n) block times, and every extra chunk adds merge traffic (0.05 of a unit).
-int pick_splits_tc(long tiles, long resident, int units) {
-    const int hi = units < kMaxSplit ? units : kMaxSplit;
+int pick_splits_tc(long tiles, long resident, int units, int cap) {
+    const int hi = units < cap ? units : cap;
     int best = 1;
     double best_cost = 1e30;
     for (int n = 1; n <= hi; ++n) {
@@ -793,14 +795,15 @@ Chosen choose(const MlaLatentArgs& a) {
     // Chunks are round-robin units of kUnit slots, so the chunk count never needs to follow the real length: it follows the reserved length
     // (graph replay) and the number of row tiles (bit_exact_per_query: as for one token), aiming at two waves of blocks.
     const int units = ceil_div(max_idx, kUnit);
+    const int cap = max_idx >= kLongCtx ? kMaxSplit : kDefaultSplitCap;   // long reserved contexts (128K / 256K): up to 256 chunks, so a card with more SMs than 2 x 64 blocks is not left idle
     int ns;
     if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
     else if (c.variant == kVarTcFast) {
-        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units);
+        ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units, cap);
     } else {
         const long target = 2L * d.sm;   // two waves at one block per SM (the scalar and the split kernels; Ling's choice, unchanged)
         ns = static_cast<int>((target + tiles - 1) / tiles);
-        if (ns > kMaxSplit) ns = kMaxSplit;
+        if (ns > cap) ns = cap;
         if (ns > units) ns = units;
     }
     if (ns < 1) ns = 1;
