@@ -621,10 +621,14 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
             for (int tg = 0; tg < CH; tg += 2) {   // two rows at a time: fewer live tile registers (the chains of different rows are independent, so the order of every sum is unchanged)
 #pragma unroll
                 for (int d = 0; d < HH; d += 4) {
+                    // the tile address of this step depends (through an empty asm) on the accumulators of the previous step: the reads cannot be hoisted ahead of it, which the scheduler
+                    // otherwise does for the whole unrolled loop and spills
+                    int dd = d;
+                    asm volatile("" : "+v"(dd), "+v"(accd[tg]), "+v"(accd[tg + 1]), "+v"(O[tg]), "+v"(O[tg + 1]));
 #pragma unroll
                     for (int t = tg; t < tg + 2; ++t) {
-                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + d]);
-                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + d]);
+                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + dd]);
+                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + dd]);
                         accd[t] += ke.x * s[d];
                         accd[t] += ke.y * s[d + 1];
                         accd[t] += ke.z * s[d + 2];
@@ -634,7 +638,6 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                         O[t] += qe.z * s[d + 2];
                         O[t] += qe.w * s[d + 3];
                     }
-                    asm volatile("" ::: "memory");
                 }
             }
 #pragma unroll
@@ -649,10 +652,14 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
             for (int tg = 0; tg < CH; tg += 2) {   // two rows at a time: fewer live tile registers (the chains of different rows are independent, so the order of every sum is unchanged)
 #pragma unroll
                 for (int d = 0; d < HH; d += 4) {
+                    // the tile address of this step depends (through an empty asm) on the accumulators of the previous step: the reads cannot be hoisted ahead of it, which the scheduler
+                    // otherwise does for the whole unrolled loop and spills
+                    int dd = d;
+                    asm volatile("" : "+v"(dd), "+v"(accd[tg]), "+v"(accd[tg + 1]), "+v"(O[tg]), "+v"(O[tg + 1]));
 #pragma unroll
                     for (int t = tg; t < tg + 2; ++t) {
-                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + d]);
-                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + HH + d]);
+                        const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + dd]);
+                        const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + HH + dd]);
                         accd[t] += ke.x * s[d];
                         accd[t] += ke.y * s[d + 1];
                         accd[t] += ke.z * s[d + 2];
@@ -662,7 +669,6 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                         O[t] += qe.z * s[d + 2];
                         O[t] += qe.w * s[d + 3];
                     }
-                    asm volatile("" ::: "memory");
                 }
             }
 #pragma unroll
