@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -513,7 +514,64 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
 
 }  // namespace
 
+namespace {
+int run_impl(int argc, char** argv);
+}
+
+namespace {
+
+// A failure that reaches the top of the engine (an exception from a kernel launch such as "rope_norm: out of memory"
+// used to end in std::terminate with only the runtime's text) is reported once, with what the user can change.
+// The process then ends with std::_Exit: the device may be in a failed state, where static destructors can hang.
+// Under --serve the line the server reads as an engine death ("ERR fatal GPU error: ...") is printed as well.
+bool g_serving = false;
+
+[[noreturn]] void fail_with(const std::string& what) {
+    const bool oom = what.find("out of memory") != std::string::npos;
+    std::fprintf(stderr, "\nhy4_flash: %s\n", what.c_str());
+    if (oom)
+        std::fprintf(stderr,
+                     "hy4_flash: the GPU ran out of memory. The expert pool (--expert-vram), the context (--context), the KV format "
+                     "(STRATA_HY4_FLASH_KV: q8_0 takes less than f16), the prefill chunk (STRATA_HY4_FLASH_PREFILL_CHUNK) and the "
+                     "prompt length share the card. Lower the expert pool or the chunk, or let `strata.py launch --plan` size them "
+                     "together for this card, KV format and context.\n");
+    std::fflush(stderr);
+    if (g_serving) {
+        std::printf("ERR fatal GPU error: %s\n", what.c_str());
+        std::fflush(stdout);
+        std::_Exit(3);
+    }
+    std::_Exit(2);
+}
+
+[[noreturn]] void on_terminate() {
+    std::string what = "terminated";
+    if (const std::exception_ptr p = std::current_exception()) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const std::exception& e) {
+            what = e.what();
+        } catch (...) {
+            what = "unknown exception";
+        }
+    }
+    fail_with(what);
+}
+
+}  // namespace
+
 int run(int argc, char** argv) {
+    g_serving = has_flag(argc, argv, "--serve");
+    std::set_terminate(on_terminate);   // exceptions that leave a worker thread end here too
+    try {
+        return run_impl(argc, argv);
+    } catch (const std::exception& e) {
+        fail_with(e.what());
+    }
+}
+
+namespace {
+int run_impl(int argc, char** argv) {
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
@@ -2010,5 +2068,6 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "\nhy4_flash: %zu token(s) generated against a latent KV cache.\n", produced.size());
     return 0;
 }
+}  // namespace
 
 }  // namespace strata::hy4_flash
