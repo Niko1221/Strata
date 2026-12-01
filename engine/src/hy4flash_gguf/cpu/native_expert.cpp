@@ -4,6 +4,8 @@
 
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 
+#include "own/swiglu_math.hpp"
+
 #include <cmath>
 #include <string>
 
@@ -22,7 +24,11 @@ inline float swiglu(float g, float u, float c) {
         g = std::fmin(g, c);
         u = std::fmax(-c, std::fmin(u, c));
     }
-    return (g / (1.0f + std::exp(-g))) * u;
+    // the same exp / silu as the GPU decode kernels (own/swiglu_math.hpp), so that a CPU row and a GPU row of one expert
+    // quantise the same h, bit for bit
+    const float s = own::own_silu(g);
+    volatile float h = s * u;
+    return h;
 }
 
 }  // namespace

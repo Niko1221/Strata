@@ -11,7 +11,7 @@ endif()
 add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/host_memory.cpp src/hy4flash_gguf/cpu/expert_layout.cpp
     src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp)
-# Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one with
+# Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one (32 lane partials, explicit fused multiply-adds, the GPU decode kernels butterfly) with
 # no fused multiply-add, so contraction is off for every file of the row kernels (and the glue that does the SwiGLU).
 target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
 if(NOT MSVC)
@@ -26,9 +26,9 @@ if(STRATA_CPU_X86)
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx2;-mf16c;-ffp-contract=off")
+                                "-mavx2;-mf16c;-mfma;-ffp-contract=off")
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx2;-mf16c;-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq;-mavx512vnni;-ffp-contract=off")
+                                "-mavx2;-mf16c;-mfma;-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq;-mavx512vnni;-ffp-contract=off")
   endif()
 endif()
 target_link_libraries(strata_hy4_flash_cpu PUBLIC strata_kernels_cpu)
@@ -196,6 +196,12 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME hy4_flash_decode_test COMMAND hy4_flash_decode_test
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf/format-vectors)
     set_tests_properties(hy4_flash_decode_test PROPERTIES SKIP_RETURN_CODE 77)
+    # a CPU expert row and a GPU decode row of the same expert are the same float, bit for bit (needs a GPU; exit 77 without)
+    add_executable(hy4_flash_cpu_gpu_rows_parity tests/hy4flash_gguf/cpu_gpu_rows_parity.cu)
+    target_include_directories(hy4_flash_cpu_gpu_rows_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4flash_gguf)
+    target_link_libraries(hy4_flash_cpu_gpu_rows_parity PRIVATE strata_hy4_flash_own strata_hy4_flash_cpu CUDA::cudart)
+    add_test(NAME hy4_flash_cpu_gpu_rows_parity COMMAND hy4_flash_cpu_gpu_rows_parity)
+    set_tests_properties(hy4_flash_cpu_gpu_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(hy4_flash_rms_norm_test tests/hy4flash_gguf/rms_norm_test.cu)
     target_link_libraries(hy4_flash_rms_norm_test PRIVATE strata_hy4_flash_own CUDA::cudart)
     add_test(NAME hy4_flash_rms_norm_test COMMAND hy4_flash_rms_norm_test)

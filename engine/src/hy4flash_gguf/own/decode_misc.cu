@@ -11,6 +11,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/swiglu_math.hpp"
 
 namespace strata::hy4_flash::own {
 namespace {
@@ -34,7 +35,8 @@ __global__ void quant_k(const float* x, char* out, long long n_blocks, int nb, i
     store_dec_block(out, i, nb, K, row, dsz, v);
 }
 
-__device__ __forceinline__ float silu_dev(float g) { return __fdiv_rn(g, __fadd_rn(1.0f, expf(-g))); }
+// own_silu: the exponential shared with the CPU expert rows (own/swiglu_math.hpp), so that both quantise the same h
+__device__ __forceinline__ float silu_dev(float g) { return own_silu(g); }
 
 /// CLAMP: gate bounded above by `limit` only, up at both ends. MASKED: columns with mask[col] < 0 are skipped.
 template <bool VEC, bool CLAMP, bool MASKED>

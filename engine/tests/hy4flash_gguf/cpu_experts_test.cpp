@@ -7,6 +7,8 @@
 
 #include "own_rows_oracle.hpp"
 
+#include "own/swiglu_math.hpp"
+
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -37,7 +39,10 @@ static float swiglu_f(float g, float u, float clamp) {   // the production formu
         g = std::fmin(g, clamp);
         u = std::fmax(-clamp, std::fmin(u, clamp));
     }
-    return (g / (1.0f + std::exp(-g))) * u;
+    // the production silu: the exponential shared with the GPU decode kernels (own/swiglu_math.hpp)
+    const float s = strata::hy4_flash::own::own_silu(g);
+    volatile float h = s * u;
+    return h;
 }
 
 // Compare the production SwiGLU row kernel to the formula on both sides of each bound.  Q8_0 planes, width 64 (two
