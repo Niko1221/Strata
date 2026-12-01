@@ -186,5 +186,7 @@ void mtp_gather(const float* src, const SpecDevState* st, int row_fixed, int D, 
 void mtp_pick(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s);
 // the verify length of the next cycle: st->dnext = st->out[10] = K
 void mtp_setk(SpecDevState* st, int K, cudaStream_t s);
+// the same pick when the candidates come from a low-bit copy of the head: their logits are recomputed with the exact S8_K head rows (head [V, D] superblocks) against the hidden hout, then sorted and drawn
+void mtp_pick_rr(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, const uint8_t* head, int D, const float* hout, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s);
 
 }  // namespace strata::ling32::gpu

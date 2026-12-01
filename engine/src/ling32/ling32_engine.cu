@@ -182,9 +182,15 @@ struct Ling32Engine::StageCtx {
         if (K <= 0) { gpu::mtp_setk(dfly.state(), 0, st); return; }
         gpu::mtp_gather(mout, dfly.state(), -1, D, mrow, st);
         for (int j = 1; j <= K; ++j) {
-            gemv(m.head, Act{mrow, false}, 1, mlog, c.V, false);
-            gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
-            gpu::mtp_pick(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+            if (m.mtp.dhead) {   // low-bit copy of the head finds the 64 candidates, the exact head rows re-score them
+                gemv(m.mtp.dhead, Act{mrow, false}, 1, mlog, c.V, false);
+                gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
+                gpu::mtp_pick_rr(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, m.head.p, D, mrow, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+            } else {
+                gemv(m.head, Act{mrow, false}, 1, mlog, c.V, false);
+                gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
+                gpu::mtp_pick(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+            }
             if (j < K) {
                 gpu::mtp_pos(d_pos, j - 1, mpos, st);
                 mtp_run(mrow, false, ids + j, 1, mpos);
@@ -503,7 +509,7 @@ struct Ling32Engine::StageCtx {
         const MoeLayer& M = LY(il).moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
-        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_;   // the grouped tensor-core path does not know the tiers' passes
+        const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_ && !(il >= c.n_layers && m.mtp.min_code < 4);   // the grouped tensor-core path does not know the tiers' passes, nor the 2 / 3-bit codes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch

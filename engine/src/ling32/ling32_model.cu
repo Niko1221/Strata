@@ -905,6 +905,7 @@ bool GpuModel::load_mtp(const std::string& path, std::string& err) {
         !f32("mlp.gate.expert_bias", c.n_exp, e.gate_bias) || !mat("mlp.shared_experts.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
         !mat("mlp.shared_experts.up_proj.weight", c.I_shared, D, e.sh_up) || !mat("mlp.shared_experts.down_proj.weight", D, c.I_shared, e.sh_down))
         return false;
+    if (tab.count("mtp.draft_head.weight") && !mat("draft_head.weight", c.V, D, mtp.dhead)) return false;
     {   // kv_b_proj BF16 [H * (nope + v), kv_lora] -> wk_b / wv_b, as the trunk's MLA layers
         const TensorInfo* t = find("attention.kv_b_proj.weight");
         if (!t) return false;
@@ -934,6 +935,7 @@ bool GpuModel::load_mtp(const std::string& path, std::string& err) {
         if (d.expert_id != i || d.body_offset + d.body_bytes > sec4_bytes || d.body_offset % kPage16K != 0) { err = "MTP sidecar: bad expert directory entry " + std::to_string(i); return false; }
         desc[i] = {d.body_offset, d.gu_code_id, d.dn_code_id, static_cast<int>(d.dn_offset), static_cast<int>(d.body_bytes)};
         mx = std::max<int>(mx, std::max<int>(d.gu_code_id, d.dn_code_id));
+        mtp.min_code = std::min<int>(mtp.min_code, std::min<int>(d.gu_code_id, d.dn_code_id));
         if (!sk_superblock_bytes(d.gu_code_id) || !sk_superblock_bytes(d.dn_code_id)) { err = "MTP sidecar: expert " + std::to_string(i) + " uses a code this engine has no GPU kernel for (S" + std::to_string(std::max<int>(d.gu_code_id, d.dn_code_id)) + ")"; return false; }
     }
     uint8_t* dsec4 = nullptr;

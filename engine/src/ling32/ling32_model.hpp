@@ -93,11 +93,12 @@ struct MtpWeights {
     bool loaded = false;
     Layer layer;                       // is_mla = is_moe = true; in_ln, post_ln, mla, moe (router, shared expert) of the MTP layer
     DevMat eh;                         // [D, 2D]  eh_proj
+    DevMat dhead;                      // optional: a low-bit (S2..S4_K) copy of lm_head [V, D] for drafting: its top-64 are re-scored with the exact head rows (the sidecar tensor mtp.draft_head.weight)
     const float *enorm = nullptr, *hnorm = nullptr, *final_ln = nullptr;   // [D] each
     const uint8_t* d_sec4 = nullptr;
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;
-    int gu_code = 0, dn_code = 0, dense_code = 0;
+    int gu_code = 0, dn_code = 0, dense_code = 0, min_code = 8;   // codes declared by the manifest; min_code: the smallest code among the 512 experts (< 4: no grouped tensor-core path)
     uint64_t bytes = 0;
     std::string build, license_spdx;
 };

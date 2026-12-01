@@ -16,7 +16,7 @@
 
 namespace strata::ling32 {
 
-enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown };
+enum class Fmt : uint8_t { F32, BF16, F16, U16, I32, I8, S4_K, S5_K, S6_K, S8_K, Unknown, S2_K, S3_K };   // S2_K / S3_K: the MTP sidecar only
 
 inline Fmt fmt_from_string(const std::string& s) {
     if (s == "F32") return Fmt::F32;
@@ -25,15 +25,17 @@ inline Fmt fmt_from_string(const std::string& s) {
     if (s == "U16") return Fmt::U16;
     if (s == "I32") return Fmt::I32;
     if (s == "I8") return Fmt::I8;
+    if (s == "S2_K") return Fmt::S2_K;
+    if (s == "S3_K") return Fmt::S3_K;
     if (s == "S4_K") return Fmt::S4_K;
     if (s == "S5_K") return Fmt::S5_K;
     if (s == "S6_K") return Fmt::S6_K;
     if (s == "S8_K") return Fmt::S8_K;
     return Fmt::Unknown;
 }
-inline bool fmt_is_sk(Fmt f) { return f == Fmt::S4_K || f == Fmt::S5_K || f == Fmt::S6_K || f == Fmt::S8_K; }
-inline int fmt_sk_code(Fmt f) { return f == Fmt::S4_K ? 4 : f == Fmt::S5_K ? 5 : f == Fmt::S6_K ? 6 : f == Fmt::S8_K ? 8 : 0; }
-inline int sk_superblock_bytes(int code) { return code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 8 ? 262 : 0; }
+inline bool fmt_is_sk(Fmt f) { return f == Fmt::S2_K || f == Fmt::S3_K || f == Fmt::S4_K || f == Fmt::S5_K || f == Fmt::S6_K || f == Fmt::S8_K; }
+inline int fmt_sk_code(Fmt f) { return f == Fmt::S2_K ? 2 : f == Fmt::S3_K ? 3 : f == Fmt::S4_K ? 4 : f == Fmt::S5_K ? 5 : f == Fmt::S6_K ? 6 : f == Fmt::S8_K ? 8 : 0; }
+inline int sk_superblock_bytes(int code) { return code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 8 ? 262 : 0; }
 
 struct Cfg {
     int n_layers = 42, first_k_dense = 2, layer_group_size = 6;

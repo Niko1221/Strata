@@ -1058,10 +1058,12 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
                 const int row = rbase + r;
                 if (!slab || row >= rows1) break;
                 const int code = d.gu_code;
-                const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
+                const int sbb = dev::sk_sb_bytes(code);
                 const uint8_t* rowp = slab + 2 * I + static_cast<size_t>(row) * (D >> 8) * sbb;
                 float acc = 0.0f;
                 switch (code) {
+                case 2: rowdot1<2, false>(rowp, D, act_in, lane, acc); break;
+                case 3: rowdot1<3, false>(rowp, D, act_in, lane, acc); break;
                 case 4: rowdot1<4, false>(rowp, D, act_in, lane, acc); break;
                 case 5: rowdot1<5, false>(rowp, D, act_in, lane, acc); break;
                 case 6: rowdot1<6, false>(rowp, D, act_in, lane, acc); break;
@@ -1103,10 +1105,12 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
                 const int row = rbase2 + r;
                 if (row >= D) break;
                 const int code = d.dn_code;
-                const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
+                const int sbb = dev::sk_sb_bytes(code);
                 const uint8_t* rowp = slab + d.dn_off + static_cast<size_t>(row) * (I >> 8) * sbb;
                 float acc = 0.0f;
                 switch (code) {
+                case 2: rowdot1<2, false>(rowp, I, act_s, lane, acc); break;
+                case 3: rowdot1<3, false>(rowp, I, act_s, lane, acc); break;
                 case 4: rowdot1<4, false>(rowp, I, act_s, lane, acc); break;
                 case 5: rowdot1<5, false>(rowp, I, act_s, lane, acc); break;
                 case 6: rowdot1<6, false>(rowp, I, act_s, lane, acc); break;
@@ -1141,12 +1145,14 @@ __global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + d.off;
     if (!slab) return;   // a null entry of the table: this expert belongs to another pass of the layer (tiering)
     const int code = DN ? d.dn_code : d.gu_code;
-    const int sbb = code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262;
+    const int sbb = dev::sk_sb_bytes(code);
     const uint8_t* rowp = slab + (DN ? d.dn_off : 0) + (DN ? 0 : 2 * (rows / 2)) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row) * (K >> 8) * sbb;
     const size_t a_off = static_cast<size_t>(DN ? p : token);
     const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
     float acc = 0.0f;
     switch (code) {
+    case 2: rowdot1<2, Q8>(rowp, K, a, lane, acc); break;
+    case 3: rowdot1<3, Q8>(rowp, K, a, lane, acc); break;
     case 4: rowdot1<4, Q8>(rowp, K, a, lane, acc); break;
     case 5: rowdot1<5, Q8>(rowp, K, a, lane, acc); break;
     case 6: rowdot1<6, Q8>(rowp, K, a, lane, acc); break;

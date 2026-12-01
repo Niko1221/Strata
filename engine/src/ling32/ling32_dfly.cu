@@ -668,15 +668,15 @@ __global__ void k_copy_f(const float* __restrict__ a, float* __restrict__ b, int
 
 // candidates: the screen top-64 -> token ids, optional exact lm_head rescoring, sort, then greedy / sample.  One block of 256 threads.
 __global__ void __launch_bounds__(256) k_pick(const SpecCfgDev* __restrict__ cfg, SpecDevState* st, int slot, const float* __restrict__ cv, const int* __restrict__ ci, const int32_t* __restrict__ vocab_ids,
-                                              const uint8_t* __restrict__ head, int D, const float* __restrict__ hout, int* __restrict__ ids, int* __restrict__ q_tok, float* __restrict__ q_p, int* __restrict__ q_n) {
+                                              const uint8_t* __restrict__ head, int D, const float* __restrict__ hout, int* __restrict__ ids, int* __restrict__ q_tok, float* __restrict__ q_p, int* __restrict__ q_n, int rr) {
     pdl_trigger();
     pdl_wait();
     __shared__ float sl[64], ss[64], pn[64];
     __shared__ int sg[64], sgs[64];
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-    if (tid < 64) { sg[tid] = vocab_ids[ci[tid]]; sl[tid] = cv[tid]; }
+    if (tid < 64) { sg[tid] = vocab_ids ? vocab_ids[ci[tid]] : ci[tid]; sl[tid] = cv[tid]; }
     __syncthreads();
-    if (cfg->rerank) {
+    if (rr < 0 ? cfg->rerank != 0 : rr != 0) {
         const int nsb = D / 256;
         for (int c = w; c < 64; c += 8) {
             const uint8_t* rowp = head + static_cast<size_t>(sg[c]) * nsb * gpu::dev::Sk<8>::kBytes;
@@ -1527,7 +1527,7 @@ void DflyDrafter::draft(const float* hfin, int* ids, int K) {
         mark("sweep: screen head gemv");
         gpu::topk_rows(b.slog, 1, Vs_, Vs_, 64, b.cand_v, b.cand_i, st_);
         mark("sweep: top-64");
-        launch_k(st_, k_pick, dim3(1), dim3(256), 0, d_cfg_, d_st_, k, b.cand_v, b.cand_i, W.screen_ids, m_->head.p, D, b.hout, ids, q_tok_, q_p_, q_n_);
+        launch_k(st_, k_pick, dim3(1), dim3(256), 0, d_cfg_, d_st_, k, b.cand_v, b.cand_i, W.screen_ids, m_->head.p, D, b.hout, ids, q_tok_, q_p_, q_n_, -1);
         if (debug_keep) {
             cudaMemcpyAsync(b.hout_all + static_cast<size_t>(k) * D, b.hout, D * 4, cudaMemcpyDeviceToDevice, st_);
             cudaMemcpyAsync(b.slog_dbg + static_cast<size_t>(k) * Vs_, b.slog, static_cast<size_t>(Vs_) * 4, cudaMemcpyDeviceToDevice, st_);
@@ -1802,6 +1802,9 @@ void mtp_pos(const int* d_pos, int off, int* dst, cudaStream_t s) { k_mtp_pos<<<
 void mtp_gather(const float* src, const SpecDevState* st, int row_fixed, int D, float* dst, cudaStream_t s) { k_mtp_gather<<<1, 256, 0, s>>>(src, st, row_fixed, D, dst); }
 void mtp_pick(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s) { k_mtp_pick<<<1, 32, 0, s>>>(cfg, st, slot, cv, ci, ids, q_tok, q_p, q_n); }
 void mtp_setk(SpecDevState* st, int K, cudaStream_t s) { k_mtp_setk<<<1, 32, 0, s>>>(st, K); }
+void mtp_pick_rr(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, const uint8_t* head, int D, const float* hout, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s) {
+    k_pick<<<1, 256, 0, s>>>(cfg, st, slot, cv, ci, nullptr, head, D, hout, ids, q_tok, q_p, q_n, 1);
+}
 
 namespace {
 }  // namespace

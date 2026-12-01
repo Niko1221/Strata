@@ -51,10 +51,13 @@ __device__ __forceinline__ void fwht128_warp(float v[4], int lane) {
 }
 
 // ------------------------------------------------------------------------------------------------ S_K GEMV
+// superblock bytes of a code id (2 and 3: the 2- and 3-bit codes of the MTP sidecar's experts; S1.5 has no GPU decoder)
+__host__ __device__ constexpr int sk_sb_bytes(int code) { return code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : 262; }
+
 template <int CODE>
 struct Sk {
-    static constexpr int kBytes = CODE == 4 ? 134 : CODE == 5 ? 166 : CODE == 6 ? 198 : 262;
-    static constexpr float kHalf = CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : CODE == 6 ? 31.5f : 0.0f;
+    static constexpr int kBytes = sk_sb_bytes(CODE);
+    static constexpr float kHalf = CODE == 2 ? 1.5f : CODE == 3 ? 3.5f : CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : CODE == 6 ? 31.5f : 0.0f;
 };
 
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload as two words of 4 q bytes (q unsigned for S4/5/6, int8 for S8)
@@ -63,6 +66,20 @@ __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[
     if (CODE == 8) {
         uint32_t a = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
         uint32_t b = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
+        w[0] = a;
+        w[1] = b;
+        return;
+    }
+    if (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8] (bit k = weight idx0 + k)
+        const int nb2 = idx0 >> 2;
+        const uint32_t c0 = pl[nb2], c1 = pl[nb2 + 1];
+        uint32_t a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
+        uint32_t b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
+        if (CODE == 3) {
+            const uint32_t hb = pl[64 + (idx0 >> 3)];
+            a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
+            b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
+        }
         w[0] = a;
         w[1] = b;
         return;
