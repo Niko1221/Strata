@@ -13619,7 +13619,7 @@ int main(int argc, char** argv) {
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             const bool df2_remote = df2_chain || df2.device() != 0;
-            const int df2_head_dev = df2_first ? last_st->dev : (df2.device() != 0 && !native_head.is_split() ? 0 : -1);
+            const int df2_head_dev = df2_first ? last_st->dev : (!multi_gpu && df2.device() != 0 && !native_head.is_split() ? 0 : -1);
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_head_dev) ||
