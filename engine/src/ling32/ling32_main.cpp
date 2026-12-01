@@ -915,6 +915,8 @@ int cmd_run(const RunOpts& o) {
                 const double tp = now_s();
                 if (!prefill(E, o, prompt, nullptr, &last, err)) { std::fprintf(stderr, "job %s: %s\n", id.c_str(), err.c_str()); return 1; }
                 const double t_pre = now_s() - tp;
+                if (o.profile) std::printf("[%s: prefill of %zu tokens]
+%s", id.c_str(), prompt.size(), E.profile_report().c_str());
                 if (std::getenv("STRATA_L32_DUMP_LAST")) {   // the logits of the last prompt position (bit-identity gates: compare the files)
                     std::ofstream lf(std::filesystem::path(outdir) / (id + ".last.f32"), std::ios::binary);
                     lf.write(reinterpret_cast<const char*>(last.data()), static_cast<std::streamsize>(last.size() * 4));
