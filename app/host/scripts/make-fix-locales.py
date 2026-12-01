@@ -4,6 +4,8 @@ The keys are fx01.. in this order; fix-en.json is the English source. Placeholde
 import json
 from pathlib import Path
 
+import zh_tw_sync  # scripts/zh_tw_sync.py: zh-TW follows zh
+
 EN = [
     "will stop running and be removed.",
     "Downloaded, not loaded. Open Models to load it.",
@@ -376,6 +378,8 @@ def write(lang, values):
     for source, text in zip(EN, values):
         assert sorted(__import__("re").findall(r"\{\d+\}", source)) == sorted(__import__("re").findall(r"\{\d+\}", text)), (lang, source, text)
     data = {f"fx{i + 1:02d}": text for i, text in enumerate(values)}
+    if lang == "zh":
+        zh_tw_sync.follow("fix", data)  # before fix-zh.json changes: keeps reviewed zh-TW texts
     (here / f"fix-{lang}.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
