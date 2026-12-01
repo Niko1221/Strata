@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (451)
+## Switches you can turn on (452)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -140,6 +140,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
 | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_KV_K8V4` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_KV_PREALLOC` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_KV_RAM_MB` | number | NVIDIA and AMD | - |
 | `STRATA_INK_KV_SSD_DIR` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_M1_DNPF` | on / off | NVIDIA and AMD | - |
@@ -468,7 +469,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (141)
+## Switches that go back to earlier behaviour (142)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -519,6 +520,7 @@ version made it the default.
 | `STRATA_INK_IQ_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_IQ_TC_MASK` | number | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_KEEP_MAPPED_PAGES` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_KV_VMM` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_INK_MOE_V1` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_NO_CAND` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_OOM_RETRY` | number | NVIDIA and AMD | v0.2.21 | - |

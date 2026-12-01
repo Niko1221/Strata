@@ -34,6 +34,21 @@ The launcher writes no `--kv` unless you ask for one (`strata launch --kv fp16` 
 (`strata_control/inkling_fit.py`, `auto_fp8_kv`) sizes the cache the same way: FP8 (16 KiB a token over the 8 global visits) on CUDA, FP16 (32 KiB) on Metal and SYCL,
 the 0.2.23 rule on HIP.
 
+## Long contexts on a card with little room (0.2.24, #6770)
+
+With one request slot on one NVIDIA card, the K/V of the 8 global layers (and the drafter's context) is an address range for the whole context, and the video memory behind it is
+mapped as the context grows: nothing is copied. Before, a growth step made a new, larger buffer, copied and freed the old one, so the card needed one old buffer extra and a long
+request stopped 1.2 to 1.8 GB short of the context that had been planned ("VRAM exhausted growing elastic global KV cache", 503). Now:
+
+- growth reaches the planned context with every free byte (256 MiB stay free); the log says `Elastic global KV grown (virtual memory, no copy)`;
+- once the drafter has taken its memory, the start sets the context to what the card really holds (`max_ctx A -> B`), never above what you asked for with `--max-context`, so a
+  default start does not plan more than fits (and an over-careful plan is raised to what fits);
+- `--kv-prealloc` (or `STRATA_INK_KV_PREALLOC=1`) maps the whole context the card holds at start-up (at most `--max-context`): nothing grows while a request runs, and the start
+  refuses, with a message, if the mapping fails;
+- if the card has less room later (another program took video memory) and `--kv-offload` is `auto`, the rest of the context goes to host RAM; with `--kv-offload off` that one
+  request ends with a message that says how much is free and what to do, and the engine stays up;
+- several slots, layer split and cards without virtual memory keep the earlier growth; `STRATA_INK_KV_VMM=0` takes it back on any card.
+
 ## Settings
 
 `STRATA_HIP_KV_FP8_SMALL=1` (0.2.23) still gives a discrete AMD card of 13 GiB or less the FP8 cache; see [SETTINGS.md](SETTINGS.md).

@@ -26,6 +26,7 @@
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
+#include "strata/core/vmm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2520,6 +2521,14 @@ struct InkCudaRunner {
     int max_slots = 1;
     int max_ctx = 4096;
     int kv_alloc_ctx = 0;         // Elastic global KV current allocated capacity (dev_ctx + host_ctx <= max_ctx!)
+    int kv_req_ctx = 0;           // the context that was asked for (before the start-up plan lowered max_ctx): the address ranges of the virtual-memory K/V span this many positions, so the context can be
+                                  // set again, exactly, once the drafter has taken its memory (ink_cuda_backend.cu)
+    // #6770: ONE slot on ONE card: every global visit's K/V buffers are address ranges for the whole max_ctx (CUDA virtual memory, strata/core/vmm.hpp) and physical memory is mapped as
+    // the context grows. Nothing is copied, so the card never holds the old and the new buffer at once and growth reaches max_ctx with every free byte (the copy path needed one old visit
+    // buffer extra and stopped 1.2 to 1.8 GB short). Off for several slots (the slot stride is the capacity), layer split, the elastic 1M mode and where the driver has no virtual memory.
+    bool kv_vmm = false;
+    struct KvVmmBuf { strata::core::VmmRange r; size_t bpp = 0; };
+    KvVmmBuf kv_vmm_buf[kInkVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
     int kv_dev_ctx = 0;           // Global KV positions resident in VRAM
     int kv_host_ctx = 0;          // Global KV positions offloaded to mapped pinned host RAM
     int kv_offload_mode = 0;      // 0 = auto, 1 = on (100% host global KV), -1 = off (VRAM-only)
@@ -2913,6 +2922,7 @@ struct InkCudaRunner {
     void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0) {
         max_slots = std::max(1, slots);
         max_ctx = std::max(64, ctx);
+        kv_req_ctx = max_ctx;
         kv_offload_mode = kv_offload;
         max_batch = std::max(chunk, std::max(16, max_slots));
         swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(max_batch, 64));
@@ -3089,6 +3099,14 @@ struct InkCudaRunner {
         // Under m.all_sf4_vram (opt-in STRATA_INK_RTX5060TI=1), sub-allocate all device KV + ShortConv buffers from ONE single
         // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
         const bool use_slab = m.all_sf4_vram && !m.ls_active;
+        kv_vmm = false;
+        if (max_slots == 1 && !m.ls_active && !use_slab && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
+            const char* vmm_env = std::getenv("STRATA_INK_KV_VMM");
+            if (!(vmm_env && vmm_env[0] == '0')) {
+                cudaSetDevice(m.primary_gpu);
+                kv_vmm = strata::core::vmm_available();
+            }
+        }
         size_t kv_slab_off = 0;
         auto kv_bump = [&](size_t bytes) -> size_t {
             const size_t o = kv_slab_off;
@@ -3168,6 +3186,23 @@ struct InkCudaRunner {
                         kv_desc[v].v_f8 = kv_slice(v_b);
                         kv_desc[v].k_sc = reinterpret_cast<float*>(kv_slice(sc_b));
                         kv_desc[v].v_sc = reinterpret_cast<float*>(kv_slice(sc_b));
+                    }
+                } else if (kv_vmm && !swa) {
+                    bool ok_vm = true;
+                    for (int b = 0; b < kv_vmm_nbuf() && ok_vm; ++b) {
+                        kv_vmm_buf[v][b].bpp = kv_vmm_bpp(b);
+                        ok_vm = kv_vmm_buf[v][b].r.reserve((uint64_t)std::max(max_ctx, kv_req_ctx) * kv_vmm_buf[v][b].bpp);
+                    }
+                    ok_vm = ok_vm && kv_vmm_map(v, dcap);
+                    if (!ok_vm) ink_alloc_failed(cudaErrorMemoryAllocation, elems, __FILE__, __LINE__);
+                    if (kv_dtype == InkKvDtype::FP16) {
+                        kv_desc[v].k_f16 = reinterpret_cast<__half*>(kv_vmm_buf[v][0].r.base());
+                        kv_desc[v].v_f16 = reinterpret_cast<__half*>(kv_vmm_buf[v][1].r.base());
+                    } else {
+                        kv_desc[v].k_f8 = kv_vmm_buf[v][0].r.base();
+                        kv_desc[v].v_f8 = kv_vmm_buf[v][1].r.base();
+                        kv_desc[v].k_sc = reinterpret_cast<float*>(kv_vmm_buf[v][2].r.base());
+                        kv_desc[v].v_sc = reinterpret_cast<float*>(kv_vmm_buf[v][3].r.base());
                     }
                 } else if (kv_dtype == InkKvDtype::FP16) {
                     kv_desc[v].k_f16 = dalloc<__half>(elems);
@@ -3538,34 +3573,68 @@ struct InkCudaRunner {
 
     // Elastic Global KV Cache Growth: starts compact (4K..8K) and grows in 8K-token chunks up to max_ctx!
     // Returns false cleanly if VRAM is exhausted (NEVER aborts with exit(3)!).
-    bool ensure_global_kv_cap(int needed_pos) {
-        if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
-        if (needed_pos <= kv_alloc_ctx) return true;
-        if (needed_pos > max_ctx) return false;
+    // ---- #6770: global K/V in virtual memory (see kv_vmm) ----
+    int kv_vmm_nbuf() const { return kv_dtype == InkKvDtype::FP16 ? 2 : 4; }
+    size_t kv_vmm_bpp(int b) const {                 // bytes of one position of one visit, per buffer: K, V, K scales, V scales
+        const size_t row = (size_t)kInkKVHeads * kInkHeadDim;
+        if (kv_dtype == InkKvDtype::FP16) return b < 2 ? row * sizeof(__half) : 0;
+        if (b == 0) return row;
+        if (b == 1) return kv_dtype == InkKvDtype::K8V4 ? row / 2u : row;
+        return (size_t)kInkKVHeads * sizeof(float);
+    }
+    // physical memory for positions [0, upto_pos) of every buffer of visit v (whole chunks of the driver's granularity); false: the card has no more
+    bool kv_vmm_map(int v, int upto_pos) {
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return false;
+        for (int b = 0; b < kv_vmm_nbuf(); ++b) {
+            const uint64_t bytes = (uint64_t)upto_pos * kv_vmm_buf[v][b].bpp;
+            if (!kv_vmm_buf[v][b].r.map_range(0, (int64_t)((bytes + g - 1) / g), [] { return (strata::core::VmmChunk)0; })) return false;
+        }
+        return true;
+    }
+    bool kv_vmm_map_all(int upto_pos) {
+        cudaSetDevice(m.primary_gpu);
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_map(v, upto_pos)) return false;
+        }
+        return true;
+    }
+    void kv_vmm_publish(int cap) {                   // the new capacity into the descriptors the kernels read; the pointers did not move
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (kv_desc[v].is_swa) continue;
+            kv_desc[v].cap_pos = cap;
+            kv_desc[v].dev_cap = cap;
+        }
+        cudaSetDevice(m.primary_gpu);
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        drop_all_graphs();
+        kv_dev_ctx = cap;
+        kv_alloc_ctx = cap;
+    }
+    // growth without a copy: map more physical memory behind the same addresses. When even the request itself does not fit the tail goes to host RAM (kv_spill_tail), as before.
+    bool kv_vmm_grow(int old_cap, int new_cap, int needed_pos) {
+        int target = new_cap;
+        if (!kv_vmm_map_all(target)) {
+            const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
+            if (tight > old_cap && tight < target && kv_vmm_map_all(tight)) target = tight;
+            else return kv_spill_tail(new_cap);
+        }
+        kv_vmm_publish(target);
+        std::fprintf(stderr, "[InkCUDA] Elastic global KV grown (virtual memory, no copy): %d -> %d tokens (max_ctx=%d)\n", old_cap, target, max_ctx);
+        return true;
+    }
+    // STRATA_INK_KV_PREALLOC=1 (--kv-prealloc): the whole max_ctx is mapped now, so nothing grows at run time and the start-up says whether the context fits. false: it does not.
+    bool kv_prealloc_all() {
+        if (!kv_vmm || kv_alloc_ctx >= max_ctx) return kv_vmm;
         const int old_cap = kv_alloc_ctx;
-        int new_cap = strata::core::ink_kv_next_cap(old_cap, needed_pos, max_ctx);
-
-        const size_t per_pos = kv_bytes_per_visit_pos(kv_dtype);
-        for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) {
-            int n_glob_s = 0;
-            for (int v = 0; v < kInkVisits; ++v) {
-                const int ip = ink_visit_phys(v);
-                if (!m.man.c.is_swa[ip] && (!m.ls_active || m.layer_owner[ip] == s)) ++n_glob_s;
-            }
-            if (n_glob_s == 0) continue;
-            size_t vf = 0, vt = 0;
-            const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
-            if (ink_cuda_mem_info(&vf, &vt, dev) != cudaSuccess) return false;
-            const size_t floor_b = 256ull << 20;
-            // #6770: the visits grow one at a time (new buffer, copy, free the old one), so the card needs the net growth
-            // plus one held old visit, not the whole new K/V next to the old one (that refused growth at about half the context).
-            if (!strata::core::ink_kv_grow_fits(vf, floor_b, n_glob_s, max_slots, old_cap, new_cap, per_pos)) {
-                const int tight_cap = std::min(max_ctx, ((needed_pos + 255) & ~255));
-                if (tight_cap <= old_cap ||
-                    !strata::core::ink_kv_grow_fits(vf, floor_b, n_glob_s, max_slots, old_cap, tight_cap, per_pos)) {
-                    // VRAM cannot grow global KV further: seamlessly spill tail [kv_dev_ctx..new_cap-1] into mapped pinned host RAM!
-                    // The whole rest of the context first, so the K/V never has to grow again (a tail sized to just this request made the next, longer
-                    // request end the engine, #6905); only when that does not fit in host memory, just what this request needs.
+        if (!kv_vmm_map_all(max_ctx)) return false;
+        kv_vmm_publish(max_ctx);
+        std::fprintf(stderr, "[InkCUDA] kv-prealloc: global K/V mapped for the whole context: %d -> %d tokens\n", old_cap, max_ctx);
+        return true;
+    }
+    // The global K/V that VRAM cannot grow any further goes to mapped pinned host RAM: the WHOLE rest of the context first, else what this request needs. true: it did.
+    bool kv_spill_tail(int new_cap) {
                     if (kv_offload_mode >= 0 && kv_host_ctx == 0) {
                       const int tails[2] = {strata::core::ink_kv_host_tail_full(kv_dev_ctx, max_ctx), strata::core::ink_kv_host_tail_need(kv_dev_ctx, new_cap)};
                       for (int ti = 0; ti < 2; ++ti) {
@@ -3620,6 +3689,39 @@ struct InkCudaRunner {
                         }
                       }
                     }
+        return false;
+    }
+
+    bool ensure_global_kv_cap(int needed_pos) {
+        if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
+        if (needed_pos <= kv_alloc_ctx) return true;
+        if (needed_pos > max_ctx) return false;
+        const int old_cap = kv_alloc_ctx;
+        int new_cap = strata::core::ink_kv_next_cap(old_cap, needed_pos, max_ctx);
+        if (kv_vmm) return kv_host_ctx == 0 ? kv_vmm_grow(old_cap, new_cap, needed_pos) : false;     // a spilled K/V (host tail) never grows again
+
+        const size_t per_pos = kv_bytes_per_visit_pos(kv_dtype);
+        for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) {
+            int n_glob_s = 0;
+            for (int v = 0; v < kInkVisits; ++v) {
+                const int ip = ink_visit_phys(v);
+                if (!m.man.c.is_swa[ip] && (!m.ls_active || m.layer_owner[ip] == s)) ++n_glob_s;
+            }
+            if (n_glob_s == 0) continue;
+            size_t vf = 0, vt = 0;
+            const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
+            if (ink_cuda_mem_info(&vf, &vt, dev) != cudaSuccess) return false;
+            const size_t floor_b = 256ull << 20;
+            // #6770: the visits grow one at a time (new buffer, copy, free the old one), so the card needs the net growth
+            // plus one held old visit, not the whole new K/V next to the old one (that refused growth at about half the context).
+            if (!strata::core::ink_kv_grow_fits(vf, floor_b, n_glob_s, max_slots, old_cap, new_cap, per_pos)) {
+                const int tight_cap = std::min(max_ctx, ((needed_pos + 255) & ~255));
+                if (tight_cap <= old_cap ||
+                    !strata::core::ink_kv_grow_fits(vf, floor_b, n_glob_s, max_slots, old_cap, tight_cap, per_pos)) {
+                    // VRAM cannot grow global KV further: seamlessly spill tail [kv_dev_ctx..new_cap-1] into mapped pinned host RAM!
+                    // The whole rest of the context first, so the K/V never has to grow again (a tail sized to just this request made the next, longer
+                    // request end the engine, #6905); only when that does not fit in host memory, just what this request needs.
+                    if (kv_spill_tail(new_cap)) return true;
                     return false;
                 }
                 new_cap = std::min(new_cap, tight_cap);
@@ -7348,7 +7450,7 @@ struct InkCudaRunner {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             cudaSetDevice(dev);
-            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host)) {
+            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && !kv_desc[v].is_swa)) {
                 kv_desc[v].k_f16 = nullptr; kv_desc[v].v_f16 = nullptr;
                 kv_desc[v].k_f8  = nullptr; kv_desc[v].v_f8  = nullptr;
                 kv_desc[v].k_sc  = nullptr; kv_desc[v].v_sc  = nullptr;

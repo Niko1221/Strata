@@ -723,6 +723,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        if (const int reach = backend.kv_reachable_tokens(); reach > 0 && rq.prompt_len >= reach) {
+            err = "prompt of " + std::to_string(rq.prompt_len) + " tokens does not fit: this card holds " + std::to_string(reach) + " tokens of context right now (the video memory that is free "
+                  "has shrunk since the start; close the other program that uses the card, use --kv-offload auto to keep the rest in host RAM, or start with a smaller --max-context)";
+            rq.active = false;
+            return false;
+        }
         if (pg.images.empty() && pg.pin >= rq.prompt_len) {
             err = "bad pin boundary";
             rq.active = false;
