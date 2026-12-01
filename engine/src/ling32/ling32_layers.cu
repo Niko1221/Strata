@@ -12,14 +12,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-// AMD: the compiler hoists the shared-memory operand loads of a fully unrolled 128 x CH loop far ahead and spills the state registers (kda_chunk_seq_kernel: 256 VGPRs, 3.3 KB of scratch per
-// lane, 205 us per 8-token chunk).  A scheduling barrier every few columns keeps the loads near their use; the arithmetic and its order are untouched.
-#if defined(STRATA_USE_HIP)
-#define L32_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
-#else
-#define L32_SCHED_BARRIER() ((void)0)
-#endif
-
 namespace strata::ling32::gpu {
 namespace {
 
@@ -499,7 +491,6 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 const float sd = s[d];
 #pragma unroll
                 for (int t = 0; t < CH; ++t) accd[t] += kE_s[t * LD + d] * sd;   // rows t >= c hold stale tiles: their results are never used
-                if ((d & 15) == 15) L32_SCHED_BARRIER();
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -522,7 +513,6 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 const float sd = s[d];
 #pragma unroll
                 for (int t = 0; t < CH; ++t) O[t] += qE_s[t * LD + d] * sd;
-                if ((d & 15) == 15) L32_SCHED_BARRIER();
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -557,12 +547,151 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
             for (int i = 0; i < CH; ++i)
                 if (i < c) acc += k_s[i * LD + d] * U[i];
             s[d] = acc;
-            if ((d & 15) == 15) L32_SCHED_BARRIER();
         }
         __syncthreads();
     }
 #pragma unroll
     for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
+}
+
+// The same chunk walk with TWO threads per state column (256 threads per head): thread (v, hf) keeps the state rows d in [hf * HD / 2, (hf + 1) * HD / 2) of column v, i.e. 64 registers instead of 128.
+// kda_chunk_seq_kernel needs more than the 256 VGPRs a wave can have on AMD and spills 3.3 KB per lane.  The arithmetic and its ORDER are unchanged: every sum over d keeps the order d = 0 .. HD - 1
+// (the first half accumulates d < HD / 2 from 0 and hands its partial sums to the second half through shared memory, which continues them), and the U recurrence, the norms and the
+// state update are the same expressions.  The second half owns the row results (U, O) and writes the output; the state update runs on both halves.
+template <int HD, int CH>
+__global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restrict__ S, const float* __restrict__ vc, const float* __restrict__ g_raw, int gs, const float* __restrict__ o_norm, float eps,
+                                                                float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
+    constexpr int LD = HD + 1, NW = HD / 32, HH = HD / 2;
+    const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
+    extern __shared__ float dyn[];
+    float* kE_s = dyn;
+    float* qE_s = kE_s + CH * LD;
+    float* k_s = qE_s + CH * LD;
+    float* vc_s = k_s + CH * LD;
+    float* A_s = vc_s + CH * LD;
+    float* Aq_s = A_s + CH * CH;
+    float* b_s = Aq_s + CH * CH;
+    float* eGl = b_s + CH;
+    float* pacc = eGl + HD;     // [CH][HD] partial sums k e^G . S over d < HD / 2
+    float* pO = pacc + CH * HD;   // [CH][HD] partial sums q e^G . S
+    float* Ush = pO + CH * HD;    // [CH][HD] U of the chunk rows, for the state update of both halves
+    __shared__ float parts[CH * NW], ssv[CH];
+    float s[HH];
+    float* Sh = S + static_cast<size_t>(h) * HD * HD;
+#pragma unroll
+    for (int j = 0; j < HH; ++j) s[j] = Sh[static_cast<size_t>(hf * HH + j) * HD + v];
+    for (int ci = 0, s0 = 0; s0 < N; ++ci, s0 += CH) {
+        const int c = min(CH, N - s0);
+        const float* src = scr + (static_cast<size_t>(ci) * H + h) * kda_chunk_scr_floats<HD, CH>();
+        if (hf == 0) {
+#pragma unroll
+            for (int t = 0; t < CH; ++t)
+                if (t < c) {
+                    kE_s[t * LD + v] = src[t * HD + v];
+                    qE_s[t * LD + v] = src[CH * HD + t * HD + v];
+                }
+        } else {
+#pragma unroll
+            for (int t = 0; t < CH; ++t)
+                if (t < c) {
+                    k_s[t * LD + v] = src[2 * CH * HD + t * HD + v];
+                    vc_s[t * LD + v] = vc[static_cast<size_t>(s0 + t) * C + h * HD + v];
+                }
+            const float* sA = src + 3 * CH * HD;
+            for (int p = v; p < c * CH; p += HD) {
+                A_s[p] = sA[p];
+                Aq_s[p] = sA[CH * CH + p];
+            }
+            const float* sB = sA + 2 * CH * CH;
+            if (v < c) b_s[v] = sB[v];
+            eGl[v] = sB[CH + v];
+        }
+        __syncthreads();
+        float O[CH];
+        float U[CH];
+        if (hf == 0) {   // d = 0 .. HD / 2 - 1, from zero
+            float accd[CH];
+#pragma unroll
+            for (int t = 0; t < CH; ++t) { accd[t] = 0.0f; O[t] = 0.0f; }
+#pragma unroll
+            for (int d = 0; d < HH; ++d) {
+                const float sd = s[d];
+#pragma unroll
+                for (int t = 0; t < CH; ++t) {
+                    accd[t] += kE_s[t * LD + d] * sd;
+                    O[t] += qE_s[t * LD + d] * sd;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
+        }
+        __syncthreads();
+        if (hf == 1) {   // d = HD / 2 .. HD - 1, continuing the partial sums
+            float accd[CH];
+#pragma unroll
+            for (int t = 0; t < CH; ++t) { accd[t] = pacc[t * HD + v]; O[t] = pO[t * HD + v]; }
+#pragma unroll
+            for (int d = 0; d < HH; ++d) {
+                const float sd = s[d];
+#pragma unroll
+                for (int t = 0; t < CH; ++t) {
+                    accd[t] += kE_s[t * LD + HH + d] * sd;
+                    O[t] += qE_s[t * LD + HH + d] * sd;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < CH; ++t) {
+                U[t] = 0.0f;
+                if (t < c) {
+                    float sub = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < t; ++i) sub += A_s[t * CH + i] * U[i];
+                    const float bt = b_s[t];
+                    U[t] = bt * (vc_s[t * LD + v] - accd[t]) - bt * sub;
+                }
+                Ush[t * HD + v] = U[t];
+            }
+#pragma unroll
+            for (int t = 0; t < CH; ++t) {
+                if (t < c) {
+                    float o = O[t];
+#pragma unroll
+                    for (int i = 0; i <= t; ++i) o += Aq_s[t * CH + i] * U[i];
+                    O[t] = o;
+                    const float wsum = warp_sum(o * o);
+                    if (lane == 0) parts[t * NW + w] = wsum;
+                }
+            }
+        }
+        __syncthreads();
+        for (int t = wid; t < c; t += 2 * NW) {   // the cross-warp sum of block_sum, per row
+            float r = lane < NW ? parts[t * NW + lane] : 0.0f;
+            r = warp_sum(r);
+            if (lane == 0) ssv[t] = r;
+        }
+        __syncthreads();
+        if (hf == 1) {
+#pragma unroll
+            for (int t = 0; t < CH; ++t)
+                if (t < c) {
+                    const float r = 1.0f / sqrtf(ssv[t] / static_cast<float>(HD) + eps);
+                    const size_t tok = static_cast<size_t>(s0 + t);
+                    out[tok * C + h * HD + v] = O[t] * r * o_norm[v] * sigmoidf(g_raw[tok * gs + h * HD + v]);
+                }
+        }
+#pragma unroll
+        for (int j = 0; j < HH; ++j) {
+            const int d = hf * HH + j;
+            float acc = eGl[d] * s[j];
+#pragma unroll
+            for (int i = 0; i < CH; ++i)
+                if (i < c) acc += k_s[i * LD + d] * Ush[i * HD + v];
+            s[j] = acc;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < HH; ++j) Sh[static_cast<size_t>(hf * HH + j) * HD + v] = s[j];
 }
 
 // ============================================================================================ MLA
@@ -1309,6 +1438,18 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 }
 
 int g_kda_chunk_force = 0;
+// the two-threads-per-column chunk walk (kda_chunk_seq2_kernel): on by default on AMD, where the one-thread form spills; STRATA_L32_KDA_SEQ2=0 / 1 forces it off / on
+static bool kda_seq2_on() {
+    static const int v = [] {
+        if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
+#if defined(STRATA_USE_HIP)
+        return 1;
+#else
+        return 0;
+#endif
+    }();
+    return v != 0;
+}
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
               const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap, float* scratch, size_t scratch_floats) {
@@ -1325,6 +1466,20 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
             seq<<<H, HDv, smem2, s>>>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch);
             check_cuda(cudaGetLastError(), "kda_chunk_pre / kda_chunk_seq launch");
         };
+        if (hd == 128 && ch == 8 && kda_seq2_on()) {   // two threads per state column (no register spills on AMD), same arithmetic
+            const int CHv = 8, HDv = 128;
+            const int nch = (N + CHv - 1) / CHv;
+            const size_t fl = kda_chunk_scr_floats<128, 8>();
+            const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (4ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv + 3ull * CHv * HDv) * sizeof(float);
+            const size_t static2 = (static_cast<size_t>(CHv) * (HDv / 32) + CHv) * sizeof(float);
+            if (static_cast<size_t>(nch) * H * fl > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
+            set_dyn_smem(kda_chunk_pre_kernel<128, 8>, smem1, 0, "kda_chunk_pre_kernel");
+            set_dyn_smem(kda_chunk_seq2_kernel<128, 8>, smem2, static2, "kda_chunk_seq2_kernel");
+            kda_chunk_pre_kernel<128, 8><<<dim3(H, nch), HDv, smem1, s>>>(qn, kn, f_raw, fs, beta_raw, A_log, dt_bias, lower_bound, N, H, scratch);
+            kda_chunk_seq2_kernel<128, 8><<<H, 2 * HDv, smem2, s>>>(S, vc, g_raw, gs, o_norm, eps, out, N, H, scratch);
+            check_cuda(cudaGetLastError(), "kda_chunk_pre / kda_chunk_seq2 launch");
+            return;
+        }
         if (hd == 128) {
             if (ch == 32) go(kda_chunk_pre_kernel<128, 32>, kda_chunk_seq_kernel<128, 32>, 128, 32, kda_chunk_scr_floats<128, 32>());
             else if (ch == 8) go(kda_chunk_pre_kernel<128, 8>, kda_chunk_seq_kernel<128, 8>, 128, 8, kda_chunk_scr_floats<128, 8>());
