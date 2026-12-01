@@ -7534,8 +7534,9 @@ textarea {
 .edited__row:hover:not(:disabled) { background: var(--st-surface-2); }
 .edited__row--all { border-top: 1px solid var(--st-line-soft); color: var(--st-ink-soft); }
 .edited__row:disabled { cursor: default; }
-.act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 8px 0; color: var(--st-ink-muted); font-size: var(--st-fs-sm); }
-.act__line { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 200px; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; width: 100%; min-width: 0; margin: 12px 0 14px; color: var(--st-ink-muted); font-size: var(--st-fs-sm); }
+.act + .act { margin-top: -4px; }
+.act__line { display: inline-flex; align-items: center; gap: 7px 10px; flex: 1 1 200px; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; line-height: 1.45; text-align: left; cursor: pointer; }
 .act__line:disabled { cursor: default; }
 .act__chev { color: var(--st-icon); transition: transform var(--st-t-local) var(--st-ease-standard); }
 .act[data-open] .act__chev { transform: rotate(180deg); }
@@ -7771,7 +7772,8 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 /* Visual Stage Checklist, Mid-Turn Working Files, Activity Row Layout & Speed/Stall Cues */
 .st-msg--assistant .st-bubble ul.act__files { flex-basis: 100%; width: 100%; list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; display: flex; flex-direction: column; gap: 2px; }
 .act__line { flex-wrap: wrap; }
-.act__single-file { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--st-line); background: var(--st-surface-2); color: var(--st-ink); font-size: var(--st-fs-xs); }
+.act__single-file { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px 3px 8px; border-radius: 8px; border: 1px solid var(--st-line); background: var(--st-surface-2); color: var(--st-ink); font-size: var(--st-fs-xs); line-height: 1.38; }
+.act__single-file > svg { flex: none; color: var(--st-icon); }
 .act__line:hover:not(:disabled) .act__single-file { border-color: var(--st-accent); }
 
 .stage-card { margin: 4px 0 10px; border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: var(--st-surface); overflow: hidden; max-width: var(--st-measure); }

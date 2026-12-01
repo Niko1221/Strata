@@ -4659,6 +4659,9 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   vertical-align: baseline;
   overflow-wrap: anywhere;
 }
+.st-msg--assistant .st-bubble :is(p, li):has(.md-code--file) {
+  line-height: 1.86;
+}
 .md-code--file,
 [data-theme='dark'] .md-code--file {
   display: inline-flex;
@@ -4666,26 +4669,19 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   gap: 0;
   max-width: 100%;
   overflow: hidden;
-  padding: 1px 6.5px 1.5px;
-  border-radius: 6px;
+  margin: 2px 1px;
+  padding: 3px 9px 3px 8px;
+  border-radius: 8px;
   border: 1px solid var(--st-file-edge);
   background: var(--st-file-bg);
   color: var(--st-file-ink);
-  vertical-align: bottom;
+  line-height: 1.38;
+  vertical-align: -0.22em;
 }
-.md-code--file[data-badge]::before {
-  content: attr(data-badge);
+.md-file__icon {
   flex: none;
-  display: inline-block;
-  margin-right: 5px;
-  padding: 0 3.5px;
-  border-radius: 2px;
-  background: var(--st-file-badge-bg);
-  color: var(--st-file-badge-ink);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  line-height: 1.45;
+  margin-right: 6px;
+  color: var(--st-file-dir);
 }
 .md-file__dir {
   min-width: 0;

@@ -228,7 +228,7 @@ export class ActivityGroups {
   /** A tool card frame (every state change). Counted once, when it is done or has failed. */
   card(tool, deliverable = null) {
     if (!tool || !['done', 'error', 'denied'].includes(tool.state)) return;
-    if (tool.name === 'todo_write' || tool.name === 'mcp__strata-memory__memory_remember') return;
+    if (tool.name === 'todo_write' || tool.name === 'present' || tool.name === 'mcp__strata-memory__memory_remember') return;
     if ((tool.name === 'read' || tool.name === 'read_image') && /[/\\]chat-(?:uploads?|photos?|images?)[/\\]/i.test(String(tool.args?.file_path ?? tool.args?.path ?? ''))) return;
     if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
     this.seen.add(tool.id);

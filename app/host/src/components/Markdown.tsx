@@ -74,12 +74,18 @@ export function compactDirLabel(dir: string, maxLen = 28): string {
     if (lastTwo.length + 2 <= maxLen) return `…${sep}${lastTwo}`;
     return `…${sep}${parts.at(-1)}${sep}`;
 }
+function iconForFileBadge(badge: string): 'image' | 'model-file' | 'file' {
+    if (badge === 'IMG' || badge === 'SVG') return 'image';
+    if (badge === 'MDL') return 'model-file';
+    return 'file';
+}
 function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: string, title?: string, handlers?: FileClickHandlers): ReactNode {
     const cleanPath = stripFileLoc(rawPath || `${info.dir}${info.name}`);
     const shownDir = compactDirLabel(info.dir);
     const canOpenFolder = !!(info.dir && handlers?.onOpenFolder);
     const canOpenFile = !!handlers?.onOpenFile;
-    return (<code key={key} className="md-code md-code--file" data-badge={info.badge} title={title || (shownDir !== info.dir ? cleanPath : undefined)}>
+    return (<code key={key} className="md-code md-code--file" title={title || (shownDir !== info.dir ? cleanPath : undefined)}>
+      <Icon name={iconForFileBadge(info.badge)} size={13} className="md-file__icon"/>
       {info.dir ? (canOpenFolder
         ? <button type="button" className="md-file__dir md-file__dir--btn" title={`${tr("Show in folder")} (${info.dir})`} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{shownDir}</button>
         : <span className="md-file__dir" title={info.dir}>{shownDir}</span>) : null}
@@ -123,7 +129,7 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
                 const shown = parseInlineFileRef(link[1]) ?? { ...labelRef, dir: '', name: link[1] };
                 return renderFileSpan(shown, i, decoded, decoded, handlers);
             }
-            return <code key={i} className="md-code md-code--file" title={decoded}><span className="md-file__name">{link[1]}</span></code>;
+            return <code key={i} className="md-code md-code--file" title={decoded}><Icon name="file" size={13} className="md-file__icon"/><span className="md-file__name">{link[1]}</span></code>;
         }
         if (link && /^(https?:\/\/|mailto:|#)/i.test(link[2]))
             return <a key={i} href={link[2]} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink && /^https?:/i.test(link[2])) {
