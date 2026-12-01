@@ -779,6 +779,11 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
 //   * every block redoes the (tiny) rmsnorm with the identical code (256 threads, same reduction order) into shared memory; block 0 writes `cur` for the experts;
 //   * 8 rows of the gate matrix per block, one warp per row, all 20 weight float4 of a lane loaded up front (memory-level parallelism) and summed in the same order as gemv_f32_kernel;
 //   * the last block to finish (atomic counter, self-resetting) routes: group scores, top groups, top-8 by warp argmax rounds, weights.
+#if defined(STRATA_USE_HIP)
+#define L32_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // the data of other blocks, read after their fence
+#else
+#define L32_LDCG(p) __ldcg(p)
+#endif
 constexpr int RF_D = 2560, RF_E = 512, RF_KV = RF_D / 128;
 __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const float* __restrict__ gamma, float eps, float* cur, const float* __restrict__ gate_w,
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
@@ -847,7 +852,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
     __threadfence();
     // ---- the last block routes (alflb_kernel's arithmetic)
     for (int e = tid; e < RF_E; e += 256) {
-        const float z = __ldcg(rlog + e) + 0.0f;
+        const float z = L32_LDCG(rlog + e) + 0.0f;
         sig[e] = sigmoidf(z);
         sc[e] = sig[e] + sel_bias[e];
     }

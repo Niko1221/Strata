@@ -288,7 +288,7 @@ namespace {
 
 bool cpu_has_avx2_fma() {
 #ifdef L32V_X86
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return ok;
 #else
@@ -375,7 +375,7 @@ inline void micro_scalar(const float* A, int64_t lda, const float* panel, int kc
 }
 
 #ifdef L32V_X86
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
 #define L32V_AVX2 __attribute__((target("avx2,fma")))
 #else
 #define L32V_AVX2
