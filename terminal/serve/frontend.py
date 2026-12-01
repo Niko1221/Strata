@@ -2134,8 +2134,10 @@ class OutputParser:
     def _restore(self, snap: tuple) -> None:
         self.fence, self.line, self.ticks, self._prev_blank, self._indented = snap
 
-    def _reset_track(self) -> None:
-        self.fence, self.line, self.ticks = "", "", 0
+    def _reset_track(self, keep_fence: bool = False) -> None:
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        self.fence = self.fence if keep_fence else ""
+        self.line, self.ticks = "", 0
         self._prev_blank = self._indented = False
 
     def _in_code(self) -> bool:
@@ -2701,7 +2703,9 @@ class OutputParser:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead, self.after_think = "content", True, True
-                self._reset_track()                               # the answer's own text starts here
+                # the answer's own line and spans start here; a fence the thinking ended inside still holds it, so the
+                # answer's fence lines pair up as the model wrote them
+                self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")

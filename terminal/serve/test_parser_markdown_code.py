@@ -1,6 +1,7 @@
 """#4702 and #4703: a call quoted in a Markdown code form is text, not a call.  A four-backtick fence is closed only by a fence of
 at least four backticks (an inner ``` block stays inside it), and an indented (4-space) code block after a blank line is a quote.
 A call the model writes plainly, or indents inside a paragraph, is still a call.
+A code fence the thinking ends inside still holds the answer, so the answer's fence lines pair up as the model wrote them.
 
     python -m unittest serve.test_parser_markdown_code
 """
@@ -22,8 +23,11 @@ def qwen(name, **params):
     return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
 
 
-def parse(text, piece=0, recover=False):
-    p = OutputParser(thinking=False, tools=TOOLS, stream_tools=False, recover=recover, declared_only=True)
+END = "</" + "think>"
+
+
+def parse(text, piece=0, recover=False, thinking=False):
+    p = OutputParser(thinking=thinking, tools=TOOLS, stream_tools=False, recover=recover, declared_only=True)
     if piece:
         evs = []
         for i in range(0, len(text), piece):
@@ -36,10 +40,10 @@ def parse(text, piece=0, recover=False):
 
 
 class MarkdownCode(unittest.TestCase):
-    def each(self, text):
+    def each(self, text, thinking=False):
         for recover in (False, True):
             for piece in (0, 1, 7):
-                yield parse(text, piece, recover)
+                yield parse(text, piece, recover, thinking)
 
     def test_an_inner_fence_does_not_close_a_longer_one(self):
         text = ("Save this as docs/TOOLS.md:\n\n````markdown\n# Tool calls\n\nA call:\n\n```xml\n"
@@ -74,6 +78,21 @@ class MarkdownCode(unittest.TestCase):
         text = "Example:\n\n    x = 1\n\nNow the real one:\n\n" + qwen("read", path="a.txt")
         for calls, _ in self.each(text):
             self.assertEqual(calls, [("read", {"path": "a.txt"})])
+
+    def test_a_call_after_a_fence_the_thinking_ended_inside_is_a_call(self):
+        # the model ends its thinking inside a code block, closes it in its answer and calls: the answer's fence lines
+        # pair up as the model wrote them, so the call after the close is read
+        text = ("looking at the loop\n```python\nif t in self.stop_ids:\n" + END + "\n    break\n```\n\n"
+                "That is how it ends.\n\n" + qwen("read", path="a.txt"))
+        for calls, answer in self.each(text, thinking=True):
+            self.assertEqual(calls, [("read", {"path": "a.txt"})])
+            self.assertNotIn(qwen("read", path="a.txt"), answer)
+
+    def test_a_call_inside_a_fence_the_thinking_opened_stays_text(self):
+        # and a call written inside that block is still an example
+        text = "looking at it\n```\n" + qwen("read", path="a.txt") + "\n```\n" + END + "\n\nDone."
+        for calls, _ in self.each(text, thinking=True):
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
