@@ -397,8 +397,8 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   DFlash 2 fast path, the on-GPU candidate rows and a prefill chunk of 16384 (2048 with `--parallel 2` or more). It is the faster mode: answers differ slightly
   from the default, so it is off unless you ask. Without it an R9700 runs what 0.2.23 ran (`STRATA_INK_R9700=0` turns every R9700 kernel off,
   `STRATA_INK_R9700_EXACT=1` asks for the lossless form), with the candidate rows from two users up (`STRATA_INK_R9700_CAND=1` or `0` written out wins) and the 0.2.23 batched drafter step, and with a prompt step that
-  depends on memory: 8192 tokens for one user and 2048 for two to four (long prompts read about 1.7 times faster than in 0.2.23, same answers), 512 for five or more
-  users, and 512 at any user count when the free VRAM after start-up is under the big step's extra scratch (about 5.7 GiB at 8192, scaled down for 2048) plus 2 GiB.
+  as 0.2.23 had: 8192 tokens for one user (long prompts read about 1.7 times faster than in 0.2.23, same answers), 2048 for two to fifteen users, 512 for sixteen or more, and with
+  one user 512 when the free VRAM after start-up is under the big step's extra scratch (about 5.7 GiB) plus 2 GiB.
   The engine prints the chosen step once at start. `STRATA_INK_R9700_CHUNK=N` written out always wins over this rule. On any other card the flag prints one line and changes nothing. A request
   that samples (temperature above 0) always takes the exact full-vocabulary rows, and a prefill step whose scratch cannot be
   allocated is read again in smaller pieces. The switches are in [SETTINGS.md](SETTINGS.md).

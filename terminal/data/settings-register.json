@@ -14488,7 +14488,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 990,
+     "line": 991,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14521,7 +14521,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 997,
+     "line": 998,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14818,31 +14818,31 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8717,
+     "line": 8718,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8919,
+     "line": 8920,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9824,
+     "line": 9825,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11914,
+     "line": 11915,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12349,
+     "line": 12350,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14875,13 +14875,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3630,
+     "line": 3631,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3630,
+     "line": 3631,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15059,13 +15059,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 929,
+     "line": 930,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 929,
+     "line": 930,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15138,7 +15138,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1003,
+     "line": 1004,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15171,25 +15171,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3836,
+     "line": 3837,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3836,
+     "line": 3837,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7889,
+     "line": 7890,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7889,
+     "line": 7890,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15524,49 +15524,49 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3837,
+     "line": 3838,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3837,
+     "line": 3838,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5194,
+     "line": 5195,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5194,
+     "line": 5195,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11289,
+     "line": 11290,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11289,
+     "line": 11290,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 13025,
+     "line": 13026,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 13025,
+     "line": 13026,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17474,25 +17474,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3563,
+     "line": 3564,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3563,
+     "line": 3564,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4772,
+     "line": 4773,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4772,
+     "line": 4773,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17565,7 +17565,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1737,
+     "line": 1738,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17672,13 +17672,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3525,
+     "line": 3526,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5082,
+     "line": 5083,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17711,7 +17711,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14558,
+     "line": 14559,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17744,7 +17744,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8011,
+     "line": 8012,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17810,7 +17810,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3425,
+     "line": 3426,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17850,13 +17850,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3838,
+     "line": 3839,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3838,
+     "line": 3839,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -17901,7 +17901,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3422,
+     "line": 3423,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18039,7 +18039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14559,
+     "line": 14560,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18349,7 +18349,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 981,
+     "line": 982,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18429,7 +18429,7 @@
    "first_commit": "318ff6b8b0",
    "first_date": "2026-11-30",
    "since": null,
-   "last_commit": "ccefbe96ed",
+   "last_commit": "7f7055c96d",
    "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
@@ -18458,13 +18458,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1697,
+     "line": 1698,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1697,
+     "line": 1698,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18603,7 +18603,7 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 982,
+     "line": 983,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20255,11 +20255,11 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "ccefbe96ed",
+   "last_commit": "7f7055c96d",
    "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows from 2 slots up, prefill step 8192 for one slot, 2048 for 2 to 4, 512 for 5 and more or when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
+   "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows from 2 slots up, prefill step 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and 512 at one slot when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20304,7 +20304,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6548,
+     "line": 6549,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20337,7 +20337,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6544,
+     "line": 6545,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20403,7 +20403,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6552,
+     "line": 6553,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20436,7 +20436,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 850,
+     "line": 851,
      "backend": "hip",
      "fn": "env_set"
     },
@@ -20461,7 +20461,7 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "ccefbe96ed",
+   "last_commit": "7f7055c96d",
    "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
@@ -20477,13 +20477,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 846,
+     "line": 847,
      "backend": "hip",
      "fn": "env_set"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 882,
+     "line": 883,
      "backend": "hip",
      "fn": "env_set"
     },
@@ -20512,7 +20512,7 @@
    "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
-   "note": "Prefill chunk of the R9700 kernels. Default set: 8192 for one slot, 2048 for 2 to 4, 512 for 5 and more, and 512 whenever the free VRAM after start-up is under the big step's extra scratch (5.7 GiB at 8192, scaled) plus 2 GiB; the engine logs the choice once. Fast kernel set: 16384 for one slot, 2048 for 2 and more. A value written out always wins, up to 16384.",
+   "note": "Prefill chunk of the R9700 kernels. Default set (as 0.2.23): 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and at one slot 512 when the free VRAM after start-up is under the big step's extra scratch (5.7 GiB) plus 2 GiB; the engine logs the choice once. Fast kernel set: 16384 for one slot, 2048 for 2 and more. A value written out always wins, up to 16384.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20557,7 +20557,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4747,
+     "line": 4748,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20623,7 +20623,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4710,
+     "line": 4711,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20656,7 +20656,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4714,
+     "line": 4715,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20689,7 +20689,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4755,
+     "line": 4756,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20722,7 +20722,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4807,
+     "line": 4808,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20755,7 +20755,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4751,
+     "line": 4752,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20788,7 +20788,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4803,
+     "line": 4804,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21045,7 +21045,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3465,
+     "line": 3466,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21078,13 +21078,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14344,
+     "line": 14345,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14350,
+     "line": 14351,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21150,7 +21150,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8920,
+     "line": 8921,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21249,7 +21249,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7896,
+     "line": 7897,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21282,7 +21282,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2493,
+     "line": 2494,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21414,7 +21414,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3835,
+     "line": 3836,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21612,7 +21612,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1394,
+     "line": 1395,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21777,7 +21777,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11324,
+     "line": 11325,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -21843,7 +21843,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9825,
+     "line": 9826,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -21909,13 +21909,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9826,
+     "line": 9827,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12350,
+     "line": 12351,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -23825,7 +23825,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14334,
+     "line": 14335,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24095,7 +24095,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 958,
+     "line": 959,
      "backend": "hip",
      "fn": "getenv"
     }
