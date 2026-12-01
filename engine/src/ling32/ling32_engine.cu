@@ -246,7 +246,9 @@ struct Ling32Engine::StageCtx {
     int m_ms_n[10] = {};
     double prof_verify[10] = {}, prof_update[10] = {}, prof_draft[10] = {};   // STRATA_L32_MTP_PROF: GPU ms of verify + accept + rollback / the MTP update pass / the K draft steps, summed per verify length
     long prof_n[10] = {};
-    static constexpr int kCalSkip = 2, kCalNeed = 6;
+    int kCalSkip = 2, kCalNeed = 6;   // samples skipped / needed per verify length; fewer under a tier store (the calibration there costs seconds per sample)
+    double m_plain_ms = 0;            // a plain decode step (forward() of one token, with the lookahead prefetch), measured on the synthetic request; 0: not measured
+    bool plain_enabled = true;        // STRATA_L32_MTP_PLAIN=0 switches the plain path off
     void mtp_cycle_time(int N, int Knext, double ms) {
         if (N < 1 || N > 9 || N - 1 != Knext || m_ms_n[N] >= kCalNeed) return;   // the table is frozen once complete: K decisions (and so seeded sampling) do not depend on later timings
         const int n = m_ms_n[N]++;
@@ -268,7 +270,7 @@ struct Ling32Engine::StageCtx {
                 if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
         const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
         const double dctx = std::max(0, E.pos_ - m_cal_ctx);   // positions beyond the calibration context
-        const double base1 = cal ? m_ms[1] + m_slope[1] * dctx : 1.0;
+        const double base1 = cal ? (m_plain_ms > 0 ? m_plain_ms : m_ms[1]) + m_slope[1] * dctx : 1.0;   // what K = 0 really costs: a plain step (with prefetch) when it was measured
         double best = 1.0, prod = 1.0, toks = 1.0, cost1 = 1.0;
         int bk = 0;
         for (int K = 1; K <= sB; ++K) {
@@ -284,6 +286,19 @@ struct Ling32Engine::StageCtx {
             if (++m_probe >= every) { m_probe = 0; return 1; }
         } else m_probe = 0;
         return bk;
+    }
+    // true when the calibrated model, started from the priors of a request, says no K >= 1 beats a plain decode step: the request then runs plain
+    bool mtp_plain_wins() const {
+        if (!plain_enabled || m_plain_ms <= 0 || !sp.adaptive || sp.temp > 0.0f || m_force_k >= 0) return false;
+        if (!(sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0)) return false;
+        double prod = 1.0, toks = 1.0;
+        const float prior[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.30f, 0.30f, 0.30f, 0.30f, 0.30f};
+        for (int K = 1; K <= sB; ++K) {
+            prod *= prior[K - 1];
+            toks += prod;
+            if (m_ms[K + 1] > 0 && toks / (m_ms[K + 1] / m_plain_ms) > 1.0) return false;
+        }
+        return true;
     }
     void mtp_update(int drafted, int accepted) {
         for (int j = 0; j < drafted && j <= accepted; ++j) m_alpha[j] = 0.92f * m_alpha[j] + 0.08f * (accepted > j ? 1.0f : 0.0f);
@@ -1258,6 +1273,7 @@ void Ling32Engine::spec_shutdown() {
         if (it->first >= (1L << 40)) { cudaGraphExecDestroy(it->second); it = I.graphs.erase(it); } else ++it;
     }
     for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
+    plain_on_ = false;
     I.spec.destroy();
     I.mtp_free();
     auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
@@ -1289,6 +1305,11 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         if (!I.spec.init(*m_, q, I.st, err) || !I.mtp_alloc(err)) return false;
         I.mtp_on = true;
         for (int j = 0; j < 10; ++j) { I.m_ms[j] = 0; I.m_ms_n[j] = 0; }
+        I.m_plain_ms = 0;
+        { const char* e = std::getenv("STRATA_L32_MTP_PLAIN"); I.plain_enabled = !(e && e[0] == '0'); }
+        if (provider_) { I.kCalSkip = 1; I.kCalNeed = 3; }   // tier store: every sample is a streamed cycle; 2 steady samples per verify length are enough to tell the lengths apart
+        else { I.kCalSkip = 2; I.kCalNeed = 6; }
+        plain_on_ = false;
         for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
         I.m_probe = 0;
         spec_on_ = true;
@@ -1314,7 +1335,8 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     // every request starts the K controller from the same priors: seeded sampling must not depend on the requests before it
     for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
     I.m_probe = 0;
-    I.upd_hook = true;
+    plain_on_ = I.mtp_plain_wins();
+    I.upd_hook = !plain_on_;
     int last_n = 0;
     // a checkpoint of the KDA state 16 tokens before the prompt end: the next request of a chat is the re-rendered conversation, which usually diverges from the shown tokens in the last template tokens of
     // this prompt, so it can still resume at the checkpoint (restore + spec_start(resume_from))
@@ -1326,12 +1348,22 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
         const bool last = t0 + nn >= n;
         I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
         last_n = nn;
-        if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
+        if (!forward(prompt + t0, nn, last ? 1 : 0, (plain_on_ && last) ? &plain_lg_ : nullptr, err)) { I.upd_hook = false; return false; }
         t0 += nn;
     }
     if (cp < 0 && resume_from == 0) ckpt_pos_ = -1;   // a resumed short suffix keeps the older checkpoint (still a prefix of this conversation)
     I.upd_hook = false;
     I.mtp_next_tok = -1;
+    if (plain_on_) {   // plain request: the first token from the host logits, exactly as a run without MTP; nothing of the speculative state is touched
+        const int V = c.V;
+        first_token = static_cast<int>(std::max_element(plain_lg_.begin(), plain_lg_.begin() + V) - plain_lg_.begin());
+        plain_tok_ = first_token;
+        I.h_dnext = 0;
+        I.last_N = 1;
+        I.last_a = 0;
+        sstats_.first_tokens++;
+        return true;
+    }
     gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
     gpu::spec_first(I.spec.cfg_dev(), I.spec.state(), I.tv, I.ti, I.Kt, I.ids, I.st);
     // the last prompt row gets its MTP cache row now that its next token (the first generated one, ids[0]) exists; then the chain starts from it
@@ -1391,9 +1423,32 @@ void Ling32Engine::StageCtx::enqueue_cycle(int N, int K) {
     cudaMemcpyAsync(h_out, spec.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
 }
 
+bool Ling32Engine::plain_cycle(std::vector<int>& committed, std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    if (opt.max_ctx - pos_ < 1) { err = "context full"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    int tok = plain_tok_;
+    if (!forward(&tok, 1, 1, &plain_lg_, err)) return false;
+    const int V = m_->cfg.V;
+    const int best = static_cast<int>(std::max_element(plain_lg_.begin(), plain_lg_.begin() + V) - plain_lg_.begin());
+    committed.assign(1, best);
+    plain_tok_ = best;
+    I.last_N = 1;
+    I.last_a = 0;
+    I.h_dnext = 0;
+    sstats_.cycles++;
+    sstats_.committed += 1;
+    sstats_.pos_hit[0]++;
+    sstats_.k_used[0]++;
+    last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    sstats_.verify_ms += last_forward_ms;
+    return true;
+}
+
 bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     StageCtx& I = *p_->stages.front();
     if (!spec_on_) { err = "spec_init first"; return false; }
+    if (plain_on_) return plain_cycle(committed, err);
     int N = std::min(I.h_dnext + 1, I.sB + 1);
     N = std::min(N, opt.max_ctx - pos_);
     if (N < 1) { err = "context full"; return false; }
@@ -1464,6 +1519,30 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     return true;
 }
 
+bool Ling32Engine::plain_measure(std::string& err) {
+    StageCtx& I = *p_->stages.front();
+    if (!I.plain_enabled) return true;
+    const int V = m_->cfg.V;
+    std::vector<int> prompt(40);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + static_cast<int>((i * 2654435761u) % 20000u);
+    reset();
+    if (static_cast<int>(prompt.size()) > I.Nmax) return true;
+    if (!forward(prompt.data(), static_cast<int>(prompt.size()), 1, &plain_lg_, err)) return false;
+    int tok = static_cast<int>(std::max_element(plain_lg_.begin(), plain_lg_.begin() + V) - plain_lg_.begin());
+    std::vector<double> ms;
+    for (int i = 0; i < 14; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!forward(&tok, 1, 1, &plain_lg_, err)) return false;
+        const double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        tok = static_cast<int>(std::max_element(plain_lg_.begin(), plain_lg_.begin() + V) - plain_lg_.begin());
+        if (i >= 6) ms.push_back(d);   // the first steps load the graph / the pool
+    }
+    std::sort(ms.begin(), ms.end());
+    I.m_plain_ms = ms[ms.size() / 2];
+    reset();
+    return true;
+}
+
 bool Ling32Engine::spec_calibrate(std::string& err) {
     if (!spec_on_ || !p_ || !p_->stages.front()->mtp_on) return true;
     StageCtx& I = *p_->stages.front();
@@ -1475,15 +1554,16 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
         I.m_force_k = K;
         int first = 0;
         bool ok = spec_start(prompt.data(), static_cast<int>(prompt.size()), chunk, first, err);
-        for (int it = 0; ok && it < 24 && I.m_ms_n[K + 1] < StageCtx::kCalNeed; ++it) ok = spec_cycle(com, err);
+        for (int it = 0; ok && it < 24 && I.m_ms_n[K + 1] < I.kCalNeed; ++it) ok = spec_cycle(com, err);
         if (!ok) { I.m_force_k = -1; return false; }
     }
     I.m_force_k = -1;
+    if (!plain_measure(err)) return false;
     // the growth of a verify with the context: N rows at a small and at a large position (zeroed caches: cost only), ms per cached position
     for (int n = 0; n < 10; ++n) I.m_slope[n] = 0.0;
     I.m_cal_ctx = 64;
     const int c1 = 128, c2 = std::min(opt.max_ctx - 64, 32768);
-    if (I.sp.mtp_calibrate && c2 >= 4096) {
+    if (I.sp.mtp_calibrate && c2 >= 4096 && !provider_) {   // (under a tier store a decode step does not grow with the context: measured flat from 4K to 16K, and 32K-token fake contexts cost seconds)
         std::vector<int> ids(16, 1000);
         auto time_n = [&](int N, int ctx, double& ms) {
             double best = 1e30;
@@ -1535,6 +1615,7 @@ std::string Ling32Engine::mtp_controller_report() const {
     char b[400];
     std::string s = "MTP controller: slot acceptance EMA";
     for (int j = 0; j < I.sB; ++j) { std::snprintf(b, sizeof b, " %.2f", I.m_alpha[j]); s += b; }
+    if (I.m_plain_ms > 0) { std::snprintf(b, sizeof b, "; plain decode step %.1f ms%s", I.m_plain_ms, I.mtp_plain_wins() ? " (requests run plain: no K >= 1 beats it)" : ""); s += b; }
     s += "; steady cycle ms by verify rows";
     for (int n = 1; n <= I.sB + 1; ++n) { std::snprintf(b, sizeof b, " %d:%.1f(%d)", n, I.m_ms[n], I.m_ms_n[n]); s += b; }
     for (int n = 1; n <= I.sB + 1; ++n)
