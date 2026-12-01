@@ -270,7 +270,7 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
     int dev = 0;
     cudaGetDevice(&dev);
-    if (!(attr_done.load() & (1u << dev))) { cudaFuncSetAttribute(moe_tc_kernel<DN, MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMoeSmem)); attr_done.fetch_or(1u << dev); }
+    if (!(attr_done.load() & (1u << dev))) { set_dyn_smem(moe_tc_kernel<DN, MODE>, kMoeSmem, 0, "moe_tc_kernel"); attr_done.fetch_or(1u << dev); }
     moe_tc_kernel<DN, MODE><<<dim3((rows + kTm - 1) / kTm, tiles_for(w, P)), 128, kMoeSmem, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out);
 #endif
 }
