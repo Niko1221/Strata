@@ -18,6 +18,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace own = strata::hy4_flash::own;
@@ -438,6 +439,10 @@ void test_mmvq_all() {
                 test_mmvq_case(type, K, n_out, 17, 6000 + cases);
                 cases += 2;
             }
+        // narrow Q8_0 shapes: split over 2 warps a row (n_out <= 1024, K >= 2048) and the neighbours that are not
+        if (type == own::kTypeQ8_0)
+            for (const auto sh : {std::pair<int, int>{3072, 576}, {3072, 575}, {3072, 1024}, {3072, 1025}, {2048, 1024}, {2048, 33}, {1536, 576}, {3072, 128}, {8192, 16}, {4096, 1}})
+                for (int ncols : {1, 2, 3, 4, 8, 16}) { test_mmvq_case(type, sh.first, sh.second, ncols, 7500 + sh.second + ncols); ++cases; }
         // wide matrices (the Hy4 widths): big n_out only with the cheaper K
         for (int ncols : {1, 4}) {
             test_mmvq_case(type, 1536, 16384, ncols, 7000 + ncols);
@@ -449,9 +454,9 @@ void test_mmvq_all() {
 }
 
 /// Grouped family on a stack of `slots` matrices.
-void test_grouped(int type) {
+void test_grouped(int type, int K = 1536, int n_out = 48, int slots = 24) {
     const int f0 = g_fail;
-    const int K = 1536, n_out = 48, slots = 24, n_group_max = 64;
+    const int n_group_max = 64;
     const size_t wstride = row_bytes(type, K) * n_out, xrow = own::act_size(K, 1);
     const auto w = make_weights(type, K, n_out * slots, 777 + type);
     const auto w2 = make_weights(type, K, n_out * slots, 888 + type);
@@ -574,7 +579,7 @@ void test_grouped(int type) {
     // grouped_multi: group g applies matrix g (or ids) to ncols columns
     for (int ncols : {1, 2, 3, 5, 8, 9, 16}) {
         const int n_group = std::min(6, 64 / ncols);
-        std::vector<int32_t> ids = {3, 0, -1, 5, 5, 23};
+        std::vector<int32_t> ids = {3, 0, -1, 5, 5, slots - 1};
         Dev di(ids.size() * 4), y1((size_t) n_group * ncols * n_out * 4);
         di.put(ids);
         y1.fill(0x42);
@@ -599,7 +604,7 @@ void test_grouped(int type) {
     CHECK(!own::mmvq_grouped_multi(type, dw.p, wstride, img.p, xrow, nullptr, K, n_out, 1, 17, g_stream, nullptr), "grouped_multi must decline ncols 17");
     // mmvq_pair == two mmvq
     for (int ncols : {1, 2, 4, 8, 9}) {
-        const int Kp = 1536;
+        const int Kp = K;
         Dev y1(n_out * ncols * 4), y2(n_out * ncols * 4), r1(n_out * ncols * 4), r2(n_out * ncols * 4);
         CHECK(own::mmvq_pair(type, dw.p, dw2.p, img.p, y1.as<float>(), y2.as<float>(), Kp, n_out, ncols, g_stream), "mmvq_pair refused");
         own::mmvq_set_rows_per_warp(1);
@@ -854,6 +859,7 @@ int main(int argc, char** argv) {
         set_ov(ov);
         std::printf("-- rows a warp forced to %d (0 = automatic)\n", ov);
         for (int type : {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0}) test_grouped(type);
+        test_grouped(own::kTypeQ8_0, 3072, 576, 8);   // a split shape through every grouped variant
     }
     set_ov(0);
     test_swiglu();

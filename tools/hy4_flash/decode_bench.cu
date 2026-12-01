@@ -259,6 +259,24 @@ void section_variants() {
     }
 }
 
+/// Narrow Q8_0 shapes (few rows, long K), old vs new at 1..16 columns
+void section_narrow() {
+    struct C { const char* name; int K, n_out; };
+    const C cs[] = {{"Q8_0 3072 -> 576 (kv_a)", 3072, 576}, {"Q8_0 3072 -> 128", 3072, 128}, {"Q8_0 3072 -> 1024", 3072, 1024},
+                    {"Q8_0 2048 -> 1024", 2048, 1024}, {"Q8_0 8192 -> 256", 8192, 256}};
+    for (const C& c : cs) {
+        const size_t wb = rb(own::kTypeQ8_0, c.K) * c.n_out;
+        Stack st(wb, own::kTypeQ8_0, 5);
+        Imgs im(c.K, 16);
+        Dev y((size_t) c.n_out * 16 * 4);
+            for (int ncols : {1, 2, 4, 8, 16}) {
+                const double mn = time_ms([&](int i) { own::mmvq(own::kTypeQ8_0, st.at(i), im.nu.p, (float*) y.p, c.K, c.n_out, ncols, S); });
+                const double mo = time_ms([&](int i) { old_mmvq(own::kTypeQ8_0, st.at(i), im, (float*) y.p, c.K, c.n_out, ncols); });
+                report(std::string(c.name) + " ncols " + std::to_string(ncols), mn, mo, (double) wb);
+            }
+    }
+}
+
 void section_bf16() {
     const int K = 3072, n_out = 120832;
     Dev w((size_t) K * n_out * 2), x((size_t) K * 16 * 4), y((size_t) n_out * 16 * 4);
@@ -284,6 +302,7 @@ int main(int argc, char** argv) {
     if (sec == "all" || sec == "heads") section_heads();
     if (sec == "all" || sec == "windows") section_windows();
     if (sec == "all" || sec == "variants") section_variants();
+    if (sec == "all" || sec == "narrow") section_narrow();
     if (sec == "all" || sec == "bf16") section_bf16();
     ck(cudaStreamDestroy(S));
     return 0;
