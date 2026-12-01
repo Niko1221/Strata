@@ -301,6 +301,7 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
+    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
     mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
@@ -599,7 +600,7 @@ struct Engine {
         const bool last = !has_next;
         if (allow_grouped && moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
             const std::string sfx = fmt("%d_%d", moe_tm, mm_terms >= 2 ? 2 : 1);
-            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64)}, 1, 1, 1, 512);
+            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64), I(moe_g)}, 1, 1, 1, 512);
             t.add_ind("moe_gather", {B(R(fa)), B(R(m_srt)), B(R(m_xh)), B(R(m_xl))}, R(m_meta, 9 * 4), 256);
             t.add_ind("moe_mm_gu_" + sfx, {B(R(sec4b)), B(R(descb)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles)), I(base)}, R(m_meta, 3 * 4), 128);
             t.add_ind("moe_act_rows", {B(R(sec4b)), B(R(descb)), B(R(m_rowexp)), B(R(m_srt)), B(R(m_gu)), B(R(m_ah)), B(R(m_al)), I(base), Fl(limR)}, R(m_meta, 9 * 4), (c.I_moe / 128) * 32);
@@ -799,6 +800,7 @@ struct Opts {
     bool warm = false;
     int spec_k = 0;   // 0: adaptive (1..3 per cycle)
     int cmp_n = 0;
+    int moe_g = 2;
     int mm_min = 32, mm_terms = 2, moe_mm_min = 32, moe_tm = 16, mla_kc = 256, trace_pos = -1;
     bool mm_shared = true;
     int mm_tm128 = 1 << 30;
@@ -995,6 +997,7 @@ int main(int argc, char** argv) {
         else if (a == "--mm-terms") o.mm_terms = std::atoi(nx().c_str());
         else if (a == "--moe-mm-min") o.moe_mm_min = std::atoi(nx().c_str());
         else if (a == "--moe-tm") o.moe_tm = std::atoi(nx().c_str());
+        else if (a == "--moe-g") o.moe_g = std::atoi(nx().c_str());
         else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--no-mm-shared") o.mm_shared = false;
         else if (a == "--no-mla-mma") o.mla_mma = false;
@@ -1127,7 +1130,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = o.moe_g; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());

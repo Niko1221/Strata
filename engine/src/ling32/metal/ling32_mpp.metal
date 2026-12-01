@@ -66,6 +66,65 @@ static inline void mm_body(device const uchar* W, int nrows, device const half* 
     acc.store(tC.slice(n0, row0));
 }
 
+// mm_body for a group of up to two TM-row tiles (rows row0 .. row0 + TM and row0 + TM .. row0 + 2 TM, n2 = 1 or 2 of them, uniform in the threadgroup) of ONE weight tile: the decoded weights
+// of every K step serve both tiles (the grouped experts are decode-bound at TM = 16)
+template <int CODE, int TM, int TN, int SG, int TERMS>
+static inline void mm_body_g(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n2, int n0, ushort tid,
+                             threadgroup half* wi, threadgroup float* effs) {
+    constexpr int TK = 64, NTH = SG * 32, TPR = NTH / TN, WPT = TK / TPR;
+    constexpr int SBB = sb_ct_(CODE);
+    constexpr float QC = CODE == 8 ? 0.0f : CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f;
+    constexpr float ESC = CODE == 8 ? 1.0f : 0.5f;
+    const int nsb = K >> 8;
+    const int r = int(tid) / TPR, kq = (int(tid) % TPR) * WPT;
+    const bool rvalid = n0 + r < nrows;
+    device const uchar* wrow = W + (ulong)(rvalid ? n0 + r : 0) * nsb * SBB;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tH((device half*)xh, dextents<int32_t, 2>(K, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tL((device half*)xl, dextents<int32_t, 2>(K, 1 << 30));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(wi, dextents<int32_t, 2>(TK, TN));
+    auto tA0 = tH.template slice<TK, TM>(0, row0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    auto acc2 = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    auto tmp = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW), float>();
+    const uint16_t cap = acc.get_capacity();
+    int colof[TM * TN / NTH];
+    for (uint16_t i = 0; i < cap; ++i) { acc[i] = 0.0f; acc2[i] = 0.0f; colof[i] = acc.is_valid_element(i) ? int(acc.get_multidimensional_index(i)[0]) : 0; }
+    for (int ks = 0; ks < K / TK; ++ks) {
+        {
+            device const uchar* blk = wrow + (ks >> 2) * SBB;
+            const int g = ks & 3;
+            if (kq == 0) effs[r] = rvalid ? sk_eff(blk, g) * ESC : 0.0f;
+            for (int e = 0; e < WPT; e += 8) {
+                float q[8];
+                sk_load8_raw<CODE>(blk + 6, g * 64 + kq + e, q);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) wi[r * TK + kq + e + j] = half(CODE == 8 ? q[j] : 2.0f * q[j] - QC);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint16_t i = 0; i < cap; ++i) tmp[i] = 0.0f;
+        {
+            auto tA = tH.template slice<TK, TM>(ks * TK, row0);
+            op.run(tA, tW, tmp);
+            if (TERMS >= 2) { auto tAl = tL.template slice<TK, TM>(ks * TK, row0); op.run(tAl, tW, tmp); }
+        }
+        for (uint16_t i = 0; i < cap; ++i) acc[i] += tmp[i] * effs[colof[i]];
+        if (n2 > 1) {
+            for (uint16_t i = 0; i < cap; ++i) tmp[i] = 0.0f;
+            auto tA = tH.template slice<TK, TM>(ks * TK, row0 + TM);
+            op.run(tA, tW, tmp);
+            if (TERMS >= 2) { auto tAl = tL.template slice<TK, TM>(ks * TK, row0 + TM); op.run(tAl, tW, tmp); }
+            for (uint16_t i = 0; i < cap; ++i) acc2[i] += tmp[i] * effs[colof[i]];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(ldc, 1 << 30));
+    acc.store(tC.slice(n0, row0));
+    if (n2 > 1) acc2.store(tC.slice(n0, row0 + TM));
+}
+
 // decode the 64-wide K step ks of the weight tile into wi (TN x 64 halves) and its group scales into effs
 template <int CODE, int TN, int NTH>
 static inline void mm_decode_(device const uchar* wrow, int ks, bool rvalid, int r, int kq, threadgroup half* wi, threadgroup float* effs) {
@@ -152,7 +211,7 @@ MMD(4, 1) MMD(4, 2) MMD(5, 1) MMD(5, 2) MMD(6, 1) MMD(6, 2) MMD(8, 1) MMD(8, 2)
 //   srt_pair [row] = pair (or -1), pos [pair] = its row, row_exp [row] = expert, tiles [tile] = (expert, row0), meta: [0..2] = indirect grid of the row kernels (prows, 1, 1) as threadgroups
 //   of 256 rows... (see below), [3..5] = grid (1, ntiles, 1) for 1 column tile (the host sets x), [8] = ntiles, [9] = prows
 kernel void moe_plan(device const int* idx [[buffer(0)]], constant int& P [[buffer(1)]], constant int& TMr [[buffer(2)]], device int* srt_pair [[buffer(3)]], device int* pos [[buffer(4)]],
-                     device int* row_exp [[buffer(5)]], device int2* tiles [[buffer(6)]], device uint* meta [[buffer(7)]], constant int& gx_gu [[buffer(8)]], constant int& gx_dn [[buffer(9)]],
+                     device int* row_exp [[buffer(5)]], device int2* tiles [[buffer(6)]], device uint* meta [[buffer(7)]], constant int& gx_gu [[buffer(8)]], constant int& gx_dn [[buffer(9)]], constant int& G [[buffer(10)]],
                      uint t [[thread_index_in_threadgroup]]) {
     threadgroup atomic_int cnt[512];
     threadgroup atomic_int fill[512];
@@ -162,9 +221,9 @@ kernel void moe_plan(device const int* idx [[buffer(0)]], constant int& P [[buff
     for (int i = int(t); i < P; i += 512) atomic_fetch_add_explicit(&cnt[idx[i]], 1, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int cv = atomic_load_explicit(&cnt[t], memory_order_relaxed);
-    const int nt = (cv + TMr - 1) / TMr, rows = nt * TMr;
+    const int nt = (cv + TMr - 1) / TMr, rows = nt * TMr, ng = (nt + G - 1) / G;   // ng groups of up to G tiles (G = 1 or 2) share one threadgroup
     sr[t] = rows;
-    st[t] = nt;
+    st[t] = ng;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int d = 1; d < 512; d <<= 1) {
         int a = 0, b = 0;
@@ -174,7 +233,7 @@ kernel void moe_plan(device const int* idx [[buffer(0)]], constant int& P [[buff
         st[t] += b;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    const int roff = sr[t] - rows, toff = st[t] - nt;
+    const int roff = sr[t] - rows, toff = st[t] - ng;
     if (t == 511) {
         meta[0] = (uint(sr[t]) + 255u) / 256u; meta[1] = 1; meta[2] = 1;          // row kernels: 256 rows per threadgroup (not used: they run one row per threadgroup below)
         meta[3] = uint(gx_gu); meta[4] = uint(st[t]); meta[5] = 1;                // gate/up matmul grid
@@ -182,7 +241,7 @@ kernel void moe_plan(device const int* idx [[buffer(0)]], constant int& P [[buff
         meta[9] = uint(sr[t]); meta[10] = 1; meta[11] = 1;                        // one threadgroup per sorted row
         meta[12] = uint(st[t]); meta[13] = uint(sr[t]);
     }
-    for (int j = 0; j < nt; ++j) tiles[toff + j] = int2(int(t), roff + j * TMr);
+    for (int j = 0; j < ng; ++j) tiles[toff + j] = int2(int(t), (roff + j * G * TMr) | ((min(G, nt - j * G) - 1) << 28));   // row0 and (tiles in the group - 1) << 28
     for (int r = 0; r < rows; ++r) { srt_pair[roff + r] = -1; row_exp[roff + r] = int(t); }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     sr[t] = roff;
@@ -208,9 +267,9 @@ kernel void moe_gather(device const float* fa [[buffer(0)]], device const int* s
 }
 
 template <int CODE, int TM, int SG, int TERMS>
-static inline void moe_mm_tile(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n0, ushort tid,
+static inline void moe_mm_tile(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n2, int n0, ushort tid,
                                threadgroup half* wi, threadgroup float* effs) {
-    mm_body<CODE, TM, 64, SG, TERMS>(W, nrows, xh, xl, C, ldc, K, row0, n0, tid, wi, effs);
+    mm_body_g<CODE, TM, 64, SG, TERMS>(W, nrows, xh, xl, C, ldc, K, row0, n2, n0, tid, wi, effs);
 }
 
 // gate / up: GU[row][2I] = XS[row] . Wgu(e)^T.  grid (2I / 64, ntiles) (indirect meta[3..5]), 128 threads
@@ -225,10 +284,10 @@ kernel void moe_mm_gu(device const uchar* sec4 [[buffer(0)]], device const Exper
     device const uchar* W = sec4 + ed.off + 2 * L32_I;
     const int n0 = int(tg.x) * 64;
     switch (ed.gu_code) {
-        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
-        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
-        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
-        default: moe_mm_tile<8, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
+        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        default: moe_mm_tile<8, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
     }
 }
 // down: YE[row][D] = ACT[row] . Wdn(e)^T.  grid (D / 64, ntiles) (indirect meta[6..8])
@@ -243,10 +302,10 @@ kernel void moe_mm_dn(device const uchar* sec4 [[buffer(0)]], device const Exper
     device const uchar* W = sec4 + ed.off + ed.dn_off;
     const int n0 = int(tg.x) * 64;
     switch (ed.dn_code) {
-        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
-        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
-        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
-        default: moe_mm_tile<8, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
+        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
+        default: moe_mm_tile<8, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y & 0x0fffffff, (tl.y >> 28) + 1, n0, tid, wi, effs); break;
     }
 }
 #define MOEMM(TM, T) template [[host_name("moe_mm_gu_" #TM "_" #T)]] kernel decltype(moe_mm_gu<TM, T>) moe_mm_gu<TM, T>; \
