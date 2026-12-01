@@ -53,7 +53,7 @@ target_include_directories(ling32_core PUBLIC ${engine_root}/include ${_zstd_inc
 target_link_libraries(ling32_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ling32_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/ling32_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
 endif()
 
 add_executable(strata-ling32 ling32_main.cpp)

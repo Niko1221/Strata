@@ -164,6 +164,7 @@ struct RunOpts {
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
+    int tier_pool = -1;                 // --tier-pool on|off|auto: one preloaded LRU pool on the card instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
     bool turbo_ssd = false, prefetch = true, miss_stage = true, miss_explicit = false, plan_table = false, plan_only = false;   // miss_stage: misses are DMA-copied into a card slot (measured 3x faster than reading them in place)
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
@@ -304,6 +305,8 @@ TierRequestOpts make_request(const RunOpts& o) {
     rq.prefetch = o.prefetch;
     rq.prefetch_width = o.prefetch_width;
     rq.io_qd = o.io_qd;
+    rq.pool = o.tier_pool;
+    if (!o.mtp_file.empty()) { std::error_code ec; const auto sz = std::filesystem::file_size(o.mtp_file, ec); if (!ec) rq.mtp_bytes = static_cast<uint64_t>(sz); }
     return rq;
 }
 
@@ -344,7 +347,7 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.lookahead_k = plan.mode == TierMode::A ? 0 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
         if (o.prefetch_width < 0) plan.prefetch_width = 4;
-        if (o.force_dyn >= 0) plan.dyn_slots = o.force_dyn;
+        if (o.force_dyn >= 0) { plan.dyn_slots = o.force_dyn; plan.dyn_big = 0; plan.slot_small = 0; }
         else if (plan.dyn_slots < 24) plan.dyn_slots = 24;
         plan.slot_bytes = rt.max_slab;
         plan.dyn_bytes = static_cast<uint64_t>(plan.dyn_slots) * rt.max_slab;
@@ -1403,6 +1406,7 @@ int main(int argc, char** argv) {
         else if (a == "--turbo-ssd") o.turbo_ssd = true;
         else if (a == "--turbo-ssd-threshold") o.turbo_threshold = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prefetch") o.prefetch = nx() != "off";
+        else if (a == "--tier-pool") { const std::string v = nx(); o.tier_pool = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--prefetch-width") o.prefetch_width = std::atoi(nx().c_str());
         else if (a == "--prefill-prefetch") o.prefill_budget = std::atoi(nx().c_str());
         else if (a == "--io-qd") o.io_qd = std::atoi(nx().c_str());
