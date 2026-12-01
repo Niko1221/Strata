@@ -621,6 +621,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     accd[t] += kE_s[t * LD + d] * sd;
                     O[t] += qE_s[t * LD + d] * sd;
                 }
+                if ((d & 7) == 7) asm volatile("" ::: "memory");   // keep the shared-memory loads next to their FMAs (the compiler hoists all of them and spills)
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
@@ -638,6 +639,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     accd[t] += kE_s[t * LD + HH + d] * sd;
                     O[t] += qE_s[t * LD + HH + d] * sd;
                 }
+                if ((d & 7) == 7) asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -687,6 +689,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
             for (int i = 0; i < CH; ++i)
                 if (i < c) acc += k_s[i * LD + d] * Ush[i * HD + v];
             s[j] = acc;
+            if ((j & 7) == 7) asm volatile("" ::: "memory");
         }
         __syncthreads();
     }
