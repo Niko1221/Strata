@@ -175,7 +175,10 @@ struct RunOpts {
     std::string vision_dump; // --vision-dump FILE: the picture embeddings (float32 [rows][2560], all pictures) are written there
     std::string mm_runs;     // --mm-runs FILE: many prompts (with or without pictures) in one process, see run_mm_batch
     // speculative decoding with the DFly drafter
-    bool spec = false;                  // --spec dfly
+    bool spec = false;                  // --spec dfly / --spec mtp
+    bool spec_mtp = false;              // --spec mtp: the MTP layer of the sidecar (--mtp FILE) drafts
+    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata
+    bool spec_block_set = false;
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
     float spec_cut = 0.0f;              // --spec-cut F: D-cut threshold on the confidence product (0 = verify the whole block)
     int spec_ctx = 96;                  // --spec-ctx N: conditioning rows the drafter attends to (0 = all)
@@ -614,7 +617,7 @@ int cmd_run(const RunOpts& o) {
     lo.verify_upload = false;
     lo.map_experts = o.map_experts;
     lo.lock_mapped = o.lock_mapped;
-    lo.load_dfly = o.spec;
+    lo.load_dfly = o.spec && !o.spec_mtp;
     lo.device = o.device;
     lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(o.chunk) * 157184 * 4 + (700ull << 20);
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
@@ -622,6 +625,8 @@ int cmd_run(const RunOpts& o) {
     const double t0 = now_s();
     if (!M.load(f, lo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("%s\n", M.report().c_str());
+    if (!o.mtp_file.empty() && !M.load_mtp(o.mtp_file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    if (o.spec_mtp && !M.mtp.loaded) { std::fprintf(stderr, "strata-ling32: --spec mtp needs --mtp FILE (the Ling-3.2-Air-MTP.strata sidecar)\n"); return 2; }
     std::unique_ptr<ExpertStore> store;
     if (tiered) {
         StoreOptions so;
@@ -689,7 +694,7 @@ int cmd_run(const RunOpts& o) {
     auto spec_params = [&](const std::string& entry, std::string& label) {
         SpecParams sp;
         sp.temp = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse;
+        sp.block = o.spec_block; sp.cut = o.spec_cut; sp.ctx_window = o.spec_ctx; sp.rerank = o.spec_rerank; sp.tap_after = o.spec_tap; sp.adaptive = o.spec_adaptive; sp.tc = o.spec_tc; sp.q8 = o.spec_q8; sp.split = o.spec_split; sp.fuse = o.spec_fuse; sp.mtp = o.spec_mtp; if (o.spec_mtp && !o.spec_block_set) sp.block = 4;
         if (tiered) { sp.tier = plan.mode == TierMode::B ? 1 : 2; sp.experts_per_layer = plan.vram_ranks; sp.turbo_ssd = plan.turbo_ssd; }   // the controller's tier-aware bypass
         std::stringstream es(entry);
         std::string kv;
@@ -716,7 +721,8 @@ int cmd_run(const RunOpts& o) {
     };
     auto init_spec = [&](const SpecParams& sp) -> bool {
         if (!E.spec_init(sp, err)) { std::fprintf(stderr, "strata-ling32: spec: %s\n", err.c_str()); return false; }
-        std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
+        if (sp.mtp) std::printf("speculative decoding: MTP (%s), K_max %d%s; greedy %s\n", M.mtp.build.c_str(), sp.block, sp.adaptive ? ", adaptive K" : ", fixed K", sp.temp <= 0 ? "yes" : "no");
+        else std::printf("speculative decoding: DFly block %d, cut %.2f, drafter window %d, rerank %d, taps %s the layer; greedy %s\n", sp.block, sp.cut, sp.ctx_window, sp.rerank ? 1 : 0,
                     sp.tap_after ? "after" : "before", sp.temp <= 0 ? "yes" : "no");
         return true;
     };
@@ -1463,8 +1469,9 @@ int main(int argc, char** argv) {
         else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
-        else if (a == "--spec") o.spec = nx() == "dfly";
-        else if (a == "--spec-block") o.spec_block = std::atoi(nx().c_str());
+        else if (a == "--spec") { const std::string v = nx(); o.spec = v == "dfly" || v == "mtp"; o.spec_mtp = v == "mtp"; }
+        else if (a == "--mtp") o.mtp_file = nx();
+        else if (a == "--spec-block") { o.spec_block = std::atoi(nx().c_str()); o.spec_block_set = true; }
         else if (a == "--spec-cut") o.spec_cut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--spec-ctx") o.spec_ctx = std::atoi(nx().c_str());
         else if (a == "--spec-rerank") o.spec_rerank = std::atoi(nx().c_str()) != 0;

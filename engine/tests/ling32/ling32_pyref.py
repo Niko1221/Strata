@@ -387,6 +387,94 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False, dfly:
     print(f"fixture {out_path}: {os.path.getsize(out_path)} B, sections {[len(b) for _, b in order]}")
 
 
+def build_mtp_fixture(out_path: str, seed: int = 20261201, wide: bool = False) -> None:
+    """A tiny Ling-3.2-Air-MTP.strata (kind mtp_sidecar) for the fixture geometry: the MTP layer (MLA + MoE) with random weights, experts in codes S4 / S8 (mixed)."""
+    rng = np.random.default_rng(seed)
+    c = FIXTURE_CFG_WIDE if wide else FIXTURE_CFG
+    D, I_m = c["hidden_size"], c["moe_intermediate_size"]
+    H = c["num_attention_heads"]
+    KL, NOPE, ROPE, VH = c["kv_lora_rank"], c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+    NE = c["num_experts"]
+    sec1, idx1 = bytearray(), []
+
+    def add1(name, fmt, arr):
+        arr = np.asarray(arr)
+        sec1.extend(b"\x00" * ((-len(sec1)) % 256))
+        off = len(sec1)
+        if fmt == "F32":
+            raw = arr.astype(np.float32).tobytes()
+        elif fmt == "BF16":
+            raw = (arr.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16).tobytes()
+        else:
+            raw = encode_sk(arr, int(fmt[1]))
+        sec1.extend(raw)
+        idx1.append({"name": "mtp." + name, "format": fmt, "shape": list(arr.shape), "offset": off, "bytes": len(raw)})
+
+    def rn(*shape, s=0.02):
+        return (rng.standard_normal(shape) * s).astype(np.float32)
+
+    def norm_w(n):
+        return (1.0 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+
+    for nm in ("input_layernorm", "post_attention_layernorm", "enorm", "hnorm", "final_layernorm"):
+        add1(nm + ".weight", "F32", norm_w(D))
+    add1("eh_proj.weight", "S8_K", rn(D, 2 * D, s=0.07))
+    pa = "attention"
+    add1(f"{pa}.q_proj.weight", "S8_K", rn(H * (NOPE + ROPE), D, s=0.08))
+    add1(f"{pa}.kv_a_proj_with_mqa.weight", "S8_K", rn(KL + ROPE, D, s=0.08))
+    add1(f"{pa}.kv_a_layernorm.weight", "F32", norm_w(KL))
+    add1(f"{pa}.kv_b_proj.weight", "BF16", rn(H * (NOPE + VH), KL, s=0.12))
+    add1(f"{pa}.g_proj.weight", "F32", rn(H, D, s=0.1))
+    add1(f"{pa}.dense.weight", "S8_K", rn(D, H * VH, s=0.08))
+    add1("mlp.gate.weight", "F32", rn(NE, D, s=0.12))
+    add1("mlp.gate.expert_bias", "F32", rn(NE, s=0.05))
+    add1("mlp.shared_experts.gate_proj.weight", "S8_K", rn(I_m, D, s=0.1))
+    add1("mlp.shared_experts.up_proj.weight", "S8_K", rn(I_m, D, s=0.1))
+    add1("mlp.shared_experts.down_proj.weight", "S8_K", rn(D, I_m, s=0.08))
+    sec1_b = pad16k(bytes(sec1))
+    sec3 = bytearray(NE * 32)
+    sec4 = bytearray()
+    for eid in range(NE):
+        gc, dc = int(rng.choice((4, 8))), int(rng.choice((4, 8)))
+        sxd = (0.5 + rng.random(I_m)).astype(np.float16)
+        gu = encode_sk(rn(2 * I_m, D, s=0.1), gc)
+        dn = encode_sk(rn(D, I_m, s=0.1), dc)
+        dn_off = 2 * I_m + len(gu)
+        slab = pad16k(sxd.tobytes() + gu + dn)
+        b_off = len(sec4)
+        sec4.extend(slab)
+        struct.pack_into(EXP_FMT, sec3, eid * 32, eid, gc, dc, 0, 0, b_off, len(slab), dn_off, eid, 0)
+    sec3_b, sec4_b = pad16k(bytes(sec3)), pad16k(bytes(sec4))
+    manifest = {
+        "format": "strata/1.1", "page_alignment_bytes": PAGE, "strata_family": "bailing_moe_v3", "kind": "mtp_sidecar", "build": "MTP-FIXTURE",
+        "license": {"spdx": "MIT", "text": "fixture", "attribution": "fixture"}, "mtp": {"layer_index": c["num_hidden_layers"], "gu_code": "S4_K", "dn_code": "S4_K", "dense_code": "S8_K"},
+        "config": {"model_type": "bailing_moe_v3_vl", "text_config": c}, "trunk_tensors": idx1, "n_moe_layers": 1, "n_experts_per_layer": NE,
+    }
+    comp = zstd.ZstdCompressor(level=3, write_content_size=True).compress(json.dumps(manifest).encode())
+    rem = len(comp) % PAGE
+    if rem:
+        need = PAGE - rem
+        if need < 8:
+            need += PAGE
+        comp += struct.pack("<II", 0x184D2A50, need - 8) + b"\x00" * (need - 8)
+    order = [(1, sec1_b), (2, b""), (3, sec3_b), (4, sec4_b), (5, b""), (0, comp)]
+    cur, ents = PAGE, {}
+    for sid, sb in order:
+        ents[sid] = struct.pack(SEC_FMT, cur, len(sb), hashlib.sha256(sb).digest(), sid, 0, 0)
+        cur += len(sb)
+    hdrb = bytearray(PAGE)
+    hdrb[0:8] = MAGIC
+    struct.pack_into("<IHH", hdrb, 8, 1, 0, 6)
+    struct.pack_into("<H", hdrb, 0x10, 1)
+    for sid in range(6):
+        hdrb[0x20 + 64 * sid : 0x20 + 64 * (sid + 1)] = ents[sid]
+    with open(out_path, "wb") as f:
+        f.write(hdrb)
+        for _, sb in order:
+            f.write(sb)
+    print(f"mtp fixture {out_path}: {os.path.getsize(out_path)} B")
+
+
 # --------------------------------------------------------------------------------------------------- reference model
 def rms(x, w, eps):
     y = x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
@@ -602,10 +690,13 @@ def main():
     a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true"); a.add_argument("--dfly", action="store_true")
     b = sp.add_parser("ref"); b.add_argument("file"); b.add_argument("--ids", required=True); b.add_argument("--out", required=True)
     b.add_argument("--clamp-order", default="silu_first"); b.add_argument("--max-layers", type=int, default=0)
+    m = sp.add_parser("make-mtp-fixture"); m.add_argument("out"); m.add_argument("--seed", type=int, default=20261201); m.add_argument("--wide", action="store_true")
     d = sp.add_parser("codec-vectors"); d.add_argument("out")
     i = sp.add_parser("info"); i.add_argument("file")
     args = ap.parse_args()
-    if args.cmd == "make-fixture":
+    if args.cmd == "make-mtp-fixture":
+        build_mtp_fixture(args.out, args.seed, args.wide)
+    elif args.cmd == "make-fixture":
         build_fixture(args.out, args.seed, args.wide, args.dfly)
     elif args.cmd == "info":
         s = StrataV11(args.file)

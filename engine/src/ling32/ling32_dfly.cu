@@ -1341,6 +1341,29 @@ bool DflyDrafter::init(const GpuModel& m, const SpecParams& p, int max_rows, int
     return true;
 }
 
+bool DflyDrafter::init_mtp(const GpuModel& m, const SpecParams& p, cudaStream_t st, std::string& err) {
+    destroy();
+    m_ = &m;
+    st_ = st;
+    params = p;
+    B_ = std::max(1, std::min(p.block, kMaxB));
+    params.block = B_;
+    if (p.temp > 0.0f && (p.top_k < 1 || p.top_k > 64)) { err = "MTP sampling needs 1 <= top_k <= 64"; return false; }
+    bool ok = cu(cudaMalloc(reinterpret_cast<void**>(&d_st_), sizeof(SpecDevState)), "cudaMalloc", err) && cu(cudaMalloc(reinterpret_cast<void**>(&d_cfg_), sizeof(SpecCfgDev)), "cudaMalloc", err) &&
+              cu(cudaMalloc(reinterpret_cast<void**>(&q_tok_), size_t(B_) * 64 * sizeof(int)), "cudaMalloc", err) && cu(cudaMalloc(reinterpret_cast<void**>(&q_p_), size_t(B_) * 64 * sizeof(float)), "cudaMalloc", err) &&
+              cu(cudaMalloc(reinterpret_cast<void**>(&q_n_), size_t(B_) * sizeof(int)), "cudaMalloc", err);
+    if (!ok) return false;
+    SpecCfgDev hc{};
+    hc.temp = p.temp; hc.top_p = p.top_p; hc.top_k = p.top_k; hc.block = B_; hc.cut = 0.0f; hc.ctx_window = 0; hc.rerank = 0; hc.seed = p.seed;
+    SpecDevState hs;
+    std::memset(&hs, 0, sizeof hs);
+    if (!cu(cudaMemcpy(d_cfg_, &hc, sizeof hc, cudaMemcpyHostToDevice), "cudaMemcpy", err) || !cu(cudaMemcpy(d_st_, &hs, sizeof hs, cudaMemcpyHostToDevice), "cudaMemcpy", err)) return false;
+    cudaMemset(q_n_, 0, size_t(B_) * sizeof(int));
+    cudaMemset(q_p_, 0, size_t(B_) * 64 * sizeof(float));
+    cudaMemset(q_tok_, 0, size_t(B_) * 64 * sizeof(int));
+    return true;
+}
+
 void DflyDrafter::destroy() {
     if (b_) {
         auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -1701,6 +1724,86 @@ __global__ void k_unit_probs(const float* v, int n, float temp, float top_p, flo
     if (threadIdx.x == 0) { int c; trunc_probs(v, n, temp, top_p, pn, c); *cut = c; }
 }
 
+// ---- MTP drafting helpers
+__global__ void __launch_bounds__(256) k_mtp_cat(const float* __restrict__ E, const float* __restrict__ X, const float* __restrict__ wfin, const float* __restrict__ wen, const float* __restrict__ whn,
+                                                 float eps, float* __restrict__ cat, int D) {
+    __shared__ float sm[32];
+    const int r = blockIdx.x;
+    const float* e = E + static_cast<size_t>(r) * D;
+    const float* x = X + static_cast<size_t>(r) * D;
+    float* o = cat + static_cast<size_t>(r) * 2 * D;
+    float s = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) s += e[d] * e[d];
+    const float ie = rsqrtf(block_sum(s, sm) / D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) o[d] = e[d] * ie * wen[d];
+    float it = 1.0f;
+    if (wfin) {
+        s = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) s += x[d] * x[d];
+        it = rsqrtf(block_sum(s, sm) / D + eps);
+    }
+    s = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) { const float t = wfin ? x[d] * it * wfin[d] : x[d]; s += t * t; }
+    const float i2 = rsqrtf(block_sum(s, sm) / D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) { const float t = wfin ? x[d] * it * wfin[d] : x[d]; o[D + d] = t * i2 * whn[d]; }
+}
+
+__global__ void k_mtp_nxt(const SpecDevState* __restrict__ st, const int* __restrict__ ids, int N, int* __restrict__ nxt) {
+    const int a = st->out[0];
+    for (int i = threadIdx.x; i < N; i += blockDim.x) nxt[i] = i <= a ? st->out[1 + i] : ids[min(i + 1, N - 1)];
+}
+
+__global__ void k_mtp_pos(const int* __restrict__ d_pos, int off, int* __restrict__ dst) {
+    if (threadIdx.x == 0) *dst = *d_pos + off;
+}
+
+__global__ void k_mtp_gather(const float* __restrict__ src, const SpecDevState* __restrict__ st, int row_fixed, int D, float* __restrict__ dst) {
+    const int row = row_fixed >= 0 ? row_fixed : st->out[0];
+    for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = src[static_cast<size_t>(row) * D + d];
+}
+
+__global__ void k_mtp_setk(SpecDevState* st, int K) {
+    if (threadIdx.x == 0) { st->dnext = K; st->out[10] = K; }
+}
+
+// the 64 candidates (sorted by value desc, ties by lower token id) -> a draft token drawn like the target does (top-k, temperature, top-p), and its q record
+__global__ void k_mtp_pick(const SpecCfgDev* __restrict__ cfg, SpecDevState* st, int slot, const float* __restrict__ cv, const int* __restrict__ ci, int* __restrict__ ids, int* __restrict__ q_tok,
+                           float* __restrict__ q_p, int* __restrict__ q_n) {
+    if (threadIdx.x != 0) return;
+    float* qp = q_p + static_cast<size_t>(slot) * 64;
+    int* qt = q_tok + static_cast<size_t>(slot) * 64;
+    int tok;
+    if (cfg->temp <= 0.0f) {
+        tok = ci[0];
+        qt[0] = tok;
+        qp[0] = 1.0f;
+        q_n[slot] = 1;
+    } else {
+        float pn[64];
+        const int ke = min(max(cfg->top_k, 1), 64);
+        int cut;
+        trunc_probs(cv, ke, cfg->temp, cfg->top_p, pn, cut);
+        const float u = philox_u(cfg->seed, st->ctr, 200u + slot);
+        float acc = 0.0f;
+        int pick = cut - 1;
+        for (int i = 0; i < cut; ++i) { acc += pn[i]; if (u < acc) { pick = i; break; } }
+        tok = ci[pick];
+        for (int i = 0; i < cut; ++i) { qt[i] = ci[i]; qp[i] = pn[i]; }
+        q_n[slot] = cut;
+    }
+    ids[slot + 1] = tok;
+}
+
+}  // namespace
+
+void mtp_cat(const float* E, const float* X, const float* wfin, const float* wen, const float* whn, float eps, float* cat, int N, int D, cudaStream_t s) { k_mtp_cat<<<N, 256, 0, s>>>(E, X, wfin, wen, whn, eps, cat, D); }
+void mtp_nxt(const SpecDevState* st, const int* ids, int N, int* nxt, cudaStream_t s) { k_mtp_nxt<<<1, 32, 0, s>>>(st, ids, N, nxt); }
+void mtp_pos(const int* d_pos, int off, int* dst, cudaStream_t s) { k_mtp_pos<<<1, 32, 0, s>>>(d_pos, off, dst); }
+void mtp_gather(const float* src, const SpecDevState* st, int row_fixed, int D, float* dst, cudaStream_t s) { k_mtp_gather<<<1, 256, 0, s>>>(src, st, row_fixed, D, dst); }
+void mtp_pick(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s) { k_mtp_pick<<<1, 32, 0, s>>>(cfg, st, slot, cv, ci, ids, q_tok, q_p, q_n); }
+void mtp_setk(SpecDevState* st, int K, cudaStream_t s) { k_mtp_setk<<<1, 32, 0, s>>>(st, K); }
+
+namespace {
 }  // namespace
 
 void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, int* oi, cudaStream_t s) { topk_kernel<<<rows, kTopkThreads, 0, s>>>(x, V, stride, K, ov, oi); }

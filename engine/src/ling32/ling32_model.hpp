@@ -86,6 +86,22 @@ struct DflyWeights {
     DflyLayerW L[kLayers];
 };
 
+// The MTP layer (upstream layer 42, BailingMoeV3MTPLayer) from the sidecar Ling-3.2-Air-MTP.strata: an MLA + MoE layer like the trunk's, preceded by
+// enorm / hnorm / eh_proj and followed by final_layernorm; it shares the target's embedding, lm_head and model.norm.  Its 512 experts live in their own
+// block (sec4 + descriptors + slab table), addressed with base 0.
+struct MtpWeights {
+    bool loaded = false;
+    Layer layer;                       // is_mla = is_moe = true; in_ln, post_ln, mla, moe (router, shared expert) of the MTP layer
+    DevMat eh;                         // [D, 2D]  eh_proj
+    const float *enorm = nullptr, *hnorm = nullptr, *final_ln = nullptr;   // [D] each
+    const uint8_t* d_sec4 = nullptr;
+    ExpertDesc* d_experts = nullptr;
+    const uint8_t* const* d_slab_ptrs = nullptr;
+    int gu_code = 0, dn_code = 0, dense_code = 0;
+    uint64_t bytes = 0;
+    std::string build, license_spdx;
+};
+
 struct LoadOptions {
     bool load_lookahead = false;       // Section 2 lookahead routers (Mode B / C use them; Mode A only for the coverage log)
     int lookahead_ks = 3;              // which of the Section 2 predictors to load: bit 0 = k 2, bit 1 = k 4 (51 MiB each)
@@ -109,6 +125,10 @@ public:
     GpuModel& operator=(const GpuModel&) = delete;
 
     bool load(const Ling32File& f, const LoadOptions& opt, std::string& err);
+    // the MTP sidecar (Ling-3.2-Air-MTP.strata): uploads the MTP layer next to the loaded trunk (call after load()); fills `mtp`
+    bool load_mtp(const std::string& path, std::string& err);
+    MtpWeights mtp;
+    std::vector<void*> mtp_bufs_;
     // packed copies of the S8_K trunk matrices (gemv_s8p1); skipped (returns true, nothing built) when less than `keep_free` bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;

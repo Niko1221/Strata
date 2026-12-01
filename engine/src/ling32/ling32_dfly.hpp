@@ -47,6 +47,10 @@ struct SpecParams {
     bool tc = false;                // tensor-core GEMM for the backbone's 8-row projections (drafts only: the verify is exact either way)
     int tap_norm = 0;              // bit j: tap j goes through the target's final RMSNorm first (HF output_hidden_states applies it to the last layer's output)
     int snap_slots = 0;            // set by the engine
+    // MTP drafting (the upstream MTP layer from the sidecar, chained K times): spec_init(mtp = true); block = K_max (<= 8); the cost model of the adaptive K (verify cost of T rows relative to one decode step, one MTP step relative to one decode step)
+    bool mtp = false;
+    float mtp_step_cost = 0.07f;
+    float mtp_verify_cost[9] = {1.00f, 1.00f, 1.21f, 1.46f, 1.58f, 1.95f, 2.20f, 2.45f, 2.70f};   // index T = verify rows
 };
 
 struct SpecStats {
@@ -104,6 +108,8 @@ class DflyDrafter {
 public:
     ~DflyDrafter() { destroy(); }
     bool init(const GpuModel& m, const SpecParams& p, int max_rows, int max_ctx, cudaStream_t st, std::string& err);
+    // MTP mode: only the device-side record of the speculative cycle (result record, sampling config, the draft distributions q of up to p.block slots); the drafting itself is the engine's
+    bool init_mtp(const GpuModel& m, const SpecParams& p, cudaStream_t st, std::string& err);
     void destroy();
     void reset();                                     // empty cache (enqueued)
 
@@ -166,5 +172,19 @@ void pos_advance(int* d_pos, const SpecDevState* st, cudaStream_t s);
 void count_unique(const int* ridx, int P, int n_exp, int* out, cudaStream_t s);
 // the one-block helpers of the host tests
 void spec_unit_probs(const float* vals, int n, float temp, float top_p, float* pn, int* cut, cudaStream_t s);
+
+// ---- MTP drafting helpers (ling32_dfly.cu)
+// cat[r] = [ RMSNorm(E[r]; wen) ; RMSNorm(t_r; whn) ] with t_r = RMSNorm(X[r]; wfin) when wfin != null (the trunk's pre-norm residual), else X[r] (the MTP layer's own output)
+void mtp_cat(const float* E, const float* X, const float* wfin, const float* wen, const float* whn, float eps, float* cat, int N, int D, cudaStream_t s);
+// nxt[i] = the token that follows verify row i: the committed token i (i <= a) of the result record, else a filler
+void mtp_nxt(const SpecDevState* st, const int* ids, int N, int* nxt, cudaStream_t s);
+// *dst = *d_pos + off
+void mtp_pos(const int* d_pos, int off, int* dst, cudaStream_t s);
+// dst = row (row_fixed >= 0 ? row_fixed : st->out[0]) of src [.][D]
+void mtp_gather(const float* src, const SpecDevState* st, int row_fixed, int D, float* dst, cudaStream_t s);
+// draft token of chain slot `slot` from the top-64 (cv sorted descending, ci token ids) of the MTP logits: greedy / sampled like the target (top-k, temperature, top-p); ids[slot + 1], q records
+void mtp_pick(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s);
+// the verify length of the next cycle: st->dnext = st->out[10] = K
+void mtp_setk(SpecDevState* st, int K, cudaStream_t s);
 
 }  // namespace strata::ling32::gpu

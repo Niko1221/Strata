@@ -134,6 +134,87 @@ struct Ling32Engine::StageCtx {
                           cudaMemcpyDeviceToDevice, st);
     }
     void enqueue_cycle(int N, int K);
+    void enqueue_cycle_mtp(int N, int K);
+    // ---- MTP drafting (the upstream MTP layer from the sidecar, applied once per verified row and K times chained for the next block)
+    bool mtp_on = false;
+    float *mE = nullptr, *mcat = nullptr, *mout = nullptr, *mrow = nullptr, *mlog = nullptr, *mcv = nullptr;
+    int *mci = nullptr, *mnxt = nullptr, *mpos = nullptr;
+    int mtp_next_tok = -1;                       // prefill hook: the token that follows the chunk's last row (-1: skip that row)
+    const MtpWeights& MW() const { return m.mtp; }
+    const Layer& LY(int il) const { return il < c.n_layers ? m.layers[il] : m.mtp.layer; }
+    bool mtp_alloc(std::string& err) {
+        const size_t N = Nmax;
+        return alloc(mE, N * D, err) && alloc(mcat, N * 2 * D, err) && alloc(mout, N * D, err) && alloc(mrow, D, err) && alloc(mlog, c.V, err) && alloc(mcv, 64, err) && alloc(mci, 64, err) && alloc(mnxt, N, err) && alloc(mpos, 1, err);
+    }
+    void mtp_free() {
+        auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        f(mE); f(mcat); f(mout); f(mrow); f(mlog); f(mcv); f(mci); f(mnxt); f(mpos);
+        mtp_on = false;
+    }
+    // one MTP layer pass over N rows: row i has the hidden X[i] (the trunk's pre-norm residual when trunk_norm, else the MTP's own previous output), the token nxt[i] that follows it, and sits at the
+    // position *dpos + i of the MTP cache.  Leaves the layer output (after final_layernorm) in mout [N][D]; clobbers x, h, cur and the layer scratch.
+    void mtp_run(const float* X, bool trunk_norm, const int* nxt, int N, const int* dpos) {
+        const MtpWeights& W = m.mtp;
+        gpu::embed_s8k(m.embed.p, D, nxt, N, mE, st);
+        gpu::mtp_cat(mE, X, trunk_norm ? m.final_norm : nullptr, W.enorm, W.hnorm, c.eps, mcat, N, D, st);
+        Act a = make_act(mcat, N, 2 * D, false, 0);
+        gemv(W.eh, a, N, x, D, false);
+        int* save = d_pos;
+        d_pos = const_cast<int*>(dpos);
+        h_ready = false;
+        layer(c.n_layers, N, 0);
+        h_ready = false;
+        d_pos = save;
+        gpu::rmsnorm(x, W.final_ln, c.eps, mout, N, D, st);
+    }
+    // the prefill hook of forward(): MTP cache rows for the rows of this chunk (the last one only when the token after it is known)
+    void mtp_prefill_rows(const int* hids, int N) {
+        const int rows = mtp_next_tok >= 0 ? N : N - 1;
+        if (rows <= 0) return;
+        std::vector<int> nx(rows);
+        for (int i = 0; i < rows; ++i) nx[i] = i + 1 < N ? hids[i + 1] : mtp_next_tok;
+        cudaMemcpyAsync(mnxt, nx.data(), rows * sizeof(int), cudaMemcpyHostToDevice, st);
+        cudaStreamSynchronize(st);   // nx dies with this frame
+        mtp_run(x, true, mnxt, rows, d_pos);
+    }
+    // draft K tokens for the next block: ids[1..K] and the q records; the anchor row of the last update pass (row a of mout) starts the chain.  d_pos = the position of the anchor token.
+    void mtp_draft(int K) {
+        if (K <= 0) { gpu::mtp_setk(dfly.state(), 0, st); return; }
+        gpu::mtp_gather(mout, dfly.state(), -1, D, mrow, st);
+        for (int j = 1; j <= K; ++j) {
+            gemv(m.head, Act{mrow, false}, 1, mlog, c.V, false);
+            gpu::topk_rows(mlog, 1, c.V, c.V, 64, mcv, mci, st);
+            gpu::mtp_pick(dfly.cfg_dev(), dfly.state(), j - 1, mcv, mci, ids, const_cast<int*>(dfly.q_tok()), const_cast<float*>(dfly.q_p()), const_cast<int*>(dfly.q_n()), st);
+            if (j < K) {
+                gpu::mtp_pos(d_pos, j - 1, mpos, st);
+                mtp_run(mrow, false, ids + j, 1, mpos);
+                cudaMemcpyAsync(mrow, mout, D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            }
+        }
+        gpu::mtp_setk(dfly.state(), K, st);
+    }
+    // adaptive K: per-slot acceptance EMAs (P(slot j accepted | slots before it accepted)); K maximises tokens per verify over the modelled cost
+    float m_alpha[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.35f, 0.30f, 0.30f, 0.30f, 0.30f};
+    int m_probe = 0;
+    int mtp_select_k() {
+        if (!sp.adaptive) return sB;
+        double best = 1.0, prod = 1.0, toks = 1.0;
+        int bk = 0;
+        for (int K = 1; K <= sB; ++K) {
+            prod *= m_alpha[K - 1];
+            toks += prod;
+            const double cost = sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
+            const double sp_up = toks / cost;
+            if (sp_up > best) { best = sp_up; bk = K; }
+        }
+        if (bk == 0) {   // plain decode steps carry no acceptance information: probe now and then
+            if (++m_probe >= 12) { m_probe = 0; return 1; }
+        } else m_probe = 0;
+        return bk;
+    }
+    void mtp_update(int drafted, int accepted) {
+        for (int j = 0; j < drafted && j <= accepted; ++j) m_alpha[j] = 0.92f * m_alpha[j] + 0.08f * (accepted > j ? 1.0f : 0.0f);
+    }
     // the maker's online controller (guide 4.4): K_max for the next block from the EMA of the first-draft acceptance and the tier
     float ema = 0.70f;
     int cooldown = 0, h_K = 0;
@@ -241,6 +322,10 @@ struct Ling32Engine::StageCtx {
                 hist[il] = hist_pool + hist_sz * k;
                 ++k;
             }
+        }
+        if (m.mtp.loaded && layer_last == c.n_layers) {   // the MTP layer's own latent cache (cache[n_layers]); its buffers come with spec_init(mtp)
+            cache.resize(c.n_layers + 1, nullptr);
+            if (!cu(cudaMalloc(&cache[c.n_layers], static_cast<size_t>(o.max_ctx) * c.mla_latent_vals() * (o.latent_fp32 ? 4 : 2)), "cudaMalloc (MTP latent cache)", err)) return false;
         }
         // MoE routing capture for the lookahead statistics
         h_ridx.assign(c.n_layers, nullptr);
@@ -372,7 +457,7 @@ struct Ling32Engine::StageCtx {
     }
 
     void mla_layer(int il, int N, int pos0) {
-        const MlaLayer& M = m.layers[il].mla;
+        const MlaLayer& M = LY(il).mla;
         const int H = c.H, W = c.mla_latent_vals();
         Act a = make_act(h, N, D, false, 0);
         gemv(M.q, a, N, q, c.mla_q_dim(), false);
@@ -415,13 +500,13 @@ struct Ling32Engine::StageCtx {
     }
 
     void moe_ffn(int il, int N, bool fr = false) {
-        const MoeLayer& M = m.layers[il].moe;
+        const MoeLayer& M = LY(il).moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
         const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && !E.provider_;   // the grouped tensor-core path does not know the tiers' passes
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
-        if (fr) gpu::router_fused(x, m.layers[il].post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
+        if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
         if (dual) { cudaEventRecord(ev_fork, st); cudaStreamWaitEvent(st2, ev_fork, 0); }
         const cudaStream_t main_st = st;
         // branch A (st2 when dual): the FWHT-128 of the routed experts' input first (the routed GEMMs wait for it), then the shared expert (S8_K on the plain activation, no FWHT)
@@ -450,8 +535,8 @@ struct Ling32Engine::StageCtx {
             gpu::gemv_f32(M.gate_w, c.n_exp, D, cur, N, rlog, st);
             gpu::alflb_route(rlog, nullptr, M.gate_bias, c.n_exp, c.n_group, c.topk_group, c.top_k, c.routed_scale, true, ridx, rw, N, st);
         }
-        if (uniq_on && N > 1) gpu::count_unique(ridx, N * c.top_k, c.n_exp, d_uniq + il, st);
-        if (h_ridx[il]) {
+        if (uniq_on && N > 1 && il < c.n_layers) gpu::count_unique(ridx, N * c.top_k, c.n_exp, d_uniq + il, st);
+        if (il < c.n_layers && h_ridx[il]) {
             cudaMemcpyAsync(h_ridx[il], ridx, static_cast<size_t>(N) * c.top_k * sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_rw[il], rw, static_cast<size_t>(N) * c.top_k * sizeof(float), cudaMemcpyDeviceToHost, st);
         }
@@ -459,38 +544,41 @@ struct Ling32Engine::StageCtx {
         if (dual) cudaStreamWaitEvent(st, ev_join, 0);
         else { shared_part(); fwht_part(); }
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
-        if (E.provider_) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
-        const uint8_t* const* slabs = E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs;
-        const int base = (il - c.first_k_dense) * c.n_exp;
+        const bool mt = il >= c.n_layers;   // the MTP layer: its experts are resident in the sidecar block, never through the tier store
+        const uint8_t* sec4p = mt ? m.mtp.d_sec4 : m.d_sec4;
+        const ExpertDesc* edesc = mt ? m.mtp.d_experts : m.d_experts;
+        if (E.provider_ && !mt) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
+        const uint8_t* const* slabs = mt ? m.mtp.d_slab_ptrs : (E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs);
+        const int base = mt ? 0 : (il - c.first_k_dense) * c.n_exp;
         // CPU co-execution of cold misses (tiers): float activations and the plain kernels only
-        const bool cpux = E.provider_ && E.provider_->cpu_pending();
+        const bool cpux = !mt && E.provider_ && E.provider_->cpu_pending();
         if (cpux) {
             if (ah.q8 || rq8 || grouped) { std::fprintf(stderr, "strata-ling32: CPU co-execution needs float activations and the plain MoE kernels\n"); std::abort(); }
             E.provider_->cpu_begin(il, N, static_cast<const float*>(ah.p), gu, static_cast<float*>(actp), ye, st);
         }
         // single token, all experts resident, float activations: gate/up + act + down in one kernel
-        const bool fused_exp = o.fuse_experts && N == 1 && !grouped && !ah.q8 && !rq8 && !E.provider_ && !cpux && gpu::moe_experts_fused_ok(c.top_k, D, c.I_moe);
+        const bool fused_exp = o.fuse_experts && N == 1 && !grouped && !ah.q8 && !rq8 && (!E.provider_ || mt) && !cpux && gpu::moe_experts_fused_ok(c.top_k, D, c.I_moe);
         if (fused_exp) {
-            gpu::moe_experts_fused(m.d_sec4, m.d_experts, base, ridx, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), c.routed_limit(il), o.clamp_after_silu, gu, ye, ecnt, slabs, st);
+            gpu::moe_experts_fused(sec4p, edesc, base, ridx, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), c.routed_limit(il), o.clamp_after_silu, gu, ye, ecnt, slabs, st);
             mark(L_MOE_GU);
         }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
-        const int passes = fused_exp ? 0 : (E.provider_ ? E.provider_->passes() : 1);
+        const int passes = fused_exp ? 0 : ((E.provider_ && !mt) ? E.provider_->passes() : 1);
         for (int pj = 0; pj < passes; ++pj) {
             if (pj) slabs = E.provider_->next_pass(pj, st);
             if (grouped) {
                 const int P = N * c.top_k;
                 gpu::moe_tc_route(tcw, ridx, P, st);
-                gpu::moe_tc_gu(tcw, m.d_sec4, m.d_experts, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
+                gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
             } else {
-                gpu::moe_gu(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
+                gpu::moe_gu(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
             }
             mark(L_MOE_GU);
             if (cpux && pj == 0) E.provider_->cpu_after_gu(st);
-            gpu::moe_act(m.d_sec4, m.d_experts, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
+            gpu::moe_act(sec4p, edesc, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
             if (cpux && pj == 0) E.provider_->cpu_after_act(st);
-            if (grouped) gpu::moe_tc_dn(tcw, m.d_sec4, m.d_experts, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
-            else gpu::moe_dn(m.d_sec4, m.d_experts, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
+            if (grouped) gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
+            else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
         if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
@@ -581,9 +669,9 @@ struct Ling32Engine::StageCtx {
     }
 
     void layer(int il, int N, int pos0) {
-        const Layer& L = m.layers[il];
-        if (E.opt.lookahead && la_enabled) lookahead_at(il, N);
-        if (E.opt.lookahead_k1 && la_enabled && L.is_moe) k1_at(il, N);
+        const Layer& L = LY(il);
+        if (E.opt.lookahead && la_enabled && il < c.n_layers) lookahead_at(il, N);
+        if (E.opt.lookahead_k1 && la_enabled && L.is_moe && il < c.n_layers) k1_at(il, N);
         if (!h_ready) gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
         h_ready = false;
         if (L.is_mla) mla_layer(il, N, pos0); else kda_layer(il, N);
@@ -761,7 +849,9 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         cudaMemcpyAsync(logits->data(), I.logits, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, I.st);
     }
-    if (spec_on_ && I.upd_hook && !I.upd_skip) {   // prefill under speculation: the drafter's conditioning rows of this chunk
+    if (spec_on_ && I.mtp_on && I.upd_hook) {      // prefill under MTP drafting: the MTP layer's cache rows of this chunk (needs the pre-norm residual x, still intact)
+        I.mtp_prefill_rows(ids, N);
+    } else if (spec_on_ && I.upd_hook && !I.upd_skip) {   // prefill under speculation: the drafter's conditioning rows of this chunk
         I.dfly.update(I.taps, N);
         I.dfly.set_nacc(N, 0, N - 1);
         I.dfly.commit();
@@ -947,6 +1037,7 @@ void Ling32Engine::spec_shutdown() {
     }
     for (auto it = I.graph_seen.begin(); it != I.graph_seen.end();) { if (*it >= (1L << 40)) it = I.graph_seen.erase(it); else ++it; }
     I.dfly.destroy();
+    I.mtp_free();
     auto f = [](auto*& q) { if (q) { cudaFree(q); q = nullptr; } };
     f(I.taps); f(I.tapn); f(I.snapS); f(I.snapH); f(I.tv); f(I.ti);
     if (I.h_out) { cudaFreeHost(I.h_out); I.h_out = nullptr; }
@@ -959,6 +1050,31 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
     const Cfg& c = m_->cfg;
     if (spec_on_) spec_shutdown();
     if (p_->stages.size() > 1) { err = "speculative decoding runs on a single stage (one device) for now"; return false; }
+    if (p.mtp) {   // MTP drafting: no taps, no DFly weights; the KDA snapshots and the verify buffers are the same
+        if (!m_->mtp.loaded) { err = "MTP drafting needs the sidecar (--mtp FILE, GpuModel::load_mtp before the engine init)"; return false; }
+        I.sp = p;
+        I.sB = std::max(1, std::min(p.block, 8));
+        if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
+        if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
+        I.tap_at.assign(c.n_layers, -1);
+        I.taps_on = false;
+        I.snap_slots = I.sB;
+        I.ext_len = 3 + I.sB + 1;
+        I.Kt = p.temp > 0.0f ? std::max(1, std::min(p.top_k, 64)) : 1;
+        bool ok2 = I.alloc(I.snapS, static_cast<size_t>(I.n_kda) * I.snap_slots * I.S_sz, err) && I.alloc(I.snapH, static_cast<size_t>(I.n_kda) * 3 * I.C * I.ext_len, err) &&
+                   I.alloc(I.tv, static_cast<size_t>(I.sB + 1) * 64, err) && I.alloc(I.ti, static_cast<size_t>(I.sB + 1) * 64, err) &&
+                   cu(cudaMallocHost(reinterpret_cast<void**>(&I.h_out), 16 * sizeof(int)), "pinned", err);
+        if (!ok2) return false;
+        SpecParams q = p;
+        q.block = I.sB;
+        if (!I.dfly.init_mtp(*m_, q, I.st, err) || !I.mtp_alloc(err)) return false;
+        I.mtp_on = true;
+        for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
+        I.m_probe = 0;
+        spec_on_ = true;
+        sstats_ = SpecStats{};
+        return true;
+    }
     if (!m_->dfl.loaded) { err = "speculative decoding needs the drafter (load the model with load_dfly)"; return false; }
     I.sp = p;
     I.sB = std::min(p.block, m_->dfl.B);
@@ -1002,19 +1118,34 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     I.dfly.reset();
     const int W = I.sp.ctx_window;
     I.upd_hook = true;
+    int last_n = 0;
     for (int t0 = 0; t0 < n; t0 += chunk) {
         const int nn = std::min(chunk, n - t0);
         const bool last = t0 + nn >= n;
-        I.upd_skip = W > 0 && t0 + nn <= n - W;      // a chunk entirely before the drafter's window is never read
+        I.upd_skip = !I.mtp_on && W > 0 && t0 + nn <= n - W;      // a chunk entirely before the drafter's window is never read (the MTP layer attends to every row)
+        I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
+        last_n = nn;
         if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
     }
     I.upd_hook = false;
     I.upd_skip = false;
+    I.mtp_next_tok = -1;
     gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
     gpu::spec_first(I.dfly.cfg_dev(), I.dfly.state(), I.tv, I.ti, I.Kt, I.ids, I.st);
     I.ema = 0.70f; I.cooldown = 0;
-    I.h_K = I.select_k();
-    I.dfly.draft(I.h, I.ids, I.h_K);
+    if (I.mtp_on) {
+        // the last prompt row gets its MTP cache row now that its next token (the first generated one, ids[0]) exists; then the chain starts from it
+        cudaStreamSynchronize(I.st);
+        I.set_pos(n - 1);
+        cudaStreamSynchronize(I.st);
+        I.mtp_run(I.x + static_cast<size_t>(last_n - 1) * c.D, true, I.ids, 1, I.d_pos);
+        I.set_pos(n);
+        I.h_K = I.mtp_select_k();
+        I.mtp_draft(I.h_K);
+    } else {
+        I.h_K = I.select_k();
+        I.dfly.draft(I.h, I.ids, I.h_K);
+    }
     cudaMemcpyAsync(I.h_out, I.dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, I.st);
     const cudaError_t e = cudaStreamSynchronize(I.st);
     if (e != cudaSuccess) { err = std::string("spec_start: ") + cudaGetErrorString(e); return false; }
@@ -1024,7 +1155,22 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     return true;
 }
 
+void Ling32Engine::StageCtx::enqueue_cycle_mtp(int N, int K) {
+    snap_active = N > 1;
+    enqueue_body(N, N, 0);
+    snap_active = false;
+    gpu::topk_rows(logits, N, c.V, c.V, Kt, tv, ti, st);
+    gpu::spec_accept(dfly.cfg_dev(), dfly.state(), tv, ti, Kt, N, ids, dfly.q_tok(), dfly.q_p(), dfly.q_n(), st);
+    if (N > 1) gpu::kda_rollback(S_pool, snapS, hist_pool, snapH, n_kda, S_sz, C, N, snap_slots, ext_len, dfly.state(), st);
+    gpu::mtp_nxt(dfly.state(), ids, N, mnxt, st);
+    mtp_run(x, true, mnxt, N, d_pos);          // MTP cache rows p .. p + N - 1 (the first a + 1 are the kept ones); d_pos is still the position of the anchor token
+    gpu::pos_advance(d_pos, dfly.state(), st);
+    mtp_draft(K);
+    cudaMemcpyAsync(h_out, dfly.state(), 16 * sizeof(int), cudaMemcpyDeviceToHost, st);
+}
+
 void Ling32Engine::StageCtx::enqueue_cycle(int N, int K) {
+    if (mtp_on) { enqueue_cycle_mtp(N, K); return; }
     const Cfg& cc = c;
     snap_active = N > 1;
     enqueue_body(N, N, 0);
@@ -1045,7 +1191,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     int N = std::min(I.h_dnext + 1, I.sB + 1);
     N = std::min(N, opt.max_ctx - pos_);
     if (N < 1) { err = "context full"; return false; }
-    const int Knext = I.select_k();    // slots the end of this cycle rolls out for the next one
+    const int Knext = I.mtp_on ? I.mtp_select_k() : I.select_k();    // slots the end of this cycle rolls out for the next one
     const auto t0 = std::chrono::steady_clock::now();
     if (spec_inject && N > 1) {
         std::vector<int> d(N - 1, 0);
@@ -1101,7 +1247,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     sstats_.pos_hit[std::min(a, 16)]++;
     if (N > 1) { sstats_.a0_n++; sstats_.a0_hit += a >= 1 ? 1 : 0; }
     sstats_.k_used[std::min(N - 1, 16)]++;
-    I.ctrl_update(N - 1, a);
+    if (I.mtp_on) I.mtp_update(N - 1, a); else I.ctrl_update(N - 1, a);
     I.h_K = Knext;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     sstats_.verify_ms += last_forward_ms;

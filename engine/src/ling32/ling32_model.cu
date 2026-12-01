@@ -794,6 +794,11 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.dense.gate); add(L.dense.up); add(L.dense.down);
         add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
     }
+    if (mtp.loaded) {   // the MTP layer's chain steps are single-token decodes too
+        add(mtp.eh);
+        add(mtp.layer.mla.q); add(mtp.layer.mla.kva); add(mtp.layer.mla.dense);
+        add(mtp.layer.moe.sh_gate); add(mtp.layer.moe.sh_up); add(mtp.layer.moe.sh_down);
+    }
     uint64_t need = 0;
     for (const DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
     size_t fr = 0, tot = 0;
@@ -820,7 +825,155 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::load_mtp(const std::string& path, std::string& err) {
+    for (void* p : mtp_bufs_) cudaFree(p);
+    mtp_bufs_.clear();
+    mtp = MtpWeights{};
+    if (layers.empty()) { err = "load_mtp: load the trunk first"; return false; }
+    const Cfg& c = cfg;
+    const int D = c.D;
+    artifact::StrataFileReader rd;
+    if (!rd.open(path, err)) return false;
+    if (rd.header().layout != artifact::StrataLayout::Page16K) { err = "not a .strata v1.1 file: " + path; return false; }
+    std::string kind;
+    if (!rd.manifest_top_string("kind", kind) || kind != "mtp_sidecar") { err = "not an MTP sidecar (manifest kind): " + path; return false; }
+    json::JVal man;
+    try { man = json::json_parse(rd.manifest_json()); } catch (const std::exception& ex) { err = std::string("MTP sidecar manifest: ") + ex.what(); return false; }
+    std::unordered_map<std::string, TensorInfo> tab;
+    detail::load_table(man.get("trunk_tensors"), tab);
+    const json::JVal* mj = man.get("mtp");
+    if (const json::JVal* b = man.get("build")) mtp.build = b->str();
+    if (const json::JVal* lj = man.get("license")) if (const json::JVal* sp = lj->get("spdx")) mtp.license_spdx = sp->str();
+    if (mj) {
+        if (const json::JVal* v = mj->get("gu_code")) mtp.gu_code = std::atoi(v->str().c_str() + 1);
+        if (const json::JVal* v = mj->get("dn_code")) mtp.dn_code = std::atoi(v->str().c_str() + 1);
+        if (const json::JVal* v = mj->get("dense_code")) mtp.dense_code = std::atoi(v->str().c_str() + 1);
+    }
+    const uint64_t s1 = rd.header().sections[1].file_offset;
+    auto up = [&](const TensorInfo& t, const void* host, size_t n, const void** out) -> bool {
+        void* d = nullptr;
+        cudaError_t e = cudaMalloc(&d, std::max<size_t>(n, 16));
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (MTP)"); return false; }
+        mtp_bufs_.push_back(d);
+        e = cudaMemcpy(d, host, n, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy (MTP)"); return false; }
+        mtp.bytes += n;
+        *out = d;
+        (void)t;
+        return true;
+    };
+    auto find = [&](const std::string& n) -> const TensorInfo* {
+        auto it = tab.find("mtp." + n);
+        if (it == tab.end()) { err = "MTP sidecar has no tensor mtp." + n; return nullptr; }
+        return &it->second;
+    };
+    auto raw = [&](const TensorInfo& t, std::vector<uint8_t>& buf) -> bool {
+        buf.resize(static_cast<size_t>(t.bytes));
+        return rd.read_at(s1 + t.off, buf.data(), buf.size(), err);
+    };
+    auto f32 = [&](const std::string& n, int64_t numel, const float*& out) -> bool {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (t->fmt != Fmt::F32 || t->numel() != numel) { err = "mtp." + n + " is not F32 [" + std::to_string(numel) + "]"; return false; }
+        std::vector<uint8_t> b;
+        const void* d = nullptr;
+        if (!raw(*t, b) || !up(*t, b.data(), b.size(), &d)) return false;
+        out = static_cast<const float*>(d);
+        return true;
+    };
+    auto mat = [&](const std::string& n, int64_t rows, int64_t cols, DevMat& m) -> bool {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (!fmt_is_sk(t->fmt) || t->shape.size() != 2 || t->shape[0] != rows || t->shape[1] != cols) { err = "mtp." + n + " has the wrong format or shape"; return false; }
+        std::vector<uint8_t> b;
+        const void* d = nullptr;
+        if (!raw(*t, b) || !up(*t, b.data(), b.size(), &d)) return false;
+        m.p = static_cast<const uint8_t*>(d);
+        m.code = fmt_sk_code(t->fmt);
+        m.rows = static_cast<int>(rows);
+        m.cols = static_cast<int>(cols);
+        return true;
+    };
+    Layer& L = mtp.layer;
+    L.is_mla = L.is_moe = true;
+    MlaLayer& a = L.mla;
+    MoeLayer& e = L.moe;
+    if (!f32("input_layernorm.weight", D, L.in_ln) || !f32("post_attention_layernorm.weight", D, L.post_ln) || !f32("enorm.weight", D, mtp.enorm) || !f32("hnorm.weight", D, mtp.hnorm) ||
+        !f32("final_layernorm.weight", D, mtp.final_ln) || !mat("eh_proj.weight", D, 2 * D, mtp.eh) || !mat("attention.q_proj.weight", c.mla_q_dim(), D, a.q) ||
+        !mat("attention.kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) || !f32("attention.kv_a_layernorm.weight", c.kv_lora, a.kva_ln) ||
+        !f32("attention.g_proj.weight", int64_t(c.H) * D, a.g_proj) || !mat("attention.dense.weight", D, c.H * c.vhead, a.dense) || !f32("mlp.gate.weight", int64_t(c.n_exp) * D, e.gate_w) ||
+        !f32("mlp.gate.expert_bias", c.n_exp, e.gate_bias) || !mat("mlp.shared_experts.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
+        !mat("mlp.shared_experts.up_proj.weight", c.I_shared, D, e.sh_up) || !mat("mlp.shared_experts.down_proj.weight", D, c.I_shared, e.sh_down))
+        return false;
+    {   // kv_b_proj BF16 [H * (nope + v), kv_lora] -> wk_b / wv_b, as the trunk's MLA layers
+        const TensorInfo* t = find("attention.kv_b_proj.weight");
+        if (!t) return false;
+        if (t->fmt != Fmt::BF16 || t->shape.size() != 2 || t->shape[0] != int64_t(c.H) * (c.nope + c.vhead) || t->shape[1] != c.kv_lora) { err = "mtp.attention.kv_b_proj.weight is not BF16 [H*(nope+v), kv_lora]"; return false; }
+        std::vector<uint8_t> b;
+        if (!raw(*t, b)) return false;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(b.data());
+        const size_t rowlen = c.kv_lora, per_head = size_t(c.nope + c.vhead);
+        std::vector<uint16_t> wk(size_t(c.H) * c.nope * rowlen), wv(size_t(c.H) * c.vhead * rowlen);
+        for (int h = 0; h < c.H; ++h) {
+            std::memcpy(wk.data() + size_t(h) * c.nope * rowlen, src + (h * per_head) * rowlen, size_t(c.nope) * rowlen * 2);
+            std::memcpy(wv.data() + size_t(h) * c.vhead * rowlen, src + (h * per_head + c.nope) * rowlen, size_t(c.vhead) * rowlen * 2);
+        }
+        const void *dk = nullptr, *dv = nullptr;
+        if (!up(*t, wk.data(), wk.size() * 2, &dk) || !up(*t, wv.data(), wv.size() * 2, &dv)) return false;
+        a.wk_b = static_cast<const uint16_t*>(dk);
+        a.wv_b = static_cast<const uint16_t*>(dv);
+    }
+    // the 512 routed experts
+    const auto& dir = rd.expert_directory();
+    if (dir.size() != static_cast<size_t>(c.n_exp)) { err = "MTP sidecar: Section 3 holds " + std::to_string(dir.size()) + " experts, expected " + std::to_string(c.n_exp); return false; }
+    const uint64_t sec4_bytes = rd.header().sections[4].byte_length, sec4_off = rd.header().sections[4].file_offset;
+    std::vector<ExpertDesc> desc(dir.size());
+    int mx = 0;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        const auto& d = dir[i];
+        if (d.expert_id != i || d.body_offset + d.body_bytes > sec4_bytes || d.body_offset % kPage16K != 0) { err = "MTP sidecar: bad expert directory entry " + std::to_string(i); return false; }
+        desc[i] = {d.body_offset, d.gu_code_id, d.dn_code_id, static_cast<int>(d.dn_offset), static_cast<int>(d.body_bytes)};
+        mx = std::max<int>(mx, std::max<int>(d.gu_code_id, d.dn_code_id));
+        if (!sk_superblock_bytes(d.gu_code_id) || !sk_superblock_bytes(d.dn_code_id)) { err = "MTP sidecar: expert " + std::to_string(i) + " uses a code this engine has no GPU kernel for (S" + std::to_string(std::max<int>(d.gu_code_id, d.dn_code_id)) + ")"; return false; }
+    }
+    uint8_t* dsec4 = nullptr;
+    cudaError_t ce = cudaMalloc(reinterpret_cast<void**>(&dsec4), static_cast<size_t>(sec4_bytes));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc (MTP experts)"); return false; }
+    mtp_bufs_.push_back(dsec4);
+    {
+        std::vector<uint8_t> stg(kStage);
+        for (uint64_t done = 0; done < sec4_bytes; done += kStage) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, sec4_bytes - done));
+            if (!rd.read_at(sec4_off + done, stg.data(), n, err)) return false;
+            ce = cudaMemcpy(dsec4 + done, stg.data(), n, cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy (MTP experts)"); return false; }
+        }
+    }
+    mtp.bytes += sec4_bytes;
+    ExpertDesc* dd = nullptr;
+    ce = cudaMalloc(reinterpret_cast<void**>(&dd), desc.size() * sizeof(ExpertDesc));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
+    mtp_bufs_.push_back(dd);
+    cudaMemcpy(dd, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+    std::vector<const uint8_t*> tabp(desc.size());
+    for (size_t i = 0; i < desc.size(); ++i) tabp[i] = dsec4 + desc[i].off;
+    const uint8_t** dt = nullptr;
+    ce = cudaMalloc(reinterpret_cast<void**>(&dt), tabp.size() * sizeof(const uint8_t*));
+    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMalloc"); return false; }
+    mtp_bufs_.push_back(dt);
+    cudaMemcpy(dt, tabp.data(), tabp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice);
+    mtp.d_sec4 = dsec4;
+    mtp.d_experts = dd;
+    mtp.d_slab_ptrs = dt;
+    mtp.loaded = true;
+    std::fprintf(stderr, "ling32: MTP sidecar %s: build %s, licence %s, experts S%d / S%d, %.2f GiB on the card\n", path.c_str(), mtp.build.c_str(), mtp.license_spdx.c_str(), mtp.gu_code, mtp.dn_code, mtp.bytes / 1073741824.0);
+    return true;
+}
+
 void GpuModel::release() {
+    for (void* p : mtp_bufs_) cudaFree(p);
+    mtp_bufs_.clear();
+    mtp = MtpWeights{};
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
