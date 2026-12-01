@@ -184,6 +184,9 @@ public:
     }
 
     void reset_slot(int slot) override { runner_.reset_slot(slot); }
+    void hint_prompt_len(int slot, int prompt_len) override {
+        if (runner_.use_dflash2) runner_.df2.hint_prompt_len(slot, prompt_len);
+    }
     void snapshot_slot(int slot) override { runner_.snapshot_slot(slot); }
     void rollback_slot(int slot, int keep_len) override { runner_.rollback_slot(slot, keep_len); }
 

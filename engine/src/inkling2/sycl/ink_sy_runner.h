@@ -24,11 +24,12 @@
 #include "ink_sy_xmx.h"
 #include "ink_sy_common.h"
 #include "ink_sy_dspark.h"
-#include "ink_sy_dflash2.h"
 #include "ink_sy_fit.h"
 #include "ink_sy_hybrid.h"
 #include "ink_sy_intelarc_xmx.h"
 #include "ink_sy_ops.h"
+#include "ink_sy_b70_megakernels.h"
+#include "ink_sy_dflash2.h"
 #include "ink_sy_vision.h"
 
 namespace ink_sycl {
@@ -87,6 +88,12 @@ struct InkSyRunner {
     float* b_cand_val = nullptr;
     int32_t* b_cand_idx = nullptr;
     uint8_t* b_cand_fin = nullptr;
+    float* b_top_stg_v = nullptr;
+    int32_t* b_top_stg_i = nullptr;
+    float* b_top_stg_rem = nullptr;
+    uint8_t* b_top_stg_fin = nullptr;
+    std::vector<uint8_t> layer_gu_fmt;
+    std::vector<uint8_t> layer_dn_fmt;
     InkSyDFlash2 df2;
 
     // DSpark persistent state
@@ -261,6 +268,9 @@ struct InkSyRunner {
 #endif
         dfree(b_cand_val); dfree(b_cand_idx); dfree(b_cand_fin);
         b_cand_val = nullptr; b_cand_idx = nullptr; b_cand_fin = nullptr;
+        dfree(b_top_stg_v); dfree(b_top_stg_i); dfree(b_top_stg_rem); dfree(b_top_stg_fin);
+        b_top_stg_v = nullptr; b_top_stg_i = nullptr; b_top_stg_rem = nullptr; b_top_stg_fin = nullptr;
+        layer_gu_fmt.clear(); layer_dn_fmt.clear();
         use_dflash2 = false; use_fp8_kv = false; use_bf16_sc = false;
 
         for (int i = 0; i < 3; ++i) { dfree(dsp_ctx_k[i]); dfree(dsp_ctx_v[i]); dsp_ctx_k[i] = dsp_ctx_v[i] = nullptr; }
@@ -436,6 +446,26 @@ struct InkSyRunner {
         b_cand_val = dalloc<float>(64ul * 128);
         b_cand_idx = dalloc<int32_t>(64ul * 128);
         b_cand_fin = dalloc<uint8_t>(64);
+        b_top_stg_v = dalloc<float>(64ul * 32 * 16);
+        b_top_stg_i = dalloc<int32_t>(64ul * 32 * 16);
+        b_top_stg_rem = dalloc<float>(64ul * 32);
+        b_top_stg_fin = dalloc<uint8_t>(64ul * 32);
+        layer_gu_fmt.assign((size_t)c.n_phys, 0);
+        layer_dn_fmt.assign((size_t)c.n_phys, 0);
+        if ((int)m.h_ed.size() >= c.n_phys * c.n_experts) {
+            for (int ip = 0; ip < c.n_phys; ++ip) {
+                const uint8_t g0 = m.h_ed[(size_t)ip * c.n_experts].gu_code;
+                const uint8_t d0 = m.h_ed[(size_t)ip * c.n_experts].dn_code;
+                bool ug = true, ud = true;
+                for (int e = 1; e < c.n_experts; ++e) {
+                    const auto& ed = m.h_ed[(size_t)ip * c.n_experts + e];
+                    if (ed.gu_code != g0) ug = false;
+                    if (ed.dn_code != d0) ud = false;
+                }
+                if (ug) layer_gu_fmt[ip] = g0;
+                if (ud) layer_dn_fmt[ip] = d0;
+            }
+        }
         h_meta_stage = halloc<int>(4 * MB + 3 * (size_t)max_slots + 16);
         h_argmax_stage = halloc<int>(MB);
         h_cand_val = halloc<float>(64ul * 128);
@@ -584,6 +614,7 @@ struct InkSyRunner {
 #endif
                 if (ink_xmx_linear_bf16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M)) break;
                 if (M >= 16) k_gemm_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
+                else if (b70_kernels_enabled()) k_b70_linear_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
                 else k_linear_bf16_sg16(reinterpret_cast<const uint16_t*>(ti.dev_ptr), N, K, X, Y, M);
                 break;
             case FMT_Q8ROW:
@@ -616,7 +647,11 @@ struct InkSyRunner {
                 k_linear_mx8_sg16(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows());
                 break;
             case FMT_F32:
-                k_linear_f32_sg16(reinterpret_cast<const float*>(ti.dev_ptr), N, K, X, Y, M);
+                if (b70_kernels_enabled() && N <= 1024 && M <= 16) {
+                    k_b70_linear_f32_hiocc_sg16(reinterpret_cast<const float*>(ti.dev_ptr), N, K, X, Y, M);
+                } else {
+                    k_linear_f32_sg16(reinterpret_cast<const float*>(ti.dev_ptr), N, K, X, Y, M);
+                }
                 break;
             case FMT_S2: if (!ink_xmx_linear_sk<FMT_S2>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S2>(ti.dev_ptr, N, K, X, Y, M); break;
             case FMT_S3: if (!ink_xmx_linear_sk<FMT_S3>(ti.dev_ptr, N, K, X, Y, M)) k_linear_sk_sg16<FMT_S3>(ti.dev_ptr, N, K, X, Y, M); break;
@@ -776,7 +811,10 @@ struct InkSyRunner {
         const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on && !sy_kprof().on && !hybrid.active &&
                               !(mod->ep2_active && mod->q_peer) && graph_logits_ok && !out_taps4_host &&
                               !(is_img_host && img_emb_host);
-        const uint64_t graph_key = (uint64_t)(record_dspark_ctx && (use_dspark || use_dflash2) ? 1 : 0) |
+        const bool skip_df2_ing = record_dspark_ctx && use_dflash2 && !out_taps4_host &&
+                                  df2.can_skip_prefill_ingest(slot_ids, positions, M);
+        const bool need_df2_ing = record_dspark_ctx && use_dflash2 && !skip_df2_ing;
+        const uint64_t graph_key = (uint64_t)(((record_dspark_ctx && use_dspark) || need_df2_ing) ? 1 : 0) |
                                    ((uint64_t)logits_mode << 1) |
                                    ((uint64_t)(out_argmax_host ? 1 : 0) << 3) |
                                    ((uint64_t)(out_logits_host ? 1 : 0) << 4) |
@@ -785,6 +823,7 @@ struct InkSyRunner {
                                    ((uint64_t)(argmax_all_small ? 1 : 0) << 7) |
                                    ((uint64_t)(M & 0xFF) << 8) |
                                    ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16);
+        const bool b70_k = b70_kernels_enabled();
         auto enqueue_all = [&](bool capturing) {
         // 1. Embedding + embed_norm (bypassed for image tokens)
         k_embed_sg16(man.get("model.llm.embed.weight"), tf32("model.llm.embed_norm.weight"),
@@ -808,8 +847,8 @@ struct InkSyRunner {
         int n_blocks = 0;
         int prelude_n_blocks = 0;
 
-        auto run_visit = [&](int ip, int visit, int visit_pass, bool has_msgs) {
-            if ((record_dspark_ctx && (use_dspark || use_dflash2)) || out_taps4_host != nullptr) {
+        auto run_visit = [&](int ip, int visit, int visit_pass, bool has_msgs, int bank_n = 0) {
+            if ((record_dspark_ctx && use_dspark) || need_df2_ing || out_taps4_host != nullptr) {
                 const int taps3[3] = { (use_dflash2 || out_taps4_host != nullptr) ? 5 : c.dspark_taps[0],
                                        (use_dflash2 || out_taps4_host != nullptr) ? 23 : c.dspark_taps[1],
                                        (use_dflash2 || out_taps4_host != nullptr) ? 41 : c.dspark_taps[2] };
@@ -826,66 +865,119 @@ struct InkSyRunner {
             if (ip == 0) d2d(b_res, b_cur, (size_t)M_stride * 4);   // for ip > 0 the mix kernel below writes the copy
             sy_prof_fmark(FX_RES);
 
-            // Attention-Residual mix before attention (ip > 0)
-            if (ip > 0) {
-                const int nq = is_swa ? 1 : 3;
-                k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
-                                    b_in3, n_blocks, block_stride, M, nq, b_res);
-                if (is_swa && has_msgs) {
-                    d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
-                    d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
-                }
-            } else {
-                d2d(b_in3, b_cur, (size_t)M_stride * 4);
-            }
-            sy_prof_fmark(FX_ARM);
-
-            // Cross-pass loop controllers (attn, k, v) + input RMSNorm
-            if (has_msgs) {
-                const char* cnames[3] = {"attn", "k", "v"};
-                const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
-                // The three controllers of a visit are independent (each one's concat reads only its own stream and message, each apply writes only its
-                // own stream), so: three concats, ONE launch of the three down linears, three applies. Same kernels and arithmetic as one after the other.
-                const size_t cat_stride = (size_t)max_batch * 2 * c.hidden, gate_stride = (size_t)max_batch * c.gate_rank;
-                const InkTensorInfo& t0 = man.get(p + ".controllers.attn.down_weight");
-                const InkTensorInfo& t1 = man.get(p + ".controllers.k.down_weight");
-                const InkTensorInfo& t2 = man.get(p + ".controllers.v.down_weight");
-                const bool fuse3 = t0.fmt == FMT_F32 && t1.fmt == FMT_F32 && t2.fmt == FMT_F32 &&
-                                   t0.rows() == t1.rows() && t0.rows() == t2.rows() && t0.cols() == t1.cols() && t0.cols() == t2.cols();
-                if (fuse3) {
-                    for (int j = 0; j < 3; ++j) k_ctrl_cat_rms_sg16(b_in3 + (size_t)j * M_stride, b_msgs + (size_t)j * M_stride, b_cat + j * cat_stride, M);
-                    sy_prof_fmark(FX_CCAT);
-                    k_linear_f32x3_sg16(reinterpret_cast<const float*>(t0.dev_ptr), reinterpret_cast<const float*>(t1.dev_ptr),
-                                        reinterpret_cast<const float*>(t2.dev_ptr), (int)t0.rows(), (int)t0.cols(),
-                                        b_cat, b_cat + cat_stride, b_cat + 2 * cat_stride,
-                                        b_ctrl_gate, b_ctrl_gate + gate_stride, b_ctrl_gate + 2 * gate_stride, M);
-                    sy_prof_fmark(FX_CLIN);
-                }
-                for (int j = 0; j < 3; ++j) {
-                    float* inp = b_in3 + (size_t)j * M_stride;
-                    const float* mp = b_msgs + (size_t)j * M_stride;
-                    if (!fuse3) {
-                        k_ctrl_cat_rms_sg16(inp, mp, b_cat, M);
-                        sy_prof_fmark(FX_CCAT);
-                        dispatch_linear(man.get(p + ".controllers." + cnames[j] + ".down_weight"), b_cat, b_ctrl_gate, M);
-                        sy_prof_fmark(FX_CLIN);
-                    }
-                    const float* gate_j = fuse3 ? (b_ctrl_gate + j * gate_stride) : b_ctrl_gate;
-                    const std::string nkey = is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]);
-                    k_ctrl_apply_norm_sg16(inp, mp, gate_j,
-                                           tf32(p + ".controllers." + cnames[j] + ".gain_weight"),
-                                           tf32(p + ".controllers." + cnames[j] + ".forget_weight"),
-                                           tf32(nkey), inp, M, 1);
-                    sy_prof_fmark(FX_CAPP);
-                }
-            } else {
+            // Attention-Residual mix + Cross-pass loop controllers + input RMSNorm
+            if (b70_k && !has_msgs && ip > 0) {
                 if (is_swa) {
-                    k_rms_norm_sg16(b_in3, tf32(p + ".attn_norm.weight"), b_in3, D, M);
+                    k_b70_attn_res_mix_rms_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                                tf32(p + ".attn_norm.weight"), b_in3, n_blocks, block_stride, M, b_res);
                 } else {
+                    k_b70_attn_res_mix_rms_n_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                                  tf32(p + ".q_input_norm.weight"),
+                                                  tf32(p + ".k_input_norm.weight"),
+                                                  tf32(p + ".v_input_norm.weight"),
+                                                  b_in3, n_blocks, block_stride, M, 3, b_res);
+                }
+                sy_prof_fmark(FX_ARM);
+            } else {
+                if (ip > 0) {
+                    const int nq = is_swa ? 1 : 3;
+                    if (b70_k && has_msgs) {
+                        k_b70_msgs4_and_attn_mix_sg16(
+                            b_bank_blk, b_bank_out, mod->msg_queries_dev + (size_t)(ip - c.core_start) * 4 * D, b_msgs, bank_n,
+                            b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)), b_in3, n_blocks,
+                            block_stride, M, nq, is_swa ? 1 : 0, b_res);
+                    } else if (b70_k) {
+                        k_b70_attn_res_mix_fast_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                                     b_in3, n_blocks, block_stride, M, nq, b_res);
+                        if (is_swa && has_msgs) {
+                            d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
+                            d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
+                        }
+                    } else {
+                        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                                            b_in3, n_blocks, block_stride, M, nq, b_res);
+                        if (is_swa && has_msgs) {
+                            d2d(b_in3 + M_stride, b_in3, (size_t)M_stride * 4);
+                            d2d(b_in3 + 2 * M_stride, b_in3, (size_t)M_stride * 4);
+                        }
+                    }
+                } else {
+                    d2d(b_in3, b_cur, (size_t)M_stride * 4);
+                    if (!is_swa) {
+                        d2d(b_in3 + M_stride, b_cur, (size_t)M_stride * 4);
+                        d2d(b_in3 + 2 * M_stride, b_cur, (size_t)M_stride * 4);
+                    }
+                }
+                sy_prof_fmark(FX_ARM);
+
+                if (has_msgs) {
+                    const char* cnames[3] = {"attn", "k", "v"};
                     const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
-                    for (int j = 0; j < 3; ++j) {
-                        float* inp = b_in3 + (size_t)j * M_stride;
-                        k_rms_norm_sg16(inp, tf32(p + "." + nnames[j]), inp, D, M);
+                    const size_t cat_stride = (size_t)max_batch * 2 * c.hidden, gate_stride = (size_t)max_batch * c.gate_rank;
+                    const InkTensorInfo& t0 = man.get(p + ".controllers.attn.down_weight");
+                    const InkTensorInfo& t1 = man.get(p + ".controllers.k.down_weight");
+                    const InkTensorInfo& t2 = man.get(p + ".controllers.v.down_weight");
+                    const bool fuse3 = t0.fmt == FMT_F32 && t1.fmt == FMT_F32 && t2.fmt == FMT_F32 &&
+                                       t0.rows() == t1.rows() && t0.rows() == t2.rows() && t0.cols() == t1.cols() && t0.cols() == t2.cols();
+                    if (b70_k && fuse3) {
+                        k_b70_ctrl_cat_rms_3x_sg16(b_in3, b_msgs, b_cat, M_stride, cat_stride, M);
+                        sy_prof_fmark(FX_CCAT);
+                        k_b70_linear_f32x3_hiocc_sg16(reinterpret_cast<const float*>(t0.dev_ptr), reinterpret_cast<const float*>(t1.dev_ptr),
+                                                      reinterpret_cast<const float*>(t2.dev_ptr), (int)t0.rows(), (int)t0.cols(),
+                                                      b_cat, b_cat + cat_stride, b_cat + 2 * cat_stride,
+                                                      b_ctrl_gate, b_ctrl_gate + gate_stride, b_ctrl_gate + 2 * gate_stride, M);
+                        sy_prof_fmark(FX_CLIN);
+                        const float* nw0 = tf32(is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[0]));
+                        const float* nw1 = tf32(is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[1]));
+                        const float* nw2 = tf32(is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[2]));
+                        k_b70_ctrl_apply_norm_3x_sg16(b_in3, b_msgs, b_ctrl_gate, M_stride, gate_stride,
+                                                      tf32(p + ".controllers.attn.gain_weight"), tf32(p + ".controllers.attn.forget_weight"), nw0,
+                                                      tf32(p + ".controllers.k.gain_weight"),    tf32(p + ".controllers.k.forget_weight"),    nw1,
+                                                      tf32(p + ".controllers.v.gain_weight"),    tf32(p + ".controllers.v.forget_weight"),    nw2,
+                                                      M);
+                        sy_prof_fmark(FX_CAPP);
+                    } else {
+                        if (fuse3) {
+                            for (int j = 0; j < 3; ++j) k_ctrl_cat_rms_sg16(b_in3 + (size_t)j * M_stride, b_msgs + (size_t)j * M_stride, b_cat + j * cat_stride, M);
+                            sy_prof_fmark(FX_CCAT);
+                            k_linear_f32x3_sg16(reinterpret_cast<const float*>(t0.dev_ptr), reinterpret_cast<const float*>(t1.dev_ptr),
+                                                reinterpret_cast<const float*>(t2.dev_ptr), (int)t0.rows(), (int)t0.cols(),
+                                                b_cat, b_cat + cat_stride, b_cat + 2 * cat_stride,
+                                                b_ctrl_gate, b_ctrl_gate + gate_stride, b_ctrl_gate + 2 * gate_stride, M);
+                            sy_prof_fmark(FX_CLIN);
+                        }
+                        for (int j = 0; j < 3; ++j) {
+                            float* inp = b_in3 + (size_t)j * M_stride;
+                            const float* mp = b_msgs + (size_t)j * M_stride;
+                            if (!fuse3) {
+                                k_ctrl_cat_rms_sg16(inp, mp, b_cat, M);
+                                sy_prof_fmark(FX_CCAT);
+                                dispatch_linear(man.get(p + ".controllers." + cnames[j] + ".down_weight"), b_cat, b_ctrl_gate, M);
+                                sy_prof_fmark(FX_CLIN);
+                            }
+                            const float* gate_j = fuse3 ? (b_ctrl_gate + j * gate_stride) : b_ctrl_gate;
+                            const std::string nkey = is_swa ? (p + ".attn_norm.weight") : (p + "." + nnames[j]);
+                            k_ctrl_apply_norm_sg16(inp, mp, gate_j,
+                                                   tf32(p + ".controllers." + cnames[j] + ".gain_weight"),
+                                                   tf32(p + ".controllers." + cnames[j] + ".forget_weight"),
+                                                   tf32(nkey), inp, M, 1);
+                            sy_prof_fmark(FX_CAPP);
+                        }
+                    }
+                } else {
+                    if (is_swa) {
+                        k_rms_norm_sg16(b_in3, tf32(p + ".attn_norm.weight"), b_in3, D, M);
+                    } else if (b70_k) {
+                        k_b70_rms_norm_3x_sg16(b_in3, M_stride,
+                                               tf32(p + ".q_input_norm.weight"),
+                                               tf32(p + ".k_input_norm.weight"),
+                                               tf32(p + ".v_input_norm.weight"), M);
+                    } else {
+                        const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
+                        for (int j = 0; j < 3; ++j) {
+                            float* inp = b_in3 + (size_t)j * M_stride;
+                            k_rms_norm_sg16(inp, tf32(p + "." + nnames[j]), inp, D, M);
+                        }
                     }
                 }
             }
@@ -895,70 +987,129 @@ struct InkSyRunner {
             const float* in_v = (is_swa && !has_msgs) ? b_in3 : (b_in3 + 2 * M_stride);
             sy_prof_mark(PF_MIX);
 
-            // Q, K, V, R, Sinks, GateAttn
-            dispatch_linear(man.get(p + ".attn.wq_du.weight"), in_q, b_q, M);
-            dispatch_linear(man.get(p + ".attn.wk_dv.weight"), in_k, b_k_raw, M);
-            dispatch_linear(man.get(p + ".attn.wv_dv.weight"), in_v, b_v_raw, M);
-            dispatch_linear(man.get(p + ".attn.wr_du.weight"), in_q, b_r, M);
-            dispatch_linear(man.get(p + ".attn.attn_sink_proj.weight"), in_q, b_sinks, M);
-            dispatch_linear(man.get(p + ".attn.gate_attn.weight"), in_q, b_gate_attn, M);
-            if (!is_swa) {
-                dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
-                dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
+            // Q, K, V, R, Sinks, GateAttn (+ optional dynamic ShortConv taps)
+            const auto& tw_q = man.get(p + ".attn.wq_du.weight");
+            const auto& tw_k = man.get(p + ".attn.wk_dv.weight");
+            const auto& tw_v = man.get(p + ".attn.wv_dv.weight");
+            const auto& tw_r = man.get(p + ".attn.wr_du.weight");
+            const auto& tw_g = man.get(p + ".attn.gate_attn.weight");
+            const auto& tw_s = man.get(p + ".attn.attn_sink_proj.weight");
+            const bool can_fuse_qkvrg = b70_k && M < 16 &&
+                tw_q.fmt == FMT_BF16 && tw_k.fmt == FMT_BF16 && tw_v.fmt == FMT_BF16 &&
+                tw_r.fmt == FMT_BF16 && tw_g.fmt == FMT_BF16 && tw_s.fmt == FMT_F32 &&
+                (is_swa || (man.get(p + ".attn.k_sconv.weight_proj").fmt == FMT_F32 &&
+                            man.get(p + ".attn.v_sconv.weight_proj").fmt == FMT_F32));
+            if (can_fuse_qkvrg) {
+                const float* w_kd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.k_sconv.weight_proj").dev_ptr);
+                const float* w_vd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.v_sconv.weight_proj").dev_ptr);
+                k_b70_qkvrg_fused_sg16(
+                    reinterpret_cast<const uint16_t*>(tw_q.dev_ptr),
+                    reinterpret_cast<const uint16_t*>(tw_r.dev_ptr),
+                    reinterpret_cast<const uint16_t*>(tw_g.dev_ptr),
+                    reinterpret_cast<const uint16_t*>(tw_k.dev_ptr),
+                    reinterpret_cast<const uint16_t*>(tw_v.dev_ptr),
+                    reinterpret_cast<const float*>(tw_s.dev_ptr), w_kd, w_vd,
+                    in_q, in_k, in_v,
+                    b_q, b_r, b_gate_attn, b_k_raw, b_v_raw,
+                    b_sinks, b_kd_taps, b_vd_taps,
+                    M, !is_swa);
+            } else {
+                dispatch_linear(tw_q, in_q, b_q, M);
+                dispatch_linear(tw_k, in_k, b_k_raw, M);
+                dispatch_linear(tw_v, in_v, b_v_raw, M);
+                dispatch_linear(tw_r, in_q, b_r, M);
+                dispatch_linear(tw_s, in_q, b_sinks, M);
+                dispatch_linear(tw_g, in_q, b_gate_attn, M);
+                if (!is_swa) {
+                    dispatch_linear(man.get(p + ".attn.k_sconv.weight_proj"), in_k, b_kd_taps, M);
+                    dispatch_linear(man.get(p + ".attn.v_sconv.weight_proj"), in_v, b_vd_taps, M);
+                }
             }
             sy_prof_mark(PF_QKV);
 
-            // 4-tap ShortConv on K & V
+            // 4-tap ShortConv on K & V + Q/R L2 clip + tau + KV store + GQA Attention
             const float* sc_layer = mod->static_sconv_dev + (size_t)ip * InkSyModel::kSconvLayerFloats;
             const int has_dyn = is_swa ? 0 : 1;
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_k, n_active_slots, 1024, has_dyn, sc_ring_k[visit], save_ring);
-                k_sconv4_multi_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_v, n_active_slots, 1024, has_dyn, sc_ring_v[visit], save_ring);
-            } else {
-                k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
-                k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
-            }
-
-            // Q/R L2 clip + tau, K L2 clip + V RMSNorm + KV store
-            k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
-                               b_r, tf32(p + ".attn.rel_l2_clip.scale"),
-                               b_pos, M, is_swa ? 1 : 0);
             const bool swa_use_chunk = is_swa && swa_chunk_pos0 >= 0 && b_k_chunk != nullptr && (M > c.swa_win || acfg.fast);
             const bool use_ex_attn = use_fp8_kv || swa_use_chunk;
-            if (!use_ex_attn) {
-                k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
+            if (b70_k && !use_bf16_sc && !use_ex_attn) {
+                if (M == 1) {
+                    k_b70_post_qkv_m1_sg16(
+                        b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                        b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                        b_k_raw, b_v_raw,
+                        sc_layer + InkSyModel::kSconvKOff, sc_layer + InkSyModel::kSconvVOff,
+                        b_kd_taps, b_vd_taps, sc_hist_k[visit], sc_hist_v[visit],
+                        (dbg && visit == 0) ? b_k : nullptr, (dbg && visit == 0) ? b_v : nullptr,
+                        kv_k[visit], kv_v[visit],
+                        b_slot_ids, b_pos, is_swa ? 1 : 0, has_dyn, visit_kv_stride[visit]);
+                } else {
+                    k_b70_sconv4_kv_multi_sg16(
+                        b_k_raw, b_v_raw,
+                        sc_layer + InkSyModel::kSconvKOff, sc_layer + InkSyModel::kSconvVOff,
+                        b_kd_taps, b_vd_taps, sc_hist_k[visit], sc_hist_v[visit],
+                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                        b_k, b_v, n_active_slots, has_dyn,
+                        sc_ring_k[visit], sc_ring_v[visit], save_ring);
+                    k_b70_qr_kvstore_f16_sg16(
+                        b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                        b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                        b_k, b_v, kv_k[visit], kv_v[visit],
+                        b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
+                }
                 sy_prof_mark(PF_SCONV);
-                k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                       b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                       b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                       c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                k_b70_relpos_sink_gqa_vec_sg16(
+                    b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                    b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                    b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                    c.swa_win, c.rel_extent, visit_kv_stride[visit]);
             } else {
-                half* kc = swa_use_chunk ? b_k_chunk : nullptr;
-                half* vc = swa_use_chunk ? b_v_chunk : nullptr;
-                k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
-                                        visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
-                sy_prof_mark(PF_SCONV);
-                k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                        kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                        kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
-                                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                        c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
-                if (swa_use_chunk) {
-                    k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
-                                              kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                              b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_k, n_active_slots, 1024, has_dyn, sc_ring_k[visit], save_ring);
+                    k_sconv4_multi_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_v, n_active_slots, 1024, has_dyn, sc_ring_v[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_k, n_active_slots, 1024, has_dyn, sc_ring_k16[visit], save_ring, 8);
+                    k_sconv4_multi_bf16_sg16(b_v_raw, sc_layer + InkSyModel::kSconvVOff, b_vd_taps, sc_hist_v16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_v, n_active_slots, 1024, has_dyn, sc_ring_v16[visit], save_ring, 8);
+                }
+
+                k_qr_clip_tau_sg16(b_q, tf32(p + ".attn.q_l2_clip.scale"),
+                                   b_r, tf32(p + ".attn.rel_l2_clip.scale"),
+                                   b_pos, M, is_swa ? 1 : 0);
+                if (!use_ex_attn) {
+                    k_kv_norm_store_f16_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                             b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
+                    sy_prof_mark(PF_SCONV);
+                    k_relpos_sink_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                           b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                           b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                           c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                } else {
+                    half* kc = swa_use_chunk ? b_k_chunk : nullptr;
+                    half* vc = swa_use_chunk ? b_v_chunk : nullptr;
+                    k_kv_norm_store_ex_sg16(b_k, b_v, kv_k[visit], kv_v[visit],
+                                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                            kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
+                                            visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
+                    sy_prof_mark(PF_SCONV);
+                    k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                            kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                                            b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                            c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    if (swa_use_chunk) {
+                        k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
+                                                  kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                                  b_slot_ids, b_pos, M, c.swa_win, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    }
                 }
             }
             sy_prof_mark(PF_ATTN);
@@ -967,55 +1118,135 @@ struct InkSyRunner {
                 dbg_buf("v0_sinks", b_sinks, 24); dbg_buf("v0_attn", b_attn_out, 3072);
             }
 
-            // Output projection + attn_sconv
+            // Output projection + attn_sconv + block/residual update
             dispatch_linear(man.get(p + ".attn.wo_ud.weight"), b_attn_out, b_wo_raw, M);
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_wo, n_active_slots, D, 0, sc_ring_attn[visit], save_ring);
+            bool mlp_mix_fused_m1 = false;
+            if (b70_k && !use_bf16_sc && M == 1 && !dbg) {
+                const bool is_blk_bnd = (ip % c.block_size == 0);
+                k_b70_sconv_attn_res_mlp_mix_m1_sg16(
+                    b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, sc_hist_attn[visit], b_slot_ids,
+                    b_res, b_cur, b_blocks, n_blocks, block_stride,
+                    is_blk_bnd ? 1 : 0,
+                    tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                    tf32(p + ".mlp_norm.weight"),
+                    has_msgs ? 1 : 0, b_msgs + 3 * M_stride, b_mlp_in, b_cat);
+                if (is_blk_bnd) ++n_blocks;
+                mlp_mix_fused_m1 = true;
+            } else if (b70_k && !use_bf16_sc) {
+                const bool is_blk_bnd = (ip % c.block_size == 0);
+                float* blk_slot = is_blk_bnd ? (b_blocks + (size_t)n_blocks * block_stride) : nullptr;
+                k_b70_sconv_attn_res_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, sc_hist_attn[visit],
+                                          b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                          b_res, b_cur, blk_slot, (dbg && visit == 0) ? b_wo : nullptr,
+                                          n_active_slots, is_blk_bnd ? 1 : 0, sc_ring_attn[visit], save_ring);
+                if (visit == 0) { dbg_buf("v0_wo_raw", b_wo_raw, D); dbg_buf("v0_wo", b_wo, D); }
+                if (is_blk_bnd) ++n_blocks;
             } else {
-                k_sconv4_multi_bf16_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_wo, n_active_slots, D, 0, sc_ring_attn16[visit], save_ring, 8);
-            }
-            if (visit == 0) { dbg_buf("v0_wo_raw", b_wo_raw, D); dbg_buf("v0_wo", b_wo, D); }
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_wo, n_active_slots, D, 0, sc_ring_attn[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_wo_raw, sc_layer + InkSyModel::kSconvAttnOff, nullptr, sc_hist_attn16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_wo, n_active_slots, D, 0, sc_ring_attn16[visit], save_ring, 8);
+                }
+                if (visit == 0) { dbg_buf("v0_wo_raw", b_wo_raw, D); dbg_buf("v0_wo", b_wo, D); }
 
-            // Attention-Residual block boundary rule (matches inkling2_loop.py:418!)
-            if (ip % c.block_size == 0) {
-                d2d(b_blocks + (size_t)n_blocks * block_stride, b_res, (size_t)M_stride * 4);
-                ++n_blocks;
-                d2d(b_cur, b_wo, (size_t)M_stride * 4);
-            } else {
-                k_add_sg16(b_res, b_wo, b_cur, M_stride);
+                if (ip % c.block_size == 0) {
+                    d2d(b_blocks + (size_t)n_blocks * block_stride, b_res, (size_t)M_stride * 4);
+                    ++n_blocks;
+                    d2d(b_cur, b_wo, (size_t)M_stride * 4);
+                } else {
+                    k_add_sg16(b_res, b_wo, b_cur, M_stride);
+                }
             }
             sy_prof_mark(PF_WO);
 
             // ---- MoE Sublayer ----
             sy_prof_fmark(FX_RES);
-            k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
-                                b_mlp_in, n_blocks, block_stride, M, 1, b_res);   // also copies b_cur to b_res (the residual of this sublayer)
-            sy_prof_fmark(FX_MARM);
-            if (has_msgs) {
+            if (mlp_mix_fused_m1) {
+                sy_prof_fmark(FX_MARM);
+                if (has_msgs) {
+                    const float* mp = b_msgs + 3 * M_stride;
+                    sy_prof_fmark(FX_MCCAT);
+                    dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
+                    sy_prof_fmark(FX_MCLIN);
+                    k_b70_ctrl_apply_norm_1x_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                                  tf32(p + ".controllers.mlp.gain_weight"),
+                                                  tf32(p + ".controllers.mlp.forget_weight"),
+                                                  tf32(p + ".mlp_norm.weight"), b_mlp_in, M);
+                    sy_prof_fmark(FX_MCAPP);
+                } else {
+                    sy_prof_fmark(FX_MNORM);
+                }
+            } else if (b70_k && !has_msgs) {
+                k_b70_attn_res_mix_rms_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                                            tf32(p + ".mlp_norm.weight"), b_mlp_in, n_blocks, block_stride, M, b_res);
+                sy_prof_fmark(FX_MARM);
+                sy_prof_fmark(FX_MNORM);
+            } else if (b70_k && has_msgs) {
                 const float* mp = b_msgs + 3 * M_stride;
-                k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
+                k_b70_attn_res_mix_ctrl_cat_1x_sg16(
+                    b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                    mp, b_mlp_in, b_cat, n_blocks, block_stride, M, b_res);
+                sy_prof_fmark(FX_MARM);
                 sy_prof_fmark(FX_MCCAT);
                 dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
                 sy_prof_fmark(FX_MCLIN);
-                k_ctrl_apply_norm_sg16(b_mlp_in, mp, b_ctrl_gate,
-                                       tf32(p + ".controllers.mlp.gain_weight"),
-                                       tf32(p + ".controllers.mlp.forget_weight"),
-                                       tf32(p + ".mlp_norm.weight"), b_mlp_in, M, 1);
+                k_b70_ctrl_apply_norm_1x_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                              tf32(p + ".controllers.mlp.gain_weight"),
+                                              tf32(p + ".controllers.mlp.forget_weight"),
+                                              tf32(p + ".mlp_norm.weight"), b_mlp_in, M);
                 sy_prof_fmark(FX_MCAPP);
             } else {
-                k_rms_norm_sg16(b_mlp_in, tf32(p + ".mlp_norm.weight"), b_mlp_in, D, M);
-                sy_prof_fmark(FX_MNORM);
+                k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                                    b_mlp_in, n_blocks, block_stride, M, 1, b_res);
+                sy_prof_fmark(FX_MARM);
+                if (has_msgs) {
+                    const float* mp = b_msgs + 3 * M_stride;
+                    if (b70_k) k_b70_ctrl_cat_rms_1x_sg16(b_mlp_in, mp, b_cat, M);
+                    else k_ctrl_cat_rms_sg16(b_mlp_in, mp, b_cat, M);
+                    sy_prof_fmark(FX_MCCAT);
+                    dispatch_linear(man.get(p + ".controllers.mlp.down_weight"), b_cat, b_ctrl_gate, M);
+                    sy_prof_fmark(FX_MCLIN);
+                    if (b70_k) {
+                        k_b70_ctrl_apply_norm_1x_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                                      tf32(p + ".controllers.mlp.gain_weight"),
+                                                      tf32(p + ".controllers.mlp.forget_weight"),
+                                                      tf32(p + ".mlp_norm.weight"), b_mlp_in, M);
+                    } else {
+                        k_ctrl_apply_norm_sg16(b_mlp_in, mp, b_ctrl_gate,
+                                               tf32(p + ".controllers.mlp.gain_weight"),
+                                               tf32(p + ".controllers.mlp.forget_weight"),
+                                               tf32(p + ".mlp_norm.weight"), b_mlp_in, M, 1);
+                    }
+                    sy_prof_fmark(FX_MCAPP);
+                } else {
+                    k_rms_norm_sg16(b_mlp_in, tf32(p + ".mlp_norm.weight"), b_mlp_in, D, M);
+                    sy_prof_fmark(FX_MNORM);
+                }
             }
+
+            const bool std_single_gpu_moe = !(mod->ep2_active && mod->q_peer) && !hybrid.active &&
+#if INK_SY_HAS_JOINT_MATRIX
+                                            !(acfg.fast && acfg.use_joint_matrix_xmx && M >= 16) &&
+#endif
+                                            !(xmx_enabled() && M >= 32);
+            const bool fused_router_plan = b70_k && std_single_gpu_moe && (M == 1);
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
             sy_prof_fmark(FX_GATE);
-            k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+            if (fused_router_plan) {
+                k_b70_router_topk8_plan_m1_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"),
+                                                b_topk_idx, b_topk_w, c.route_scale,
+                                                b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
+            } else {
+                k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+            }
             sy_prof_mark(PF_ROUTER);
 
+            bool moe_epilogue_fused = false;
             if (mod->ep2_active && mod->q_peer) {
                 // Dual-GPU Expert Parallelism: run GPU 1 routed experts concurrently on q_peer while GPU 0 runs its share!
                 sycl::queue& q1 = *mod->q_peer;
@@ -1131,6 +1362,26 @@ struct InkSyRunner {
                     k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, n_su, b_moe_h, b_moe_yp);
                 }
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+            } else if (b70_k) {
+                const int P = M * 8;
+                const int max_uniq = std::min(128, P);
+                if (!fused_router_plan) {
+                    k_moe_plan_sg16(b_topk_idx, P, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
+                }
+                const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
+                const uint8_t gu_f = (ip < (int)layer_gu_fmt.size()) ? layer_gu_fmt[ip] : 0;
+                const uint8_t dn_f = (ip < (int)layer_dn_fmt.size()) ? layer_dn_fmt[ip] : 0;
+                k_b70_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, M, gu_f);
+                k_b70_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp, M, dn_f);
+                if (!use_bf16_sc && M <= 16) {
+                    sy_prof_mark(PF_MOE);
+                    k_b70_moe_reduce8_sconv_add_sg16(b_moe_yp, sc_layer + InkSyModel::kSconvMlpOff, sc_hist_mlp[visit],
+                                                     b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                                     b_res, b_cur, n_active_slots, sc_ring_mlp[visit], save_ring);
+                    moe_epilogue_fused = true;
+                } else {
+                    k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
+                }
             } else {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
@@ -1140,18 +1391,19 @@ struct InkSyRunner {
                 k_moe_dn_sg16(ex_layer, b_topk_w, b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq, max_uniq, b_moe_h, b_moe_yp);
                 k_moe_reduce8_sg16(b_moe_yp, b_moe_raw, M);
             }
-            sy_prof_mark(PF_MOE);
-
-            if (!use_bf16_sc) {
-                k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
-                                    b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                    b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
-            } else {
-                k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
-                                         b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
-                                         b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+            if (!moe_epilogue_fused) {
+                sy_prof_mark(PF_MOE);
+                if (!use_bf16_sc) {
+                    k_sconv4_multi_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp[visit],
+                                        b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                        b_moe_out, n_active_slots, D, 0, sc_ring_mlp[visit], save_ring);
+                } else {
+                    k_sconv4_multi_bf16_sg16(b_moe_raw, sc_layer + InkSyModel::kSconvMlpOff, nullptr, sc_hist_mlp16[visit],
+                                             b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx,
+                                             b_moe_out, n_active_slots, D, 0, sc_ring_mlp16[visit], save_ring, 8);
+                }
+                k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             }
-            k_add_sg16(b_res, b_moe_out, b_cur, M_stride);
             sy_prof_mark(PF_TAILV);
             if (dbg) {
                 char tb[64];
@@ -1171,21 +1423,26 @@ struct InkSyRunner {
             int bank_n = 0;
             if (p_idx > 0) {
                 bank_n = n_blocks - (prelude_n_blocks + 1);
-                for (int bi = 0; bi < bank_n; ++bi) {
-                    d2d(b_bank_blk + (size_t)bi * block_stride,
-                        b_blocks + (size_t)(prelude_n_blocks + 1 + bi) * block_stride, (size_t)M_stride * 4);
+                if (b70_k) {
+                    k_b70_pass_boundary_copy_sg16(b_bank_blk, b_blocks, prelude_n_blocks, bank_n, block_stride,
+                                                  b_bank_out, b_cur, b_prelude, M_stride);
+                } else {
+                    for (int bi = 0; bi < bank_n; ++bi) {
+                        d2d(b_bank_blk + (size_t)bi * block_stride,
+                            b_blocks + (size_t)(prelude_n_blocks + 1 + bi) * block_stride, (size_t)M_stride * 4);
+                    }
+                    d2d(b_bank_out, b_cur, (size_t)M_stride * 4);
+                    d2d(b_cur, b_prelude, (size_t)M_stride * 4);
                 }
-                d2d(b_bank_out, b_cur, (size_t)M_stride * 4);
-                d2d(b_cur, b_prelude, (size_t)M_stride * 4);
                 n_blocks = prelude_n_blocks;
             }
             for (int ip = c.core_start; ip < c.core_end; ++ip) {
-                if (p_idx > 0) {
+                if (p_idx > 0 && !b70_k) {
                     k_attn_res_mix_sg16(b_bank_blk, b_bank_out,
                                         mod->msg_queries_dev + (size_t)(ip - c.core_start) * 4 * D,
                                         b_msgs, bank_n, block_stride, M, 4);
                 }
-                run_visit(ip, visit++, p_idx, p_idx > 0);
+                run_visit(ip, visit++, p_idx, p_idx > 0, bank_n);
             }
         }
 
@@ -1193,15 +1450,20 @@ struct InkSyRunner {
         for (int ip = c.core_end; ip < c.n_phys; ++ip) run_visit(ip, visit++, 0, false);
 
         // 5. Final Output Attention-Residual + model.llm.norm
-        k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);
-        k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
+        if (b70_k) {
+            k_b70_attn_res_mix_rms_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"),
+                                        tf32("model.llm.norm.weight"), b_h_norm, n_blocks, block_stride, M, nullptr);
+        } else {
+            k_attn_res_mix_sg16(b_blocks, b_cur, tf32("model.llm.attn_res.output_query"), b_h_out, n_blocks, block_stride, M, 1);
+            k_rms_norm_sg16(b_h_out, tf32("model.llm.norm.weight"), b_h_norm, D, M);
+        }
 
         // 6. Optional DFlash 2 or dormant DSpark 4-tap ingest into context KV ring
         if (out_taps4_host != nullptr) {
             d2d(b_taps4 + 3 * M_stride, b_h_norm, (size_t)M_stride * 4);
             d2h(out_taps4_host, b_taps4, (size_t)4 * M_stride * 4);
         }
-        if (record_dspark_ctx && use_dflash2) {
+        if (need_df2_ing) {
             if (out_taps4_host == nullptr) d2d(b_taps4 + 3 * M_stride, b_h_norm, (size_t)M_stride * 4);
             df2.ingest_gpu(b_taps4, b_slot_ids, b_pos, M);
         } else if (record_dspark_ctx && use_dspark) {
@@ -1229,20 +1491,30 @@ struct InkSyRunner {
             if (logits_mode == 1 && !out_cand_val) {
                 const float* x_un = b_h_norm + (size_t)(M - 1) * D;
                 dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, 1, V_un);
-                k_softcap_sg16(b_logits, V_un, c.logit_softcap);
-                if (out_argmax_host) {
-                    k_argmax_rows_sg16(b_logits, b_argmax, V_un, 1);
+                if (b70_k && out_argmax_host && !out_logits_host) {
+                    k_b70_softcap_argmax_rows_sg16(b_logits, b_argmax, V_un, 1, c.logit_softcap);
                     if (!capturing) d2h(h_argmax_stage, b_argmax, 4);
-                }
-                if (out_logits_host && !capturing) {
-                    d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                } else {
+                    k_softcap_sg16(b_logits, V_un, c.logit_softcap);
+                    if (out_argmax_host) {
+                        k_argmax_rows_sg16(b_logits, b_argmax, V_un, 1);
+                        if (!capturing) d2h(h_argmax_stage, b_argmax, 4);
+                    }
+                    if (out_logits_host && !capturing) {
+                        d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                    }
                 }
             } else if (cand_last_only || cand_all_small) {
                 const int rc = cand_last_only ? 1 : M;
                 const float* x_un = cand_last_only ? (b_h_norm + (size_t)(M - 1) * D) : b_h_norm;
                 dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, rc, V_un);
-                k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
-                k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
+                if (b70_k) {
+                    k_b70_softcap_top128_rows_sg16(b_logits, V_un, rc, c.logit_softcap, b_cand_val, b_cand_idx, b_cand_fin,
+                                                   b_top_stg_v, b_top_stg_i, b_top_stg_rem, b_top_stg_fin);
+                } else {
+                    k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
+                    k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
+                }
                 if (!capturing) {
                     d2h(h_cand_val, b_cand_val, (size_t)rc * 128 * sizeof(float));
                     d2h(h_cand_idx, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
@@ -1250,8 +1522,12 @@ struct InkSyRunner {
                 }
             } else if (argmax_all_small) {
                 dispatch_linear(man.get("model.llm.unembed.weight"), b_h_norm, b_logits, M, V_un);
-                k_softcap_sg16(b_logits, M * V_un, c.logit_softcap);
-                k_argmax_rows_sg16(b_logits, b_argmax, V_un, M);
+                if (b70_k) {
+                    k_b70_softcap_argmax_rows_sg16(b_logits, b_argmax, V_un, M, c.logit_softcap);
+                } else {
+                    k_softcap_sg16(b_logits, M * V_un, c.logit_softcap);
+                    k_argmax_rows_sg16(b_logits, b_argmax, V_un, M);
+                }
                 if (!capturing) d2h(h_argmax_stage, b_argmax, (size_t)M * 4);
             } else {
                 const int total_out = (want_idx_host && n_want > 0) ? n_want : (logits_mode == 1 ? 1 : M);
@@ -1318,11 +1594,11 @@ struct InkSyRunner {
         }
         if (!graph_done) enqueue_all(false);
 
-        if (record_dspark_ctx && use_dflash2) {
+        if (need_df2_ing) {
             df2.update_ctx_hi(slot_ids, positions, M);
-            if ((acfg.active || bmg_def) && n_active_slots == 1) {
-                df2.record_pld_tokens(slot_ids[0], tok_ids, M);
-            }
+        }
+        if (record_dspark_ctx && use_dflash2 && (acfg.active || bmg_def) && n_active_slots == 1) {
+            df2.record_pld_tokens(slot_ids[0], tok_ids, M);
         }
 
         sy_prof_mark(PF_HEAD);

@@ -26,6 +26,7 @@
 #include "ink_sy_common.h"
 #include "ink_sy_intelarc_cfg.h"
 #include "ink_sy_ops.h"
+#include "ink_sy_b70_megakernels.h"
 
 namespace ink_sycl {
 
@@ -235,6 +236,160 @@ inline void k_df2_conv_post_add_sg16(
             v += w3 * z[(size_t)(r - 1) * df2_cfg::kH + c];
         }
         x[(size_t)r * df2_cfg::kH + c] += v;
+    });
+}
+
+// Fused Q [8, 32, 128] + K [8, 8, 128] RMSNorm + NeoX RoPE in 1 launch (40 heads x 8 rows = 320 WGs!)
+inline void k_df2_qk_both_norm_rope_sg16(
+    float* q_buf, const float* q_norm_w, float* k_buf, const float* k_norm_w, int pos0) {
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        sycl::local_accessor<float, 1> xn(128, h);
+        h.parallel_for(NR2(df2_cfg::kQH + df2_cfg::kKVH, df2_cfg::kBlock, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int r = (int)it.get_group(0), hd_all = (int)it.get_group(1), d = (int)it.get_local_id(1);
+            const bool is_k = (hd_all >= df2_cfg::kQH);
+            const int hd = is_k ? (hd_all - df2_cfg::kQH) : hd_all;
+            const int n_heads = is_k ? df2_cfg::kKVH : df2_cfg::kQH;
+            float* p = (is_k ? k_buf : q_buf) + ((size_t)r * n_heads + hd) * df2_cfg::kHD;
+            const float* nw = is_k ? k_norm_w : q_norm_w;
+            const float v = p[d];
+            const float inv = sycl::rsqrt(wg_sum16(it, v * v, sh) / (float)df2_cfg::kHD + df2_cfg::kEps);
+            xn[d] = v * inv * nw[d];
+            sycl::group_barrier(it.get_group());
+            const int half_d = d & 63;
+            const int other = (d < 64) ? (d + 64) : (d - 64);
+            const float ang = (float)(pos0 + r) * sycl::pow(df2_cfg::kTheta, -2.0f * (float)half_d / (float)df2_cfg::kHD);
+            const float cs = sycl::cos(ang), sn = sycl::sin(ang);
+            p[d] = (d < 64) ? (xn[d] * cs - xn[other] * sn) : (xn[d] * cs + xn[other] * sn);
+        });
+    });
+}
+
+// 32-WG-per-row parallel Top-16 + Softcapped Tail (224 WGs across all 32 Xe2 cores vs 7 WGs!)
+inline void k_df2_top16_tail_fast_sg16(
+    const float* raw_logits, int V, int n_rows,
+    float* top_val, int32_t* top_idx, float* tail_m, float* tail_l,
+    float* stg_v, int32_t* stg_i, float* stg_m, float* stg_l) {
+    const float cap = df2_cfg::kCap, icap = 1.0f / df2_cfg::kCap;
+    // Stage 1: 32 WGs per row -> each WG finds its exact local top-16
+    Q().parallel_for(NR2(32, (size_t)n_rows, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+        const int r = (int)it.get_group(0), g = (int)it.get_group(1), tid = (int)it.get_local_id(1);
+        auto grp = it.get_group();
+        const float* row = raw_logits + (size_t)r * V;
+        constexpr int TK = 4;
+        float lv[TK] = {-1e38f, -1e38f, -1e38f, -1e38f};
+        int32_t li[TK] = {V, V, V, V};
+        for (int i = tid * 32 + g; i < V; i += 256 * 32) {
+            const float v = row[i];
+            if (v > lv[TK - 1] || (v == lv[TK - 1] && i < li[TK - 1])) {
+                int j = TK - 1;
+                while (j > 0 && (v > lv[j - 1] || (v == lv[j - 1] && i < li[j - 1]))) {
+                    lv[j] = lv[j - 1]; li[j] = li[j - 1]; --j;
+                }
+                lv[j] = v; li[j] = i;
+            }
+        }
+        int cur = 0;
+        const size_t base = ((size_t)r * 32 + g) * 16;
+        for (int k = 0; k < 16; ++k) {
+            float cv = (cur < TK) ? lv[cur] : -1e38f;
+            int32_t ci = (cur < TK) ? li[cur] : V;
+            const float mx = sycl::reduce_over_group(grp, cv, sycl::maximum<float>());
+            const int32_t bi = sycl::reduce_over_group(grp, (cv == mx) ? ci : V, sycl::minimum<int32_t>());
+            if (tid == 0) { stg_v[base + k] = mx; stg_i[base + k] = bi; }
+            if (ci == bi && cur < TK) {
+                ++cur;
+                if (cur == TK && k + 1 < 16) {
+                    const float pv = lv[TK - 1]; const int32_t pi = li[TK - 1];
+                    for (int q = 0; q < TK; ++q) { lv[q] = -1e38f; li[q] = V; }
+                    for (int i = tid * 32 + g; i < V; i += 256 * 32) {
+                        const float v = row[i];
+                        if (v > pv || (v == pv && i <= pi)) continue;
+                        if (v > lv[TK - 1] || (v == lv[TK - 1] && i < li[TK - 1])) {
+                            int j = TK - 1;
+                            while (j > 0 && (v > lv[j - 1] || (v == lv[j - 1] && i < li[j - 1]))) {
+                                lv[j] = lv[j - 1]; li[j] = li[j - 1]; --j;
+                            }
+                            lv[j] = v; li[j] = i;
+                        }
+                    }
+                    cur = 0;
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+    });
+
+    // Stage 2: 7 WGs merge 512 candidates via SLM Bitonic sort -> exact global top-16!
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sv(512, h);
+        sycl::local_accessor<int32_t, 1> si(512, h);
+        h.parallel_for(NR((size_t)n_rows, 256), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int r = (int)it.get_group(0), tid = (int)it.get_local_id(0);
+            auto grp = it.get_group();
+            const size_t base = (size_t)r * 512;
+            sv[tid] = stg_v[base + tid]; si[tid] = stg_i[base + tid];
+            sv[tid + 256] = stg_v[base + tid + 256]; si[tid + 256] = stg_i[base + tid + 256];
+            sycl::group_barrier(grp);
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int low = tid & (j - 1);
+                    const int ix = (tid << 1) - low;
+                    const int iy = ix ^ j;
+                    const bool dir_desc = ((ix & k) == 0);
+                    const float va = sv[ix], vb = sv[iy];
+                    const int32_t ia = si[ix], ib = si[iy];
+                    const bool a_better = (va > vb) || (va == vb && ia < ib);
+                    if (a_better != dir_desc) { sv[ix] = vb; si[ix] = ib; sv[iy] = va; si[iy] = ia; }
+                    sycl::group_barrier(grp);
+                }
+            }
+            if (tid < df2_cfg::kTopK) {
+                top_val[(size_t)r * df2_cfg::kTopK + tid] = sv[tid];
+                top_idx[(size_t)r * df2_cfg::kTopK + tid] = si[tid];
+            }
+        });
+    });
+
+    // Stage 3: 224 WGs compute softcapped tail (m, l) in 1 single pass across all 32 Xe2 cores!
+    Q().submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t, 1> sh_top(df2_cfg::kTopK, h);
+        sycl::local_accessor<float, 1> sh_red(16, h);
+        h.parallel_for(NR2(32, (size_t)n_rows, 256), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+            const int r = (int)it.get_group(0), g = (int)it.get_group(1), tid = (int)it.get_local_id(1);
+            auto grp = it.get_group();
+            if (tid < df2_cfg::kTopK) sh_top[tid] = top_idx[(size_t)r * df2_cfg::kTopK + tid];
+            sycl::group_barrier(grp);
+            const float* row = raw_logits + (size_t)r * V;
+            float m_loc = -1e30f, l_loc = 0.0f;
+            for (int i = g * 256 + tid; i < V; i += 32 * 256) {
+                bool in_top = false;
+#pragma unroll
+                for (int k = 0; k < df2_cfg::kTopK; ++k) if (sh_top[k] == i) { in_top = true; break; }
+                if (!in_top) {
+                    const float sv = cap * sycl::tanh(sycl::clamp(row[i] * icap, -15.0f, 15.0f));
+                    const float mn = sycl::fmax(m_loc, sv);
+                    l_loc = l_loc * sycl::exp(m_loc - mn) + sycl::exp(sv - mn);
+                    m_loc = mn;
+                }
+            }
+            const float gm = sycl::reduce_over_group(grp, m_loc, sycl::maximum<float>());
+            const float gl = wg_sum16(it, l_loc * sycl::exp(m_loc - gm), sh_red);
+            if (tid == 0) {
+                stg_m[r * 32 + g] = gm;
+                stg_l[r * 32 + g] = gl;
+            }
+        });
+    });
+
+    Q().parallel_for(NR((size_t)n_rows, 32), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        const int r = (int)it.get_group(0), g = (int)it.get_local_id(0);
+        auto grp = it.get_group();
+        const float m_g = stg_m[r * 32 + g];
+        const float l_g = stg_l[r * 32 + g];
+        const float gm = sycl::reduce_over_group(grp, m_g, sycl::maximum<float>());
+        const float gl = sycl::reduce_over_group(grp, l_g * sycl::exp(m_g - gm), sycl::plus<float>());
+        if (g == 0) { tail_m[r] = gm; tail_l[r] = gl; }
     });
 }
 
@@ -516,14 +671,16 @@ struct InkSyDFlash2 {
         float* attn_conv_base = nullptr;    // F32 [4, 2304]
         uint8_t* mlp_conv_proj = nullptr;   // Q8_ROW [576, 2304]
         float* mlp_conv_base = nullptr;     // F32 [4, 2304]
-        uint8_t* wq = nullptr;              // Q8_ROW [4096, 2304]
+        uint8_t* wq = nullptr;              // Q8_ROW [4096, 2304] (when !INK_SY_HAS_JOINT_MATRIX)
         uint8_t* wk = nullptr;              // Q8_ROW [1024, 2304]
         uint8_t* wv = nullptr;              // Q8_ROW [1024, 2304]
+        uint8_t* w_qkv = nullptr;           // Fused Q8_ROW [6144, 2304] ([wq; wk; wv])
         uint8_t* wo = nullptr;              // Q8_ROW [2304, 4096]
         float* q_norm = nullptr;            // F32 [128]
         float* k_norm = nullptr;            // F32 [128]
-        uint8_t* w_gate = nullptr;          // Q8_ROW [6912, 2304]
+        uint8_t* w_gate = nullptr;          // Q8_ROW [6912, 2304] (when !INK_SY_HAS_JOINT_MATRIX)
         uint8_t* w_up = nullptr;            // Q8_ROW [6912, 2304]
+        uint8_t* w_gu_ilv = nullptr;        // Fused 64-row interleaved Q8_ROW [13824, 2304] ([gate_64; up_64] * 54)
         uint8_t* w_dn = nullptr;            // Q8_ROW [2304, 6912]
     };
 
@@ -547,6 +704,7 @@ struct InkSyDFlash2 {
     half* ring_v[df2_cfg::kL]{};
     std::vector<int> ctx_lo;
     std::vector<int> ctx_hi;
+    std::vector<int> prompt_hint;
 
     // Scratch buffers for Block-8 draft + Ingest
     float* d_cat9216 = nullptr;   // [max_batch_ing, 9216]
@@ -573,8 +731,14 @@ struct InkSyDFlash2 {
     int32_t* b_top_i = nullptr;   // [7, 16]
     float* b_tail_m = nullptr;    // [7]
     float* b_tail_l = nullptr;    // [7]
+    float* b_stg_v = nullptr;     // [7 * 32 * 16]
+    int32_t* b_stg_i = nullptr;   // [7 * 32 * 16]
+    float* b_stg_m = nullptr;     // [7 * 32]
+    float* b_stg_l = nullptr;     // [7 * 32]
     int32_t* b_draft = nullptr;   // [7]
     float* b_conf = nullptr;      // [7]
+    int32_t* h_draft_stage = nullptr;
+    float* h_conf_stage = nullptr;
     int8_t* b_xq = nullptr;       // [max(8, 256) * 9216]
     float* b_xsc = nullptr;       // [max(8, 256)]
 
@@ -593,6 +757,8 @@ struct InkSyDFlash2 {
     void release() {
         for (void* p : owned_ptrs) dfree(p);
         owned_ptrs.clear();
+        dfree(h_draft_stage); dfree(h_conf_stage);
+        h_draft_stage = nullptr; h_conf_stage = nullptr;
         for (int l = 0; l < df2_cfg::kL; ++l) {
             ring_k[l] = ring_v[l] = nullptr;
             layers[l] = Layer{};
@@ -602,10 +768,12 @@ struct InkSyDFlash2 {
         d_cat9216 = d_ing_h = d_ing_k = d_ing_v = nullptr;
         b_x = b_xn = b_xp = b_dyn = b_q = b_k = b_v = b_ao = b_z = b_mg = b_mu = b_mh = nullptr;
         b_gproj = b_raw_lg = b_top_v = b_tail_m = b_tail_l = b_conf = b_xsc = nullptr;
+        b_stg_v = b_stg_m = b_stg_l = nullptr; b_stg_i = nullptr;
         b_top_i = b_draft = nullptr; b_xq = nullptr;
         max_ing_m = 0;
         ctx_lo.clear();
         ctx_hi.clear();
+        prompt_hint.clear();
         pld_hist.clear();
         loaded = false;
     }
@@ -615,7 +783,14 @@ struct InkSyDFlash2 {
             const int p = std::max(0, pos);
             ctx_lo[s] = p;
             ctx_hi[s] = p;
+            if (s < (int)prompt_hint.size()) prompt_hint[s] = 0;
             pld_hist[s].clear();
+        }
+    }
+
+    void hint_prompt_len(int s, int plen) {
+        if (s >= 0 && s < (int)prompt_hint.size()) {
+            prompt_hint[s] = std::max(0, plen);
         }
     }
 
@@ -707,6 +882,7 @@ struct InkSyDFlash2 {
         max_m_cap = std::max(2, std::min(16, cap_m));
         ctx_lo.assign((size_t)max_slots, 0);
         ctx_hi.assign((size_t)max_slots, 0);
+        prompt_hint.assign((size_t)max_slots, 0);
         pld_hist.resize((size_t)max_slots);
 
         auto find_t = [&](const std::string& name) -> const strata::image::StTensor* {
@@ -775,49 +951,43 @@ struct InkSyDFlash2 {
             return d;
         };
 
-        auto load_q8 = [&](const std::string& name, int N, int K) -> uint8_t* {
+        auto load_q8_host = [&](const std::string& name, int N, int K, std::vector<uint8_t>& out_q8) -> bool {
             const size_t ne = (size_t)N * K;
             std::vector<uint16_t> bf;
             const uint16_t* bf_ptr = nullptr;
-            // the pre-quantized file ("strata-dflash2-q1" mix): NAME.q / NAME.s (/ NAME.o) instead of NAME
             if (sf.tensors.find(name + ".q") != sf.tensors.end()) {
                 const auto* tq = find_t(name + ".q");
                 const auto* ts = tq ? find_t(name + ".s") : nullptr;
-                if (!tq || !ts) return nullptr;
+                if (!tq || !ts) return false;
                 const unsigned char* rq = blob.get() + tq->begin;
                 const unsigned char* rs = blob.get() + ts->begin;
                 if (tq->dtype == "I8" && ts->dtype == "F32" && (size_t)(tq->end - tq->begin) == ne && (size_t)(ts->end - ts->begin) == (size_t)N * 4) {
-                    std::vector<uint8_t> q8((size_t)N * 4 + ne);
-                    std::memcpy(q8.data(), rs, (size_t)N * 4);
-                    std::memcpy(q8.data() + (size_t)N * 4, rq, ne);
-                    uint8_t* d = track_dalloc<uint8_t>(q8.size());
-                    h2d_sync(d, q8.data(), q8.size());
-                    return d;
+                    out_q8.resize((size_t)N * 4 + ne);
+                    std::memcpy(out_q8.data(), rs, (size_t)N * 4);
+                    std::memcpy(out_q8.data() + (size_t)N * 4, rq, ne);
+                    return true;
                 }
                 const auto* to = find_t(name + ".o");
-                if (!to) return nullptr;
+                if (!to) return false;
                 if (!(tq->dtype == "U8" && ts->dtype == "U8" && to->dtype == "F32" && (size_t)(tq->end - tq->begin) == ne / 2 &&
                       (size_t)(ts->end - ts->begin) == ne / 16 && (size_t)(to->end - to->begin) == 4 && K % 16 == 0)) {
                     err = "dflash2 unsupported pre-quantized tensor " + name;
-                    return nullptr;
+                    return false;
                 }
                 float outer; std::memcpy(&outer, blob.get() + to->begin, 4);
                 bf.resize(ne);
                 ink2::df2mix::sf4_to_bf16(rq, rs, outer, N, K, bf.data());
-                bf_ptr = bf.data();
-                std::vector<uint8_t> q8 = quantize_bf16_to_q8row(bf_ptr, N, K);
-                uint8_t* d = track_dalloc<uint8_t>(q8.size());
-                h2d_sync(d, q8.data(), q8.size());
-                return d;
+                out_q8 = quantize_bf16_to_q8row(bf.data(), N, K);
+                return true;
             }
             const auto* t = find_t(name);
-            if (!t) return nullptr;
+            if (!t) return false;
             const unsigned char* raw = blob.get() + t->begin;
             if (t->dtype == "BF16" && (size_t)(t->end - t->begin) >= ne * 2) {
                 bf_ptr = reinterpret_cast<const uint16_t*>(raw);
             } else {
                 std::vector<float> f;
-                if (!decode_to_f32(*t, raw, ne, f)) { err = "dflash2 bad q8 tensor " + name; return nullptr; }
+                if (!decode_to_f32(*t, raw, ne, f)) { err = "dflash2 bad q8 tensor " + name; return false; }
                 bf.resize(ne);
                 for (size_t i = 0; i < ne; ++i) {
                     uint32_t u; std::memcpy(&u, &f[i], 4);
@@ -825,7 +995,13 @@ struct InkSyDFlash2 {
                 }
                 bf_ptr = bf.data();
             }
-            std::vector<uint8_t> q8 = quantize_bf16_to_q8row(bf_ptr, N, K);
+            out_q8 = quantize_bf16_to_q8row(bf_ptr, N, K);
+            return true;
+        };
+
+        auto load_q8 = [&](const std::string& name, int N, int K) -> uint8_t* {
+            std::vector<uint8_t> q8;
+            if (!load_q8_host(name, N, K, q8)) return nullptr;
             uint8_t* d = track_dalloc<uint8_t>(q8.size());
             h2d_sync(d, q8.data(), q8.size());
             return d;
@@ -847,14 +1023,57 @@ struct InkSyDFlash2 {
             if (!(ly.attn_conv_base = load_f32(p + "attention_conv.base_kernel", 4ul * df2_cfg::kH))) return false;
             if (!(ly.mlp_conv_proj  = load_q8 (p + "mlp_conv.kernel_projection.weight", df2_cfg::kDyn, df2_cfg::kH))) return false;
             if (!(ly.mlp_conv_base  = load_f32(p + "mlp_conv.base_kernel", 4ul * df2_cfg::kH))) return false;
+#if INK_SY_HAS_JOINT_MATRIX
+            {
+                std::vector<uint8_t> hq, hk, hv;
+                if (!load_q8_host(p + "self_attn.q_proj.weight", df2_cfg::kQ,  df2_cfg::kH, hq)) return false;
+                if (!load_q8_host(p + "self_attn.k_proj.weight", df2_cfg::kKV, df2_cfg::kH, hk)) return false;
+                if (!load_q8_host(p + "self_attn.v_proj.weight", df2_cfg::kKV, df2_cfg::kH, hv)) return false;
+                const int Nqkv = df2_cfg::kQ + 2 * df2_cfg::kKV;
+                const int K = df2_cfg::kH;
+                std::vector<uint8_t> hqkv((size_t)Nqkv * 4 + (size_t)Nqkv * K);
+                std::memcpy(hqkv.data(),                              hq.data(), (size_t)df2_cfg::kQ * 4);
+                std::memcpy(hqkv.data() + (size_t)df2_cfg::kQ * 4,    hk.data(), (size_t)df2_cfg::kKV * 4);
+                std::memcpy(hqkv.data() + (size_t)(df2_cfg::kQ + df2_cfg::kKV) * 4, hv.data(), (size_t)df2_cfg::kKV * 4);
+                uint8_t* wdst = hqkv.data() + (size_t)Nqkv * 4;
+                std::memcpy(wdst,                                            hq.data() + (size_t)df2_cfg::kQ * 4,  (size_t)df2_cfg::kQ * K);
+                std::memcpy(wdst + (size_t)df2_cfg::kQ * K,                  hk.data() + (size_t)df2_cfg::kKV * 4, (size_t)df2_cfg::kKV * K);
+                std::memcpy(wdst + (size_t)(df2_cfg::kQ + df2_cfg::kKV) * K, hv.data() + (size_t)df2_cfg::kKV * 4, (size_t)df2_cfg::kKV * K);
+                ly.w_qkv = track_dalloc<uint8_t>(hqkv.size());
+                h2d_sync(ly.w_qkv, hqkv.data(), hqkv.size());
+            }
+            {
+                std::vector<uint8_t> hg, hu;
+                if (!load_q8_host(p + "mlp.gate_proj.weight", df2_cfg::kFF, df2_cfg::kH, hg)) return false;
+                if (!load_q8_host(p + "mlp.up_proj.weight",   df2_cfg::kFF, df2_cfg::kH, hu)) return false;
+                const int Ngu = 2 * df2_cfg::kFF;
+                const int K = df2_cfg::kH;
+                std::vector<uint8_t> hgu((size_t)Ngu * 4 + (size_t)Ngu * K);
+                float* d_sc = reinterpret_cast<float*>(hgu.data());
+                int8_t* d_w = reinterpret_cast<int8_t*>(hgu.data() + (size_t)Ngu * 4);
+                const float* sg = reinterpret_cast<const float*>(hg.data());
+                const float* su = reinterpret_cast<const float*>(hu.data());
+                const int8_t* wg = reinterpret_cast<const int8_t*>(hg.data() + (size_t)df2_cfg::kFF * 4);
+                const int8_t* wu = reinterpret_cast<const int8_t*>(hu.data() + (size_t)df2_cfg::kFF * 4);
+                for (int blk = 0; blk < df2_cfg::kFF / 64; ++blk) {
+                    std::memcpy(d_sc + blk * 128,      sg + blk * 64, 64 * sizeof(float));
+                    std::memcpy(d_sc + blk * 128 + 64, su + blk * 64, 64 * sizeof(float));
+                    std::memcpy(d_w + (size_t)(blk * 128) * K,      wg + (size_t)(blk * 64) * K, (size_t)64 * K);
+                    std::memcpy(d_w + (size_t)(blk * 128 + 64) * K, wu + (size_t)(blk * 64) * K, (size_t)64 * K);
+                }
+                ly.w_gu_ilv = track_dalloc<uint8_t>(hgu.size());
+                h2d_sync(ly.w_gu_ilv, hgu.data(), hgu.size());
+            }
+#else
             if (!(ly.wq             = load_q8 (p + "self_attn.q_proj.weight", df2_cfg::kQ, df2_cfg::kH))) return false;
             if (!(ly.wk             = load_q8 (p + "self_attn.k_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return false;
             if (!(ly.wv             = load_q8 (p + "self_attn.v_proj.weight", df2_cfg::kKV, df2_cfg::kH))) return false;
+            if (!(ly.w_gate         = load_q8 (p + "mlp.gate_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
+            if (!(ly.w_up           = load_q8 (p + "mlp.up_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
+#endif
             if (!(ly.wo             = load_q8 (p + "self_attn.o_proj.weight", df2_cfg::kH, df2_cfg::kQ))) return false;
             if (!(ly.q_norm         = load_f32(p + "self_attn.q_norm.weight", df2_cfg::kHD))) return false;
             if (!(ly.k_norm         = load_f32(p + "self_attn.k_norm.weight", df2_cfg::kHD))) return false;
-            if (!(ly.w_gate         = load_q8 (p + "mlp.gate_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
-            if (!(ly.w_up           = load_q8 (p + "mlp.up_proj.weight", df2_cfg::kFF, df2_cfg::kH))) return false;
             if (!(ly.w_dn           = load_q8 (p + "mlp.down_proj.weight", df2_cfg::kH, df2_cfg::kFF))) return false;
 
             const size_t ring_e = (size_t)max_slots * df2_cfg::kRingCap * df2_cfg::kKV;
@@ -887,8 +1106,14 @@ struct InkSyDFlash2 {
         b_top_i  = track_dalloc<int32_t>(7ul * df2_cfg::kTopK);
         b_tail_m = track_dalloc<float>(7);
         b_tail_l = track_dalloc<float>(7);
+        b_stg_v  = track_dalloc<float>(7ul * 32 * 16);
+        b_stg_i  = track_dalloc<int32_t>(7ul * 32 * 16);
+        b_stg_m  = track_dalloc<float>(7ul * 32);
+        b_stg_l  = track_dalloc<float>(7ul * 32);
         b_draft  = track_dalloc<int32_t>(7);
         b_conf   = track_dalloc<float>(7);
+        h_draft_stage = halloc<int32_t>(8);
+        h_conf_stage  = halloc<float>(8);
         b_xq     = track_dalloc<int8_t>((size_t)max_ing_m * 4 * df2_cfg::kH);
         b_xsc    = track_dalloc<float>(max_ing_m);
 
@@ -900,12 +1125,44 @@ struct InkSyDFlash2 {
     }
 
     void q8_linear(const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (b70_kernels_enabled() && (K & 15) == 0) {
+            k_quantize_x_q8_sg16(X, M, K, b_xq, b_xsc);
+            const float* wsc = reinterpret_cast<const float*>(W);
+            const int8_t* ws8 = reinterpret_cast<const int8_t*>(W + (size_t)N * 4);
+            if (M <= 8) {
+                k_b70_q8row_m8_xmx_sg16(wsc, ws8, N, K, b_xq, b_xsc, Y, N, nullptr, 0, nullptr, M);
+            } else {
+                k_linear_q8row_vec_dp4a_sg16(W, N, K, b_xq, b_xsc, Y, M, N);
+            }
+            return;
+        }
         if (M >= 16) {
             k_gemm_q8row_sg16(W, N, K, X, Y, M, N);
         } else {
             k_quantize_x_q8_sg16(X, M, K, b_xq, b_xsc);
             k_linear_q8row_dp4a_sg16(W, N, K, b_xq, b_xsc, Y, M, N);
         }
+    }
+
+    // Returns true if this prefill batch (M > 1) lies completely before the 2096-token DFlash 2 sliding window!
+    bool can_skip_prefill_ingest(const int* h_slot_ids, const int* h_pos, int M) {
+        if (!loaded || M <= 1) return false;
+        const int s0 = h_slot_ids[0];
+        if (s0 < 0 || s0 >= (int)prompt_hint.size()) return false;
+        const int plen = prompt_hint[s0];
+        if (plen <= df2_cfg::kRingCap - 16) return false;
+        const int keep_from = plen - (df2_cfg::kRingCap - 16);
+        int max_p = -1;
+        for (int m = 0; m < M; ++m) {
+            if (h_slot_ids[m] != s0) return false;
+            if (h_pos[m] >= keep_from) return false;
+            if (h_pos[m] > max_p) max_p = h_pos[m];
+        }
+        if (max_p >= 0) {
+            ctx_lo[s0] = std::max(ctx_lo[s0], max_p + 1);
+            ctx_hi[s0] = std::max(ctx_hi[s0], max_p + 1);
+        }
+        return true;
     }
 
     // GPU-only ingest (100% SYCL command_graph capturable!)
@@ -928,6 +1185,38 @@ struct InkSyDFlash2 {
             });
             q8_linear(fc_q8, df2_cfg::kH, 4 * df2_cfg::kH, d_cat9216, d_ing_h, chunk);
             k_rms_norm_sg16(d_ing_h, hidden_norm, d_ing_h, df2_cfg::kH, chunk);
+#if INK_SY_HAS_JOINT_MATRIX
+            if (layers[0].w_qkv != nullptr) {
+                k_quantize_x_q8_sg16(d_ing_h, chunk, df2_cfg::kH, b_xq, b_xsc);
+                const int Nqkv = df2_cfg::kQ + 2 * df2_cfg::kKV;
+                for (int l = 0; l < df2_cfg::kL; ++l) {
+                    const float* wsc_kv = reinterpret_cast<const float*>(layers[l].w_qkv) + df2_cfg::kQ;
+                    const int8_t* ws8_kv = reinterpret_cast<const int8_t*>(layers[l].w_qkv + (size_t)Nqkv * 4) + (size_t)df2_cfg::kQ * df2_cfg::kH;
+                    if (b70_kernels_enabled() && chunk <= 8) {
+                        k_b70_q8row_m8_xmx_sg16(wsc_kv, ws8_kv, 2 * df2_cfg::kKV, df2_cfg::kH,
+                                                b_xq, b_xsc, d_ing_k, df2_cfg::kKV, d_ing_v, df2_cfg::kKV, nullptr, chunk);
+                    } else {
+                        const uint8_t* wk_hdr = reinterpret_cast<const uint8_t*>(wsc_kv);
+                        const uint8_t* wv_hdr = reinterpret_cast<const uint8_t*>(wsc_kv + df2_cfg::kKV);
+                        // Note: wqkv scales/weights are offset by Nqkv -> pass N_total via raw offset math:
+                        // wsc_kv + Nqkv*1 float == ws8_kv! Because ws8_kv - (uint8_t*)wsc_kv == (Nqkv - kQ)*4 + kQ*K != N_total*4.
+                        // Use split-slice helper via k_b70_q8row_m8_xmx_sg16 in 8-row sub-batches!
+                        (void)wk_hdr; (void)wv_hdr;
+                        for (int r0 = 0; r0 < chunk; r0 += 8) {
+                            const int rc = std::min(8, chunk - r0);
+                            k_b70_q8row_m8_xmx_sg16(wsc_kv, ws8_kv, 2 * df2_cfg::kKV, df2_cfg::kH,
+                                                    b_xq + (size_t)r0 * df2_cfg::kH, b_xsc + r0,
+                                                    d_ing_k + (size_t)r0 * df2_cfg::kKV, df2_cfg::kKV,
+                                                    d_ing_v + (size_t)r0 * df2_cfg::kKV, df2_cfg::kKV, nullptr, rc);
+                        }
+                    }
+                    k_df2_ctx_kv_store_sg16(d_ing_k, d_ing_v, layers[l].k_norm,
+                                            ring_k[l], ring_v[l],
+                                            b_slot_ids + off, b_pos + off, chunk);
+                }
+                continue;
+            }
+#endif
             for (int l = 0; l < df2_cfg::kL; ++l) {
                 q8_linear(layers[l].wk, df2_cfg::kKV, df2_cfg::kH, d_ing_h, d_ing_k, chunk);
                 q8_linear(layers[l].wv, df2_cfg::kKV, df2_cfg::kH, d_ing_h, d_ing_v, chunk);
@@ -982,11 +1271,22 @@ struct InkSyDFlash2 {
             k_rms_norm_sg16(b_x, ly.in_norm, b_xn, df2_cfg::kH, df2_cfg::kBlock);
             q8_linear(ly.attn_conv_proj, df2_cfg::kDyn, df2_cfg::kH, b_xn, b_dyn, df2_cfg::kBlock);
             k_df2_conv_pre_sg16(b_xn, ly.attn_conv_base, b_dyn, b_xp, df2_cfg::kBlock);
-            q8_linear(ly.wq, df2_cfg::kQ, df2_cfg::kH, b_xp, b_q, df2_cfg::kBlock);
-            q8_linear(ly.wk, df2_cfg::kKV, df2_cfg::kH, b_xp, b_k, df2_cfg::kBlock);
-            q8_linear(ly.wv, df2_cfg::kKV, df2_cfg::kH, b_xp, b_v, df2_cfg::kBlock);
-            k_df2_qk_norm_rope_sg16(b_q, ly.q_norm, df2_cfg::kQH, anchor_pos);
-            k_df2_qk_norm_rope_sg16(b_k, ly.k_norm, df2_cfg::kKVH, anchor_pos);
+#if INK_SY_HAS_JOINT_MATRIX
+            if (ly.w_qkv != nullptr) {
+                const int Nqkv = df2_cfg::kQ + 2 * df2_cfg::kKV;
+                const float* wsc_qkv = reinterpret_cast<const float*>(ly.w_qkv);
+                const int8_t* ws8_qkv = reinterpret_cast<const int8_t*>(ly.w_qkv + (size_t)Nqkv * 4);
+                k_quantize_x_q8_sg16(b_xp, df2_cfg::kBlock, df2_cfg::kH, b_xq, b_xsc);
+                k_b70_q8row_m8_xmx_sg16(wsc_qkv, ws8_qkv, Nqkv, df2_cfg::kH, b_xq, b_xsc,
+                                        b_q, df2_cfg::kQ, b_k, df2_cfg::kKV, b_v, df2_cfg::kBlock);
+            } else
+#endif
+            {
+                q8_linear(ly.wq, df2_cfg::kQ, df2_cfg::kH, b_xp, b_q, df2_cfg::kBlock);
+                q8_linear(ly.wk, df2_cfg::kKV, df2_cfg::kH, b_xp, b_k, df2_cfg::kBlock);
+                q8_linear(ly.wv, df2_cfg::kKV, df2_cfg::kH, b_xp, b_v, df2_cfg::kBlock);
+            }
+            k_df2_qk_both_norm_rope_sg16(b_q, ly.q_norm, b_k, ly.k_norm, anchor_pos);
             k_df2_block_attn_sg16(b_q, b_k, b_v, ring_k[l], ring_v[l], b_ao, slot, anchor_pos, clo, chi);
             q8_linear(ly.wo, df2_cfg::kH, df2_cfg::kQ, b_ao, b_z, df2_cfg::kBlock);
             k_df2_conv_post_add_sg16(b_x, b_z, ly.attn_conv_base, b_dyn, df2_cfg::kBlock);
@@ -995,9 +1295,21 @@ struct InkSyDFlash2 {
             k_rms_norm_sg16(b_x, ly.post_norm, b_xn, df2_cfg::kH, df2_cfg::kBlock);
             q8_linear(ly.mlp_conv_proj, df2_cfg::kDyn, df2_cfg::kH, b_xn, b_dyn, df2_cfg::kBlock);
             k_df2_conv_pre_sg16(b_xn, ly.mlp_conv_base, b_dyn, b_xp, df2_cfg::kBlock);
-            q8_linear(ly.w_gate, df2_cfg::kFF, df2_cfg::kH, b_xp, b_mg, df2_cfg::kBlock);
-            q8_linear(ly.w_up,   df2_cfg::kFF, df2_cfg::kH, b_xp, b_mu, df2_cfg::kBlock);
-            k_df2_swiglu_sg16(b_mg, b_mu, b_mh, df2_cfg::kBlock * df2_cfg::kFF);
+#if INK_SY_HAS_JOINT_MATRIX
+            if (ly.w_gu_ilv != nullptr) {
+                const int Ngu = 2 * df2_cfg::kFF;
+                const float* wsc_gu = reinterpret_cast<const float*>(ly.w_gu_ilv);
+                const int8_t* ws8_gu = reinterpret_cast<const int8_t*>(ly.w_gu_ilv + (size_t)Ngu * 4);
+                k_quantize_x_q8_sg16(b_xp, df2_cfg::kBlock, df2_cfg::kH, b_xq, b_xsc);
+                k_b70_q8row_m8_xmx_sg16(wsc_gu, ws8_gu, Ngu, df2_cfg::kH, b_xq, b_xsc,
+                                        b_mh, 0, nullptr, 0, nullptr, df2_cfg::kBlock, /*fuse_swiglu_gu=*/true);
+            } else
+#endif
+            {
+                q8_linear(ly.w_gate, df2_cfg::kFF, df2_cfg::kH, b_xp, b_mg, df2_cfg::kBlock);
+                q8_linear(ly.w_up,   df2_cfg::kFF, df2_cfg::kH, b_xp, b_mu, df2_cfg::kBlock);
+                k_df2_swiglu_sg16(b_mg, b_mu, b_mh, df2_cfg::kBlock * df2_cfg::kFF);
+            }
             q8_linear(ly.w_dn, df2_cfg::kH, df2_cfg::kFF, b_mh, b_z, df2_cfg::kBlock);
             k_df2_conv_post_add_sg16(b_x, b_z, ly.mlp_conv_base, b_dyn, df2_cfg::kBlock);
         }
@@ -1005,16 +1317,22 @@ struct InkSyDFlash2 {
         // 3. Final norm + rank-256 selector on rows 1..7
         k_rms_norm_sg16(b_x, final_norm, b_xn, df2_cfg::kH, df2_cfg::kBlock);
         const float* hd7 = b_xn + df2_cfg::kH;  // rows 1..7
-        k_linear_f32_sg16(sel_h_proj, df2_cfg::kRank, df2_cfg::kH, hd7, b_gproj, 7);
+        if (b70_kernels_enabled()) k_b70_linear_f32_hiocc_sg16(sel_h_proj, df2_cfg::kRank, df2_cfg::kH, hd7, b_gproj, 7);
+        else k_linear_f32_sg16(sel_h_proj, df2_cfg::kRank, df2_cfg::kH, hd7, b_gproj, 7);
         unembed_fn(hd7, b_raw_lg, 7);
-        k_df2_top16_tail_sg16(b_raw_lg, df2_cfg::kV, 7, b_top_v, b_top_i, b_tail_m, b_tail_l);
+        if (b70_kernels_enabled() && b_stg_v) {
+            k_df2_top16_tail_fast_sg16(b_raw_lg, df2_cfg::kV, 7, b_top_v, b_top_i, b_tail_m, b_tail_l,
+                                       b_stg_v, b_stg_i, b_stg_m, b_stg_l);
+        } else {
+            k_df2_top16_tail_sg16(b_raw_lg, df2_cfg::kV, 7, b_top_v, b_top_i, b_tail_m, b_tail_l);
+        }
         k_df2_select7_sg16(b_top_v, b_top_i, b_tail_m, b_tail_l, b_gproj, pred_cb, succ_cb, anchor_tok, b_draft, b_conf);
 
-        int32_t h_d[7]{};
-        float h_c[7]{};
-        d2h(h_d, b_draft, sizeof(h_d));
-        d2h(h_c, b_conf, sizeof(h_c));
+        d2h(h_draft_stage, b_draft, 7 * sizeof(int32_t));
+        d2h(h_conf_stage, b_conf, 7 * sizeof(float));
         wait();
+        const int32_t* h_d = h_draft_stage;
+        const float* h_c = h_conf_stage;
 
         // ceiling.py MoE expert-union calibrated adaptive draft width!
         // Choose K in 0..min(7, max_draft, max_m_cap-1) maximizing E[emitted(K)] / rel_step_cost(K+1)
