@@ -101,6 +101,7 @@ public:
         const int par = std::max(1, std::min(64, opts.parallel));
         const int ctx = std::max(256, opts.max_ctx);
         effective_chunk_ = (acfg.active && opts.chunk_auto) ? acfg.effective_chunk : 0;
+        if (effective_chunk_ > 2048 && ctx > 131072) effective_chunk_ = 2048;
         const int run_chunk = (effective_chunk_ > 0) ? effective_chunk_ : opts.chunk;
         const int batch_cap = std::max(256, std::max(run_chunk, par));
         if (opts.draft_forced && !std::getenv("STRATA_INK_DRAFTER")) ink_sycl::sy_setenv("STRATA_INK_DRAFTER", "dflash2", 0);   // --draft on
@@ -189,6 +190,37 @@ public:
     }
     void snapshot_slot(int slot) override { runner_.snapshot_slot(slot); }
     void rollback_slot(int slot, int keep_len) override { runner_.rollback_slot(slot, keep_len); }
+
+    bool set_tail_skip(const std::string& spec, std::string& err) override {
+        strata::ink::InkTailCfg cfg;
+        if (!strata::ink::ink_tail_parse(spec, cfg, err)) return false;
+        strata::ink::ink_tail_cfg() = cfg;
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+        if (!runner_.graphs.empty()) {
+            try { ink_sycl::wait(); } catch (...) {}
+            runner_.graphs.clear();
+        }
+#endif
+        if (cfg.stats && runner_.b_tail_stats) {
+            ink_sycl::dzero(runner_.b_tail_stats,
+                            (size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW * sizeof(uint64_t));
+            ink_sycl::wait();
+        }
+        return true;
+    }
+
+    bool tail_stats(std::vector<uint64_t>& out, bool reset) override {
+        if (!runner_.b_tail_stats) return false;
+        const size_t n = (size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW;
+        out.resize(n, 0);
+        ink_sycl::d2h(out.data(), runner_.b_tail_stats, n * sizeof(uint64_t));
+        ink_sycl::wait();
+        if (reset) {
+            ink_sycl::dzero(runner_.b_tail_stats, n * sizeof(uint64_t));
+            ink_sycl::wait();
+        }
+        return true;
+    }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         if (batch.n_tokens <= 0) return true;

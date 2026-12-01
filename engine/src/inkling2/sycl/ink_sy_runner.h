@@ -207,6 +207,12 @@ struct InkSyRunner {
 
     int8_t* xq_s8_dev = nullptr;
     float* xsc_dev = nullptr;
+    int8_t* xq3_s8_dev = nullptr;
+    float* xsc3_dev = nullptr;
+    float* b_attn_sk_m = nullptr;
+    float* b_attn_sk_l = nullptr;
+    float* b_attn_sk_o = nullptr;
+    uint64_t* b_tail_stats = nullptr;
 
     InkSyVision vis;
     InkSyHybridEngine hybrid;
@@ -310,6 +316,13 @@ struct InkSyRunner {
         h_cand_val = nullptr; h_cand_idx = nullptr; h_cand_fin = nullptr;
         b_is_img_dirty = true;
         dfree(xq_s8_dev); dfree(xsc_dev);
+        dfree(xq3_s8_dev); dfree(xsc3_dev);
+        dfree(b_attn_sk_m); dfree(b_attn_sk_l); dfree(b_attn_sk_o);
+        dfree(b_tail_stats);
+        xq_s8_dev = nullptr; xsc_dev = nullptr;
+        xq3_s8_dev = nullptr; xsc3_dev = nullptr;
+        b_attn_sk_m = nullptr; b_attn_sk_l = nullptr; b_attn_sk_o = nullptr;
+        b_tail_stats = nullptr;
         dsp_frnn_slot = nullptr; b_cur = nullptr;
     }
 
@@ -440,6 +453,12 @@ struct InkSyRunner {
         b_logits = dalloc<float>((size_t)std::min(max_batch, 64) * c.vocab_padded);
         b_argmax = dalloc<int>(MB); b_taps4 = dalloc<float>(4 * MB * D);
         xq_s8_dev = dalloc<int8_t>(MB * 9216); xsc_dev = dalloc<float>(MB);
+        xq3_s8_dev = dalloc<int8_t>(3ul * 16 * D); xsc3_dev = dalloc<float>(3ul * 16);
+        b_attn_sk_m = dalloc<float>(24ul * 16);
+        b_attn_sk_l = dalloc<float>(24ul * 16);
+        b_attn_sk_o = dalloc<float>(24ul * 16 * 128);
+        b_tail_stats = dalloc<uint64_t>((size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW);
+        dzero(b_tail_stats, (size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW * sizeof(uint64_t));
 #if INK_SY_HAS_JOINT_MATRIX
         b_moe_bk = dalloc<InkSyMoeBuckets>(1);
 #endif
@@ -630,7 +649,13 @@ struct InkSyRunner {
                     k_gemm_q8row_sg16(ti.dev_ptr, N, K, X, Y, M, (int)ti.rows());
                 } else {
                     k_quantize_x_q8_sg16(X, M, K, xq_s8_dev, xsc_dev);
-                    if (acfg.active && acfg.use_vec_lsc_decode && (K & 15) == 0 && (((int)ti.rows()) & 3) == 0) {
+                    if (b70_kernels_enabled() && M <= 8 && (K & 15) == 0) {
+                        const int n_sc = (int)ti.rows();
+                        k_b70_q8row_m8_xmx_sg16(
+                            reinterpret_cast<const float*>(ti.dev_ptr),
+                            reinterpret_cast<const int8_t*>(ti.dev_ptr + (size_t)n_sc * 4),
+                            N, K, xq_s8_dev, xsc_dev, Y, N, nullptr, 0, nullptr, M, false);
+                    } else if (acfg.active && acfg.use_vec_lsc_decode && (K & 15) == 0 && (((int)ti.rows()) & 3) == 0) {
                         k_linear_q8row_vec_dp4a_sg16(ti.dev_ptr, N, K, xq_s8_dev, xsc_dev, Y, M, (int)ti.rows());
                     } else {
                         k_linear_q8row_dp4a_sg16(ti.dev_ptr, N, K, xq_s8_dev, xsc_dev, Y, M, (int)ti.rows());
@@ -814,6 +839,12 @@ struct InkSyRunner {
         const bool skip_df2_ing = record_dspark_ctx && use_dflash2 && !out_taps4_host &&
                                   df2.can_skip_prefill_ingest(slot_ids, positions, M);
         const bool need_df2_ing = record_dspark_ctx && use_dflash2 && !skip_df2_ing;
+        const bool b70_k = b70_kernels_enabled();
+        const bool use_splitk_m1 = b70_k && M == 1 && single_slot_fast &&
+                                   (acfg.fast || positions[0] >= b70_splitk_min_pos());
+        const bool can_flash_prefill = b70_k && M >= 16 && single_slot_fast &&
+                                       (acfg.fast || positions[M - 1] >= b70_flash_prefill_min_pos());
+        const auto& tcfg = strata::ink::ink_tail_cfg();
         const uint64_t graph_key = (uint64_t)(((record_dspark_ctx && use_dspark) || need_df2_ing) ? 1 : 0) |
                                    ((uint64_t)logits_mode << 1) |
                                    ((uint64_t)(out_argmax_host ? 1 : 0) << 3) |
@@ -822,8 +853,10 @@ struct InkSyRunner {
                                    ((uint64_t)(cand_all_small ? 1 : 0) << 6) |
                                    ((uint64_t)(argmax_all_small ? 1 : 0) << 7) |
                                    ((uint64_t)(M & 0xFF) << 8) |
-                                   ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16);
-        const bool b70_k = b70_kernels_enabled();
+                                   ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16) |
+                                   ((uint64_t)(use_splitk_m1 ? 1 : 0) << 24) |
+                                   ((uint64_t)(tcfg.on ? 1 : 0) << 25) |
+                                   ((uint64_t)(tcfg.stats ? 1 : 0) << 26);
         auto enqueue_all = [&](bool capturing) {
         // 1. Embedding + embed_norm (bypassed for image tokens)
         k_embed_sg16(man.get("model.llm.embed.weight"), tf32("model.llm.embed_norm.weight"),
@@ -994,11 +1027,15 @@ struct InkSyRunner {
             const auto& tw_r = man.get(p + ".attn.wr_du.weight");
             const auto& tw_g = man.get(p + ".attn.gate_attn.weight");
             const auto& tw_s = man.get(p + ".attn.attn_sink_proj.weight");
-            const bool can_fuse_qkvrg = b70_k && M < 16 &&
-                tw_q.fmt == FMT_BF16 && tw_k.fmt == FMT_BF16 && tw_v.fmt == FMT_BF16 &&
-                tw_r.fmt == FMT_BF16 && tw_g.fmt == FMT_BF16 && tw_s.fmt == FMT_F32 &&
+            const bool f32_aux_ok = tw_s.fmt == FMT_F32 &&
                 (is_swa || (man.get(p + ".attn.k_sconv.weight_proj").fmt == FMT_F32 &&
                             man.get(p + ".attn.v_sconv.weight_proj").fmt == FMT_F32));
+            const bool can_fuse_qkvrg = b70_k && M < 16 && f32_aux_ok &&
+                tw_q.fmt == FMT_BF16 && tw_k.fmt == FMT_BF16 && tw_v.fmt == FMT_BF16 &&
+                tw_r.fmt == FMT_BF16 && tw_g.fmt == FMT_BF16;
+            const bool can_fuse_qkvrg_q8 = b70_k && M < 16 && f32_aux_ok &&
+                tw_q.fmt == FMT_Q8ROW && tw_k.fmt == FMT_Q8ROW && tw_v.fmt == FMT_Q8ROW &&
+                tw_r.fmt == FMT_Q8ROW && tw_g.fmt == FMT_Q8ROW;
             if (can_fuse_qkvrg) {
                 const float* w_kd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.k_sconv.weight_proj").dev_ptr);
                 const float* w_vd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.v_sconv.weight_proj").dev_ptr);
@@ -1010,6 +1047,18 @@ struct InkSyRunner {
                     reinterpret_cast<const uint16_t*>(tw_v.dev_ptr),
                     reinterpret_cast<const float*>(tw_s.dev_ptr), w_kd, w_vd,
                     in_q, in_k, in_v,
+                    b_q, b_r, b_gate_attn, b_k_raw, b_v_raw,
+                    b_sinks, b_kd_taps, b_vd_taps,
+                    M, !is_swa);
+            } else if (can_fuse_qkvrg_q8) {
+                const float* w_kd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.k_sconv.weight_proj").dev_ptr);
+                const float* w_vd = is_swa ? nullptr : reinterpret_cast<const float*>(man.get(p + ".attn.v_sconv.weight_proj").dev_ptr);
+                const int same_qkv = (in_k == in_q && in_v == in_q) ? 1 : 0;
+                k_b70_quantize_x_q8_3x_sg16(in_q, in_k, in_v, M, same_qkv, xq3_s8_dev, xsc3_dev);
+                k_b70_qkvrg_q8_fused_sg16(
+                    tw_q.dev_ptr, tw_r.dev_ptr, tw_g.dev_ptr, tw_k.dev_ptr, tw_v.dev_ptr,
+                    reinterpret_cast<const float*>(tw_s.dev_ptr), w_kd, w_vd,
+                    in_q, in_k, in_v, xq3_s8_dev, xsc3_dev,
                     b_q, b_r, b_gate_attn, b_k_raw, b_v_raw,
                     b_sinks, b_kd_taps, b_vd_taps,
                     M, !is_swa);
@@ -1058,11 +1107,28 @@ struct InkSyRunner {
                         b_slot_ids, b_pos, M, is_swa ? 1 : 0, visit_kv_stride[visit]);
                 }
                 sy_prof_mark(PF_SCONV);
-                k_b70_relpos_sink_gqa_vec_sg16(
-                    b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                    b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                    b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                    c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                if (M == 1 && !is_swa && use_splitk_m1) {
+                    k_b70_flash_decode_gqa3_splitk_sg16(
+                        b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                        nullptr, nullptr, nullptr, nullptr,
+                        b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                        c.rel_extent, visit_kv_stride[visit], 0);
+                } else if (can_flash_prefill) {
+                    k_b70_flash_prefill_gqa48_sg16(
+                        b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                        nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, -1,
+                        b_slot_ids, b_pos, positions, b_attn_out, M, is_swa ? 1 : 0,
+                        c.swa_win, c.rel_extent, visit_kv_stride[visit], 0);
+                } else {
+                    k_b70_relpos_sink_gqa_vec_sg16(
+                        b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                        b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                        b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                        c.swa_win, c.rel_extent, visit_kv_stride[visit]);
+                }
             } else {
                 if (!use_bf16_sc) {
                     k_sconv4_multi_sg16(b_k_raw, sc_layer + InkSyModel::kSconvKOff, b_kd_taps, sc_hist_k[visit],
@@ -1099,12 +1165,29 @@ struct InkSyRunner {
                                             kc, vc, b_slot_ids, b_pos, M, is_swa ? 1 : 0, c.swa_win,
                                             visit_kv_stride[visit], use_fp8_kv ? 1 : 0, swa_use_chunk ? 1 : 0);
                     sy_prof_mark(PF_SCONV);
-                    k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
-                                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
-                                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
-                                            kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
-                                            b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
-                                            c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    if (M == 1 && !is_swa && use_splitk_m1 && !swa_use_chunk) {
+                        k_b70_flash_decode_gqa3_splitk_sg16(
+                            b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                            b_slot_ids, b_pos, b_attn_sk_m, b_attn_sk_l, b_attn_sk_o, b_attn_out,
+                            c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    } else if (can_flash_prefill) {
+                        k_b70_flash_prefill_gqa48_sg16(
+                            b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                            b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                            kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                            kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                            b_slot_ids, b_pos, positions, b_attn_out, M, is_swa ? 1 : 0,
+                            c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    } else {
+                        k_flash_relpos_gqa_sg16(b_q, b_r, mod->rel_proj_pad_dev + (size_t)ip * 16 * 1025,
+                                                b_sinks, b_gate_attn, kv_k[visit], kv_v[visit],
+                                                kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
+                                                kc, vc, (swa_use_chunk ? swa_chunk_pos0 : -1),
+                                                b_slot_ids, b_pos, b_attn_out, M, is_swa ? 1 : 0,
+                                                c.swa_win, c.rel_extent, visit_kv_stride[visit], use_fp8_kv ? 1 : 0);
+                    }
                     if (swa_use_chunk) {
                         k_kv_commit_swa_ring_sg16(kc, vc, kv_k[visit], kv_v[visit],
                                                   kv_k_fp8[visit], kv_v_fp8[visit], kv_k_sc[visit], kv_v_sc[visit],
@@ -1237,12 +1320,32 @@ struct InkSyRunner {
 
             dispatch_linear(man.get(p + ".mlp.gate.weight"), b_mlp_in, b_r_logits, M);
             sy_prof_fmark(FX_GATE);
-            if (fused_router_plan) {
-                k_b70_router_topk8_plan_m1_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"),
-                                                b_topk_idx, b_topk_w, c.route_scale,
-                                                b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
+            const bool tail_allowed = !(mod->ep2_active && mod->q_peer) && !hybrid.active;
+            const bool tail_visit_on = tcfg.on && tail_allowed && !tcfg.calib && ((tcfg.visit_mask >> visit) & 1ull) != 0;
+            uint64_t* tcnt_ptr = (tcfg.on && tail_allowed && tcfg.stats) ? b_tail_stats : nullptr;
+            if (!tail_visit_on && !tcnt_ptr) {
+                if (fused_router_plan) {
+                    k_b70_router_topk8_plan_m1_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"),
+                                                    b_topk_idx, b_topk_w, c.route_scale,
+                                                    b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq);
+                } else {
+                    k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+                }
             } else {
-                k_router_topk8_sg16(b_r_logits, tf32(p + ".mlp.gate.bias"), b_topk_idx, b_topk_w, c.route_scale, M);
+                const int fr0 = tail_visit_on ? (tcfg.first_rank - 1) : 8;
+                const float r_thr = tail_visit_on ? tcfg.thr : -1.0f;
+                if (fused_router_plan) {
+                    k_b70_router_topk8_plan_tail_m1_sg16(
+                        b_r_logits, tf32(p + ".mlp.gate.bias"),
+                        b_topk_idx, b_topk_w, c.route_scale,
+                        b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_n_uniq,
+                        fr0, r_thr, tcfg.cap, tcfg.renorm, b_moe_yp, visit, tcnt_ptr);
+                } else {
+                    k_b70_router_topk8_tail_sg16(
+                        b_r_logits, tf32(p + ".mlp.gate.bias"),
+                        b_topk_idx, b_topk_w, c.route_scale, M,
+                        fr0, r_thr, tcfg.cap, tcfg.renorm, b_moe_yp, visit, tcnt_ptr);
+                }
             }
             sy_prof_mark(PF_ROUTER);
 
@@ -1319,7 +1422,7 @@ struct InkSyRunner {
                 const int P = M * 8;
                 const int max_uniq = std::min(128, P);
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
-                k_moe_plan_active_sg16(Q(), b_topk_idx, P, xmx_moe_min_n(), b_moe_bk, b_moe_pairs);
+                k_moe_plan_active_sg16(Q(), b_topk_idx, P, xmx_moe_min_n(), b_moe_bk, b_moe_pairs, ex_layer);
                 k_jm_moe_gu_situ_sg16(Q(), ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, iq_grid_table_dev());
                 k_jm_moe_dn_sg16(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_uniq, b_moe_h, b_moe_yp, iq_grid_table_dev());
                 k_moe_gu_situ_sg16(ex_layer, b_mlp_in, b_moe_bk->sm_uexp, b_moe_bk->sm_uoff, b_moe_bk->sm_ucnt,

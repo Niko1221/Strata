@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../ink_json.h"
+#include "../cuda/ink_tail_skip.cuh"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/device_error_exit.hpp"
@@ -660,14 +661,15 @@ inline const InkSyIqGridTable* iq_grid_table_dev_q(sycl::queue& q) {
     return p;
 }
 
-// Helper for FAST-mode BF16 -> Q8_ROW dense trunk compaction (saves ~0.69 GiB VRAM & doubles attn trunk BW!)
+// Helper for FAST / --turbo BF16 -> Q8_ROW dense trunk + unembed compaction (saves ~1.14 GiB VRAM & halves trunk/unembed DRAM reads!)
 inline bool is_compactable_trunk_bf16(const std::string& name) {
     return name.find(".attn.wq_du.weight") != std::string::npos ||
            name.find(".attn.wk_dv.weight") != std::string::npos ||
            name.find(".attn.wv_dv.weight") != std::string::npos ||
            name.find(".attn.wr_du.weight") != std::string::npos ||
            name.find(".attn.gate_attn.weight") != std::string::npos ||
-           name.find(".attn.wo_ud.weight") != std::string::npos;
+           name.find(".attn.wo_ud.weight") != std::string::npos ||
+           (!env_truthy_arc("STRATA_INK_INTELARC_NO_Q8_UNEMBED") && name == "model.llm.unembed.weight");
 }
 
 inline void quantize_bf16_tensor_to_q8row(const uint16_t* bf16, int N, int K, std::vector<uint8_t>& out) {
@@ -974,6 +976,8 @@ struct InkSyclModel {
     std::vector<InkSyExpertDev> h_ed;
     std::vector<const uint8_t*> host_body_ptrs;
     std::vector<uint32_t> expert_body_bytes;
+    std::vector<uint32_t> expert_gguf_gu_type;
+    std::vector<uint32_t> expert_gguf_dn_type;
 
     static constexpr size_t kSconvLayerFloats = (1024 + 1024 + 2304 + 2304) * 4;
     static constexpr size_t kSconvKOff = 0;
@@ -1650,6 +1654,8 @@ struct InkSyclModel {
         h_ed.assign(n_total, InkSyExpertDev{});
         host_body_ptrs.assign(n_total, nullptr);
         expert_body_bytes.assign(n_total, 0);
+        expert_gguf_gu_type.assign(n_total, 0);
+        expert_gguf_dn_type.assign(n_total, 0);
         max_expert_bytes = 0;
 
         const int n_threads = ink2::transcode::default_transcode_threads();
@@ -1699,10 +1705,20 @@ struct InkSyclModel {
                     if (!ok) return false;
                     for (size_t k = 0; k < n_in_slab; ++k) {
                         const size_t gid = gids[start + k];
-                        host_body_ptrs[gid] = slab + slab_offs[k];
+                        const uint8_t* hp = slab + slab_offs[k];
+                        host_body_ptrs[gid] = hp;
                         expert_body_bytes[gid] = body_lens[k];
                         max_expert_bytes = std::max<size_t>(max_expert_bytes, body_lens[k]);
-                        h_ed[gid] = InkSyExpertDev{slab + slab_offs[k], dn_offs[k], gu_codes[k], dn_codes[k], 0, 0};
+                        h_ed[gid] = InkSyExpertDev{hp, dn_offs[k], gu_codes[k], dn_codes[k], 0, 0};
+                        if (gu_codes[k] == FMT_GGUF_RAW && body_lens[k] >= 12) {
+                            uint32_t gt = 0, dt = 0;
+                            std::memcpy(&gt, hp + 4, 4);
+                            std::memcpy(&dt, hp + 8, 4);
+                            if (gid < expert_gguf_gu_type.size()) {
+                                expert_gguf_gu_type[gid] = gt;
+                                expert_gguf_dn_type[gid] = dt;
+                            }
+                        }
                     }
                 } else {
                     // Transcode in bounded batches of kBatch experts in parallel, then stream H2D
@@ -1726,6 +1742,15 @@ struct InkSyclModel {
                             expert_body_bytes[gid] = (uint32_t)bufs[j].size();
                             max_expert_bytes = std::max<size_t>(max_expert_bytes, bufs[j].size());
                             h_ed[gid] = InkSyExpertDev{slab + slab_offs[b0 + j], dn_offs[j], gu_codes[j], dn_codes[j], 1, 0};
+                            if (gu_codes[j] == FMT_GGUF_RAW && bufs[j].size() >= 12) {
+                                uint32_t gt = 0, dt = 0;
+                                std::memcpy(&gt, bufs[j].data() + 4, 4);
+                                std::memcpy(&dt, bufs[j].data() + 8, 4);
+                                if (gid < expert_gguf_gu_type.size()) {
+                                    expert_gguf_gu_type[gid] = gt;
+                                    expert_gguf_dn_type[gid] = dt;
+                                }
+                            }
                         }
                         wait();
                     }

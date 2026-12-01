@@ -91,9 +91,22 @@ inline float e2m1_sg16_lane_val(int lane) {
 #define INK_SY_DEV_JM_SG16 0
 #endif
 
+// Bank-conflict-free VNNI-2 FP16 SLM leading dimension: 64 cols * 2 halves + 8 halves pad = 136 halves (272 bytes)
+// Bank-conflict-free VNNI-4 INT8 SLM leading dimension: 64 cols + 4 dwords pad = 68 uint32_t (272 bytes)
+constexpr int INK_XMX_SB_F16_LD = 136;
+constexpr int INK_XMX_SB_I8_U32_LD = 68;
+constexpr int INK_XMX_SB_I8_BYTE_LD = 68 * 4;
+
+inline float xmx_e2m1_fast_f32(uint32_t nib) {
+    const uint32_t s = (nib & 8u) << 28;
+    const uint32_t mag = nib & 7u;
+    const uint32_t norm = s | ((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
+    const uint32_t sub = (mag != 0u) ? (s | 0x3F000000u) : s;
+    return sycl::bit_cast<float>((mag >= 2u) ? norm : sub);
+}
+
 // Native SG16 joint_matrix FP16 DPAS GEMM: Y[M, N] = X_f16[M, K] @ W_f16[N, K]^T (FP32 accum!)
-// Tile: BM=32, BN=64, BK=16 | WG = 128 threads = 8 SG16 (4 along M x 2 along N, each SG owns 8x32 = 2x(8x16) acc!)
-// Zero oneMKL linkage; strictly INK_REQD_SG16!
+// Uses VNNI-2 SLM layout ((k>>1)*136 + n*2 + (k&1)) + jm::layout::ext_intel_packed on Battlemage Xe2!
 inline void k_jm_gemm_f16_nt_sg16(
     sycl::queue& q,
     const half* X_f16, const half* W_f16, float* Y_f32,
@@ -103,10 +116,10 @@ inline void k_jm_gemm_f16_nt_sg16(
     const int nbm = (M + 31) / 32;
     const int nbn = (N + 63) / 64;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<half, 1> sA(32 * 16, h);   // [32, 16] row-major
-        sycl::local_accessor<half, 1> sB(16 * 64, h);   // [16, 64] row-major (transposed from W[64, 16])
-        sycl::local_accessor<float, 1> sC(32 * 64, h);  // staging for masked tail store
-        h.parallel_for(NR((size_t)nbm * nbn, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        sycl::local_accessor<half, 1> sA(32 * 16, h);               // [32, 16] row-major
+        sycl::local_accessor<half, 1> sB(8 * INK_XMX_SB_F16_LD, h); // VNNI-2 [8, 136] halves (zero bank conflicts!)
+        sycl::local_accessor<float, 1> sC(32 * 64, h);              // staging for masked tail store
+        h.parallel_for(NR((size_t)nbm * nbn, 128), [nbn, y_ld, M, N, K, X_f16, W_f16, Y_f32, sA, sB, sC](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int gid = (int)it.get_group(0);
             const int bn = gid % nbn;
             const int bm = gid / nbn;
@@ -115,6 +128,10 @@ inline void k_jm_gemm_f16_nt_sg16(
             const int lane = tid & 15;
             const int m_base = bm * 32;
             const int n_base = bn * 64;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1;  // 0..3 -> 8 rows each = 32
@@ -134,23 +151,25 @@ inline void k_jm_gemm_f16_nt_sg16(
                 }
                 for (int idx = tid; idx < 64 * 16; idx += 128) {
                     const int n = idx >> 4, k = idx & 15, gn = n_base + n;
-                    sB[k * 64 + n] = (gn < N && k0 + k < K) ? W_f16[(size_t)gn * K + k0 + k] : (half)0.0f;
+                    sB[(k >> 1) * INK_XMX_SB_F16_LD + n * 2 + (k & 1)] =
+                        (gn < N && k0 + k < K) ? W_f16[(size_t)gn * K + k0 + k] : (half)0.0f;
                 }
                 sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
                 jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a_m;
-                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::row_major> b0, b1;
+                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
                 auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 16;
-                auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
+                auto pB0 = sB_mp + sg_n * 64;
                 jm::joint_matrix_load(sg, a_m, pA, 16);
-                jm::joint_matrix_load(sg, b0, pB0, 64);
-                jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
+                jm::joint_matrix_load(sg, b0, pB0, INK_XMX_SB_F16_LD);
+                jm::joint_matrix_load(sg, b1, pB0 + 32, INK_XMX_SB_F16_LD);
                 jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
                 jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
 #else
                 for (int k = 0; k < 16; ++k) {
-                    float bv[4] = {(float)sB[k * 64 + c0], (float)sB[k * 64 + c0 + 1],
-                                   (float)sB[k * 64 + c0 + 2], (float)sB[k * 64 + c0 + 3]};
+                    const int kp = (k >> 1) * INK_XMX_SB_F16_LD + (k & 1);
+                    float bv[4] = {(float)sB[kp + (c0 + 0) * 2], (float)sB[kp + (c0 + 1) * 2],
+                                   (float)sB[kp + (c0 + 2) * 2], (float)sB[kp + (c0 + 3) * 2]};
 #pragma unroll
                     for (int ri = 0; ri < 4; ++ri) {
                         const float av = (float)sA[(r0 + ri) * 16 + k];
@@ -162,21 +181,14 @@ inline void k_jm_gemm_f16_nt_sg16(
                 sycl::group_barrier(it.get_group());
             }
 #if INK_SY_DEV_JM_SG16
-            if (m_base + 32 <= M && n_base + 64 <= N) {
-                auto pY = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
-                    Y_f32 + (size_t)(m_base + sg_m * 8) * y_ld + (n_base + sg_n * 32));
-                jm::joint_matrix_store(sg, c0, pY, (size_t)y_ld, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pY + 16, (size_t)y_ld, jm::layout::row_major);
-            } else {
-                auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
-                jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
-                sycl::group_barrier(it.get_group());
-                for (int idx = tid; idx < 32 * 64; idx += 128) {
-                    const int r = idx >> 6, c = idx & 63;
-                    const int gm = m_base + r, gn = n_base + c;
-                    if (gm < M && gn < N) Y_f32[(size_t)gm * y_ld + gn] = sC[idx];
-                }
+            auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
+            jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
+            jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (int idx = tid; idx < 32 * 64; idx += 128) {
+                const int r = idx >> 6, c = idx & 63;
+                const int gm = m_base + r, gn = n_base + c;
+                if (gm < M && gn < N) Y_f32[(size_t)gm * y_ld + gn] = sC[idx];
             }
 #else
             (void)sC;
@@ -196,9 +208,10 @@ inline void k_jm_gemm_f16_nt_sg16(
     });
 }
 
-// Native SG16 joint_matrix INT8 DPAS GEMM (8x16x32): Y[M, N] = (X_s8[M, K] @ W_s8[N, K]^T) * xsc[m] * wsc[n]
-// Zero global dequant buffer! Reads int8_t weights directly into SLM [32, 64] transposed tiles!
-inline void k_jm_gemm_q8row_s8_sg16(
+// Native SG16 joint_matrix INT8 DPAS GEMM (8x16x32, 284 TOPS on B70!): Y[M, N] = (X_s8[M, K] @ W_s8[N, K]^T) * xsc[m] * wsc[n]
+// Uses VNNI-4 SLM layout (int8_t sB[8 * 272], stride 272 bytes) + jm::layout::ext_intel_packed!
+// CRITICAL IGC RULE: Keep all joint_matrix SSA variables flat in outer/loop scope (zero inner {} lifetime scopes, zero unused handles!).
+inline void k_jm_gemm_q8row_s8_bm32_sg16(
     sycl::queue& q,
     const uint8_t* W, int N, int K, int N_total,
     const int8_t* X_s8, const float* xsc, float* Y_f32, int M) {
@@ -209,10 +222,10 @@ inline void k_jm_gemm_q8row_s8_sg16(
     const int nbm = (M + 31) / 32;
     const int nbn = (N + 63) / 64;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<int8_t, 1> sA(32 * 32, h);    // [32, 32] row-major
-        sycl::local_accessor<int8_t, 1> sB(32 * 64, h);    // [32, 64] row-major (transposed from W[64, 32])
-        sycl::local_accessor<int32_t, 1> sC(32 * 64, h);   // int32 -> scale -> float
-        h.parallel_for(NR((size_t)nbm * nbn, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        sycl::local_accessor<int8_t, 1> sA(32 * 32, h);
+        sycl::local_accessor<int8_t, 1> sB(8 * 272, h);
+        sycl::local_accessor<int32_t, 1> sC(32 * 64, h);
+        h.parallel_for(NR((size_t)nbm * nbn, 128), [nbn, M, N, K, X_s8, W_s8, xsc, wsc, Y_f32, sA, sB, sC](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int gid = (int)it.get_group(0);
             const int bn = gid % nbn;
             const int bm = gid / nbn;
@@ -221,6 +234,10 @@ inline void k_jm_gemm_q8row_s8_sg16(
             const int lane = tid & 15;
             const int m_base = bm * 32;
             const int n_base = bn * 64;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp; (void)lane;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1;
@@ -231,32 +248,33 @@ inline void k_jm_gemm_q8row_s8_sg16(
 #else
             int32_t acc[4][4] = {};
             const int r0 = sgi * 4;
-            const int c0 = lane * 4;
+            const int c0_idx = lane * 4;
 #endif
             for (int k0 = 0; k0 < K; k0 += 32) {
                 for (int idx = tid; idx < 32 * 32; idx += 128) {
                     const int r = idx >> 5, k = idx & 31, gm = m_base + r;
-                    sA[idx] = (gm < M && k0 + k < K) ? X_s8[(size_t)gm * K + k0 + k] : (int8_t)0;
+                    sA[r * 32 + k] = (gm < M && k0 + k < K) ? X_s8[(size_t)gm * K + k0 + k] : (int8_t)0;
                 }
-                for (int idx = tid; idx < 64 * 32; idx += 128) {
-                    const int n = idx >> 5, k = idx & 31, gn = n_base + n;
-                    sB[k * 64 + n] = (gn < N && k0 + k < K) ? W_s8[(size_t)gn * K + k0 + k] : (int8_t)0;
+                for (int idx = tid; idx < 64 * 8; idx += 128) {
+                    const int n = idx >> 3, k4 = idx & 7, gn = n_base + n, gk = k0 + k4 * 4;
+                    const int boff = k4 * 272 + n * 4;
+                    for (int b = 0; b < 4; ++b)
+                        sB[boff + b] = (gn < N && gk + b < K) ? W_s8[(size_t)gn * K + gk + b] : (int8_t)0;
                 }
                 sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
                 jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> a_m;
-                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::row_major> b0, b1;
-                auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 32;
-                auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
-                jm::joint_matrix_load(sg, a_m, pA, 32);
-                jm::joint_matrix_load(sg, b0, pB0, 64);
-                jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::ext_intel_packed> b0, b1;
+                jm::joint_matrix_load(sg, a_m, sA_mp + sg_m * 8 * 32, 32);
+                jm::joint_matrix_load(sg, b0, sB_mp + sg_n * 128, 272);
+                jm::joint_matrix_load(sg, b1, sB_mp + sg_n * 128 + 64, 272);
                 jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
                 jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
 #else
                 for (int k = 0; k < 32; ++k) {
-                    int32_t bv[4] = {(int32_t)sB[k * 64 + c0], (int32_t)sB[k * 64 + c0 + 1],
-                                     (int32_t)sB[k * 64 + c0 + 2], (int32_t)sB[k * 64 + c0 + 3]};
+                    const int kb = (k >> 2) * 272 + (k & 3);
+                    int32_t bv[4] = {(int32_t)sB[kb + (c0_idx + 0) * 4], (int32_t)sB[kb + (c0_idx + 1) * 4],
+                                     (int32_t)sB[kb + (c0_idx + 2) * 4], (int32_t)sB[kb + (c0_idx + 3) * 4]};
 #pragma unroll
                     for (int ri = 0; ri < 4; ++ri) {
                         const int32_t av = (int32_t)sA[(r0 + ri) * 32 + k];
@@ -268,16 +286,14 @@ inline void k_jm_gemm_q8row_s8_sg16(
                 sycl::group_barrier(it.get_group());
             }
 #if INK_SY_DEV_JM_SG16
-            auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
+            auto pS = sC_mp + sg_m * 8 * 64 + sg_n * 32;
             jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
             jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
             sycl::group_barrier(it.get_group());
             for (int idx = tid; idx < 32 * 64; idx += 128) {
                 const int r = idx >> 6, c = idx & 63;
                 const int gm = m_base + r, gn = n_base + c;
-                if (gm < M && gn < N) {
-                    Y_f32[(size_t)gm * N + gn] = (float)sC[idx] * (xsc[gm] * wsc[gn]);
-                }
+                if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = (float)sC[idx] * (xsc[gm] * wsc[gn]);
             }
 #else
             (void)sC;
@@ -288,7 +304,7 @@ inline void k_jm_gemm_q8row_s8_sg16(
                     const float xs = xsc[gm];
 #pragma unroll
                     for (int ci = 0; ci < 4; ++ci) {
-                        const int gn = n_base + c0 + ci;
+                        const int gn = n_base + c0_idx + ci;
                         if (gn < N) Y_f32[(size_t)gm * N + gn] = (float)acc[ri][ci] * (xs * wsc[gn]);
                     }
                 }
@@ -298,60 +314,198 @@ inline void k_jm_gemm_q8row_s8_sg16(
     });
 }
 
-// On-the-fly SLM-dequantized BF16 -> joint_matrix FP16 DPAS GEMM (0 global w_f16 buffer!)
-inline void k_jm_gemm_bf16_sg16(
+inline void k_jm_gemm_q8row_s8_bm64_sg16(
+    sycl::queue& q,
+    const uint8_t* W, int N, int K, int N_total,
+    const int8_t* X_s8, const float* xsc, float* Y_f32, int M) {
+    namespace jm = sycl::ext::oneapi::experimental::matrix;
+    const int n_scales = (N_total > 0) ? N_total : N;
+    const float* wsc = reinterpret_cast<const float*>(W);
+    const int8_t* W_s8 = reinterpret_cast<const int8_t*>(W + (size_t)n_scales * 4);
+    const int nbm = (M + 63) / 64;
+    const int nbn = (N + 63) / 64;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int8_t, 1> sA(64 * 32, h);
+        sycl::local_accessor<int8_t, 1> sB(8 * 272, h);
+        sycl::local_accessor<int32_t, 1> sC(64 * 64, h);
+        h.parallel_for(NR((size_t)nbm * nbn, 128), [nbn, M, N, K, X_s8, W_s8, xsc, wsc, Y_f32, sA, sB, sC](sycl::nd_item<1> it) INK_REQD_SG16 {
+            const int gid = (int)it.get_group(0);
+            const int bn = gid % nbn;
+            const int bm = gid / nbn;
+            const int tid = (int)it.get_local_id(0);
+            const int sgi = tid >> 4;
+            const int lane = tid & 15;
+            const int m_base = bm * 64;
+            const int n_base = bn * 64;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp; (void)lane;
+#if INK_SY_DEV_JM_SG16
+            auto sg = it.get_sub_group();
+            const int sg_m = sgi >> 1;
+            const int sg_n = sgi & 1;
+            jm::joint_matrix<sycl::sub_group, int32_t, jm::use::accumulator, 8, 16> c0_0, c1_0, c0_1, c1_1;
+            jm::joint_matrix_fill(sg, c0_0, 0);
+            jm::joint_matrix_fill(sg, c1_0, 0);
+            jm::joint_matrix_fill(sg, c0_1, 0);
+            jm::joint_matrix_fill(sg, c1_1, 0);
+#else
+            int32_t acc[8][4] = {};
+            const int r0 = sgi * 8;
+            const int c0_idx = lane * 4;
+#endif
+            for (int k0 = 0; k0 < K; k0 += 32) {
+                for (int idx = tid; idx < 64 * 32; idx += 128) {
+                    const int r = idx >> 5, k = idx & 31, gm = m_base + r;
+                    sA[r * 32 + k] = (gm < M && k0 + k < K) ? X_s8[(size_t)gm * K + k0 + k] : (int8_t)0;
+                }
+                for (int idx = tid; idx < 64 * 8; idx += 128) {
+                    const int n = idx >> 3, k4 = idx & 7, gn = n_base + n, gk = k0 + k4 * 4;
+                    const int boff = k4 * 272 + n * 4;
+                    for (int b = 0; b < 4; ++b)
+                        sB[boff + b] = (gn < N && gk + b < K) ? W_s8[(size_t)gn * K + gk + b] : (int8_t)0;
+                }
+                sycl::group_barrier(it.get_group());
+#if INK_SY_DEV_JM_SG16
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> a0, a1;
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::ext_intel_packed> b0, b1;
+                jm::joint_matrix_load(sg, a0, sA_mp + sg_m * 8 * 32, 32);
+                jm::joint_matrix_load(sg, a1, sA_mp + (32 + sg_m * 8) * 32, 32);
+                jm::joint_matrix_load(sg, b0, sB_mp + sg_n * 128, 272);
+                jm::joint_matrix_load(sg, b1, sB_mp + sg_n * 128 + 64, 272);
+                jm::joint_matrix_mad(sg, c0_0, a0, b0, c0_0);
+                jm::joint_matrix_mad(sg, c1_0, a0, b1, c1_0);
+                jm::joint_matrix_mad(sg, c0_1, a1, b0, c0_1);
+                jm::joint_matrix_mad(sg, c1_1, a1, b1, c1_1);
+#else
+                for (int k = 0; k < 32; ++k) {
+                    const int kb = (k >> 2) * 272 + (k & 3);
+                    int32_t bv[4] = {(int32_t)sB[kb + (c0_idx + 0) * 4], (int32_t)sB[kb + (c0_idx + 1) * 4],
+                                     (int32_t)sB[kb + (c0_idx + 2) * 4], (int32_t)sB[kb + (c0_idx + 3) * 4]};
+#pragma unroll
+                    for (int ri = 0; ri < 8; ++ri) {
+                        const int32_t av = (int32_t)sA[(r0 + ri) * 32 + k];
+                        acc[ri][0] += av * bv[0]; acc[ri][1] += av * bv[1];
+                        acc[ri][2] += av * bv[2]; acc[ri][3] += av * bv[3];
+                    }
+                }
+#endif
+                sycl::group_barrier(it.get_group());
+            }
+#if INK_SY_DEV_JM_SG16
+            auto pS0 = sC_mp + sg_m * 8 * 64 + sg_n * 32;
+            auto pS1 = sC_mp + (32 + sg_m * 8) * 64 + sg_n * 32;
+            jm::joint_matrix_store(sg, c0_0, pS0, 64, jm::layout::row_major);
+            jm::joint_matrix_store(sg, c1_0, pS0 + 16, 64, jm::layout::row_major);
+            jm::joint_matrix_store(sg, c0_1, pS1, 64, jm::layout::row_major);
+            jm::joint_matrix_store(sg, c1_1, pS1 + 16, 64, jm::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (int idx = tid; idx < 64 * 64; idx += 128) {
+                const int r = idx >> 6, c = idx & 63;
+                const int gm = m_base + r, gn = n_base + c;
+                if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = (float)sC[idx] * (xsc[gm] * wsc[gn]);
+            }
+#else
+            (void)sC;
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int gm = m_base + r0 + ri;
+                if (gm < M) {
+                    const float xs = xsc[gm];
+#pragma unroll
+                    for (int ci = 0; ci < 4; ++ci) {
+                        const int gn = n_base + c0_idx + ci;
+                        if (gn < N) Y_f32[(size_t)gm * N + gn] = (float)acc[ri][ci] * (xs * wsc[gn]);
+                    }
+                }
+            }
+#endif
+        });
+    });
+}
+
+inline void k_jm_gemm_q8row_s8_sg16(
+    sycl::queue& q,
+    const uint8_t* W, int N, int K, int N_total,
+    const int8_t* X_s8, const float* xsc, float* Y_f32, int M) {
+    if (M >= 64) k_jm_gemm_q8row_s8_bm64_sg16(q, W, N, K, N_total, X_s8, xsc, Y_f32, M);
+    else k_jm_gemm_q8row_s8_bm32_sg16(q, W, N, K, N_total, X_s8, xsc, Y_f32, M);
+}
+
+// On-the-fly VNNI-2 SLM-dequantized BF16 -> joint_matrix FP16 DPAS GEMM (0 global w_f16 buffer, RM=2 when M >= 64!)
+template <int RM>
+inline void k_jm_gemm_bf16_tile_sg16(
     sycl::queue& q,
     const uint16_t* W_bf16, int N, int K,
     const float* X_f32, float* Y_f32, int M) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
-    const int nbm = (M + 31) / 32;
+    const int BM = 32 * RM;
+    const int nbm = (M + BM - 1) / BM;
     const int nbn = (N + 63) / 64;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<half, 1> sA(32 * 16, h);
-        sycl::local_accessor<half, 1> sB(16 * 64, h);
-        sycl::local_accessor<float, 1> sC(32 * 64, h);
-        h.parallel_for(NR((size_t)nbm * nbn, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        sycl::local_accessor<half, 1> sA(BM * 16, h);
+        sycl::local_accessor<half, 1> sB(8 * INK_XMX_SB_F16_LD, h);
+        sycl::local_accessor<float, 1> sC(BM * 64, h);
+        h.parallel_for(NR((size_t)nbm * nbn, 128), [nbn, BM, M, N, K, X_f32, W_bf16, Y_f32, sA, sB, sC](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int gid = (int)it.get_group(0);
             const int bn = gid % nbn, bm = gid / nbn;
             const int tid = (int)it.get_local_id(0);
             const int sgi = tid >> 4, lane = tid & 15;
-            const int m_base = bm * 32, n_base = bn * 64;
+            const int m_base = bm * BM, n_base = bn * 64;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1, sg_n = sgi & 1;
-            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> c0, c1;
-            jm::joint_matrix_fill(sg, c0, 0.0f);
-            jm::joint_matrix_fill(sg, c1, 0.0f);
+            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> c0_0, c1_0, c0_1, c1_1;
+            jm::joint_matrix_fill(sg, c0_0, 0.0f);
+            jm::joint_matrix_fill(sg, c1_0, 0.0f);
+            if constexpr (RM >= 2) {
+                jm::joint_matrix_fill(sg, c0_1, 0.0f);
+                jm::joint_matrix_fill(sg, c1_1, 0.0f);
+            }
 #else
-            float acc[4][4] = {};
-            const int r0 = sgi * 4, c0 = lane * 4;
+            float acc[4 * RM][4] = {};
+            const int r0 = sgi * (4 * RM), c0 = lane * 4;
 #endif
             for (int k0 = 0; k0 < K; k0 += 16) {
-                for (int idx = tid; idx < 32 * 16; idx += 128) {
+                for (int idx = tid; idx < BM * 16; idx += 128) {
                     const int r = idx >> 4, k = idx & 15, gm = m_base + r;
                     sA[idx] = (gm < M && k0 + k < K) ? (half)X_f32[(size_t)gm * K + k0 + k] : (half)0.0f;
                 }
                 for (int idx = tid; idx < 64 * 16; idx += 128) {
                     const int n = idx >> 4, k = idx & 15, gn = n_base + n;
-                    sB[k * 64 + n] = (gn < N && k0 + k < K) ? (half)bf16_to_f32(W_bf16[(size_t)gn * K + k0 + k]) : (half)0.0f;
+                    sB[(k >> 1) * INK_XMX_SB_F16_LD + n * 2 + (k & 1)] =
+                        (gn < N && k0 + k < K) ? (half)bf16_to_f32(W_bf16[(size_t)gn * K + k0 + k]) : (half)0.0f;
                 }
                 sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
-                jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a_m;
-                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::row_major> b0, b1;
-                auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 16;
-                auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
-                jm::joint_matrix_load(sg, a_m, pA, 16);
-                jm::joint_matrix_load(sg, b0, pB0, 64);
-                jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
-                jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
-                jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
+                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
+                auto pB0 = sB_mp + sg_n * 64;
+                jm::joint_matrix_load(sg, b0, pB0, INK_XMX_SB_F16_LD);
+                jm::joint_matrix_load(sg, b1, pB0 + 32, INK_XMX_SB_F16_LD);
+                {
+                    jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a0;
+                    jm::joint_matrix_load(sg, a0, sA_mp + (sg_m * 8) * 16, 16);
+                    jm::joint_matrix_mad(sg, c0_0, a0, b0, c0_0);
+                    jm::joint_matrix_mad(sg, c1_0, a0, b1, c1_0);
+                }
+                if constexpr (RM >= 2) {
+                    jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a1;
+                    jm::joint_matrix_load(sg, a1, sA_mp + (32 + sg_m * 8) * 16, 16);
+                    jm::joint_matrix_mad(sg, c0_1, a1, b0, c0_1);
+                    jm::joint_matrix_mad(sg, c1_1, a1, b1, c1_1);
+                }
 #else
                 for (int k = 0; k < 16; ++k) {
-                    float bv[4] = {(float)sB[k * 64 + c0], (float)sB[k * 64 + c0 + 1],
-                                   (float)sB[k * 64 + c0 + 2], (float)sB[k * 64 + c0 + 3]};
+                    const int kp = (k >> 1) * INK_XMX_SB_F16_LD + (k & 1);
+                    float bv[4] = {(float)sB[kp + (c0 + 0) * 2], (float)sB[kp + (c0 + 1) * 2],
+                                   (float)sB[kp + (c0 + 2) * 2], (float)sB[kp + (c0 + 3) * 2]};
 #pragma unroll
-                    for (int ri = 0; ri < 4; ++ri) {
+                    for (int ri = 0; ri < 4 * RM; ++ri) {
                         const float av = (float)sA[(r0 + ri) * 16 + k];
                         acc[ri][0] += av * bv[0]; acc[ri][1] += av * bv[1];
                         acc[ri][2] += av * bv[2]; acc[ri][3] += av * bv[3];
@@ -361,26 +515,26 @@ inline void k_jm_gemm_bf16_sg16(
                 sycl::group_barrier(it.get_group());
             }
 #if INK_SY_DEV_JM_SG16
-            if (m_base + 32 <= M && n_base + 64 <= N) {
-                auto pY = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
-                    Y_f32 + (size_t)(m_base + sg_m * 8) * N + (n_base + sg_n * 32));
-                jm::joint_matrix_store(sg, c0, pY, (size_t)N, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pY + 16, (size_t)N, jm::layout::row_major);
-            } else {
-                auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
-                jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
-                sycl::group_barrier(it.get_group());
-                for (int idx = tid; idx < 32 * 64; idx += 128) {
-                    const int r = idx >> 6, c = idx & 63;
-                    const int gm = m_base + r, gn = n_base + c;
-                    if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = sC[idx];
-                }
+            {
+                auto pS0 = sC_mp + (sg_m * 8) * 64 + sg_n * 32;
+                jm::joint_matrix_store(sg, c0_0, pS0, 64, jm::layout::row_major);
+                jm::joint_matrix_store(sg, c1_0, pS0 + 16, 64, jm::layout::row_major);
+            }
+            if constexpr (RM >= 2) {
+                auto pS1 = sC_mp + (32 + sg_m * 8) * 64 + sg_n * 32;
+                jm::joint_matrix_store(sg, c0_1, pS1, 64, jm::layout::row_major);
+                jm::joint_matrix_store(sg, c1_1, pS1 + 16, 64, jm::layout::row_major);
+            }
+            sycl::group_barrier(it.get_group());
+            for (int idx = tid; idx < BM * 64; idx += 128) {
+                const int r = idx >> 6, c = idx & 63;
+                const int gm = m_base + r, gn = n_base + c;
+                if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = sC[idx];
             }
 #else
             (void)sC;
 #pragma unroll
-            for (int ri = 0; ri < 4; ++ri) {
+            for (int ri = 0; ri < 4 * RM; ++ri) {
                 const int gm = m_base + r0 + ri;
                 if (gm < M) {
 #pragma unroll
@@ -395,7 +549,15 @@ inline void k_jm_gemm_bf16_sg16(
     });
 }
 
-// On-the-fly SLM-dequantized MX8 -> joint_matrix FP16 DPAS GEMM (0 global w_f16 buffer!)
+inline void k_jm_gemm_bf16_sg16(
+    sycl::queue& q,
+    const uint16_t* W_bf16, int N, int K,
+    const float* X_f32, float* Y_f32, int M) {
+    if (M >= 64) k_jm_gemm_bf16_tile_sg16<2>(q, W_bf16, N, K, X_f32, Y_f32, M);
+    else k_jm_gemm_bf16_tile_sg16<1>(q, W_bf16, N, K, X_f32, Y_f32, M);
+}
+
+// On-the-fly VNNI-2 SLM-dequantized MX8 -> joint_matrix FP16 DPAS GEMM (0 global w_f16 buffer!)
 inline void k_jm_gemm_mx8_sg16(
     sycl::queue& q,
     const uint8_t* W_mx8, int N, int K, int N_total,
@@ -408,14 +570,18 @@ inline void k_jm_gemm_mx8_sg16(
     const int nbn = (N + 63) / 64;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<half, 1> sA(32 * 16, h);
-        sycl::local_accessor<half, 1> sB(16 * 64, h);
+        sycl::local_accessor<half, 1> sB(8 * INK_XMX_SB_F16_LD, h);
         sycl::local_accessor<float, 1> sC(32 * 64, h);
-        h.parallel_for(NR((size_t)nbm * nbn, 128), [=](sycl::nd_item<1> it) INK_REQD_SG16 {
+        h.parallel_for(NR((size_t)nbm * nbn, 128), [nbn, n_blk, M, N, K, X_f32, W_mx8, S_mx8, Y_f32, sA, sB, sC](sycl::nd_item<1> it) INK_REQD_SG16 {
             const int gid = (int)it.get_group(0);
             const int bn = gid % nbn, bm = gid / nbn;
             const int tid = (int)it.get_local_id(0);
             const int sgi = tid >> 4, lane = tid & 15;
             const int m_base = bm * 32, n_base = bn * 64;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1, sg_n = sgi & 1;
@@ -434,28 +600,29 @@ inline void k_jm_gemm_mx8_sg16(
                 }
                 for (int idx = tid; idx < 64 * 16; idx += 128) {
                     const int n = idx >> 4, k = idx & 15, gn = n_base + n;
+                    half wv = (half)0.0f;
                     if (gn < N && k0 + k < K) {
                         const float sc = ue8m0_to_f32(S_mx8[(size_t)gn * n_blk + blk]);
-                        sB[k * 64 + n] = (half)(e4m3_to_f32(W_mx8[(size_t)gn * K + k0 + k]) * sc);
-                    } else {
-                        sB[k * 64 + n] = (half)0.0f;
+                        wv = (half)(e4m3_to_f32(W_mx8[(size_t)gn * K + k0 + k]) * sc);
                     }
+                    sB[(k >> 1) * INK_XMX_SB_F16_LD + n * 2 + (k & 1)] = wv;
                 }
                 sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
                 jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a_m;
-                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::row_major> b0, b1;
+                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
                 auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 16;
-                auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
+                auto pB0 = sB_mp + sg_n * 64;
                 jm::joint_matrix_load(sg, a_m, pA, 16);
-                jm::joint_matrix_load(sg, b0, pB0, 64);
-                jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
+                jm::joint_matrix_load(sg, b0, pB0, INK_XMX_SB_F16_LD);
+                jm::joint_matrix_load(sg, b1, pB0 + 32, INK_XMX_SB_F16_LD);
                 jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
                 jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
 #else
                 for (int k = 0; k < 16; ++k) {
-                    float bv[4] = {(float)sB[k * 64 + c0], (float)sB[k * 64 + c0 + 1],
-                                   (float)sB[k * 64 + c0 + 2], (float)sB[k * 64 + c0 + 3]};
+                    const int kp = (k >> 1) * INK_XMX_SB_F16_LD + (k & 1);
+                    float bv[4] = {(float)sB[kp + (c0 + 0) * 2], (float)sB[kp + (c0 + 1) * 2],
+                                   (float)sB[kp + (c0 + 2) * 2], (float)sB[kp + (c0 + 3) * 2]};
 #pragma unroll
                     for (int ri = 0; ri < 4; ++ri) {
                         const float av = (float)sA[(r0 + ri) * 16 + k];
@@ -467,21 +634,14 @@ inline void k_jm_gemm_mx8_sg16(
                 sycl::group_barrier(it.get_group());
             }
 #if INK_SY_DEV_JM_SG16
-            if (m_base + 32 <= M && n_base + 64 <= N) {
-                auto pY = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
-                    Y_f32 + (size_t)(m_base + sg_m * 8) * N + (n_base + sg_n * 32));
-                jm::joint_matrix_store(sg, c0, pY, (size_t)N, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pY + 16, (size_t)N, jm::layout::row_major);
-            } else {
-                auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
-                jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
-                sycl::group_barrier(it.get_group());
-                for (int idx = tid; idx < 32 * 64; idx += 128) {
-                    const int r = idx >> 6, c = idx & 63;
-                    const int gm = m_base + r, gn = n_base + c;
-                    if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = sC[idx];
-                }
+            auto pS = sC.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 64 + sg_n * 32;
+            jm::joint_matrix_store(sg, c0, pS, 64, jm::layout::row_major);
+            jm::joint_matrix_store(sg, c1, pS + 16, 64, jm::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (int idx = tid; idx < 32 * 64; idx += 128) {
+                const int r = idx >> 6, c = idx & 63;
+                const int gm = m_base + r, gn = n_base + c;
+                if (gm < M && gn < N) Y_f32[(size_t)gm * N + gn] = sC[idx];
             }
 #else
             (void)sC;
@@ -517,12 +677,14 @@ struct InkSyMoeBuckets {
     int n_xm;
 };
 
-// Single 128-thread WG (8 SG16): partitions all P = M*8 pairs into small-bucket (< xmx_min) and XMX-bucket (>= xmx_min)
-// strictly on GPU with zero host synchronization!
+// Single 128-thread WG (8 SG16): partitions all P = M*8 pairs into small-bucket (< xmx_min or GGUF_RAW) and XMX-bucket (>= xmx_min)
+// strictly on GPU with parallel SLM atomic histogramming (P/128 iterations/thread instead of P!) and zero host sync!
 inline void k_moe_plan_active_sg16(
     sycl::queue& q, const int* topk_idx, int P, int xmx_min,
     InkSyMoeBuckets* bk, int* pair_list, const InkSyExpertDev* ex_layer = nullptr) {
     q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int, 1> s_cnt(128, h);
+        sycl::local_accessor<int, 1> s_cur(128, h);
         sycl::local_accessor<int, 1> sg_sm(8, h);
         sycl::local_accessor<int, 1> sg_xm(8, h);
         sycl::local_accessor<int, 1> sg_p(8, h);
@@ -531,13 +693,25 @@ inline void k_moe_plan_active_sg16(
             auto sg = it.get_sub_group();
             const int sgi = (int)sg.get_group_linear_id();
             const int lane = (int)sg.get_local_linear_id();
-            const bool owned = (ex_layer == nullptr) || (ex_layer[e].body_ptr != nullptr);
-            int c = 0;
-            if (owned) {
-                for (int i = 0; i < P; ++i) if (topk_idx[i] == e) ++c;
+            s_cnt[e] = 0;
+            sycl::group_barrier(it.get_group());
+
+            for (int i = e; i < P; i += 128) {
+                const int id = topk_idx[i];
+                if ((unsigned)id < 128u) {
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space> ac(s_cnt[id]);
+                    ac.fetch_add(1);
+                }
             }
-            const int is_xm = (c >= xmx_min) ? 1 : 0;
-            const int is_sm = (c > 0 && c < xmx_min) ? 1 : 0;
+            sycl::group_barrier(it.get_group());
+
+            const bool owned = (ex_layer == nullptr) || (ex_layer[e].body_ptr != nullptr);
+            const bool is_gguf = (ex_layer != nullptr) &&
+                                 (ex_layer[e].gu_code == FMT_GGUF_RAW || ex_layer[e].dn_code == FMT_GGUF_RAW);
+            const int c = owned ? s_cnt[e] : 0;
+            const int is_xm = (!is_gguf && c >= xmx_min) ? 1 : 0;
+            const int is_sm = (c > 0 && !is_xm) ? 1 : 0;
             const int ex_sm = sycl::exclusive_scan_over_group(sg, is_sm, sycl::plus<int>());
             const int ex_xm = sycl::exclusive_scan_over_group(sg, is_xm, sycl::plus<int>());
             const int ex_p  = sycl::exclusive_scan_over_group(sg, c, sycl::plus<int>());
@@ -550,15 +724,24 @@ inline void k_moe_plan_active_sg16(
             int bsm = 0, bxm = 0, bp = 0;
             for (int w = 0; w < sgi; ++w) { bsm += sg_sm[w]; bxm += sg_xm[w]; bp += sg_p[w]; }
             const int psm = bsm + ex_sm, pxm = bxm + ex_xm, pp = bp + ex_p;
+            s_cur[e] = pp;
             if (c > 0) {
                 if (is_xm) { bk->xm_uexp[pxm] = e; bk->xm_uoff[pxm] = pp; bk->xm_ucnt[pxm] = c; }
                 else       { bk->sm_uexp[psm] = e; bk->sm_uoff[psm] = pp; bk->sm_ucnt[psm] = c; }
-                int k = 0;
-                for (int i = 0; i < P; ++i) if (topk_idx[i] == e) pair_list[pp + k++] = i;
             }
             if (e == 127) {
                 bk->n_sm = psm + is_sm;
                 bk->n_xm = pxm + is_xm;
+            }
+            sycl::group_barrier(it.get_group());
+
+            for (int i = e; i < P; i += 128) {
+                const int id = topk_idx[i];
+                if ((unsigned)id < 128u && (ex_layer == nullptr || ex_layer[id].body_ptr != nullptr)) {
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space> ap(s_cur[id]);
+                    pair_list[ap.fetch_add(1)] = i;
+                }
             }
         });
     });
@@ -571,18 +754,22 @@ inline void k_jm_moe_gu_situ_sg16(
     sycl::queue& q,
     const InkSyExpertDev* ex_layer, const float* x_in,
     const InkSyMoeBuckets* bk, const int* pair_list, int max_xm,
-    float* h_act, const InkSyIqGridTable* iq_grids) {
+    float* h_act, const InkSyIqGridTable* /*iq_grids*/) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<half, 1> sA(32 * 16, h);    // [32, 16] token tile
-        sycl::local_accessor<half, 1> sB(16 * 64, h);    // [16, 64] weight tile (64 interleaved gate/up rows)
-        sycl::local_accessor<float, 1> sC(32 * 64, h);   // [32, 64] gate/up results -> SITU -> h_act
-        h.parallel_for(NR2(36, (size_t)max_xm, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+        sycl::local_accessor<half, 1> sA(32 * 16, h);               // [32, 16] token tile
+        sycl::local_accessor<half, 1> sB(8 * INK_XMX_SB_F16_LD, h); // VNNI-2 [8, 136] weight tile
+        sycl::local_accessor<float, 1> sC(32 * 64, h);              // [32, 64] gate/up results -> SITU -> h_act
+        h.parallel_for(NR2(36, (size_t)max_xm, 128), [bk, ex_layer, pair_list, x_in, h_act, sA, sB, sC](sycl::nd_item<2> it) INK_REQD_SG16 {
             const int y = (int)it.get_group(0);
             if (y >= bk->n_xm) return;
             const int bn = (int)it.get_group(1);  // 0..35 -> rows bn*64 .. bn*64+63 (32 inter channels)
             const int tid = (int)it.get_local_id(1);
             const int sgi = tid >> 4, lane = tid & 15;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1, sg_n = sgi & 1;
@@ -606,7 +793,6 @@ inline void k_jm_moe_gu_situ_sg16(
                 const int r0 = sgi * 4, c0 = lane * 4;
 #endif
                 for (int k0 = 0; k0 < 2304; k0 += 16) {
-                    // Load sA[32, 16] gathered from x_in
                     for (int idx = tid; idx < 32 * 16; idx += 128) {
                         const int r = idx >> 4, k = idx & 15;
                         if (r < tm) {
@@ -616,51 +802,34 @@ inline void k_jm_moe_gu_situ_sg16(
                             sA[idx] = (half)0.0f;
                         }
                     }
-                    // On-the-fly decode 64 rows x 16 cols -> sB[16, 64]
+                    const int nr = tid >> 1;
+                    const int hi = (tid & 1) * 8;
+                    const int gr = row0 + nr;
                     if (ed.gu_code == FMT_SF4) {
                         const float* hdr = reinterpret_cast<const float*>(body);
                         const float outer = hdr[0] / hdr[1];
                         const uint8_t* pb = body + 16;
                         const uint8_t* sb = pb + 2654208;
                         const int blk = k0 >> 4;
-                        // 128 threads: thread idx handles row = idx/2 (0..63), half-block = idx&1 (8 weights = 4 bytes)
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const float sc = e4m3_to_f32(sb[(size_t)gr * 144 + blk]) * outer;
-                        const uint8_t* bp = pb + (size_t)gr * 1152 + blk * 8 + (tid & 1) * 4;
+                        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(pb + (size_t)gr * 1152 + blk * 8 + (tid & 1) * 4);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const uint8_t b = bp[j];
-                            sB[(hi + 2 * j)     * 64 + nr] = (half)(e2m1_lut(b & 15u) * sc);
-                            sB[(hi + 2 * j + 1) * 64 + nr] = (half)(e2m1_lut(b >> 4)  * sc);
+                            const uint32_t b = (w4 >> (8 * j)) & 0xFFu;
+                            const int kp = (hi >> 1) + j;
+                            sB[kp * INK_XMX_SB_F16_LD + nr * 2 + 0] = (half)(xmx_e2m1_fast_f32(b & 15u) * sc);
+                            sB[kp * INK_XMX_SB_F16_LD + nr * 2 + 1] = (half)(xmx_e2m1_fast_f32(b >> 4)  * sc);
                         }
                     } else if (ed.gu_code == FMT_MX8) {
                         const uint8_t* sb = body + 5308416;
                         const int blk = k0 >> 5;
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const float sc = ue8m0_to_f32(sb[(size_t)gr * 72 + blk]);
                         const uint8_t* bp = body + (size_t)gr * 2304 + k0 + hi;
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            sB[(hi + j) * 64 + nr] = (half)(e4m3_to_f32(bp[j]) * sc);
+                            const int kk = hi + j;
+                            sB[(kk >> 1) * INK_XMX_SB_F16_LD + nr * 2 + (kk & 1)] = (half)(e4m3_to_f32(bp[j]) * sc);
                         }
-                    } else if (ed.gu_code == FMT_GGUF_RAW) {
-                        const InkSyGgufExpertHeader* hdr = reinterpret_cast<const InkSyGgufExpertHeader*>(body);
-                        const uint32_t gt = hdr->gu_type;
-                        const size_t rb = sy_gguf_row_bytes(gt, 2304);
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
-                        const int src_row = (hdr->flags & 1u) ? gr : (((gr & 1) ? 1152 : 0) + (gr >> 1));
-                        const float ext_sc = (gr & 1) ? hdr->up_scale : hdr->gate_scale;
-                        const uint8_t* wr = body + 32 + (size_t)src_row * rb;
-                        float wf[8];
-                        sy_gguf_decode_8(gt, wr, k0 + hi, ext_sc, wf, iq_grids);
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) sB[(hi + j) * 64 + nr] = (half)wf[j];
                     } else {
                         const int F = ed.gu_code;
                         const int SB = sk_sb_bytes(F);
@@ -668,9 +837,6 @@ inline void k_jm_moe_gu_situ_sg16(
                         const int sbi = k0 >> 8;
                         const int j_in_sb = k0 & 255;
                         const int g = j_in_sb >> 6;
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const uint8_t* blk = body + 2304 + (size_t)gr * 9ul * SB + (size_t)sbi * SB;
                         const float eff = h2f_bits(ld16(blk)) * ((float)blk[2 + g] * (1.0f / 255.0f));
                         int q8[8];
@@ -681,23 +847,27 @@ inline void k_jm_moe_gu_situ_sg16(
                         else if (F == FMT_S6) sk_q8_sy<FMT_S6>(blk + 6, j_in_sb + hi, q8);
                         else sk_q8_sy<FMT_S8>(blk + 6, j_in_sb + hi, q8);
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) sB[(hi + j) * 64 + nr] = (half)(((float)q8[j] - H) * eff);
+                        for (int j = 0; j < 8; ++j) {
+                            const int kk = hi + j;
+                            sB[(kk >> 1) * INK_XMX_SB_F16_LD + nr * 2 + (kk & 1)] = (half)(((float)q8[j] - H) * eff);
+                        }
                     }
                     sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
                     jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a_m;
-                    jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::row_major> b0, b1;
+                    jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
                     auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 16;
-                    auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
+                    auto pB0 = sB_mp + sg_n * 64;
                     jm::joint_matrix_load(sg, a_m, pA, 16);
-                    jm::joint_matrix_load(sg, b0, pB0, 64);
-                    jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
+                    jm::joint_matrix_load(sg, b0, pB0, INK_XMX_SB_F16_LD);
+                    jm::joint_matrix_load(sg, b1, pB0 + 32, INK_XMX_SB_F16_LD);
                     jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
                     jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
 #else
                     for (int k = 0; k < 16; ++k) {
-                        float bv[4] = {(float)sB[k * 64 + c0], (float)sB[k * 64 + c0 + 1],
-                                       (float)sB[k * 64 + c0 + 2], (float)sB[k * 64 + c0 + 3]};
+                        const int kp = (k >> 1) * INK_XMX_SB_F16_LD + (k & 1);
+                        float bv[4] = {(float)sB[kp + (c0 + 0) * 2], (float)sB[kp + (c0 + 1) * 2],
+                                       (float)sB[kp + (c0 + 2) * 2], (float)sB[kp + (c0 + 3) * 2]};
 #pragma unroll
                         for (int ri = 0; ri < 4; ++ri) {
                             const float av = (float)sA[(r0 + ri) * 16 + k];
@@ -721,7 +891,6 @@ inline void k_jm_moe_gu_situ_sg16(
 #endif
                 sycl::group_barrier(it.get_group());
 
-                // Fused SITU + 1/sq_xd_dn -> h_act[pid, inter]
                 for (int idx = tid; idx < tm * 32; idx += 128) {
                     const int r = idx >> 5;
                     const int c32 = idx & 31;
@@ -738,23 +907,27 @@ inline void k_jm_moe_gu_situ_sg16(
     });
 }
 
-// GPU-driven batched MoE w2 * router_w using native SG16 joint_matrix FP16 DPAS (0 CPU d2h, 0 global w_f16!)
+// GPU-driven batched MoE w2 * router_w using VNNI-2 SLM + native SG16 joint_matrix FP16 DPAS (0 CPU d2h, 0 global w_f16!)
 inline void k_jm_moe_dn_sg16(
     sycl::queue& q,
     const InkSyExpertDev* ex_layer, const float* topk_w,
     const InkSyMoeBuckets* bk, const int* pair_list, int max_xm,
-    const float* h_act, float* y_pairs, const InkSyIqGridTable* iq_grids) {
+    const float* h_act, float* y_pairs, const InkSyIqGridTable* /*iq_grids*/) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<half, 1> sA(32 * 16, h);
-        sycl::local_accessor<half, 1> sB(16 * 64, h);
+        sycl::local_accessor<half, 1> sB(8 * INK_XMX_SB_F16_LD, h);
         sycl::local_accessor<float, 1> sC(32 * 64, h);
-        h.parallel_for(NR2(36, (size_t)max_xm, 128), [=](sycl::nd_item<2> it) INK_REQD_SG16 {
+        h.parallel_for(NR2(36, (size_t)max_xm, 128), [bk, ex_layer, pair_list, topk_w, h_act, y_pairs, sA, sB, sC](sycl::nd_item<2> it) INK_REQD_SG16 {
             const int y = (int)it.get_group(0);
             if (y >= bk->n_xm) return;
             const int bn = (int)it.get_group(1);  // 0..35 -> 64 output rows each = 2304
             const int tid = (int)it.get_local_id(1);
             const int sgi = tid >> 4, lane = tid & 15;
+            auto sA_mp = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sB_mp = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto sC_mp = sC.template get_multi_ptr<sycl::access::decorated::no>();
+            (void)sA_mp; (void)sB_mp; (void)sC_mp;
 #if INK_SY_DEV_JM_SG16
             auto sg = it.get_sub_group();
             const int sg_m = sgi >> 1, sg_n = sgi & 1;
@@ -786,53 +959,39 @@ inline void k_jm_moe_dn_sg16(
                             sA[idx] = (half)0.0f;
                         }
                     }
+                    const int nr = tid >> 1;
+                    const int hi = (tid & 1) * 8;
+                    const int gr = row0 + nr;
                     if (ed.dn_code == FMT_SF4) {
                         const float* hdr = reinterpret_cast<const float*>(body);
                         const float outer = hdr[2] / hdr[3];
                         const uint8_t* pb = body + ed.dn_off;
                         const uint8_t* sb = pb + 1327104;
                         const int blk = k0 >> 4;
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const float sc = e4m3_to_f32(sb[(size_t)gr * 72 + blk]) * outer;
-                        const uint8_t* bp = pb + (size_t)gr * 576 + blk * 8 + (tid & 1) * 4;
+                        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(pb + (size_t)gr * 576 + blk * 8 + (tid & 1) * 4);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const uint8_t b = bp[j];
-                            sB[(hi + 2 * j)     * 64 + nr] = (half)(e2m1_lut(b & 15u) * sc);
-                            sB[(hi + 2 * j + 1) * 64 + nr] = (half)(e2m1_lut(b >> 4)  * sc);
+                            const uint32_t b = (w4 >> (8 * j)) & 0xFFu;
+                            const int kp = (hi >> 1) + j;
+                            sB[kp * INK_XMX_SB_F16_LD + nr * 2 + 0] = (half)(xmx_e2m1_fast_f32(b & 15u) * sc);
+                            sB[kp * INK_XMX_SB_F16_LD + nr * 2 + 1] = (half)(xmx_e2m1_fast_f32(b >> 4)  * sc);
                         }
                     } else if (ed.dn_code == FMT_MX8) {
                         const uint8_t* wb = body + ed.dn_off;
                         const uint8_t* sb = wb + 2654208;
                         const int blk = k0 >> 5;
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const float sc = ue8m0_to_f32(sb[(size_t)gr * 36 + blk]);
                         const uint8_t* bp = wb + (size_t)gr * 1152 + k0 + hi;
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) sB[(hi + j) * 64 + nr] = (half)(e4m3_to_f32(bp[j]) * sc);
-                    } else if (ed.dn_code == FMT_GGUF_RAW) {
-                        const InkSyGgufExpertHeader* hdr = reinterpret_cast<const InkSyGgufExpertHeader*>(body);
-                        const uint32_t dt = hdr->dn_type;
-                        const size_t rb = sy_gguf_row_bytes(dt, 1152);
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
-                        const uint8_t* wr = body + ed.dn_off + (size_t)gr * rb;
-                        float wf[8];
-                        sy_gguf_decode_8(dt, wr, k0 + hi, hdr->dn_scale, wf, iq_grids);
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) sB[(hi + j) * 64 + nr] = (half)wf[j];
+                        for (int j = 0; j < 8; ++j) {
+                            const int kk = hi + j;
+                            sB[(kk >> 1) * INK_XMX_SB_F16_LD + nr * 2 + (kk & 1)] = (half)(e4m3_to_f32(bp[j]) * sc);
+                        }
                     } else {
                         const int F = ed.dn_code;
                         const int SB = sk_sb_bytes(F);
                         const float H = sk_half(F);
-                        const int nr = tid >> 1;
-                        const int hi = (tid & 1) * 8;
-                        const int gr = row0 + nr;
                         const int rp = gr >> 1;
                         const int flat = (gr & 1) ? (1152 + k0 + hi) : (k0 + hi);
                         const int sbi = flat >> 8;
@@ -848,23 +1007,27 @@ inline void k_jm_moe_dn_sg16(
                         else if (F == FMT_S6) sk_q8_sy<FMT_S6>(blk + 6, j_in_sb, q8);
                         else sk_q8_sy<FMT_S8>(blk + 6, j_in_sb, q8);
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) sB[(hi + j) * 64 + nr] = (half)(((float)q8[j] - H) * eff);
+                        for (int j = 0; j < 8; ++j) {
+                            const int kk = hi + j;
+                            sB[(kk >> 1) * INK_XMX_SB_F16_LD + nr * 2 + (kk & 1)] = (half)(((float)q8[j] - H) * eff);
+                        }
                     }
                     sycl::group_barrier(it.get_group());
 #if INK_SY_DEV_JM_SG16
                     jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a_m;
-                    jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::row_major> b0, b1;
+                    jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
                     auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>() + sg_m * 8 * 16;
-                    auto pB0 = sB.template get_multi_ptr<sycl::access::decorated::no>() + sg_n * 32;
+                    auto pB0 = sB_mp + sg_n * 64;
                     jm::joint_matrix_load(sg, a_m, pA, 16);
-                    jm::joint_matrix_load(sg, b0, pB0, 64);
-                    jm::joint_matrix_load(sg, b1, pB0 + 16, 64);
+                    jm::joint_matrix_load(sg, b0, pB0, INK_XMX_SB_F16_LD);
+                    jm::joint_matrix_load(sg, b1, pB0 + 32, INK_XMX_SB_F16_LD);
                     jm::joint_matrix_mad(sg, c0, a_m, b0, c0);
                     jm::joint_matrix_mad(sg, c1, a_m, b1, c1);
 #else
                     for (int k = 0; k < 16; ++k) {
-                        float bv[4] = {(float)sB[k * 64 + c0], (float)sB[k * 64 + c0 + 1],
-                                       (float)sB[k * 64 + c0 + 2], (float)sB[k * 64 + c0 + 3]};
+                        const int kp = (k >> 1) * INK_XMX_SB_F16_LD + (k & 1);
+                        float bv[4] = {(float)sB[kp + (c0 + 0) * 2], (float)sB[kp + (c0 + 1) * 2],
+                                       (float)sB[kp + (c0 + 2) * 2], (float)sB[kp + (c0 + 3) * 2]};
 #pragma unroll
                         for (int ri = 0; ri < 4; ++ri) {
                             const float av = (float)sA[(r0 + ri) * 16 + k];
