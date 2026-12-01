@@ -1,0 +1,40 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_IQ_PREFETCH (engine/src/kernels/cpu/iq_avx2.cpp:184, default 2048 bytes = two gate/up rows ahead, T0 hint): the software prefetch distance of the IQ2_XS gate/up row kernel on this Zen 3. The kit's dram_bw prefetch sweep and iq_row_bw's STRATA_IQ_PREFETCH sweep (run_bw_kit.sh stage d and i) say which distance reaches the most of the DRAM wall; this spec screens the same values end to end. 0 = off. No engine log line carries the value (no proof entry): the arm is the environment variable alone. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per switch added on top of it, a base start every 2 arms (base, a, a, base-m1, a, a, base-late). A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Judge each arm against the mean of the two base starts around it; the owner's bandwidth question (MOD_PLAN.md section 5 item 15) wants the per-case numbers of edit, longdec32k, longdec64k and short, and the engine log's CPU-pool line of every arm. Run the measurement kit (tools/pancake/bw_kit/run_bw_kit.sh) first, on the idle box. Written by the PC session (branch port/v0223-bandwidth), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-iq-pf-0": {
+   "env": {
+    "STRATA_IQ_PREFETCH": "0"
+   }
+  },
+  "plus-iq-pf-4096": {
+   "env": {
+    "STRATA_IQ_PREFETCH": "4096"
+   }
+  },
+  "base-m1": {},
+  "plus-iq-pf-8192": {
+   "env": {
+    "STRATA_IQ_PREFETCH": "8192"
+   }
+  },
+  "plus-iq-pf-16384": {
+   "env": {
+    "STRATA_IQ_PREFETCH": "16384"
+   }
+  },
+  "base-late": {}
+ }
+}

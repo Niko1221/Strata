@@ -1,0 +1,26 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "PLE rows of a follow-up read (LEADS.md Part AA.7). The box's joined table (T-1884): the PLE rows come from a separate 28.8 GB gguf that is not in the page cache and is read by `--ple-io direct` (unbuffered 4 KiB pages, 16 rows of 90 B per read token, reader queue depth up to 256, a 1,048,576-row = 95 MB row cache); the PLE share of a pass is 25 percent median on new text (0.2 to 0.6 ms per read token) and 76 to 93 percent in disk-stall outliers. Arms: plus-ple-early = STRATA_PLE_EARLY=1 (the read tokens' rows are read into the reader's row cache on a thread of their own while the park, the restore and the drafter rebuild run, 25 to 165 ms, instead of when the first chunk asks; same bytes, the log line 'STRATA_PLE_EARLY: the PLE rows of N read tokens were read into the row cache beside the park and restore (X ms ..., the pass waited Y ms for it)' is the proof); plus-ple-row-cache-1g = --ple-row-cache 11000000 (11.0 M rows = 0.99 GiB: the hot-row cache, kept across requests, so repeated text never touches the disk; an existing flag, no code); plus-ple-early-cache-1g = both. Same replay as spec 752 (plan followups: one conversation, follow-ups reading about 1536, 64, 512, 3000, 128, 1024, 256 tokens, 2 s apart), one run per arm, order base, the plus arms, base-late. Every arm runs STRATA_REQ_TIMELINE=1 and STRATA_PREFILL_TIMING=1 (log only): read per turn prompt0_to_pdone from the timeline line (tools/pancake/req_timeline.py) and the host line 'PLE N ms' of 'strata prefill timing: host:' beside it; the metrics are ttft_s, prompt0_to_pdone and PLE ms per read size. PREFILL_TIMING adds event records, so ttft_s of this spec is compared between its own arms only. Cold-start variant and the 32K prefill rate: spec 753b (abtest cases short / long32k). Exact: the gathered bytes are the same (ple_reader_test 'after an early warm-up'); text differences between runs are not a verdict (flag protocol rule 6). Run: python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-ple-early (stop pancake.service first). Written by the PC session, NOT RUN.",
+ "lossy": false,
+ "cases": ["short"],
+ "reps": 1,
+ "replay": {
+  "synthetic": "followups",
+  "reps": 1,
+  "arms": ["base", "plus-ple-early", "plus-ple-row-cache-1g", "plus-ple-early-cache-1g", "base-late"],
+  "proof": {
+   "base": ["strata timeline: engine req=\\d+", "strata prefill timing: host: chunk setup"],
+   "plus-ple-early": ["STRATA_PLE_EARLY: the PLE rows of \\d+ read tokens", "strata timeline: engine req=\\d+"],
+   "plus-ple-row-cache-1g": ["strata timeline: engine req=\\d+", "strata prefill timing: host: chunk setup"],
+   "plus-ple-early-cache-1g": ["STRATA_PLE_EARLY: the PLE rows of \\d+ read tokens", "strata timeline: engine req=\\d+"],
+   "base-late": ["strata timeline: engine req=\\d+", "strata prefill timing: host: chunk setup"]
+  }
+ },
+ "arms": {
+  "base": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1"}},
+  "plus-ple-early": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1", "STRATA_PLE_EARLY": "1"}},
+  "plus-ple-row-cache-1g": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1"}, "args": {"--ple-row-cache": "11000000"}},
+  "plus-ple-early-cache-1g": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1", "STRATA_PLE_EARLY": "1"}, "args": {"--ple-row-cache": "11000000"}},
+  "base-late": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1"}}
+ }
+}

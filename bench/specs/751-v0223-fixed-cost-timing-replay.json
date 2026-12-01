@@ -1,0 +1,20 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Fixed cost of a short follow-up turn (LEADS.md Part AA.5, TEST_LEDGER.md T-1834): the prompt pass costs 0.22 s at 16 read tokens, 1.79 s at 1.5K and then about 0.27 ms per token, so a 1.5K-token follow-up pays a fixed 1.4 to 1.6 s that does not scale with tokens. This replay (multiturn plan, 1 rep) only MEASURES it: the arm plus-timelines turns on STRATA_REQ_TIMELINE (engine and server lines), STRATA_PREFILL_TIMING (the prompt path's GPU time by phase: wait copy, host grouping, gather, ple, gemm; and the host line 'chunk setup (PLE rows, the expert stream plan) / waiting for each chunk / PLE') and STRATA_DECODE_TIMING. All three are log only, so the arm's turns must equal base within noise (its ttft_s is NOT a speed result: PREFILL_TIMING adds event records). Read it with: python tools/pancake/req_timeline.py <log> --replay <arm dir>/replay.jsonl --only-reusing, and the 'strata prefill timing:' lines of the same log next to the turn they follow. Question it answers: which share of a 1.5K-token read is expert copy wait, PLE gather, host grouping, or the park / restore / drafter rebuild before it. Run: python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-fixed-cost (stop pancake.service first). Written by the PC session, NOT RUN.",
+ "lossy": false,
+ "cases": ["short"],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 1,
+  "arms": ["base", "plus-timelines"],
+  "proof": {
+   "base": ["conversation cache: parked \\d+ tokens", "conversation cache: restored \\d+ tokens"],
+   "plus-timelines": ["strata timeline: engine req=\\d+", "timeline: server req=\\d+", "strata prefill timing: \\d+ tokens, GPU timeline", "strata prefill timing: host: chunk setup"]
+  }
+ },
+ "arms": {
+  "base": {},
+  "plus-timelines": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_TIMING": "1", "STRATA_DECODE_TIMING": "1"}}
+ }
+}

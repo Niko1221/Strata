@@ -1,0 +1,56 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-port-hip.json",
+ "note": "LEADS.md Z14f, per-flag arms of STRATA_VERIFY_DEFER_CPU_BELOW on the port preset (one arm per value, never a bundle): =1 defers every CPU row (the minimal form, no split, no partial flag); =0.3 keeps more rows on time than the default 0.1 (spec 700). LOSSY. STRATA_DECODE_TIMING=1 in every arm: read 'CPU experts' and 'wait' ms in the engine log. Run as spec 700. Written by the PC session (branch port/v0223-defer), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-defer-all-late": [
+   "STRATA_VERIFY_DEFER_CPU=1 \\(changes the output\\)",
+   "STRATA_VERIFY_DEFER_CPU_BELOW=1 or more: every CPU row joins late",
+   "capturing the \\d+-token window \\(\\d+ MiB of VRAM free\\), deferred"
+  ],
+  "plus-defer-below03": [
+   "STRATA_VERIFY_DEFER_CPU_BELOW=0.3: a deferred layer waits",
+   "capturing the \\d+-token window \\(\\d+ MiB of VRAM free\\), deferred"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-defer-all-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_BELOW": "1"
+   }
+  },
+  "plus-defer-below03": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_BELOW": "0.3"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

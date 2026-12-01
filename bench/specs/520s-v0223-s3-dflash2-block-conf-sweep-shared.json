@@ -1,0 +1,150 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "SHARED-START form of spec 520 (the old file stays): the four --spec-min-p arms are the per-request key spec_min_p (request body strata_tune, generate.cpp spec_min_p=) and run as consecutive blocks inside ONE engine start with the base, a control arm (override 0.5 = the preset's value: it must equal the base, which checks the request path against the --spec-min-p argument) and the closing base-late; the --draft-conf and --spec arms change engine arguments, which the engine reads once, so each keeps its own start: 7 starts instead of 17. LEADS.md Part Z2 S3: the speculative window of the stock DFlash2 preset, one variable per arm. The knobs (generate.cpp): --spec N = the window's rows, N - 1 drafts (set_max_drafts(o.spec - 1), line 13682; DFlash2 needs --spec 2 or more; the drafter is trained for blocks of kRows = 8, so 8 is the ceiling: 7 drafts); the preset has --spec 4 (3 drafts). --spec-min-p P (preset 0.5): the window ends at the first draft whose probability is below P. --draft-conf P (default 0 = off): with --draft dflash2 the window ends where the PRODUCT of the selector's probabilities falls below P and it replaces --spec-min-p. --draft-cap N: the widest window by card class (default: --spec as given on a 7900 XT; the engine logs `windows capped at N tokens` only when it acts). A per-request key spec_min_p= also exists. This spec sweeps: spec-min-p 0.35 / 0.65 / 0.8, draft-conf 0.25 / 0.5, --spec 3 and 2 (default - 1 and - 2), and --spec 6 and 8 (wider: the trained block). Exact: the target verifies every drafted token, so only speed moves (text may differ run to run, AGENTS.md rule 6). STRATA_DECODE_TIMING=1 in every arm prints, per request, `strata decode timing: N windows, avg T x, y tokens/window, z ms/window = ... verify ... + draft ...`: tokens per window is the acceptance length, draft and verify ms are the time split; read edit and longdec32k first. Proof for every arm: that line (python tools/pancake/proof_check.py <this spec> <arm> <engine log>); the arm's value is in its work-dir config. No engine change: it runs on the current build. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one variable per arm added on top of it, a base start every 2-3 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-speed), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "base": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "ctl-spec-min-p-0.5": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-min-p-0.35": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-min-p-0.65": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-min-p-0.8": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-draft-conf-0.25": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-draft-conf-0.5": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-3": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-2": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-6": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "plus-spec-8": [
+   "strata decode timing: \\d+ windows"
+  ],
+  "base-late": [
+   "strata decode timing: \\d+ windows"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "ctl-spec-min-p-0.5": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "request_overrides": {
+    "spec_min_p": 0.5
+   }
+  },
+  "plus-spec-min-p-0.35": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "request_overrides": {
+    "spec_min_p": 0.35
+   }
+  },
+  "plus-spec-min-p-0.65": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "request_overrides": {
+    "spec_min_p": 0.65
+   }
+  },
+  "plus-spec-min-p-0.8": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "request_overrides": {
+    "spec_min_p": 0.8
+   }
+  },
+  "plus-draft-conf-0.25": {
+   "args": {
+    "--draft-conf": "0.25"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-draft-conf-0.5": {
+   "args": {
+    "--draft-conf": "0.5"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-spec-3": {
+   "args": {
+    "--spec": "3"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-spec-2": {
+   "args": {
+    "--spec": "2"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-spec-6": {
+   "args": {
+    "--spec": "6"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-spec-8": {
+   "args": {
+    "--spec": "8"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ },
+ "share_start": true
+}

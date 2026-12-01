@@ -175,7 +175,8 @@ def main():
     commit = hashlib.sha256((plan + '|' + ledger).encode('utf-8')).hexdigest()[:9]
     tests = ledger_rows(ledger)
     dates = [m for m in (re.match(r'~?(\d{4}-\d{2}-\d{2})', x['date']) for x in tests) if m]
-    data = {'items': plan_items(plan), 'tests': tests, 'commit': commit,
+    m_top = re.search(r'<!-- TOP-BEGIN[^\n]*-->\n(.*?)<!-- TOP-END -->', plan, re.S)   # the branch map and the next steps: shown first on the page
+    data = {'items': plan_items(plan), 'tests': tests, 'commit': commit, 'top': m_top.group(1) if m_top else '',
             'date': max(m.group(1) for m in dates) if dates else ''}
     page = open(os.path.join(HERE, 'plan_page_template.html'), encoding='utf-8').read()
     page = (page.replace('__DATA__', json.dumps(data, ensure_ascii=True).replace('</', '<\\/'))

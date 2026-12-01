@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_AUX_CPUS=smt (placement only, exact): the threads that are neither pool workers nor the host (adaptive tier job thread, prefill and snapshot copy threads, the HIP driver's threads) float over the idle SMT siblings of all pool cores instead of the single sibling CPU of the host core that auto gives them (aux_cpus.hpp; 5950X: auto = 1 CPU, smt = 16 CPUs). Fork evidence: an SMT thread used as a pool WORKER costs an expert 9 percent (svgop F-454, T-528); here the siblings only host helpers that are idle for most of a window (plan + actq + jobs 0.2-1.1 ms, adapt wait 0.3-1.3 ms of 27-58 ms in the s520 table), so the bound is 1-3 percent, most visible where adapt wait is largest (short, longdec32k). T-390 / T-391 (old build, auto): no gain. Every arm sets STRATA_DECODE_TIMING=1 so the GPU-reach wait / per-layer host / adapt wait / stage split is in the engine log. Arms: warmup, base, plus-aux-auto (control for the existing switch), plus-aux-smt, base-m1, base-late. Judge each plus arm against the mean of the base runs around it (protocol rule 2). Proof: the log line 'strata aux cpus: ... go to CPUs a,b,...' with at least 8 CPUs for smt. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-parallel-aux-smt.jsonl. Written by the PC session (branch port/v0223-parallel), NOT RUN; needs the build of that branch.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-aux-auto": [
+   "strata aux cpus: threads that are neither pool workers nor the host go to CPUs \\d+ \\(on;"
+  ],
+  "plus-aux-smt": [
+   "strata aux cpus: threads that are neither pool workers nor the host go to CPUs (\\d+,){7,}\\d+ \\(on;"
+  ]
+ },
+ "predict": [
+  {"arm": "plus-aux-smt", "case": "short", "lo": -2.0, "hi": 3.0, "why": "helpers are idle most of a window; adapt wait is 0.6 ms of 33"},
+  {"arm": "plus-aux-smt", "case": "longdec64k", "lo": -2.0, "hi": 2.0, "why": "GPU-reach wait is 70 percent of the window, the helpers are not on the path"}
+ ],
+ "stop": [
+  "a case below -3 percent in the first run: the helpers take cycles from the workers, drop smt (auto stays as it is)"
+ ],
+ "arms": {
+  "warmup": {"env": {"STRATA_DECODE_TIMING": "1"}},
+  "base": {"env": {"STRATA_DECODE_TIMING": "1"}},
+  "plus-aux-auto": {
+   "env": {"STRATA_DECODE_TIMING": "1", "STRATA_AUX_CPUS": "auto"}
+  },
+  "plus-aux-smt": {
+   "env": {"STRATA_DECODE_TIMING": "1", "STRATA_AUX_CPUS": "smt"}
+  },
+  "base-m1": {"env": {"STRATA_DECODE_TIMING": "1"}},
+  "base-late": {"env": {"STRATA_DECODE_TIMING": "1"}}
+ }
+}

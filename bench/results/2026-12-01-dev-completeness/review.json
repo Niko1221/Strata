@@ -1,0 +1,1212 @@
+[
+ {
+  "name": "STRATA_ABL_",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "T-1222",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "bench/specs/276-f16-ablation-ladder.json",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_ANY",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_ASM_IN",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_ASM_IO",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_DEQUANT",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_EPILOGUE",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "T-1222",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "bench/specs/276-f16-ablation-ladder.json",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_GLOBAL_LOAD",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_LDS_READ",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_LDS_STORE",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_STAGE_LOAD",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_WIDEN",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_NO_WMMA",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ABL_X",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_ADAPT_PROB_MASS",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-933,T-935",
+  "test_state": "never tested (NOT RUN)",
+  "measured": "NOT RUN: a post-switch gain of tr / trb whose interval excludes 0 is the case for the engine switch; none closes B144's switch term with real-conversation evidence",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_ATTN_CHUNK_WIDTH",
+  "kind": "switch",
+  "commit": "10979e742",
+  "ledger_ids": "T-1656,T-1710",
+  "test_state": "screened BAD",
+  "measured": "BAD: the table's +13 % is an outlier base row; against the clean bases decode at 64K is +3 % and edit -6 %, so no case wins without another losing; lossy and not above the 3 % bar on two clean rows; screen run 1: not ret",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X15 STRATA_ATTN_MERGE_U, STRATA_ATTN_LANECELL_BATCH, STRATA_ATTN_CHUNK_WIDTH=128 (lossy; renamed from"
+ },
+ {
+  "name": "STRATA_ATTN_KV_PREFETCH",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1602,T-1682",
+  "test_state": "screened BAD",
+  "measured": "BAD: kvpf-on stays inside the noise floor of its own switch-off arm and the control; screen run 1: no gain, not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_ATTN_KV_PREFETCH_DEPTH",
+  "kind": "parameter of STRATA_ATTN_KV_PREFETCH",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_ATTN_LANECELL_BATCH",
+  "kind": "switch",
+  "commit": "10979e742",
+  "ledger_ids": "T-1655,T-1700",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/src/kernels/batch_rows_parity.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] X15 STRATA_ATTN_MERGE_U, STRATA_ATTN_LANECELL_BATCH, STRATA_ATTN_CHUNK_WIDTH=128 (lossy; renamed from"
+ },
+ {
+  "name": "STRATA_ATTN_MERGE_U",
+  "kind": "switch",
+  "commit": "10979e742",
+  "ledger_ids": "T-1654,T-1699",
+  "test_state": "screened BAD",
+  "measured": "BAD: the control equals the arms in the table; on the clean rows longdec64k is -3 to -5 % for all three arms and edit +4 % is inside the base spread; no gain; screen run 1: not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X15 STRATA_ATTN_MERGE_U, STRATA_ATTN_LANECELL_BATCH, STRATA_ATTN_CHUNK_WIDTH=128 (lossy; renamed from"
+ },
+ {
+  "name": "STRATA_ATTN_ROWS_LC",
+  "kind": "parameter of STRATA_ATTN_LANECELL_BATCH",
+  "commit": "10979e742",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] X15 STRATA_ATTN_MERGE_U, STRATA_ATTN_LANECELL_BATCH, STRATA_ATTN_CHUNK_WIDTH=128 (lossy; renamed from"
+ },
+ {
+  "name": "STRATA_ATTN_SPLIT",
+  "kind": "parameter of STRATA_QSA_SPLIT_GRID",
+  "commit": "b0d3a4edc",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: O9 STRATA_QSA_SPLIT_GRID base kernel (attn_chunk_split_kernel), default off"
+ },
+ {
+  "name": "STRATA_ATTN_SPLIT_OCC",
+  "kind": "switch",
+  "commit": "f8c3437fa",
+  "ledger_ids": "T-1502,T-1671",
+  "test_state": "screened BAD",
+  "measured": "attn-split-occ: BAD (edit and longdec64k negative), screen run 1: no gain, not retested; split-grid-168: POSITIVE on edit (+3.1 %), position-balanced rescreen 370b queued",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: O9 STRATA_ATTN_SPLIT_OCC (split target = workgroups resident at once), default"
+ },
+ {
+  "name": "STRATA_ATTN_SS",
+  "kind": "parameter of STRATA_VERIFY_SHARED_SCAN",
+  "commit": "98c136a0a",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: L3+O8 STRATA_VERIFY_SHARED_SCAN (default off), bitwise parity on sm_75, ledger"
+ },
+ {
+  "name": "STRATA_ATTN_VWIN",
+  "kind": "parameter of STRATA_VERIFY_SHARED_SCAN",
+  "commit": "98c136a0a",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: L3+O8 STRATA_VERIFY_SHARED_SCAN (default off), bitwise parity on sm_75, ledger"
+ },
+ {
+  "name": "STRATA_ATTN_W128",
+  "kind": "parameter of STRATA_ATTN_CHUNK_WIDTH",
+  "commit": "10979e742",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X15 STRATA_ATTN_MERGE_U, STRATA_ATTN_LANECELL_BATCH, STRATA_ATTN_CHUNK_WIDTH=128 (lossy; renamed from"
+ },
+ {
+  "name": "STRATA_AUX_CU_RESERVE",
+  "kind": "switch",
+  "commit": "ca409a871",
+  "ledger_ids": "T-1611,T-1686,T-1723",
+  "test_state": "screened BAD",
+  "measured": "BAD: both reserve arms are mixed or negative (reserve8 -7 to -11 % in both slots), both mask arms flat inside the base spread; no arm repeats a gain; the leads stay in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G4: T17 AUX_CU_RESERVE / AUX_CU_MASK, B12 (A7) PROMO_CHUNK, L1 LOOKUP_COPYLANE, L2"
+ },
+ {
+  "name": "STRATA_BENCH_ABLATION",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "T-1222",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "bench/specs/276-f16-ablation-ladder.json",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_BENCH_ABLATION_DEFS",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_BUILD_PROBES",
+  "kind": "test/stage token",
+  "commit": "9b49f7a5f",
+  "ledger_ids": "T-904,T-1215",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "tools/pancake/test_*.py; bench/results/2026-11-28-turn-multistate/",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Tools] port v0.2.23 leads: Part T/U/XL1/B90 tools (kernel_resources census + repeat, object resources, ISA au"
+ },
+ {
+  "name": "STRATA_CLASS_PROFILE_MAX",
+  "kind": "parameter of STRATA_CLASS_PROFILE_PATH",
+  "commit": "0a7b09c39",
+  "ledger_ids": "T-1633",
+  "test_state": "never tested (no ledger row)",
+  "measured": "terminal/serve/test_class_profile.py",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads X12 STRATA_PARK_BOUNCE (QuinnData 80aa020223, MIT), X13 STRATA_PARK_NOFILL (tka322"
+ },
+ {
+  "name": "STRATA_CLASS_PROFILE_PATH",
+  "kind": "switch",
+  "commit": "0a7b09c39",
+  "ledger_ids": "",
+  "test_state": "never tested (no ledger row)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads X12 STRATA_PARK_BOUNCE (QuinnData 80aa020223, MIT), X13 STRATA_PARK_NOFILL (tka322"
+ },
+ {
+  "name": "STRATA_COUNT_KEPT",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1609,T-1683",
+  "test_state": "screened BAD",
+  "measured": "BAD: all three arms flat or negative on the decode cases, count-kept's short gain (+3.5 table, +8.8 clean rows) is contradicted by edit / longdec32k -6 to -7 %; the controls themselves spread up to 14 points on longdec64",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_DECODE_COPY_BATCH",
+  "kind": "switch",
+  "commit": "12b3bf646",
+  "ledger_ids": "T-1498,T-1675,T-1677",
+  "test_state": "screened not confirmed",
+  "measured": "NOT CONFIRMED: against the clean rows both arms are inside the base range on longdec64k (+2.6 % mean for decode-order-small, -6 % for decode-copy-batch) and 3-5 % lower on edit; the +16..+28 % of the table is the slow ba",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: T7 STRATA_DECODE_COPY_BATCH (hipMemcpyBatchAsync for the decode expert copies)"
+ },
+ {
+  "name": "STRATA_DECODE_ORDER_SMALL",
+  "kind": "switch",
+  "commit": "549f317d2",
+  "ledger_ids": "T-1499,T-1675,T-1677",
+  "test_state": "screened not confirmed",
+  "measured": "NOT CONFIRMED: against the clean rows both arms are inside the base range on longdec64k (+2.6 % mean for decode-order-small, -6 % for decode-copy-batch) and 3-5 % lower on edit; the +16..+28 % of the table is the slow ba",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S11 STRATA_DECODE_ORDER_SMALL and S13 STRATA_MTP_HEAD_HOST, default off"
+ },
+ {
+  "name": "STRATA_DENSE_ARENA",
+  "kind": "switch",
+  "commit": "0a7b09c39",
+  "ledger_ids": "T-1634,T-1703",
+  "test_state": "screened BAD",
+  "measured": "dense-arena: BAD for speed (edit +9 % inside the 11 % base spread, longdec64k -4 %), measured effect is the VRAM: 87.09 MiB less; resident-thp: MUDDY (no distinct log line, the stock run already requests THP, edit +10 % ",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads X12 STRATA_PARK_BOUNCE (QuinnData 80aa020223, MIT), X13 STRATA_PARK_NOFILL (tka322"
+ },
+ {
+  "name": "STRATA_DF2_VITERBI",
+  "kind": "switch",
+  "commit": "ad839cca0",
+  "ledger_ids": "T-1658,T-1714",
+  "test_state": "screened BAD",
+  "measured": "BAD: decode at 64K -23 % against edit +7 %, a loss on a case far beyond the base spread (3 %); one run; the arm start was a little slow on prefill, but the decode loss is larger than that; screen run 1: not retested; the",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X20 STRATA_DF2_VITERBI=1 (Viterbi candidate selector for DFlash2), default off (the fork has it on); "
+ },
+ {
+  "name": "STRATA_DISPATCH_SERVED",
+  "kind": "test/stage token",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1605",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "engine/tests/core/dispatch_served_test.cpp, tools/pancake/test_dispatch_report.py",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_DRAFT_AHEAD",
+  "kind": "switch",
+  "commit": "8e163525d",
+  "ledger_ids": "T-1627,T-1720",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/tests/core/draft_ahead_test.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 lead X11 STRATA_DRAFT_AHEAD (QuinnData 80aa020223, MIT); draft_ahead.hpp schedule + test"
+ },
+ {
+  "name": "STRATA_DRAFT_PICK",
+  "kind": "switch",
+  "commit": "9df391f07",
+  "ledger_ids": "T-1651,T-1719",
+  "test_state": "screened BAD",
+  "measured": "BAD: neither arm beats the MTP control (flat to -3.5 %); the switches log nothing, so the exercise of the path is not shown; screen run 1: not retested; the leads stay in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X4 STRATA_VERIFY_PICK / STRATA_DRAFT_PICK (pick_rows) and X6 STRATA_GDN_AB_LDS (LDS a/b projection, H"
+ },
+ {
+  "name": "STRATA_FS_TAKE_BLOCK",
+  "kind": "switch",
+  "commit": "93194606e",
+  "ledger_ids": "T-1635,T-1703",
+  "test_state": "screened BAD",
+  "measured": "dense-arena: BAD for speed (edit +9 % inside the 11 % base spread, longdec64k -4 %), measured effect is the VRAM: 87.09 MiB less; resident-thp: MUDDY (no distinct log line, the stock run already requests THP, edit +10 % ",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads X21 STRATA_FS_TAKE_BLOCK (Andgihat e6fb5aa770, MIT, switch added) and X5 STRATA_NO"
+ },
+ {
+  "name": "STRATA_GDN_AB_LDS",
+  "kind": "switch",
+  "commit": "9df391f07",
+  "ledger_ids": "T-1652,T-1698",
+  "test_state": "screened BAD",
+  "measured": "BAD: every arm is inside the spread of the base starts on every case (edit +1 to +3 % of an 8 % base spread, longdec64k -3 to +1 %); a clean run, so this is a no-gain reading; screen run 1: not retested; the leads stay i",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X4 STRATA_VERIFY_PICK / STRATA_DRAFT_PICK (pick_rows) and X6 STRATA_GDN_AB_LDS (LDS a/b projection, H"
+ },
+ {
+  "name": "STRATA_HC_WN4",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (no ledger row)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIPBLASLT_HEURISTIC_COUNT",
+  "kind": "parameter of STRATA_HIPBLASLT_TABLE_STRICT",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIPBLASLT_TABLE_NEAREST",
+  "kind": "parameter of STRATA_HIPBLASLT_TABLE_STRICT",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIPBLASLT_TABLE_STRICT",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1607",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/tests/prefill/hipblaslt_policy_test.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIPBLASLT_WARMUP",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1607",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/tests/prefill/hipblaslt_policy_test.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIPBLASLT_WARMUP_MAX_MIB",
+  "kind": "parameter of STRATA_HIPBLASLT_WARMUP",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_HIP_MEMCPY_BATCH",
+  "kind": "parameter of STRATA_DECODE_COPY_BATCH",
+  "commit": "12b3bf646",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: T7 STRATA_DECODE_COPY_BATCH (hipMemcpyBatchAsync for the decode expert copies)"
+ },
+ {
+  "name": "STRATA_HIP_MEMCPY_BATCH_COMPILED",
+  "kind": "parameter of STRATA_DECODE_COPY_BATCH",
+  "commit": "12b3bf646",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: T7 STRATA_DECODE_COPY_BATCH (hipMemcpyBatchAsync for the decode expert copies)"
+ },
+ {
+  "name": "STRATA_HIP_MEMCPY_BATCH_NO_FAILIDX",
+  "kind": "parameter of STRATA_DECODE_COPY_BATCH",
+  "commit": "12b3bf646",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: T7 STRATA_DECODE_COPY_BATCH (hipMemcpyBatchAsync for the decode expert copies)"
+ },
+ {
+  "name": "STRATA_ISA_CHECK",
+  "kind": "test/stage token",
+  "commit": "28cacf1ef",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_ISA_REV",
+  "kind": "test/stage token",
+  "commit": "28cacf1ef",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_LOOKUP_COPYLANE",
+  "kind": "switch",
+  "commit": "ca409a871",
+  "ledger_ids": "T-874,T-1613,T-1692",
+  "test_state": "screened BAD",
+  "measured": "BAD: the control base start equals every arm on every case (table gains of +4 to +12 % are the drift of the first base); only copylane-chain7-min8 longdec64k +3.0 (control +0.6) is above the control and it is inside the ",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G4: T17 AUX_CU_RESERVE / AUX_CU_MASK, B12 (A7) PROMO_CHUNK, L1 LOOKUP_COPYLANE, L2"
+ },
+ {
+  "name": "STRATA_MMQ_TQ_OVERLAY",
+  "kind": "bench token",
+  "commit": "270a0fe1c",
+  "ledger_ids": "",
+  "test_state": "not a switch (bench ablation macro of the F16 ladder, T-1222)",
+  "measured": "",
+  "proposed_action": "bench tokens, stay with the F16 ladder bench (archive tag)",
+  "subject": "[Kernel] port v0.2.23 leads: U5 F16 prompt-expert stage ablation ladder (bench only, default build unchanged),"
+ },
+ {
+  "name": "STRATA_MMVF_AUX",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (no ledger row)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_MTP_BLOCK_VERIFY",
+  "kind": "switch",
+  "commit": "be07ae954",
+  "ledger_ids": "T-1497,T-1504,T-1706",
+  "test_state": "screened BAD",
+  "measured": "snap-state-f16: BAD for speed (flat), the switch is exercised (the parked snapshot is 1 % smaller), not HIGH so no gate; spec-prob and spec-prob-block-verify: MUDDY, confounded by the drafter change (the control would be",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S6 STRATA_SNAP_STATE_F16 (lossy) and S9 STRATA_PREFILL_NO_TAIL_CHUNK, default "
+ },
+ {
+  "name": "STRATA_MTP_HEAD_HOST",
+  "kind": "switch",
+  "commit": "549f317d2",
+  "ledger_ids": "T-1500,T-1620,T-1675,T-1725",
+  "test_state": "screened BAD",
+  "measured": "BAD: it frees 675 MiB of VRAM (+491 expert-cache slots) and costs speed on edit (-2 % and -9.5 %, sign-consistent), flat on longdec64k and short; screen run 1 of the control pair: not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S11 STRATA_DECODE_ORDER_SMALL and S13 STRATA_MTP_HEAD_HOST, default off"
+ },
+ {
+  "name": "STRATA_MTP_KV_FP16",
+  "kind": "switch",
+  "commit": "c4e809d22",
+  "ledger_ids": "T-1223,T-1716",
+  "test_state": "screened BAD",
+  "measured": "BAD: MTP drafting itself is 10-11 % slower than DFlash2 here, and the FP16 draft K/V is flat on edit and -17 % on longdec64k against the MTP control; screen run 1: not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: Q5 STRATA_MTP_KV_FP16 (default off), rule test, spec 353, ledger"
+ },
+ {
+  "name": "STRATA_MTP_SLOTS",
+  "kind": "switch",
+  "commit": "53b176bde",
+  "ledger_ids": "T-1503,T-1620,T-1694,T-1717",
+  "test_state": "screened BAD",
+  "measured": "BAD for speed: the switch is exercised and frees 590 MiB of VRAM at 64 slots (the expert cache grows 4 %), but short, edit and prompt rates stay inside the base spread (edit +0.2 to +1 %, +4.7 % in the table only); scree",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G5: S10 QSA skip wired (third verify-graph variant), S6 disk blob, Q3 MTP slots, T"
+ },
+ {
+  "name": "STRATA_MTP_SLOTS_RANK",
+  "kind": "parameter of STRATA_MTP_SLOTS",
+  "commit": "53b176bde",
+  "ledger_ids": "T-1620",
+  "test_state": "screened BAD",
+  "measured": "engine/src/core/mtp.cpp, engine/include/strata/core/mtp_slots.hpp, engine/src/kernels/cuda/s2_expert_grouped.cu",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G5: S10 QSA skip wired (third verify-graph variant), S6 disk blob, Q3 MTP slots, T"
+ },
+ {
+  "name": "STRATA_MTP_ZC_INSTALLS",
+  "kind": "parameter of STRATA_MTP_SLOTS",
+  "commit": "53b176bde",
+  "ledger_ids": "T-1620",
+  "test_state": "screened BAD",
+  "measured": "engine/src/core/mtp.cpp, engine/include/strata/core/mtp_slots.hpp, engine/src/kernels/cuda/s2_expert_grouped.cu",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G5: S10 QSA skip wired (third verify-graph variant), S6 disk blob, Q3 MTP slots, T"
+ },
+ {
+  "name": "STRATA_NO_HIP_MEMCPY_BATCH",
+  "kind": "parameter of STRATA_DECODE_COPY_BATCH",
+  "commit": "12b3bf646",
+  "ledger_ids": "",
+  "test_state": "screened not confirmed",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: T7 STRATA_DECODE_COPY_BATCH (hipMemcpyBatchAsync for the decode expert copies)"
+ },
+ {
+  "name": "STRATA_NO_PCIE_PASS",
+  "kind": "switch",
+  "commit": "93194606e",
+  "ledger_ids": "T-1636,T-1711",
+  "test_state": "screened BAD",
+  "measured": "BAD: the switch acts and is slower on every decode case (edit -6 %, longdec64k -10 %), consistent with the port session's pcie-frac 0 screens; screen run 1: not retested; no quality gate; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads X21 STRATA_FS_TAKE_BLOCK (Andgihat e6fb5aa770, MIT, switch added) and X5 STRATA_NO"
+ },
+ {
+  "name": "STRATA_PARITY_FUSE",
+  "kind": "parameter of STRATA_SELECT_FUSE",
+  "commit": "da1d01d72",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_PARITY_PLAINTOPK",
+  "kind": "parameter of STRATA_SELECT_FUSE",
+  "commit": "da1d01d72",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_PARK_BOUNCE",
+  "kind": "switch",
+  "commit": "0a7b09c39",
+  "ledger_ids": "T-1630,T-1632,T-1660,T-1701,T-1729",
+  "test_state": "screened flat (T-1729)",
+  "measured": "PASS",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads X12 STRATA_PARK_BOUNCE (QuinnData 80aa020223, MIT), X13 STRATA_PARK_NOFILL (tka322"
+ },
+ {
+  "name": "STRATA_PARK_NOFILL",
+  "kind": "switch",
+  "commit": "0a7b09c39",
+  "ledger_ids": "T-1630,T-1632,T-1701,T-1729",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/src/core/conversation_snapshot_test.cpp (ctest conversation_snapshot_test_park_nofill)",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads X12 STRATA_PARK_BOUNCE (QuinnData 80aa020223, MIT), X13 STRATA_PARK_NOFILL (tka322"
+ },
+ {
+  "name": "STRATA_PARSE_CACHE",
+  "kind": "switch",
+  "commit": "8ab7c04e1",
+  "ledger_ids": "T-1216,T-1663,T-1721",
+  "test_state": "screened BAD",
+  "measured": "BAD for all three: no prompt-rate gain (ple-admit-gather within 1.5 % of the bases), edit swings of 6-8 % that change sign between the slots, parse-cache long3k prompt -5 to -10 %; no arm repeats a gain in both slots; th",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Server] port v0.2.23 leads: B88 STRATA_TURN_TIMING and STRATA_PARSE_CACHE (default off), spec 298, ledger"
+ },
+ {
+  "name": "STRATA_PARSE_CACHE_ENTRIES",
+  "kind": "parameter of STRATA_PARSE_CACHE",
+  "commit": "8ab7c04e1",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Server] port v0.2.23 leads: B88 STRATA_TURN_TIMING and STRATA_PARSE_CACHE (default off), spec 298, ledger"
+ },
+ {
+  "name": "STRATA_PARSE_CACHE_TOKENS",
+  "kind": "parameter of STRATA_PARSE_CACHE",
+  "commit": "8ab7c04e1",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Server] port v0.2.23 leads: B88 STRATA_TURN_TIMING and STRATA_PARSE_CACHE (default off), spec 298, ledger"
+ },
+ {
+  "name": "STRATA_PCOPY_REST_USAGE",
+  "kind": "switch",
+  "commit": "0fc63d7af",
+  "ledger_ids": "T-1492,T-1668,T-1684",
+  "test_state": "screened BAD",
+  "measured": "BAD: screen run 1: no gain beyond noise, not retested; the leads stay in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G3: Q7 STRATA_TUNE_PAIRED (with its base STRATA_ADAPT_SWAPS_AUTO), S7 STRATA_PCOPY"
+ },
+ {
+  "name": "STRATA_PF_COPY_BATCH",
+  "kind": "switch",
+  "commit": "53b176bde",
+  "ledger_ids": "T-744,T-745,T-1622",
+  "test_state": "never tested (host test only)",
+  "measured": "tools/pancake/prompt_rows.py",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G5: S10 QSA skip wired (third verify-graph variant), S6 disk blob, Q3 MTP slots, T"
+ },
+ {
+  "name": "STRATA_PF_PREFETCH",
+  "kind": "switch",
+  "commit": "6be7733fa",
+  "ledger_ids": "T-1648,T-1695",
+  "test_state": "screened BAD",
+  "measured": "BAD: screen run 1: prompt tok/s unchanged (+-1 %), edit / short inside noise, one outlier -35 % on decode of prefetch-128; the exercise of the path is not proven (no log line), so this is a no-gain reading of a possibly ",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X1 STRATA_PF_PREFETCH=N / STRATA_PF_PREFETCH_DIV: staged prefill chunks copy each layer's likely expe"
+ },
+ {
+  "name": "STRATA_PF_PREFETCH_DIV",
+  "kind": "parameter of STRATA_PF_PREFETCH",
+  "commit": "6be7733fa",
+  "ledger_ids": "T-1648",
+  "test_state": "screened BAD",
+  "measured": "engine/src/prefill/prefill_expert_rank_test.cpp",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X1 STRATA_PF_PREFETCH=N / STRATA_PF_PREFETCH_DIV: staged prefill chunks copy each layer's likely expe"
+ },
+ {
+  "name": "STRATA_PLE_ADMIT_GATHER",
+  "kind": "switch",
+  "commit": "92b9f3a07",
+  "ledger_ids": "T-1217,T-1663,T-1721",
+  "test_state": "screened BAD",
+  "measured": "BAD for all three: no prompt-rate gain (ple-admit-gather within 1.5 % of the bases), edit swings of 6-8 % that change sign between the slots, parse-cache long3k prompt -5 to -10 %; no arm repeats a gain in both slots; th",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: B99 STRATA_PLE_ADMIT_GATHER (default off), host test, ledger"
+ },
+ {
+  "name": "STRATA_PLE_ADMIT_GATHER_MAX_MB",
+  "kind": "parameter of STRATA_PLE_ADMIT_GATHER",
+  "commit": "92b9f3a07",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: B99 STRATA_PLE_ADMIT_GATHER (default off), host test, ledger"
+ },
+ {
+  "name": "STRATA_PREFILL_NO_TAIL_CHUNK",
+  "kind": "switch",
+  "commit": "be07ae954",
+  "ledger_ids": "T-1495,T-1678",
+  "test_state": "screened BAD",
+  "measured": "BAD: screen run 1: prompt tok/s unchanged (+-2 %), not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S6 STRATA_SNAP_STATE_F16 (lossy) and S9 STRATA_PREFILL_NO_TAIL_CHUNK, default "
+ },
+ {
+  "name": "STRATA_PREFILL_TYPING",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1606",
+  "test_state": "never tested (host test only)",
+  "measured": "terminal/serve/prefill_warm.py",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_PREFILL_TYPING_MIN",
+  "kind": "parameter of STRATA_PREFILL_TYPING",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_PROMO_CHUNK",
+  "kind": "switch",
+  "commit": "ca409a871",
+  "ledger_ids": "T-639,T-1612,T-1687,T-1690",
+  "test_state": "mixed / muddy",
+  "measured": "promo-chunk-64k: MIXED in three runs: longdec64k +6 to +10 % repeats, edit -34 to -36 % repeats in all three; nothing ships (rule 4 of the flag testing protocol); adapt-async: BAD, edit +4.0 / -2.3 and longdec64k -2.3 / ",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G4: T17 AUX_CU_RESERVE / AUX_CU_MASK, B12 (A7) PROMO_CHUNK, L1 LOOKUP_COPYLANE, L2"
+ },
+ {
+  "name": "STRATA_QSA_SKIP_BELOW",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1610,T-1616,T-1693",
+  "test_state": "screened BAD",
+  "measured": "BAD: both arms equal the control base starts within noise (short +1.6 to +2 % of a 3 % noise, edit +-1 %); screen run 1: no gain, not retested; the lead stays in LEADS.md (estimate 0.4 %, LEADS.md Part W)",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_QSA_SKIP_SHORT",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1610,T-1616,T-1693",
+  "test_state": "screened BAD",
+  "measured": "BAD: both arms equal the control base starts within noise (short +1.6 to +2 % of a 3 % noise, edit +-1 %); screen run 1: no gain, not retested; the lead stays in LEADS.md (estimate 0.4 %, LEADS.md Part W)",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_QSA_SPLIT_GRID",
+  "kind": "switch",
+  "commit": "b0d3a4edc",
+  "ledger_ids": "T-884,T-1501,T-1502,T-1671,T-1674",
+  "test_state": "screened not confirmed",
+  "measured": "NOT CONFIRMED: rescreen == control on short and edit; longdec64k +7.7 % in the late slot only; no gain demonstrated; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: O9 STRATA_QSA_SPLIT_GRID base kernel (attn_chunk_split_kernel), default off"
+ },
+ {
+  "name": "STRATA_REDUCE_F32",
+  "kind": "switch",
+  "commit": "28cacf1ef",
+  "ledger_ids": "T-1601,T-1707",
+  "test_state": "screened BAD",
+  "measured": "BAD: no gain, the table's +10 to +21 % is the slow late base; screen run 1: not retested; no quality gate needed; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_RESIDENT_THP",
+  "kind": "switch",
+  "commit": "8e8a2cde8",
+  "ledger_ids": "T-1626,T-1703",
+  "test_state": "screened BAD",
+  "measured": "dense-arena: BAD for speed (edit +9 % inside the 11 % base spread, longdec64k -4 %), measured effect is the VRAM: 87.09 MiB less; resident-thp: MUDDY (no distinct log line, the stock run already requests THP, edit +10 % ",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 lead X8 STRATA_MSG_CKPT_TAIL (Xananthium f86b18302c, MIT) and X10 STRATA_RESIDENT_THP (E"
+ },
+ {
+  "name": "STRATA_RF32_FN",
+  "kind": "test/stage token",
+  "commit": "61860eccf",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Kernel] port v0.2.23 lead G1: U2 STRATA_REDUCE_F32 (lossy, default off): f32 forms of silu / GDN norms / PLE "
+ },
+ {
+  "name": "STRATA_ROCM_CLANG",
+  "kind": "test/stage token",
+  "commit": "28cacf1ef",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_ROCM_INCLUDE",
+  "kind": "test/stage token",
+  "commit": "28cacf1ef",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_ROUTER_F32",
+  "kind": "switch",
+  "commit": "28cacf1ef",
+  "ledger_ids": "T-1219,T-1705",
+  "test_state": "screened BAD",
+  "measured": "BAD: sampler-f32 flat (longdec64k -2 %), router-f32 -10.6 % on longdec64k, edit +2.9 % inside noise; no arm is HIGH, so no quality gate is needed; screen run 1: not retested; the leads stay in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_SAMPLER_F32",
+  "kind": "switch",
+  "commit": "28cacf1ef",
+  "ledger_ids": "T-1219,T-1705",
+  "test_state": "screened BAD",
+  "measured": "BAD: sampler-f32 flat (longdec64k -2 %), router-f32 -10.6 % on longdec64k, edit +2.9 % inside noise; no arm is HIGH, so no quality gate is needed; screen run 1: not retested; the leads stay in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_SBD_HD",
+  "kind": "parameter of STRATA_MTP_BLOCK_VERIFY",
+  "commit": "4fe302b3e",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S12 STRATA_MTP_BLOCK_VERIFY (block verification of the MTP drafts), default of"
+ },
+ {
+  "name": "STRATA_SCORES_DEC",
+  "kind": "switch",
+  "commit": "da1d01d72",
+  "ledger_ids": "T-1650,T-1697",
+  "test_state": "screened BAD",
+  "measured": "BAD: no gain, select-long -4 % and at16k -9 % on longdec64k against bases of about 62 tok/s, the two rollback arms equal the base; the author's gain is at 128K and 240K prompts on two cards, here the expectation was unde",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SELECT_FUSE",
+  "kind": "switch",
+  "commit": "da1d01d72",
+  "ledger_ids": "T-1650,T-1697",
+  "test_state": "screened BAD",
+  "measured": "BAD: no gain, select-long -4 % and at16k -9 % on longdec64k against bases of about 62 tok/s, the two rollback arms equal the base; the author's gain is at 128K and 240K prompts on two cards, here the expectation was unde",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SF32_FN",
+  "kind": "test/stage token",
+  "commit": "28cacf1ef",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads: U2b STRATA_SAMPLER_F32 / STRATA_ROUTER_F32 (lossy, default off), f32 clone tools,"
+ },
+ {
+  "name": "STRATA_SL_GRID",
+  "kind": "parameter of STRATA_SCORES_DEC",
+  "commit": "da1d01d72",
+  "ledger_ids": "T-1650",
+  "test_state": "screened BAD",
+  "measured": "engine/src/kernels/qsa_scores_gfx1100_parity.cpp",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SNAP_STATE_F16",
+  "kind": "switch",
+  "commit": "be07ae954",
+  "ledger_ids": "T-1496,T-1706",
+  "test_state": "screened BAD",
+  "measured": "snap-state-f16: BAD for speed (flat), the switch is exercised (the parked snapshot is 1 % smaller), not HIGH so no gate; spec-prob and spec-prob-block-verify: MUDDY, confounded by the drafter change (the control would be",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G2: S6 STRATA_SNAP_STATE_F16 (lossy) and S9 STRATA_PREFILL_NO_TAIL_CHUNK, default "
+ },
+ {
+  "name": "STRATA_SNAP_STATE_F16_DISK",
+  "kind": "switch",
+  "commit": "53b176bde",
+  "ledger_ids": "T-1618,T-1709,T-1731",
+  "test_state": "inert (needs a forced / proper arm)",
+  "measured": "INERT: a flaw in the spec (the budget is smaller than one snapshot), not a verdict on the switch; reissued as spec 402c with --conversation-cache-mib 700 (one snapshot fits in RAM, the next evicts it to the SSD tier), qu",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G5: S10 QSA skip wired (third verify-graph variant), S6 disk blob, Q3 MTP slots, T"
+ },
+ {
+  "name": "STRATA_SP_BIND",
+  "kind": "parameter of STRATA_SCORES_DEC",
+  "commit": "da1d01d72",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SP_CH",
+  "kind": "parameter of STRATA_SCORES_DEC",
+  "commit": "da1d01d72",
+  "ledger_ids": "T-1650",
+  "test_state": "screened BAD",
+  "measured": "engine/src/kernels/qsa_scores_gfx1100_parity.cpp",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SP_PARAM",
+  "kind": "parameter of STRATA_SCORES_DEC",
+  "commit": "da1d01d72",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_SWAP_BUDGET_RESIDENCY",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1608",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/src/program/swap_budget_residency_test.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_SWAP_BUDGET_RESIDENCY_GATE",
+  "kind": "parameter of STRATA_SWAP_BUDGET_RESIDENCY",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (host test only)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_SWAP_GRACE",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1609,T-1683",
+  "test_state": "screened BAD",
+  "measured": "BAD: all three arms flat or negative on the decode cases, count-kept's short gain (+3.5 table, +8.8 clean rows) is contradicted by edit / longdec32k -6 to -7 %; the controls themselves spread up to 14 points on longdec64",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_T11_RUN",
+  "kind": "test/stage token",
+  "commit": "9b49f7a5f",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Tools] port v0.2.23 leads: Part T/U/XL1/B90 tools (kernel_resources census + repeat, object resources, ISA au"
+ },
+ {
+  "name": "STRATA_T12_RUN",
+  "kind": "test/stage token",
+  "commit": "9b49f7a5f",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Tools] port v0.2.23 leads: Part T/U/XL1/B90 tools (kernel_resources census + repeat, object resources, ISA au"
+ },
+ {
+  "name": "STRATA_T13_RUN",
+  "kind": "test/stage token",
+  "commit": "9b49f7a5f",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Tools] port v0.2.23 leads: Part T/U/XL1/B90 tools (kernel_resources census + repeat, object resources, ISA au"
+ },
+ {
+  "name": "STRATA_T9_RUN",
+  "kind": "test/stage token",
+  "commit": "9b49f7a5f",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Tools] port v0.2.23 leads: Part T/U/XL1/B90 tools (kernel_resources census + repeat, object resources, ISA au"
+ },
+ {
+  "name": "STRATA_TEST_TABLE_DIR",
+  "kind": "test/stage token",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_TIER_REWARM",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1493",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/tests/program/prompt_tail_test.cpp, bench/specs/356-v0223-lead-prompt-tail.json",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_TOPK_REF",
+  "kind": "parameter of STRATA_SCORES_DEC",
+  "commit": "da1d01d72",
+  "ledger_ids": "",
+  "test_state": "screened BAD",
+  "measured": "",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X2 STRATA_TOPK_SPLIT=1 on HIP (destroyor 2ddb4a58d3) and X3 STRATA_SELECT_LONG HIP kernels (unimatrix"
+ },
+ {
+  "name": "STRATA_TOPK_WIDE_SCAN",
+  "kind": "switch",
+  "commit": "46d00ec11",
+  "ledger_ids": "T-1653,T-1696",
+  "test_state": "screened BAD",
+  "measured": "BAD: all three arms equal the control base starts on every case (the table gains are drift); the switches log nothing, so the exercise of the path is not shown; screen run 1: no gain, not retested; the leads stay in LEAD",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X7 STRATA_TOPK_WIDE_SCAN=1|2 (suffix-scan digit in the wide top-k kernel), default off; ported from t"
+ },
+ {
+  "name": "STRATA_TUNE_MIN_EFFECT",
+  "kind": "parameter of STRATA_TUNE_PAIRED",
+  "commit": "0fc63d7af",
+  "ledger_ids": "T-1491",
+  "test_state": "screened BAD",
+  "measured": "engine/tests/program/swap_budget_paired_test.cpp, bench/specs/354-v0223-lead-swaps-paired.json",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G3: Q7 STRATA_TUNE_PAIRED (with its base STRATA_ADAPT_SWAPS_AUTO), S7 STRATA_PCOPY"
+ },
+ {
+  "name": "STRATA_TUNE_PAIRED",
+  "kind": "switch",
+  "commit": "0fc63d7af",
+  "ledger_ids": "T-1491,T-1666,T-1684,T-1724",
+  "test_state": "screened BAD",
+  "measured": "BAD: both paired variants are flat inside the base spread in both slots (all deltas within -3.6 to +3.6 %, sign changes between the slots); the paired decision adds nothing to STRATA_ADAPT_SWAPS_AUTO alone (T-1666, T-166",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G3: Q7 STRATA_TUNE_PAIRED (with its base STRATA_ADAPT_SWAPS_AUTO), S7 STRATA_PCOPY"
+ },
+ {
+  "name": "STRATA_TUNE_PAIRED_PERIOD",
+  "kind": "parameter of STRATA_TUNE_PAIRED",
+  "commit": "0fc63d7af",
+  "ledger_ids": "T-1491,T-1724",
+  "test_state": "screened BAD",
+  "measured": "BAD: both paired variants are flat inside the base spread in both slots (all deltas within -3.6 to +3.6 %, sign changes between the slots); the paired decision adds nothing to STRATA_ADAPT_SWAPS_AUTO alone (T-1666, T-166",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G3: Q7 STRATA_TUNE_PAIRED (with its base STRATA_ADAPT_SWAPS_AUTO), S7 STRATA_PCOPY"
+ },
+ {
+  "name": "STRATA_TURN_TIMING",
+  "kind": "switch",
+  "commit": "8ab7c04e1",
+  "ledger_ids": "T-1216,T-1606,T-1663,T-1721",
+  "test_state": "screened BAD",
+  "measured": "BAD for all three: no prompt-rate gain (ple-admit-gather within 1.5 % of the bases), edit swings of 6-8 % that change sign between the slots, parse-cache long3k prompt -5 to -10 %; no arm repeats a gain in both slots; th",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Server] port v0.2.23 leads: B88 STRATA_TURN_TIMING and STRATA_PARSE_CACHE (default off), spec 298, ledger"
+ },
+ {
+  "name": "STRATA_U8_NOT_PRE",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "never tested (no ledger row)",
+  "measured": "",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_VERIFY_GEMV_CHAINS",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1603,T-1680",
+  "test_state": "screened BAD",
+  "measured": "BAD: the control base start beats both arms; no gain, screen run 1: no gain, not retested; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_VERIFY_PICK",
+  "kind": "switch",
+  "commit": "9df391f07",
+  "ledger_ids": "T-1651,T-1698",
+  "test_state": "screened BAD",
+  "measured": "BAD: every arm is inside the spread of the base starts on every case (edit +1 to +3 % of an 8 % base spread, longdec64k -3 to +1 %); a clean run, so this is a no-gain reading; screen run 1: not retested; the leads stay i",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] X4 STRATA_VERIFY_PICK / STRATA_DRAFT_PICK (pick_rows) and X6 STRATA_GDN_AB_LDS (LDS a/b projection, H"
+ },
+ {
+  "name": "STRATA_VERIFY_SHARED_SCAN",
+  "kind": "switch",
+  "commit": "98c136a0a",
+  "ledger_ids": "T-1218,T-1664,T-1665",
+  "test_state": "screened not confirmed",
+  "measured": "NOT CONFIRMED: rescreen == control, the run 1 gain (+11.5 % short) was the position / drift effect; no gain demonstrated; the lead stays in LEADS.md",
+  "proposed_action": "stay on archive tag, owner reviews",
+  "subject": "[Engine] port v0.2.23 leads: L3+O8 STRATA_VERIFY_SHARED_SCAN (default off), bitwise parity on sm_75, ledger"
+ },
+ {
+  "name": "STRATA_WINDOW_CANARY",
+  "kind": "switch",
+  "commit": "2e6306075",
+  "ledger_ids": "T-1604",
+  "test_state": "never tested (host test only)",
+  "measured": "engine/src/core/window_canary_test.cpp",
+  "proposed_action": "dev now",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ },
+ {
+  "name": "STRATA_ZZ",
+  "kind": "test/stage token",
+  "commit": "2e6306075",
+  "ledger_ids": "",
+  "test_state": "not a user switch (box stage / test env)",
+  "measured": "",
+  "proposed_action": "follows its tool; archive tag",
+  "subject": "[Engine] port v0.2.23 leads G1: U8 attn KV prefetch, U7 verify GEMV chains, U9 window canary, U3 served-path c"
+ }
+]

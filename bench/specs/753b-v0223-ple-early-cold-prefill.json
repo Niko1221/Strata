@@ -1,0 +1,17 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Cold start and the 32K prefill rate against STRATA_PLE_EARLY and the 1 GiB PLE row cache (companion of spec 753; LEADS.md Part AA.7). Cases short (the first request after the engine starts is cold: the PLE gguf is read from disk) and long32k (cold 32K prefill tokens per second; the slow regime of T-1884 correlated with slow reads). The warm-up covers at most the first 4,096 read tokens (65,536 rows), so on a cold 32K prompt it covers only the first chunks (a blocking pre-read of the whole prompt would give up the overlap of later gathers with compute); plus-ple-early-cache-1g keeps the rows. One rep per arm run, base before, between and after (flag protocol: drift above 5 percent on the last request of a case = one re-run, then INCONCLUSIVE). The proof line is in the engine log: 'STRATA_PLE_EARLY: the PLE rows of N read tokens were read into the row cache ...'. Exact. Written by the PC session, NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": ["short", "long32k"],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-ple-early": {"env": {"STRATA_PLE_EARLY": "1"}},
+  "plus-ple-row-cache-1g": {"args": {"--ple-row-cache": "11000000"}},
+  "plus-ple-early-cache-1g": {"env": {"STRATA_PLE_EARLY": "1"}, "args": {"--ple-row-cache": "11000000"}},
+  "base-m1": {}
+ }
+}

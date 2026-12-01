@@ -114,6 +114,7 @@ td.arch { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
     <div class="meta"><span>branch <b>port/rdna3-decode</b></span><span>content <b>__COMMIT__</b></span><span>latest test <b>__DATE__</b></span><span>RX 7900 XT &middot; gfx1100 &middot; Flash-Next IQ2_XS</span></div>
   </header>
 
+  <section id="top-block" class="plan" style="margin-bottom:18px"></section>
   <div class="counts" id="counts" aria-label="Plan items by status"></div>
 
   <div class="tabs" role="tablist">
@@ -239,6 +240,7 @@ td.arch { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
   // full plan
   var planEl = document.getElementById('plan');
   planEl.innerHTML = tag(marked.parse(document.getElementById('md').textContent, { gfm: true }));
+  (function () { var tb = document.getElementById('top-block'); try { if (D.top) tb.innerHTML = tag(marked.parse(D.top, { gfm: true })); } catch (e) {} })();
   planEl.querySelectorAll('table').forEach(function (t) { var w = document.createElement('div'); w.className = 'tbl'; t.parentNode.insertBefore(w, t); w.appendChild(t); });
 
   // tabs

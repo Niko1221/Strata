@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "note": "OLD WINS HUNT (T-1870): the stock v0.2.23 preset sets no 'drafting' key, so the drafter is DFlash 2 (auto); every old preset (plain-upstream v0.2.16, updated, turbo, v0223-port) says drafting mtp and v0.2.16 has no DFlash 2. Spec 300 saw MTP at longdec64k 52.5 against 65-71 (one value, noisy) but never at longdec32k, and never against both bases. One arm: the same binary with drafting mtp (the arm key the harness passes to the launcher, abtest.py line 426). Exact: the drafter does not change the text under greedy verification (drift_check). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 880 --regime-retries 5 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the floor 880 tok/s is the cold long3k canary of T-1688; add a long case only if the box agent wants the prompt rate). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge edit and longdec32k decode against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "plus-mtp": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata",
+   "drafting": "mtp"
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  }
+ }
+}

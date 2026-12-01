@@ -76,10 +76,13 @@
   "configs/pancake/qwen36-35b-a3b-fast-candidate.json",
   "configs/pancake/qwen36-ud-q4_k_xl-q36.json",
   "engine/include/strata/core/actq_skip.hpp",
+  "engine/include/strata/core/oldarm_restore.hpp",
   "engine/include/strata/core/xr_reduce.hpp",
   "engine/include/strata/kernels/cpu/pool_spin.hpp",
+  "engine/include/strata/kernels/q36_requant.hpp",
   "engine/include/strata/spec/accept_ctl.hpp",
   "engine/include/strata/spec/copy_lane.hpp",
+  "engine/src/kernels/gemv_variant_bench.cpp",
   "engine/src/spec/spec_adapt_replay.cpp",
   "gate-dev/turbo-hip.json",
   "include/strata/core/adapt_async_default.hpp",
@@ -264,6 +267,7 @@
   "tools/pancake/box_chains/redo-chainAA.sh",
   "tools/pancake/box_chains/rocm102-install.v1.sh",
   "tools/pancake/box_chains/startdiag_report.py",
+  "tools/pancake/box_chains/x22-gemv-microbench.v1.sh",
   "tools/pancake/cache_learn.py",
   "tools/pancake/chain_time.py",
   "tools/pancake/fit_lookahead.py",
@@ -293,7 +297,6 @@
   "tools/pancake/probes/wmma_rate.hip.cpp",
   "tools/pancake/replay_fill_transition.py",
   "tools/pancake/rotate_gptq.py",
-  "tools/pancake/spec_trace_report.py",
   "tools/pancake/stack_select.py",
   "tools/pancake/state_cost.py",
   "tools/pancake/sweep.py",
@@ -311,5 +314,8 @@
   "tools/pancake/win_cuda_queue_plan.json",
   "tools/pancake/window_policy.py",
   "tools/replay_cache_policy.py"
+ ],
+ "parts": [
+  "Part Y follows Part Z"
  ]
 }

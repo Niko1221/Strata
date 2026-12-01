@@ -1,0 +1,27 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "long64k",
+  "long100k"
+ ],
+ "reps": 1,
+ "note": "KERNEL TUNING step 1 (MOD_PLAN.md section Prefill regression hunt, TEST_LEDGER.md T-1762): STRATA_KTUNE_TOPK=1 launches block_topk_reg_lean_kernel (the QSA register top-k, default from 16K cells on gfx11) instead of block_topk_reg_kernel: 32-bit block indices and no break chains, the same ids (integer arithmetic, bitwise), compile-only report 0 spills / 118 VGPR / occupancy 12 against 36 SGPR spills / 157 VGPR / occupancy 9 (PER 33), and 29 VGPR spills / 120 B scratch against 180 / 364 B (PER 66, contexts above 135K cells). The engine log must hold 'STRATA_KTUNE_TOPK=1: the register top-k takes its lean variant' for the plus arm and not for base. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (cold-start floor as specs 506b / 610). SINGLE-RUN SCREEN: one start per arm, base / plus / base-late. Binary: the box builds branch port/v0223-kernel-tuning (one build; every arm runs it, base = no env, so the default path is the control). Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-ktune/strata"
+  },
+  "plus-ktune-topk": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-ktune/strata",
+   "env": {
+    "STRATA_KTUNE_TOPK": "1"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-ktune/strata"
+  }
+ }
+}

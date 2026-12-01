@@ -1,0 +1,44 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-port-hip.json",
+ "note": "LEADS.md Z14f, owner order 2026-12-01: STRATA_VERIFY_DEFER_CPU=1 ported onto v0.2.23 (branch port/v0223-defer; KTransformers-style expert deferral, originally Strata PR #2689 by lask3802). In a decode window with CPU experts, layer l combines without the CPU's expert rows and goes on; layer l+1 runs its mixer, then waits for layer l's rows and adds them to the residual before its FFN-side read, so the CPU's time hides behind the mixer. LOSSY: the deferred rows arrive one half-layer later (quality_gate.py token forcing against base is required before it can ship). The plus-defer arm is the T-222 arm: STRATA_VERIFY_DEFER_CPU=1 alone, which keeps the CPU rows of routing weight >= 0.1 on time (the pool computes them first, STRATA_VERIFY_DEFER_CPU_BELOW default) and defers the lighter ones. The minimal form (every CPU row late), the rank guard and the fold are specs 701 and 702. STRATA_DECODE_TIMING=1 is on in EVERY arm: it prints 'CPU experts X ms' and 'wait Y ms' per window and request, which is exactly what deferral should lower (read the engine log, not only tok/s). The preset base has STRATA_COMBINE_CPU, STRATA_WAIT_FUSE and STRATA_ROUTE_PUBLISH on: in a window that defers, the fused CPU-row combine and the fused publish stay off (said once in the log), so the arm is deferral plus those two off, one change; the base arm keeps them. History: T-222 edit +15.8 % (old line, _BELOW 0.1 default, rdna3test preset), T-260 +0.9 % overall on IQ2_XS, T-802 edit +0.4 % / short -9.7 %. Proof line: python tools/pancake/proof_check.py <this spec> plus-defer <engine log of the arm> must exit 0 (the log shows the switch ran and a window was captured deferred). Screen (AGENTS.md flag testing protocol): one rep, base start every 2 arms. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-defer), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-defer": [
+   "strata verify: STRATA_VERIFY_DEFER_CPU=1 \\(changes the output\\)",
+   "capturing the \\d+-token window \\(\\d+ MiB of VRAM free\\), deferred",
+   "STRATA_VERIFY_DEFER_CPU_BELOW=0.1 \\(the default\\): a deferred layer waits"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-defer": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}
