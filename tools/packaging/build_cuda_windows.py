@@ -69,7 +69,7 @@ def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list
     """The release's engine configure line (CMake defaults for everything it does not name)."""
     cu = cuda.as_posix()
     args = ["-G", "Ninja", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-            "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON", *VARIANTS[variant][3],
+            "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON", "-DSTRATA_BUILD_HY4_FLASH=ON", *VARIANTS[variant][3],
             "-DCMAKE_CUDA_ARCHITECTURES=" + cuda_arch_list(archs or VARIANTS[variant][1]), "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cu,
             "-DCUDAToolkit_ROOT=" + cu]
     if keep_symbols():
