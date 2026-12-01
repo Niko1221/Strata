@@ -156,6 +156,60 @@ class EngineArgs(unittest.TestCase):
         self.assertNotIn("--map-experts", args2)
 
 
+class Install(unittest.TestCase):
+    """install_ling32_air steps 2-7 end to end with the outside world replaced (engine fetch, pip, the config writer): the config it writes is what serve and the launcher read."""
+
+    def run_install(self, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mine = root / "Ling-3.2-Air-Mine.strata"
+            mine.write_bytes(b"STRATA\x00\x01" + b"\x00" * 100)
+            written = {}
+            says = []
+            gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
+            a = ns(gguf_dir=str(mine), context=kw.pop("context", 65536), model="SQ-96", rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+                   backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            eng = root / "engine"
+            eng.mkdir()
+            tok = root / "data" / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
+                           engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
+                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           engine_exe=lambda e: "component:strata-ling32", run_tag=lambda a, family, fam, model: fam["tag"] + model,
+                           ling32_tokenizer_dir=lambda *x, **y: tok, hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
+            with mock.patch.multiple(setup, **patches):
+                rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, False, [], None, False, 8080, kw.get("ram", 64), None)
+            return rc, written, says, mine
+
+    def test_the_config_is_what_serve_and_the_launcher_read(self):
+        rc, w, says, mine = self.run_install()
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual((cfg["arch"], cfg["exe"], cfg["model_name"], cfg["drafting"], cfg["thinking"]), ("ling32", "component:strata-ling32", "ling-3.2-air-sq-96", "off", "off"))
+        self.assertEqual(cfg["args"][:2], ["--model", str(mine)])
+        self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
+        self.assertIn("--graph", cfg["args"])
+        for flag in ("--tier", "--turbo-ssd", "--cpu-coexec"):
+            self.assertNotIn(flag, cfg["args"])                                   # nothing the person did not ask for
+        self.assertEqual(w["path"].name, "strata-ling-3.2-air-sq-96.json")
+        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+
+    def test_the_persons_choices_reach_the_config(self):
+        rc, w, says, _ = self.run_install(tier="C", vram_budget_gib=10.0, ram_budget_gib=16.0, turbo_ssd=True, cpu_coexec=4, thinking="on")
+        cfg = w["cfg"]
+        self.assertEqual(cfg["thinking"], "on")
+        tail = cfg["args"][cfg["args"].index("--tier"):]
+        self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
+        self.assertTrue(any(ling32_fit.TURBO_SSD_NOTE in s for s in says))        # said before it starts: faster, may change answers
+
+    def test_a_card_that_cannot_hold_it_is_told_not_refused(self):
+        rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("warn" in s and "read from the SSD" in s for s in says))
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], "256")
+
+
 class ConfigAndCatalog(unittest.TestCase):
     def test_choices_are_read_back_from_a_ling_config(self):
         with tempfile.TemporaryDirectory() as d:
