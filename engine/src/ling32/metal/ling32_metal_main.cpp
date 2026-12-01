@@ -302,7 +302,7 @@ struct Engine {
     int D, C, Nmax, max_ctx;
     std::map<std::string, mtl::Pipeline> pipes;
     // work buffers
-    mtl::Buffer ids, pos, rope, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
+    mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
     std::vector<mtl::Buffer> cache;     // per layer (MLA only)
     std::vector<size_t> s_off, h_off;   // per layer state offsets
     mtl::Buffer S_pool, hist_pool, S_ck, hist_ck;
@@ -337,7 +337,7 @@ struct Engine {
         cx.ggml_common_path.clear();
         lib = cx.compile({"ling32_core.metal"}, prelude_for(c));
         const size_t N = Nmax;
-        ids = cx.alloc(N * 4);
+        ids = cx.alloc(N * 4); dlt = cx.alloc(N * D * 4);
         pos = cx.alloc(16);
         x = cx.alloc(N * D * 4); h = cx.alloc(N * D * 4); cur = cx.alloc(N * D * 4); fa = cx.alloc(N * D * 4);
         proj = cx.alloc(N * 5 * C * 4); qn = cx.alloc(N * C * 4); kn = cx.alloc(N * C * 4); vc = cx.alloc(N * C * 4); ko = cx.alloc(N * C * 4);
@@ -446,7 +446,7 @@ struct Engine {
             t.add("kda_chunk_seq", {B(S), B(R(vc)), B(R(proj, size_t(4) * C * 4)), B(ar(K.o_norm)), B(R(ko)), B(R(kscr)), I(N), I(5 * C)}, H, 1, 1, c.hd);
             t.add("kda_hist", {B(R(proj)), B(hist), I(5 * C), I(N)}, (C + 127) / 128, 3, 1, 128);   // 128 threads per group: thread_position_in_grid = group * 128 + tid
         }
-        gemv(t, K.o, R(ko), N, R(x), D, true);
+        gemv(t, K.o, R(ko), N, R(dlt), D, false);
     }
     void mla_layer(Tape& t, int il, int N) {
         const MlaW& M = m.L[il].mla;
@@ -459,14 +459,16 @@ struct Engine {
         t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
         t.add("mla_attn", {B(R(qabs)), B(R(q)), B(R(cache[il])), B(R(pos)), B(R(ctx)), Fl(1.0f / std::sqrt(float(c.nope + c.rope)))}, N, H, 1, 256);
         t.add("mla_out", {B(R(ctx)), B(ar(M.wv_b)), B(R(gate)), B(R(av))}, N, H, 1, 128);
-        gemv(t, M.dense, R(av), N, R(x), D, true);
+        gemv(t, M.dense, R(av), N, R(dlt), D, false);
     }
     void dense_ffn(Tape& t, int il, int N) {
         const LayerW& L = m.L[il];
         gemv(t, L.dg, R(cur), N, R(g), c.I_dense, false);
         gemv(t, L.du, R(cur), N, R(u), c.I_dense, false);
         swiglu(t, R(g), R(u), R(a), N, c.I_dense, 0.0f);
-        gemv(t, L.dd, R(a), N, R(x), D, true);
+        gemv(t, L.dd, R(a), N, R(dlt), D, false);
+        // x += down, and the next layer's input norm (a dense layer is never the last one)
+        t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(m.L[il + 1].in_ln)), B(R(h)), I(1)}, N, 1, 1, 256);
     }
     void moe_ffn(Tape& t, int il, int N) {
         const LayerW& L = m.L[il];
@@ -477,13 +479,14 @@ struct Engine {
         gemv(t, L.sg, R(cur), N, R(g), c.I_shared, false);
         gemv(t, L.su, R(cur), N, R(u), c.I_shared, false);
         swiglu(t, R(g), R(u), R(a), N, c.I_shared, c.shared_limit(il));
-        gemv(t, L.sd, R(a), N, R(x), D, true);
+        gemv(t, L.sd, R(a), N, R(dlt), D, false);
         // routed experts
         const int base = (il - c.first_k_dense) * c.n_exp, P = N * c.top_k;
         t.add("moe_gu", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(fa)), B(R(gu)), I(base)}, (2 * c.I_moe + 3) / 4, P, 1, 128);
         t.add("moe_act", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(gu)), B(R(actp)), I(base), Fl(c.routed_limit(il))}, P, 1, 1, (c.I_moe / 128) * 32);
         t.add("moe_dn", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(actp)), B(R(ye)), I(base)}, (D + 3) / 4, P, 1, 128);
-        t.add("moe_combine", {B(R(x)), B(R(ye)), B(R(rw))}, N, 1, 1, 256);
+        const bool last = il + 1 == c.n_layers;
+        t.add("moe_combine_norm", {B(R(x)), B(R(ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1)}, N, 1, 1, 256);
     }
     void build(std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         Tape t{v, *this};
@@ -494,9 +497,9 @@ struct Engine {
         if (capture_all) cap_copy(R(x), 0, int(ND));
         for (int il = 0; il < c.n_layers; ++il) {
             const LayerW& L = m.L[il];
-            rmsnorm(t, R(x), L.in_ln, R(h), N);
+            if (il == 0) t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.in_ln)), B(R(h)), I(0)}, N, 1, 1, 256);   // h = RMSNorm(embedding); later layers get h from the previous layer's last kernel
             if (L.is_mla) mla_layer(t, il, N); else kda_layer(t, il, N);
-            rmsnorm(t, R(x), L.post_ln, R(cur), N);
+            t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.post_ln)), B(R(cur)), I(1)}, N, 1, 1, 256);   // x += attention output; cur = post-attention norm
             if (L.is_moe) moe_ffn(t, il, N); else dense_ffn(t, il, N);
             if (capture_all) {
                 cap_copy(R(x), size_t(il + 1) * ND, int(ND));
@@ -800,7 +803,7 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);

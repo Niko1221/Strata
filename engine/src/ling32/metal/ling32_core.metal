@@ -742,13 +742,61 @@ kernel void moe_dn(device const uchar* sec4 [[buffer(0)]], device const ExpertDe
     acc = simd_sum(acc);
     if (lane == 0) ye[(ulong)p * L32_D + row] = acc;
 }
-// x[t] = x[t] + sum_k w[t][k] * ye[t * top_k + k]  (the shared expert was accumulated into x before)
-kernel void moe_combine(device float* x [[buffer(0)]], device const float* ye [[buffer(1)]], device const float* w [[buffer(2)]],
-                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    for (int d = int(tid); d < L32_D; d += 256) {
-        float s = 0.0f;
-        for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[((ulong)t * L32_TOPK + k) * L32_D + d];
-        x[(ulong)t * L32_D + d] = x[(ulong)t * L32_D + d] + s;
+// x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k], then (has_norm) y[t] = RMSNorm(x[t]) * gamma: the combine and the NEXT layer's input norm in one kernel.  grid N, 256 threads
+constexpr constant int NV_ = (L32_D + 255) / 256;
+kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* ye [[buffer(1)]], device const float* w [[buffer(2)]], device const float* ysh [[buffer(3)]],
+                             device const float* gamma [[buffer(4)]], device float* y [[buffer(5)]], constant int& has_norm [[buffer(6)]],
+                             uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[32];
+    float xv[NV_];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NV_; ++j) {
+        const int d = int(tid) + j * 256;
+        xv[j] = 0.0f;
+        if (d < L32_D) {
+            float s = 0.0f;
+            for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[((ulong)t * L32_TOPK + k) * L32_D + d];
+            const ulong at = (ulong)t * L32_D + d;
+            const float v = (x[at] + ysh[at]) + s;
+            x[at] = v;
+            xv[j] = v;
+            ss += v * v;
+        }
+    }
+    if (!has_norm) return;
+    ss = tg_sum(ss, sm, tid, 256);
+    const float r = 1.0f / sqrt(ss / float(L32_D) + L32_EPS);
+#pragma unroll
+    for (int j = 0; j < NV_; ++j) {
+        const int d = int(tid) + j * 256;
+        if (d < L32_D) y[(ulong)t * L32_D + d] = xv[j] * r * gamma[d];
+    }
+}
+// x[t] += dlt[t] (has_d), then y[t] = RMSNorm(x[t]) * gamma.  grid N, 256 threads
+kernel void add_rmsnorm(device float* x [[buffer(0)]], device const float* dlt [[buffer(1)]], device const float* gamma [[buffer(2)]], device float* y [[buffer(3)]],
+                        constant int& has_d [[buffer(4)]], uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[32];
+    float xv[NV_];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NV_; ++j) {
+        const int d = int(tid) + j * 256;
+        xv[j] = 0.0f;
+        if (d < L32_D) {
+            const ulong at = (ulong)t * L32_D + d;
+            const float v = has_d ? x[at] + dlt[at] : x[at];
+            if (has_d) x[at] = v;
+            xv[j] = v;
+            ss += v * v;
+        }
+    }
+    ss = tg_sum(ss, sm, tid, 256);
+    const float r = 1.0f / sqrt(ss / float(L32_D) + L32_EPS);
+#pragma unroll
+    for (int j = 0; j < NV_; ++j) {
+        const int d = int(tid) + j * 256;
+        if (d < L32_D) y[(ulong)t * L32_D + d] = xv[j] * r * gamma[d];
     }
 }
 
