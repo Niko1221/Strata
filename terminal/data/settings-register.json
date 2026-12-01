@@ -19218,7 +19218,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 1674,
+     "line": 1688,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19290,7 +19290,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 2174,
+     "line": 2188,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19323,7 +19323,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
-     "line": 2830,
+     "line": 2844,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -19378,6 +19378,39 @@
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA sm_80..89 (0221 INKSPEED): =1 uses the old SF4 / MX8 expert kernel for batches of 24 or more tokens instead of the batched kernel that reads each expert once (bit-identical results, 40 to 54 percent faster at C32 / C64 on the A6000); A/B and rollback switch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_M_INVARIANT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 1045,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Metal: verify windows of 2..8 rows (DFlash 2 / DSpark) use the one-token kernels, so drafting keeps the greedy tokens of --draft off (#6671). BF16 linears take ink_linear_bf16_mv_m1order, the Apple10 MPP trunk starts at M = 9, sk6_mm8 is skipped. Off by default; not applied in the M5 Max FAST mode.",
    "retire_after": "",
    "retired_in": ""
   },
