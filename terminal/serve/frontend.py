@@ -1803,6 +1803,19 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+def ends_in_a_quote(parser) -> bool:
+    """Whether the answer so far ends just inside a quote the model opened: one quote character whose count on its
+    line is odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming
+    there is the text the model writes about, not the end of its turn."""
+    line = getattr(parser, "line", "")
+    if not line or line[-1] not in ('"', "'", "`"):
+        return False
+    quote = line[-1]
+    if len(line) - len(line.rstrip(quote)) != 1:
+        return False                                          # ``` or "" is no opening quote
+    return line.count(quote) % 2 == 1
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
