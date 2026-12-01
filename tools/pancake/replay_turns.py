@@ -6,7 +6,7 @@ evict it with a short side request.  This replays the traffic shape that did (20
 54-62K re-reads of one agent conversation while short decodes and 3-4K prefill probes ran in between).
 
     python tools/pancake/replay_turns.py SPEC.json --out DIR [--session WINDOW|sN|REQUEST_ID] [--scale 1.0]
-           [--reps N] [--arms base,cache2048-min8192] [--synthetic] [--dry-run]
+           [--reps N] [--arms base,cache2048-min8192] [--synthetic [4.0.1|multiturn]] [--dry-run]
 
 Input: the per-turn log (`pancake-turns.jsonl`, item 73; numbers only, no text): per request its start time,
 prompt_total, reused, output_tokens, max_new, reasoning_tokens (thinking on/off), prompt_ms, duration_s.
@@ -48,6 +48,10 @@ time to first token (client, streamed), decode tok/s, wall time, and the engine'
 request's window (parked / skip parking (why) / restored / evicted).  Per arm run: cold re-reads (a non-first agent
 turn > 8K tokens with reuse < 50%) and their seconds, total prompt time, total turn time, peak RSS of the server tree,
 lowest MemAvailable.  Verdict vs the first arm on total prompt time: paired 95% interval over --reps, else deltas.
+
+--synthetic multiturn (or the spec's "replay": {"synthetic": "multiturn"}) is the small multi-turn plan for the conversation-cache
+and park switches (specs 440b, 402b).  A spec's "replay": {"proof": {"<arm>": ["<regex>", ...]}} names the engine-log lines that show an
+arm's switch ran; each arm run prints `PROOF arm: N line(s)` and `<-- 0 ... INERT` when none matched (stored in runs.jsonl as "proof").
 
 --dry-run builds the whole request plan (and checks the sizing with placeholder replies), prints it with the expected
 duration, and starts nothing.  The real run stops any running Strata server first (abtest.stop_servers): engine on
@@ -228,6 +232,49 @@ def plan_synthetic(gap_s=1.0):
     return plan
 
 
+def plan_multiturn(gap_s=0.5):
+    """The multi-turn cache plan (`--synthetic multiturn`, specs 440b / 402b): a small conversation that is really reused, parked, restored
+    and branched, so the conversation-cache switches have something to act on (abtest.py cases are independent single shots: '0 reused', nothing
+    parked, which left specs 440 and 402 INERT, TEST_LEDGER.md T-1701 and the s402 row).  About 9K -> 20K tokens, thinking off, short replies:
+      - conversation S: 10 agent turns; every turn after the first ends with a transient last message (a reminder) that the next turn
+        drops from its history (STRATA_MSG_CKPT_TAIL, and the divergence STRATA_CACHE_DIVERGE checkpoints are about exactly that);
+      - between the turns: a 3K prefill probe or a short decode of a new text (they evict / park S: STRATA_PARK_*) and, every turn from
+        the second, one unique 2.5K request of a family with its own system prompt ('titles'): never reused, so from its sixth sample
+        serve's traffic-class table calls the family dead (STRATA_CLASS_POLICY);
+      - conversation T after S's turn 5: a twin of S (same system and the same first message text, continued past S's end), the shape
+        where a prompt leaves a known conversation (STRATA_CACHE_DIVERGE); two turns of T, then S goes on (restored from RAM or SSD)."""
+    plan = []
+
+    def add(**e):
+        e.setdefault("gap_s", gap_s)
+        e.setdefault("rec", None)
+        plan.append(dict(i=len(plan), **e))
+
+    nside = [0]
+
+    def side(target, max_new, sub, family=None):
+        key = f"s{nside[0]}"
+        nside[0] += 1
+        add(kind="side", conv=key, turn=0, first=True, repeat=False, sub=sub, target=target, max_new=max_new, thinking=False,
+            family=family)
+
+    for n in range(10):
+        if n >= 1:
+            side(2500, 4, "probe", family="titles")
+        if n in (2, 4, 6, 8):
+            side(3000, 4, "probe")
+            side(80, 24, "decode")
+        if n == 6:
+            add(kind="agent", conv="T", turn=0, first=True, target=9600, max_new=32, thinking=False, twin="S")
+            add(kind="agent", conv="T", turn=1, first=False, target=10900, max_new=32, thinking=False)
+        add(kind="agent", conv="S", turn=n, first=n == 0, target=9000 + n * 1200, max_new=32, thinking=False,
+            transient=n >= 1)
+    return plan
+
+
+PLANS = {"4.0.1": plan_synthetic, "multiturn": plan_multiturn}
+
+
 # ------------------------------------------------------------------------------------------------ text and tokens
 class Corpus:
     """The repo's C++ sources as one deterministic text; take() cuts a slice of about N tokens."""
@@ -362,10 +409,10 @@ class Conversations:
             self.shared_cut[n], _ = self.corpus.take(self.corpus.start("shared-system"), n, self.C.block)
         return self.shared_cut[n]
 
-    def fit(self, prefix, wrap, target, thinking, key):
+    def fit(self, prefix, wrap, target, thinking, key, start=None):
         goal = target - self.offset[thinking]
         n = self.C.prompt(prefix + [wrap("")], thinking)
-        pos = self.pos.setdefault(key, self.corpus.start(key))
+        pos = start if start is not None else self.pos.setdefault(key, self.corpus.start(key))
         text, end = self.corpus.take(pos, goal - n, self.C.block)
         msgs = prefix + [wrap(text)]
         for _ in range(8):
@@ -391,11 +438,31 @@ class Conversations:
                 msgs = self.msgs[k]
                 return msgs, self.C.prompt(msgs, think) + self.offset[think]
             sys_text = self.shared_for(target)
+            if e.get("family"):      # a request family with its own system prompt (the dead class of plan_multiturn)
+                # the traffic-class table (serve/class_profile.py) names a family by the first 64 token ids of the prompt head and needs
+                # 85 % of the shorter head to match: a system prompt shorter than 64 tokens leaves the unique user text in the head, so every
+                # request became its own family and no family ever reached the five samples of a dead class (T-1729: STRATA_CLASS_POLICY
+                # INERT).  A fixed system prompt of well over 64 tokens keeps the whole head shared, as an agent's long system prompt does.
+                sys_text = (f"You write a short title for the text you are given ({e['family']}). Answer with the title only. "
+                            "Rules: the title has at most eight words; it names the subject of the text, not its form; it never starts with "
+                            "the words 'Title', 'Summary' or 'About'; it uses no quotation marks and no trailing punctuation; it keeps "
+                            "identifiers, file names and numbers exactly as they are written in the text; when the text is code, the title "
+                            "names the function or the class that the text defines; when the text is a log, the title names the failing step; "
+                            "when the text is a conversation, the title names the question that was asked first. Answer with the title only, "
+                            "on a single line, and never explain it.")
             lead = [{"role": "system", "content": sys_text}] if sys_text else []
             msgs, n = self.fit(lead, lambda t: {"role": "user", "content": f"{k}: {t}"}, target, think, k)
             self.msgs[k] = msgs
             return msgs, n
-        if e["first"] or k not in self.msgs:
+        if e["first"] and e.get("twin") and e["twin"] in self.msgs:
+            # a twin of an open conversation: its system prompt and the first message's text, continued further (the prompt
+            # leaves the known conversation where that message ends)
+            tw = e["twin"]
+            system = self.msgs[tw][0]
+            msgs, n = self.fit([system], lambda t: {"role": "user", "content": f"Task {tw}: review these sources and "
+                                                    f"list what to change.\n\n{t}"}, target, think, k,
+                               start=self.corpus.start(tw))
+        elif e["first"] or k not in self.msgs:
             system = {"role": "system", "content": self.shared or
                       f"You are a coding agent working in a C++ repository (replayed "
                       f"conversation {k}). Read what the tools return and answer briefly."}
@@ -410,6 +477,11 @@ class Conversations:
                                lambda t: {"role": "user", "content": f"<tool_response>\n{t}\n</tool_response>"},
                                target, think, k)
         self.msgs[k] = msgs
+        if e.get("transient"):
+            # an agent's transient last message: sent with this request only, left out of the history the next turn builds on
+            rem = {"role": "user", "content": f"<system-reminder>Turn {e['turn']}: the clock and the open files are unchanged."
+                                              f"</system-reminder>"}
+            return msgs + [rem], self.C.prompt(msgs + [rem], think) + self.offset[think]
         return msgs, n
 
     def answered(self, e, reasoning, content, server_prompt, local_prompt):
@@ -517,6 +589,9 @@ def parse_engine(text):
                                         "read_ms": int(m[4]), "gen": int(m[6]), "gen_ms": int(m[7]),
                                         "decode_tps": float(m[8])})
             continue
+        if "divergence checkpoint" in line:
+            out["events"].append("divergence")
+            continue
         if "conversation cache" not in line and "conversation disk" not in line:
             continue
         if m := PARKED.search(line):
@@ -530,8 +605,20 @@ def parse_engine(text):
             out["events"].append(f"evicted {m[1]}")
         elif "dropped" in line and "superseded" in line:
             out["events"].append("superseded")
+        elif "to the SSD tier" in line and "spilled" in line:
+            out["events"].append("spilled")
         elif "conversation disk" in line:
             out["events"].append("disk: " + line.split("conversation disk:", 1)[-1].strip()[:80])
+    return out
+
+
+def proof_counts(log_text, patterns):
+    """Switch proof: how many engine-log lines match each regex ({regex: count}).  A switch arm whose count is 0 did not run its
+    switch in this replay (INERT), whatever its numbers say."""
+    out = {}
+    for pat in patterns or []:
+        rx = re.compile(pat)
+        out[pat] = sum(1 for line in log_text.splitlines() if rx.search(line))
     return out
 
 
@@ -672,7 +759,11 @@ def run_arm(arm, rep, cfg_path, plan, counter, corpus, a, out_dir, sampling):
         abtest.stop_servers()
     tot = totals(rows)
     tot.update(run_s=round(time.time() - t_start, 1), peak_rss_gib=peak_rss, min_avail_gib=min_avail)
-    return {"rows": rows, "totals": tot, "budget": budget_line(), "noise": noise, "noise_top": top,
+    proof = proof_counts(read_from(eng_log, 0), (a.proof or {}).get(arm))
+    for pat, cnt in proof.items():
+        print(f"  PROOF {arm}: {cnt:4d} engine log line(s) match /{pat}/" + ("" if cnt else "   <-- 0: the switch did not run, INERT"),
+              flush=True)
+    return {"rows": rows, "totals": tot, "proof": proof, "budget": budget_line(), "noise": noise, "noise_top": top,
             "reclaim": round(mon.reclaim, 2), "gpu": mon.gpu_summary(), "big_free_gib": round(abtest.big_free_gib(), 1)}, None
 
 
@@ -831,7 +922,9 @@ def main():
     ap.add_argument("--out", required=True, help="directory for the plan, per-run logs and results")
     ap.add_argument("--session", help="time window '2026-11-09T16:13/16:43', 'sN' or a request id (default: the "
                                       "spec's replay.session)")
-    ap.add_argument("--synthetic", action="store_true", help="the built-in 4.0.1-shaped session instead of the log")
+    ap.add_argument("--synthetic", nargs="?", const="4.0.1", choices=sorted(PLANS), help="a built-in session instead of the "
+                    "log: 4.0.1 (40K -> 62K with interleaved side requests; the default name) or multiturn (specs 440b / 402b: a "
+                    "reused, parked, restored and branched 9K -> 20K conversation; spec replay.synthetic sets it too)")
     ap.add_argument("--turns", help="the per-turn log (default: the spec's replay.turns, else pancake-turns.jsonl)")
     ap.add_argument("--list-sessions", action="store_true")
     ap.add_argument("--session-gap", type=float, default=600, help="s of silence that splits the log into sessions")
@@ -889,9 +982,14 @@ def main():
     counter = Counter(tokdir, effort_end=bc.get("effort_position", "end") == "end")
     corpus = Corpus(ROOT / "engine")          # engine/src (the old line's src/): its text is not the old rows' text
 
+    a.proof = rp.get("proof") or {}       # {arm: [regex of an engine log line that shows its switch ran]}
+    if a.synthetic is None and rp.get("synthetic"):
+        a.synthetic = rp["synthetic"]
     if a.synthetic:
-        plan = plan_synthetic(gap_s=min(1.0, a.max_gap))
-        label = "synthetic (4.0.1 shape: 40K -> 62K with interleaved side requests)"
+        plan = PLANS[a.synthetic](gap_s=min(1.0, a.max_gap))
+        label = {"4.0.1": "synthetic (4.0.1 shape: 40K -> 62K with interleaved side requests)",
+                 "multiturn": "synthetic multiturn (S: 10 turns 9K -> 20K with transient last messages, side requests that park "
+                              "it, dead-family one-shots, twin T)"}[a.synthetic]
     else:
         tpath = a.turns or rp.get("turns") or str(ROOT / "pancake-turns.jsonl")
         tpath = tpath if os.path.isabs(tpath) else str(ROOT / tpath)
@@ -964,6 +1062,10 @@ def main():
                 results.setdefault(arm, []).append(res)
                 break
     report(results, arms, plan)
+    for arm in arms:
+        for res in results.get(arm, []):
+            for pat, cnt in (res.get("proof") or {}).items():
+                print(f"PROOF {arm} rep {res['rep']}: {cnt} line(s) /{pat}/{'' if cnt else '  INERT'}")
     json.dump({"label": label, "arms": arms, "reps": reps,
                "runs": {k: [{x: y for x, y in v.items() if x != "rows"} for v in vs] for k, vs in results.items()},
                "recorded": recorded_totals(plan)}, open(out / "summary.json", "w"), indent=1)
