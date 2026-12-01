@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+import zh_tw_sync  # scripts/zh_tw_sync.py: zh-TW follows zh
+
 LANGS = ["en", "zh", "ja", "de", "es", "ru", "pt", "ko", "fr"]
 S = []
 
@@ -249,5 +251,7 @@ for lang in LANGS:
         text = entry[lang]
         assert sorted(re.findall(r"\{\d+\}", entry["en"])) == sorted(re.findall(r"\{\d+\}", text)), (lang, entry["en"], text)
         data[f"ui{i + 1:02d}"] = french(text) if lang == "fr" else text
+    if lang == "zh":
+        zh_tw_sync.follow("ui", data)  # before ui-zh.json changes: keeps reviewed zh-TW texts
     (here / f"ui-{lang}.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("written", len(S), "strings in", len(LANGS), "languages")
