@@ -4,10 +4,10 @@
 
 Checks:
   * the header is exactly what the generator writes now;
-  * every codebook table equals tools/strata_quant_tables.py and the GGUF reference tables byte for byte. The reference is llama.cpp's
-    ggml-common.h in the vendored test oracle (third_party/strata-ggml/ggml/src/ggml-common.h); those checks skip when it is absent;
-  * every declaration (types, structs, macros, the language branches) is the reference's, token for token: comments and the static_assert
-    lines may differ, nothing else. One difference is intended: the Metal branch also gets iq1s_grid (the Metal IQ1_M kernels read it);
+  * every codebook table equals tools/strata_quant_tables.py and the data files of tools/format_tables/ (FORMAT-SPEC Part II section 18) byte
+    for byte, and the two derived forms (ksigns64, the GPU form of iq1s_grid) follow their rules;
+  * every block struct has the layout (size and field offsets) of FORMAT-SPEC Parts I and II;
+  * the Metal branch of the header also gets iq1s_grid (the Metal IQ1_M kernels read it);
   * every struct adds up to the bytes and values of tools/strata_quants.py BLOCK;
   * with a C++ compiler on PATH: the header compiles in C++ mode and its sizes and tables hold in a running program.
 """
@@ -23,16 +23,43 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import gen_quant_header as GEN  # noqa: E402
+import gen_strata_quant_tables as GQT  # noqa: E402
 import strata_quant_tables as T  # noqa: E402
 import strata_quants as SQ  # noqa: E402
 
 HEADER = ROOT.parent / "engine" / "include" / "strata" / "quant" / "strata-quant-common.h"
-REFERENCE = ROOT.parent / "engine" / "third_party" / "strata-ggml" / "ggml" / "src" / "ggml-common.h"
 TABLE_RE = re.compile(r"^GGML_TABLE_BEGIN\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*\)(.*?)^GGML_TABLE_END\(\)", re.S | re.M)
 WIDTH = {"uint8_t": (1, False), "int8_t": (1, True), "uint16_t": (2, False), "uint32_t": (4, False), "uint64_t": (8, False)}
-# the one intended difference from the reference (Strata's since own-stack phase 1B)
-METAL_IQ1S = ("#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)",
-              "#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_METAL)")
+#: FORMAT-SPEC Parts I and II: struct -> (bytes, [(field, offset, size)]); a field that holds two halves of the spec (d and m, d and dmin) is one range
+SPEC_LAYOUT = {
+    "block_q1_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
+    "block_q2_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
+    "block_q4_0": (18, [("d", 0, 2), ("qs", 2, 16)]),
+    "block_q4_1": (20, [("d", 0, 4), ("qs", 4, 16)]),
+    "block_mxfp4": (17, [("e", 0, 1), ("qs", 1, 16)]),
+    "block_nvfp4": (36, [("d", 0, 4), ("qs", 4, 32)]),
+    "block_q5_0": (22, [("d", 0, 2), ("qh", 2, 4), ("qs", 6, 16)]),
+    "block_q5_1": (24, [("d", 0, 4), ("qh", 4, 4), ("qs", 8, 16)]),
+    "block_q8_0": (34, [("d", 0, 2), ("qs", 2, 32)]),
+    "block_q8_1": (36, [("d", 0, 4), ("qs", 4, 32)]),
+    "block_tq1_0": (54, [("qs", 0, 48), ("qh", 48, 4), ("d", 52, 2)]),
+    "block_tq2_0": (66, [("qs", 0, 64), ("d", 64, 2)]),
+    "block_q2_K": (84, [("scales", 0, 16), ("qs", 16, 64), ("d", 80, 4)]),
+    "block_q3_K": (110, [("hmask", 0, 32), ("qs", 32, 64), ("scales", 96, 12), ("d", 108, 2)]),
+    "block_q4_K": (144, [("d", 0, 4), ("scales", 4, 12), ("qs", 16, 128)]),
+    "block_q5_K": (176, [("d", 0, 4), ("scales", 4, 12), ("qh", 16, 32), ("qs", 48, 128)]),
+    "block_q6_K": (210, [("ql", 0, 128), ("qh", 128, 64), ("scales", 192, 16), ("d", 208, 2)]),
+    "block_q8_K": (292, [("d", 0, 4), ("qs", 4, 256), ("bsums", 260, 32)]),
+    "block_iq2_xxs": (66, [("d", 0, 2), ("qs", 2, 64)]),
+    "block_iq2_xs": (74, [("d", 0, 2), ("qs", 2, 64), ("scales", 66, 8)]),
+    "block_iq2_s": (82, [("d", 0, 2), ("qs", 2, 64), ("qh", 66, 8), ("scales", 74, 8)]),
+    "block_iq3_xxs": (98, [("d", 0, 2), ("qs", 2, 96)]),
+    "block_iq3_s": (110, [("d", 0, 2), ("qs", 2, 64), ("qh", 66, 8), ("signs", 74, 32), ("scales", 106, 4)]),
+    "block_iq1_s": (50, [("d", 0, 2), ("qs", 2, 32), ("qh", 34, 16)]),
+    "block_iq1_m": (56, [("qs", 0, 32), ("qh", 32, 16), ("scales", 48, 8)]),
+    "block_iq4_nl": (18, [("d", 0, 2), ("qs", 2, 16)]),
+    "block_iq4_xs": (136, [("d", 0, 2), ("scales_h", 2, 2), ("scales_l", 4, 4), ("qs", 8, 128)]),
+}
 
 
 def strip_comments(text: str) -> str:
@@ -56,49 +83,6 @@ def strip_comments(text: str) -> str:
             out.append(c)
             i += 1
     return "".join(out)
-
-
-TOKEN = re.compile(r'0[xX][0-9a-fA-F]+[uUlL]*|\d+\.\d*f?|\d+[uUlL]*|\w+|"(?:[^"\\]|\\.)*"|\S')
-
-
-def _norm_tok(t: str):
-    m = re.fullmatch(r"(0[xX][0-9a-fA-F]+|\d+)[uUlL]*", t)
-    return ("int", int(m.group(1), 0)) if m else t
-
-
-def items(text: str) -> list:
-    """the header as a list: each preprocessor line as one string (whitespace runs made one space), every other token alone (integer literals
-    as their values); static_assert(...); statements and a table's comma after its last value (no meaning in an initializer) dropped"""
-    out = []
-    for line in strip_comments(text).split("\n"):
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
-            out.append(("#", " ".join(s.split())))
-        else:
-            out += [_norm_tok(t) for t in TOKEN.findall(s)]
-    res, i = [], 0
-    while i < len(out):
-        if out[i] == "static_assert":
-            depth, j = 0, i + 1
-            while True:
-                if out[j] == "(":
-                    depth += 1
-                elif out[j] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            assert out[j + 1] == ";"
-            i = j + 2
-            continue
-        if out[i] == "," and i + 1 < len(out) and out[i + 1] == "GGML_TABLE_END":
-            i += 1
-            continue
-        res.append(out[i])
-        i += 1
-    return res
 
 
 def table_bytes(text: str) -> dict:
@@ -127,22 +111,37 @@ class QuantHeader(unittest.TestCase):
         self.assertEqual(len(got["ksigns64"]), 128 * 8)
         self.assertEqual(len(got["iq1s_grid_gpu"]), 2048 * 4)
 
-    @unittest.skipUnless(REFERENCE.exists(), "no reference header (third_party/strata-ggml)")
-    def test_every_table_matches_the_reference_byte_for_byte(self):
-        ours = table_bytes(HEADER.read_text(encoding="utf-8"))
-        ref = table_bytes(REFERENCE.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(ours), sorted(ref))
-        for name in ref:
-            self.assertEqual(ours[name], ref[name], name)
+    def test_every_table_matches_the_data_files(self):
+        got = table_bytes(HEADER.read_text(encoding="utf-8"))
+        for name, width, signed in GQT.TABLES:
+            self.assertEqual(got[name], GQT.table_bytes(name, width, signed), name)
+        self.assertEqual(GQT.check_properties(), [])
 
-    @unittest.skipUnless(REFERENCE.exists(), "no reference header (third_party/strata-ggml)")
-    def test_the_declarations_are_the_reference_token_for_token(self):
-        ours = items(HEADER.read_text(encoding="utf-8"))
-        ref = [("#", METAL_IQ1S[1]) if it == ("#", METAL_IQ1S[0]) else it for it in items(REFERENCE.read_text(encoding="utf-8"))]
-        self.assertIn(("#", METAL_IQ1S[1]), ref)
-        for k, (a, b) in enumerate(zip(ours, ref)):
-            self.assertEqual(a, b, "item %d: ours %r, reference %r (ours before: %r)" % (k, a, b, ours[max(0, k - 6):k]))
-        self.assertEqual(len(ours), len(ref))
+    def test_the_derived_table_forms_follow_their_rules(self):
+        got = table_bytes(HEADER.read_text(encoding="utf-8"))
+        ks = GQT.load("ksigns_iq2xs")[0]
+        want = b"".join(bytes(0xFF if (v >> j) & 1 else 0 for j in range(8)) for v in ks)
+        self.assertEqual(got["ksigns64"], want, "ksigns64: each sign byte spread to 8 bytes of 00 / ff")
+        gpu = bytearray()
+        for r in GQT.load("iq1s_grid"):   # values -1, 0, 1 stored as v + 1 in 4-bit fields: values 0-3 in the low nibbles of bytes 0-3, 4-7 in the high nibbles
+            gpu += bytes((r[k] + 1) | ((r[k + 4] + 1) << 4) for k in range(4))
+        self.assertEqual(got["iq1s_grid_gpu"], bytes(gpu), "iq1s_grid_gpu")
+
+    def test_every_struct_has_the_layout_of_the_format_spec(self):
+        by_name = {b[0]: b for b in GEN.BLOCKS if b[4] is not None}
+        self.assertEqual(sorted(by_name), sorted(SPEC_LAYOUT))
+        for name, (size, ranges) in SPEC_LAYOUT.items():
+            fields = by_name[name][4]
+            self.assertEqual(GEN.struct_bytes(fields), size, name)
+            got = [(f[1], GEN.struct_bytes(fields[:i]), GEN.struct_bytes(fields[:i + 1]) - GEN.struct_bytes(fields[:i])) for i, f in enumerate(fields)]
+            self.assertEqual(got, ranges, name)
+
+    def test_the_metal_branch_gets_iq1s_grid(self):
+        text = HEADER.read_text(encoding="utf-8").split(chr(10))
+        at = [i for i, ln in enumerate(text) if ln.startswith("GGML_TABLE_BEGIN(") and " iq1s_grid," in ln]
+        self.assertEqual(len(at), 1)
+        cond = [ln for ln in text[:at[0]] if ln.startswith("#if") or ln.startswith("#elif")][-1]
+        self.assertIn("GGML_COMMON_IMPL_METAL", cond)
 
     def test_the_static_asserts_hold_the_gguf_sizes(self):
         text = HEADER.read_text(encoding="utf-8")
