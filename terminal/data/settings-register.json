@@ -23289,6 +23289,52 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_KV_PREALLOC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 838,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 838,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 843,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 843,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "Opt-in (0.2.24, #6770; also --kv-prealloc): maps the global K/V of the whole context the card holds (at most --max-context) at start-up (CUDA, one slot, one card), so nothing grows while a request runs; the start refuses, with a message, if the mapping fails.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_KV_RAM_MB",
    "backends": [
     "cuda-hip"
@@ -23384,6 +23430,34 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic K/V: force the SSD tier for testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_KV_VMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 3101,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "Rollback (0.2.24, #6770): =0 takes the global K/V back to the earlier growth (new buffer, copy, free the old one: a card needs one old visit buffer extra, and it stopped 1.2 to 1.8 GB short of the planned context). Default on: with one slot on one CUDA card the K/V is an address range for max_ctx and physical memory is mapped as the context grows, no copy.",
    "retire_after": "",
    "retired_in": ""
   },

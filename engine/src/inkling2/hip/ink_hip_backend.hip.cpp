@@ -2233,6 +2233,12 @@ public:
                 if (!hip_ok(hipSetDevice(gpu0_id_), "hipSetDevice restore0 tbl", err)) return false;
             }
         }
+        {   // which expert codecs the layers have (the FP8 prompt-row MoE and the K-coalesced decode MoE run on the SF4 / MX8 layers only): one line, nothing else changes
+            int cg[4] = {0, 0, 0, 0}, cd[4] = {0, 0, 0, 0};
+            for (int il = 0; il < c_.n_phys; ++il) { ++cg[layer_gu_class_[il] & 3]; ++cd[layer_dn_class_[il] & 3]; }
+            std::fprintf(stderr, "[ink-hip] expert codec classes over %d layers: gate_up S_K %d / SF4 %d / MX8 %d / other (GGUF or mixed) %d; down S_K %d / SF4 %d / MX8 %d / other %d\n",
+                         (int)c_.n_phys, cg[0], cg[1], cg[2], cg[3], cd[0], cd[1], cd[2], cd[3]);
+        }
         if (ep2_active_) {
             std::fprintf(stderr,
                          "[ink-hip] Dual-GPU EP2 active: GPU%d (%s, %zu exp, %.2f GiB) + GPU%d (%s, %zu exp, %.2f GiB), RAM=%zu | split=%.2f p2p=%s\n",
@@ -6848,9 +6854,15 @@ public:
             k_vit_rope_2d<<<dim3(H, S), hd / 2, 0, stream_>>>(
                 reinterpret_cast<float*>(d_q.dev_ptr), reinterpret_cast<float*>(d_k.dev_ptr),
                 reinterpret_cast<const float*>(d_rc.dev_ptr), reinterpret_cast<const float*>(d_rs.dev_ptr), S, H, hd);
-            k_vit_full_attn<<<dim3(H, S), 64, 0, stream_>>>(
-                reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
-                reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H, hd);
+            if (hd == kVitTileHd) {
+                k_vit_full_attn_tiled<<<dim3(H, (S + kVitTileQ - 1) / kVitTileQ), 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
+                    reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H);
+            } else {
+                k_vit_full_attn<<<dim3(H, S), 64, 0, stream_>>>(
+                    reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
+                    reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H, hd);
+            }
             launch_bf16_opt(vit_bf16(p + ".self_attn.out_proj.weight"), reinterpret_cast<const float*>(d_ao.dev_ptr),
                             vit_f32(p + ".self_attn.out_proj.bias"), reinterpret_cast<float*>(d_proj.dev_ptr), S, D, D);
             k_vit_layerscale_res<<<(S * D + 255) / 256, 256, 0, stream_>>>(cur, reinterpret_cast<const float*>(d_proj.dev_ptr),
