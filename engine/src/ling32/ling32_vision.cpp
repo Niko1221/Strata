@@ -288,7 +288,7 @@ namespace {
 
 bool cpu_has_avx2_fma() {
 #ifdef L32V_X86
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)   // clang for Windows (the ROCm one) has no __cpu_model: use cpuid below
     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return ok;
 #else
@@ -297,7 +297,14 @@ bool cpu_has_avx2_fma() {
     const bool avx2 = (r[1] & (1 << 5)) != 0;
     __cpuid(r, 1);
     const bool fma = (r[2] & (1 << 12)) != 0, osxsave = (r[2] & (1 << 27)) != 0;
+#if defined(__clang__)
+    unsigned xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));   // clang-cl style: _xgetbv needs the xsave target feature
+    (void)xhi;
+    return avx2 && fma && osxsave && ((xlo & 6) == 6);
+#else
     return avx2 && fma && osxsave && ((_xgetbv(0) & 6) == 6);
+#endif
 #endif
 #else
     return false;
