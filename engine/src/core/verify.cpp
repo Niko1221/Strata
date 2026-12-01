@@ -792,6 +792,13 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
+        if ((int) v == cyc_loaded_) continue;
+        for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
+            for (auto& row : *tab)
+                for (auto& e : row)
+                    if (e) cudaGraphExecDestroy(e);
+    }
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -1044,6 +1051,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         (le_ < g.n_layers && hand_out_ == nullptr)) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
+    }
+    if (cyclic()) {
+        bool ok_c = !cyc_visits_.empty() && cyc_out_.size() == cyc_visits_.size();
+        for (size_t j = 0; ok_c && j < cyc_visits_.size(); ++j) {
+            const auto& v = cyc_visits_[j];
+            ok_c = !v.steps.empty() && (v.embed || hand_in_ != nullptr) && (v.head || cyc_out_[j] != nullptr);
+            for (const auto& s : v.steps) ok_c = ok_c && s.layer >= lb_ && s.layer < le_;
+        }
+        if (!ok_c) { err = "verify: the cyclic split's visits or their hand-off buffers are wrong"; return false; }
     }
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
@@ -1490,6 +1506,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
+void Verifier::cyc_select(int visit) {
+    if (visit == cyc_loaded_ || visit < 0 || visit >= (int) cyc_graphs_.size()) return;
+    CycGraphs& out = cyc_graphs_[(size_t) cyc_loaded_];
+    std::memcpy(out.exec, exec_, sizeof exec_);
+    std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
+    std::memcpy(out.launched, launched_, sizeof launched_);
+    std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    const CycGraphs& in = cyc_graphs_[(size_t) visit];
+    std::memcpy(exec_, in.exec, sizeof exec_);
+    std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
+    std::memcpy(launched_, in.launched, sizeof launched_);
+    std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    cyc_loaded_ = visit;
+}
+
+std::vector<strata::kernels::LoopStep> Verifier::cyc_owner_steps() const {
+    std::vector<strata::kernels::LoopStep> all;
+    for (const auto& v : cyc_visits_) all.insert(all.end(), v.steps.begin(), v.steps.end());
+    return all;
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -1677,13 +1714,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
-    if (lb_ > 0) {
+    const bool cyc = cyclic() && !batch_rec_;
+    const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+    if (cyc ? !cvis->embed : lb_ > 0) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
-        if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
+        // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
+        if (cyc && cvis->mprev_in == 1)
+            cudaMemcpyAsync(R_mprev_, R_, (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        else if (cyc && cvis->mprev_in == 2)
+            copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
@@ -1704,7 +1749,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     // execution schedule (0..n_layers-1 when loop adapter is off; expands core passes when on)
-    const auto loop_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const bool loop_on = loop_adapter().loaded();
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
@@ -3059,7 +3104,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
-        if (tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
+        // after it, as the prompt path does
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
+                             loop_adapter().cd_omega != 0.0f;
+        const bool tap_here = tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+                              loop_tap_pass(stp, loop_adapter());
+        auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
+            const int64_t nt = (int64_t) tap_layers_.size();
+#if defined(STRATA_HAVE_DFLASH2)
+            strata::kernels::df2_tap_rows(Rt(tb), tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N,
+                                          (int) HC, n, cs);
+#else
+            for (int t = tb; t < te; ++t)
+                hc_mean_streams(Rt(t), tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
+#endif
+        };
+        // the core's materialized checkpoints after this step's write (and LoopCD on the last pass)
+        auto loop_after = [&] {
+            if (stp.save_anchor_after) {
+                cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs);
+            }
+            if (stp.save_mprev_after) {
+                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                    cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
+                if (cd_here) loop_cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
+                cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs);
+            }
+            if (cd_here && tap_here) tap_materialized();
+        };
+        if (tap_here && !cd_here) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -3074,31 +3152,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
 #endif
         }
-        if (l == g.n_layers - 1 && pass == 0) {
+        // the model's final step: the head reads the materialized rows (a core ending at the last layer runs its
+        // checkpoints and LoopCD on them first)
+        if (cyc ? (cvis->head && sidx + 1 == loop_plan.size()) : (l == g.n_layers - 1 && sidx + 1 == loop_plan.size())) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
                 else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+                if (loop_on && stp.materialize_after) loop_after();
             }
         } else if (loop_on && stp.materialize_after) {
             if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
-            if (stp.save_anchor_after) {
-                cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cs);
-            }
-            if (stp.save_mprev_after) {
-                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
-                    cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, cs);
-                }
-                if (pass == loop_adapter().num_passes - 1 && loop_adapter().cd_omega != 0.0f) {
-                    loop_cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
-                }
-                cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cs);
-            }
+            loop_after();
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
@@ -3112,7 +3179,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(sidx, grp)) return false;
             if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
         }
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+    if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
+        float* hout = cyc_out_[(size_t) cyc_visit_];
+        copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
+        copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
+        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        if (cvis->mprev_out) copy_from_mapped(hout + (size_t) T * HB, R_mprev_, (int64_t) T * HC * N, cs);
+        return true;
+    }
+    if (!cyc && le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
@@ -3608,7 +3683,7 @@ bool Verifier::capture_commit(std::string& err) {
                 qsa_batched = true;
             }
         }
-        const auto commit_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        const auto commit_plan = cyclic() ? cyc_owner_steps() : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
@@ -3821,7 +3896,7 @@ bool Verifier::handoff_failed(std::string& err) const {
 }
 
 bool Verifier::chain_overlap() const {
-    return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
+    return next_ != nullptr && !cyclic() && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
 }
 
@@ -3939,6 +4014,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
+    // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
+    const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
+    cyc_entered_ = false;
+    if (hop >= 0) {
+        if (hop >= (int) cyc_hops_->size() || (*cyc_hops_)[(size_t) hop].ver != this) {
+            err = "verify: the cyclic split's itinerary does not start on this stage";
+            return false;
+        }
+        cyc_visit_ = (*cyc_hops_)[(size_t) hop].visit;
+        cyc_select(cyc_visit_);
+    }
+    const LoopVisit* cvis = hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
@@ -3966,7 +4053,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
-    const bool do_ple = ss.ple.ready() && ple_stage();
+    const bool do_ple = ss.ple.ready() && ple_stage() && (cvis == nullptr || cvis->ple);
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -4113,7 +4200,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const auto run_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const auto run_plan = cvis != nullptr ? cvis->steps : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const int64_t steps = (int64_t) run_plan.size() * G;
     if (ar_on() && !test_stall) {
         if (flag_raised) {
@@ -4327,7 +4414,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
+    if (cvis != nullptr && !cvis->head) {   // a cyclic visit before the last: the next hop reads its hand-off
+        if (cvis->owner_first) ++windows;
+        Verifier* nv = (*cyc_hops_)[(size_t) hop + 1].ver;
+        nv->cyc_hop_ = hop + 1;
+        nv->cyc_entered_ = true;
+        if (!nv->run(T, tokens, pos0, pool, user, out, err)) return false;
+        if (hop == 0 && tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
+        return true;
+    }
+    if (cvis == nullptr && le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
         if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
@@ -4436,9 +4532,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("window done\n");
     if (megakernel_stall_take()) {
         megakernel_off();
+        if (hop >= 0) {   // the replay is this hop's, not the itinerary's first
+            cyc_hop_ = hop;
+            cyc_entered_ = true;
+        }
         return run(T, tokens, pos0, pool, user, out, err);
     }
-    ++windows;
+    if (cvis == nullptr || cvis->owner_first) ++windows;
     progress_at("decode");
     progress_beat();
     return true;
@@ -4761,6 +4861,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
     if (slots.empty()) {
         err = "verify: init_slots needs at least one session";
+        return false;
+    }
+    if (cyclic()) {
+        err = "verify: batch windows do not run on a cyclic layer split";
         return false;
     }
     for (SessionState* x : slots) {

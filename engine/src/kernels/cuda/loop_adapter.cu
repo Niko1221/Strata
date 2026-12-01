@@ -1101,6 +1101,112 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
     return out;
 }
 
+bool loop_split_cyclic(const std::vector<int64_t>& stage_begin) {
+    const LoopAdapter& la = g_pub;
+    if (!la.loaded()) return false;
+    for (size_t i = 1; i < stage_begin.size(); ++i)
+        if (stage_begin[i] > la.core_start && stage_begin[i] < la.core_end) return true;
+    return false;
+}
+
+std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin) {
+    std::vector<LoopVisit> visits;
+    const LoopAdapter& la = g_pub;
+    if (!la.loaded() || stage_begin.empty() || stage_begin[0] != 0) return visits;
+    const int64_t I = std::max<int64_t>(qsa_interval, 1);
+    const int64_t A = la.core_start, B = la.core_end;
+    const int P = la.num_passes;
+    const int S = (int) stage_begin.size();
+    auto is_q = [&](int64_t l) { return (l % I) == (I - 1); };
+    auto owner_of = [&](int64_t l) {
+        int o = 0;
+        while (o + 1 < S && l >= stage_begin[(size_t) o + 1]) ++o;
+        return o;
+    };
+    auto stage_end = [&](int o) { return o + 1 < S ? stage_begin[(size_t) o + 1] : n_layers; };
+    auto F = [&](bool q, int64_t x) { return q ? x / I : x - x / I; };   // layers of the type in [0, x)
+    // per owner and type: the core layers it holds (h) and each one's rank (r)
+    std::vector<int64_t> rank((size_t) n_layers, 0), h_g((size_t) S, 0), h_q((size_t) S, 0);
+    for (int64_t l = A; l < B; ++l) {
+        const int o = owner_of(l);
+        rank[(size_t) l] = is_q(l) ? h_q[(size_t) o]++ : h_g[(size_t) o]++;
+    }
+    auto base_step = [&](int64_t l) {
+        LoopStep s;
+        s.layer = l;
+        s.pass = 0;
+        if (is_q(l)) s.qsa_slot = F(true, l);
+        else s.gdn_slot = F(false, l);
+        return s;
+    };
+    std::vector<LoopStep> order;
+    for (int64_t l = 0; l < B; ++l) order.push_back(base_step(l));
+    for (int p = 1; p < P; ++p)
+        for (int64_t l = A; l < B; ++l) {
+            const int o = owner_of(l);
+            const bool q = is_q(l);
+            LoopStep s;
+            s.layer = l;
+            s.pass = p;
+            s.core_step = (int) (l - A);
+            const int64_t slot = F(q, stage_end(o)) + (int64_t) (p - 1) * (q ? h_q[(size_t) o] : h_g[(size_t) o]) + rank[(size_t) l];
+            if (q) s.qsa_slot = slot;
+            else s.gdn_slot = slot;
+            s.run_workspace_entry = l == A;
+            s.run_cross_pass_mixer = true;
+            order.push_back(s);
+        }
+    for (int64_t l = B; l < n_layers; ++l) order.push_back(base_step(l));
+    // the anchor is the core's materialized input on pass 0, kept by the core's first owner
+    if (A > 0 && owner_of(A - 1) == owner_of(A)) order[(size_t) A - 1].save_anchor_after = true;
+    else order[(size_t) A].save_anchor_before = true;
+    for (LoopStep& s : order)
+        if (s.layer == B - 1) s.save_mprev_after = true;   // every pass: the next pass's m_prev, and LoopCD on the last
+    // coalesce consecutive steps of one owner
+    for (const LoopStep& s : order) {
+        const int o = owner_of(s.layer);
+        if (visits.empty() || visits.back().owner != o) {
+            visits.emplace_back();
+            visits.back().owner = o;
+        }
+        visits.back().steps.push_back(s);
+    }
+    const int last_core_owner = owner_of(B - 1);
+    std::vector<bool> seen((size_t) S, false);
+    for (size_t j = 0; j < visits.size(); ++j) {
+        LoopVisit& v = visits[j];
+        v.embed = j == 0;
+        v.head = j + 1 == visits.size();
+        v.owner_first = !seen[(size_t) v.owner];
+        seen[(size_t) v.owner] = true;
+        const LoopStep& first = v.steps.front();
+        if (first.pass >= 1) {
+            if (first.run_workspace_entry) v.mprev_in = 1;
+            else if (v.owner != last_core_owner) {
+                v.mprev_in = 2;
+                visits[j - 1].mprev_out = true;
+            }
+        }
+        for (const LoopStep& s : v.steps) v.ple = v.ple || (s.layer == 1 && s.pass == 0);
+        for (size_t i = 0; i < v.steps.size(); ++i) {
+            LoopStep& cur = v.steps[i];
+            const bool next_needs_r = i + 1 < v.steps.size() &&
+                                      (v.steps[i + 1].run_workspace_entry || v.steps[i + 1].run_cross_pass_mixer ||
+                                       v.steps[i + 1].save_anchor_before);
+            const bool exit = i + 1 == v.steps.size() && !v.head;
+            cur.materialize_after = (cur.layer == n_layers - 1 && cur.pass == 0) || exit || cur.save_anchor_after ||
+                                    cur.save_mprev_after || next_needs_r;
+            cur.pending_before = i > 0 && !v.steps[i - 1].materialize_after;
+        }
+    }
+    std::fill(seen.begin(), seen.end(), false);
+    for (size_t j = visits.size(); j-- > 0;) {
+        visits[j].owner_last = !seen[(size_t) visits[j].owner];
+        seen[(size_t) visits[j].owner] = true;
+    }
+    return visits;
+}
+
 void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out, int pass_idx, int n_tok,
                           void* stream) {
     const LoopAdapter& la = g_pub;

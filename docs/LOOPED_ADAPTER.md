@@ -2,7 +2,7 @@
 
 Opt-in support for running **Looped `Qwen3.8-Flash-Next` (125B-A6B MoE + 51.2B PLE N-gram, `qwen4_exp`)** adapters directly inside Strata's RAM-offloaded CUDA engine.
 
-When `--loop-adapter` is omitted, Strata executes the exact stock 48-layer forward path with zero overhead.
+When `--loop-adapter` is omitted, Strata runs the stock 48-layer forward path.
 
 ## CLI Options
 
@@ -20,7 +20,8 @@ When `--loop-adapter` is omitted, Strata executes the exact stock 48-layer forwa
   - Pre-folded per-pass LoRAs on all core projections (GDN `qkv/z/a/b/out`, QSA `q/k/v/o`, MoE router `gate`, shared expert `gate/up/down`) plus coda LoRAs on layers `32..39`.
   - Adapter VRAM footprint: `~268 MiB` FP32 for `T = 2`.
 - **Both paths covered:** chunked prompt prefill (`Prefill`, cuBLAS-accelerated LoRA/Mixer/WorkspaceEntry GEMMs) and CUDA-graph decode (`Verifier`).
-- **Full Strata stack compatibility:** works seamlessly with Strata's 8-channel resident RAM expert arena, `--ple-io ram|direct`, `--expert-cache auto`, `--kv int8`, `DFlash2` speculative drafting (`--draft dflash2 --spec 4`), and multi-GPU `--layer-split auto` (automatically keeps the recurrent core `[core_start, core_end)` intact on a single GPU stage with zero cross-GPU pass ping-pong).
+- **Cyclic multi-GPU splits:** with `--layer-split`, a cut may land anywhere, including inside the recurrent core `(core_start, core_end)`. The core's extra passes then hop between GPUs: each decode window and each prompt chunk visits the stages in turn, and only the stages that own core layers are visited again on each extra pass. The rows (plus the `m_prev` checkpoint the next pass needs) cross over pinned host memory. Every pass keeps its own isolated GDN/QSA state, so a GPU never reads another pass's memory. `--layer-split auto` knows the core layers cost `T` times a plain layer and places the cut to balance that, e.g. `K=25` on two equal RTX 3090s with `T=2`.
+- **Full Strata stack compatibility:** works seamlessly with Strata's 8-channel resident RAM expert arena, `--ple-io ram|direct`, `--expert-cache auto`, `--kv int8`, `DFlash2` speculative drafting (`--draft dflash2 --spec 4`), and multi-GPU `--layer-split` (manual cuts and `auto`, with cuts inside or outside the core; measured on 2 GPUs).
 
 ## Example (Single GPU + RAM Expert Arena + DFlash2)
 
@@ -48,7 +49,28 @@ STRATA_HC_Q8=1 STRATA_ROUTE_TAIL_SKIP=0 STRATA_NO_LARGEPAGES=1 \
   --max-new 512
 ```
 
-For multi-GPU OpenAI-compatible serving (`--serve` / `serve.server`), add `--gpu 0,1 --layer-split auto` (for 2–4 GPUs, Strata automatically places cuts outside `(core_start, core_end)`, e.g., `K=16` or `K=32` on 2 GPUs, `K=16,32` on 3 GPUs).
+## Multi-GPU (cyclic layer split)
+
+For multi-GPU OpenAI-compatible serving (`--serve` / `serve.server`), list the GPUs and let the split balance the recurrent core:
+
+```bash
+  --gpu 0,2 --layer-split auto
+```
+
+Any free GPUs can be listed (`--gpu 0,1`, `--gpu 0,2`, ...). With `--loop-adapter` active, `auto` weighs the core layers `[core_start, core_end)` by `T` and cuts where the per-decode-window time balances. On two equal cards that is near the middle of the core: `K=25` on two RTX 3090s with `T=2`. A manual `--layer-split K` is accepted too, including values inside the core. The itinerary is built for 3 and 4 GPUs as well, but only 2 GPUs have been measured. When free VRAM is short, `auto` first shares the layers by free memory and skips this search.
+
+With `--loop-adapter`, `--batch` stops at start and `--pipeline-windows` is turned off, wherever the cut is. A cut inside the core also cannot be used with `--split-device 0` (stops at start with a message) or `STRATA_SPLIT_OVERLAP` (turned off).
+
+Measured on 2× RTX 3090 (GPU 0 and 2), IQ4_XS + RAM expert arena + DFlash2, `--loop-passes 2`, a 17.3K-token prompt, 512 new tokens:
+
+| Setup | Prompt (tok/s) | Decode (tok/s) |
+|---|---|---|
+| One GPU | 2125-2155 | 79-80 |
+| `--layer-split 32` (core on one card, previous build) | 1936-1941 | 87-92 |
+| `--layer-split 24` (cyclic) | 2089-2125 | 98-101 |
+| `--layer-split auto` (picked `K=25`, cyclic) | 2128-2149 | 98-100 |
+
+Decode gains about a quarter over one card. Prompt reading is at one card's speed: an earlier stage can start chunk c+1 while the last stage finishes chunk c, but the core's repeated visits on each GPU still make the stages mostly take turns.
 
 ## Credits
 

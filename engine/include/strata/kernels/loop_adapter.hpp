@@ -122,6 +122,38 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
 /// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
 std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi);
 
+/// One visit of a cyclic layer split: a run of consecutive steps of the whole model's looped order that one physical
+/// stage executes before the residual moves to another stage.  The global order is [0, core_end) on pass 0, then
+/// [core_start, core_end) on every pass 1..T-1, then the coda [core_end, n_layers) on pass 0.
+struct LoopVisit {
+    int owner = 0;                  ///< physical stage index (the owner of every step's layer)
+    std::vector<LoopStep> steps;    ///< state ordinals are the owner's (its session carve: base range, then extras)
+    bool embed = false;             ///< the first visit: embeds the tokens (no hand-in)
+    bool head = false;              ///< the final visit: runs the head (no hand-out)
+    int mprev_in = 0;               ///< 0: none; 1: m_prev is the handed-in residual (the wrap); 2: relayed beside it
+    bool mprev_out = false;         ///< the next visit takes m_prev relayed (mprev_in == 2)
+    bool owner_first = false;       ///< the owner's first visit of a window / chunk
+    bool owner_last = false;        ///< the owner's last visit of a window / chunk
+    bool ple = false;               ///< holds layer 1 on pass 0 (the PLE block)
+};
+
+/// True when the adapter is loaded and a stage boundary in `stage_begin` (the first layer of each stage, [0] == 0)
+/// lies strictly inside the recurrent core: the stages then run a cyclic itinerary (build_loop_itinerary).
+bool loop_split_cyclic(const std::vector<int64_t>& stage_begin);
+
+/// The cyclic itinerary of a layer split (empty when unloaded).  Visits are in execution order; each physical stage
+/// owns several.  Pass-0 steps use the whole-model state ordinals; a pass p >= 1 step on a stage [u, v) uses
+/// F(v) + (p - 1) * h + r, where F counts the layers of its type before v, h is the stage's core layers of that type
+/// and r the layer's rank among them - the order session_init carves the stage's extra slots in.
+std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin);
+
+/// Does a step's output feed a DFlash2 tap?  Outside the core only pass 0 runs; inside it the last pass is final.
+inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la) {
+    if (!la.loaded()) return true;
+    const bool core = s.layer >= la.core_start && s.layer < la.core_end;
+    return core ? s.pass == la.num_passes - 1 : s.pass == 0;
+}
+
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).
 void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out, int pass_idx, int n_tok,
