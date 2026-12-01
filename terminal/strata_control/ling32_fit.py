@@ -47,6 +47,8 @@ ACT_EXTRA_BYTES = 1200 * 1024         # per token of a chunk, besides the float 
 ACT_FIXED_MIB = 64
 RAM_HEADROOM_GIB = 6                  # left to the system when no --ram-budget-gib is given
 IGPU_RAM_FLOOR_GIB = 8                # a Windows iGPU (Strix Halo, measured by L32-HIP): 8 GiB of free system RAM is a hard floor, and a sensible default for any Windows iGPU
+IGPU_CAP_RESERVE_GIB = 4.0            # of the probed cap the engine keeps for itself (trunk, latent cache, chunk buffers; hipMalloc blocks instead of failing when the pool is full)
+IGPU_RAM_TIER_EXTRA_GIB = 1.5         # the engine's host side on top of the 8 GiB floor: the RAM-tier budget is the available RAM less 9.5 GiB (L32-HIP, ling32_main.cpp)
 HOST_FIXED_MIB = 1536                 # process, CUDA context, the manifest, pinned staging, pointer tables
 NVME_DEFAULT_RAM_GIB = 16             # --tier nvme without --ram-budget-gib
 DYN_TARGET_MIB = 4096                 # the LRU pool of the card (a bigger pool beat a bigger static prefix)
@@ -259,10 +261,10 @@ def vision_encoder(vram_gib: float | None, *, unified: bool = False, pool_gib: f
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
          turbo_ssd: bool = False, ctx: int | None = None, chunk: int | None = None, prefetch: bool = True, vision: bool = False, vision_device: str = "auto",
          gpu_cap_gib: float | None = None, ram_floor_gib: float | None = None) -> dict:
-    """The tier plan for a PC.  `gpu_cap_gib` (a Windows iGPU such as Strix Halo, L32-HIP's measurements): the most one process can allocate for the GPU in all, probed by the engine at its start
-    (about 63 GiB on a 96 GiB carve-out; what DXGI and hipMemGetInfo say is wrong), device memory and pinned host memory drawing from the SAME cap: the card is then `min(vram_gib, cap)`,
-    the system keeps `ram_floor_gib` (8 by default with a cap) of free RAM, and a plan whose card part + pinned part + ring is more than the cap says so.  The launcher cannot probe the cap
-    (the engine does), so nothing passes it yet: this is the rule, pinned by L32-HIP's example, for the engine's `--plan` output to be compared with.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
+    """The tier plan for a PC.  `gpu_cap_gib` (a Windows iGPU such as Strix Halo, L32-HIP's measurements; `probe_cap(engine)` gets it: `strata-ling32 --probe-cap`): the most one process can
+    allocate for the GPU in all (about 63 GiB on a 96 GiB carve-out; what DXGI and hipMemGetInfo say is wrong).  The rule of the engine's `--tier auto` on such a GPU: the card budget is
+    `min(free, cap - 4 GiB)` (the engine keeps 4 GiB), the RAM tier is the available RAM less 8 GiB (the floor, `ram_floor_gib`) less 1.5 GiB, and the RAM tier is NOT counted against the
+    cap (the engine registers ordinary pages with hipHostRegister; only the ring / staging, about 1 GiB, is hipHostMalloc and counts with the card).  Budgets the person gave win.  `vram_gib` is the card's free memory in GiB (None: no card); `ram_gib` the available RAM in GiB; with `unified` True `ram_gib` is the one
     pool (what the GPU can map) and `vram_gib` is ignored.  `tier` is the person's word: auto, A, B, C (or the engine's vram / hybrid / nvme).  Returns plan_tier()'s dict plus
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
@@ -271,7 +273,7 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     engine_tier = TIER_FLAG.get(tier, tier)
     if engine_tier not in ("auto", "vram", "hybrid", "nvme"):
         raise ValueError(f"tier must be auto, A, B or C (got {tier!r})")
-    if unified:
+    if unified and not gpu_cap_gib:
         pool = float(ram_gib)
         ch = chunk or chunk_for(None, True)
         card_gib = max(0.0, pool - UMA_RESERVE_GIB)
@@ -284,15 +286,18 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
             got["notes"].append("one memory pool: the part of the file that does not fit it is read from the SSD")
     else:
         ch = chunk or chunk_for(vram_gib)
+        ram_hw = float(ram_gib)
         if gpu_cap_gib:
-            vram_gib = min(float(vram_gib) if vram_gib else float(gpu_cap_gib), float(gpu_cap_gib))
-        headroom = int(((ram_floor_gib if ram_floor_gib is not None else IGPU_RAM_FLOOR_GIB) if gpu_cap_gib else RAM_HEADROOM_GIB) * GIB)
-        got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_gib * GIB), tier=engine_tier, ram_headroom=headroom, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
+            # the engine hands plan_tier these as HARDWARE (its own 600 MiB margin and 6 GiB headroom come on top): card = min(free, cap - 4 GiB), RAM = available - 8 GiB floor - 1.5 GiB
+            free = float(vram_gib) if vram_gib else float(gpu_cap_gib)
+            vram_gib = max(0.0, min(free, float(gpu_cap_gib) - IGPU_CAP_RESERVE_GIB))
+            ram_hw = max(0.0, ram_hw - (ram_floor_gib if ram_floor_gib is not None else IGPU_RAM_FLOOR_GIB) - IGPU_RAM_TIER_EXTRA_GIB)
+        got = plan_tier(int((vram_gib or 0.0) * GIB), int(ram_hw * GIB), tier=engine_tier, vram_budget=int(vram_budget_gib * GIB), ram_budget=int(ram_budget_gib * GIB),
                         turbo_ssd=turbo_ssd, ctx=n, chunk=ch, prefetch=prefetch, vision_vram=ev, vision_host=eh)
     if gpu_cap_gib and not unified and got["ok"] and got["mode"] != "A":
-        shared = got["vram_total_planned"] + got["ram_prefix_bytes"] + got["ring_bytes"]       # pinned host memory is counted by the same cap as device memory
-        if shared > gpu_cap_gib * GIB:
-            got["notes"].append(f"device memory and pinned host memory draw from one cap of {gpu_cap_gib:g} GiB on this GPU: the plan needs {shared / GIB:.1f} GiB of it; lower --ram-budget-gib")
+        counted = got["vram_total_planned"] + got["ring_bytes"]                                # the card part and the ring / staging count against the cap; the RAM tier does not
+        if counted > (gpu_cap_gib - IGPU_CAP_RESERVE_GIB) * GIB:
+            got["notes"].append(f"the card part and the ring need {counted / GIB:.1f} GiB of the {gpu_cap_gib:g} GiB this GPU can allocate (the engine keeps {IGPU_CAP_RESERVE_GIB:g} GiB); lower --vram-budget-gib")
     got["gpu_cap_gib"] = gpu_cap_gib
     got["tier"] = got["mode"] if got["ok"] else None            # an impossible choice (--tier A on a small card) has no tier: the error says why
     got["unified"] = bool(unified)
@@ -339,18 +344,47 @@ TURBO_SSD_NOTE = ("--turbo-ssd: faster, may change answers. In tier C the engine
                   "weight, so the same prompt can give a different reply than without it. Off unless you ask.")
 
 
+def parse_probe_cap(text: str) -> dict:
+    """`gpu_alloc_cap_gib=63.0 runtime_total_gib=107.9` (the one line of `strata-ling32 --probe-cap`) -> {"gpu_alloc_cap_gib": 63.0, "runtime_total_gib": 107.9}; {} when there is none."""
+    out: dict = {}
+    for line in str(text or "").splitlines():
+        for tok in line.split():
+            key, eq, value = tok.partition("=")
+            if eq and key in ("gpu_alloc_cap_gib", "runtime_total_gib"):
+                try:
+                    out[key] = float(value)
+                except ValueError:
+                    pass
+    return out if "gpu_alloc_cap_gib" in out else {}
+
+
+def probe_cap(exe, timeout: float = 120.0) -> float | None:
+    """The most this process can allocate for the GPU, in GiB: `exe --probe-cap` (no model, a few seconds: it allocates 1 GiB pieces until the driver refuses and frees them).  None when the
+    engine cannot be asked (an older one has no such flag, it fails, or it is not there).  On a discrete card the number is close to the card's size."""
+    import subprocess
+    if not exe:
+        return None
+    try:
+        done = subprocess.run([str(exe), "--probe-cap"], capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    got = parse_probe_cap(done.stdout) if done.returncode == 0 else {}
+    return got.get("gpu_alloc_cap_gib")
+
+
 def disk_gb(vision: bool = True) -> float:
     """Disk the download takes: the one file, and the Vision shard when wanted."""
     return round(FILE_GB + (VISION_GB if vision else 0.0), 2)
 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, disk_free_gb: float | None = None, ssd_gbps: float | None = None, tier: str = "auto",
-           vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = True, vision_device: str = "auto", backend: str = "cuda") -> dict:
+           vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0, turbo_ssd: bool = False, ctx: int | None = None, vision: bool = True, vision_device: str = "auto", backend: str = "cuda",
+           gpu_cap_gib: float | None = None) -> dict:
     """What the launcher shows for a PC: the plan, the speed class, the engine flags the choices need and the warnings (never a refusal).  `vision` (on by default, like the download
     set): the picture encoder's memory is in the plan (GPU encoder: 829 MiB of weights + activations on a card of 24 GiB or more; CPU encoder: about 1 GiB of host memory) and the
     Vision shard is in the disk need.  Returns {"plan", "tier", "speed", "args", "warnings", "fits", "download_gb"}."""
     p = plan(vram_gib, ram_gib, unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, vision=vision,
-             vision_device=vision_device)
+             vision_device=vision_device, gpu_cap_gib=gpu_cap_gib)
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])

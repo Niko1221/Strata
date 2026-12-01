@@ -10689,11 +10689,11 @@ def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | Non
         return None
 
 
-def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto") -> tuple[list, dict]:
+def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None) -> tuple[list, dict]:
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
@@ -10784,6 +10784,14 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     else:
         engine_program = Path(eng) / ling32_family.EXE
         ok(f"engine: {engine_program}")
+        if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
+            cap = ling32_fit.probe_cap(engine_program)
+            if cap:
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap)
+                p = adv["plan"]
+                ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
+                for w in adv["warnings"]:
+                    warn(w)
 
     step(5, f"downloading {fam['title']} {model}")
     paths = {local_native.name: local_native} if local_native is not None else {n: ling32_fetch(a, n, folder, own) for n in files}

@@ -216,17 +216,48 @@ def test_igpu_example_of_l32_hip_is_reproduced():
     assert a["vram_budget"] == 54 * GIB and a["ram_budget"] == 4 * GIB and a["notes"] == []
 
 
+def test_igpu_auto_plan_equals_the_engines_on_the_strix():
+    # L32-HIP, f-ling32-hip 7f6ed103f, Strix Halo (96 GiB carve-out, cap probed 63.0 GiB, 27.3 GiB of Windows RAM available), chunk 1024, ctx 2400, --tier auto:
+    # card budget 59.0 (= cap - 4), RAM tier 17.8 (= available - 9.5), plan = tier C, 297 ranks on the card (46.66 GiB) + 710 slots (4.0 GiB), 60 ranks in RAM (8.96 GiB), ring 177, SSD 21.2 GiB, fixed 6.28
+    a = F.plan(None, 27.3, unified=True, gpu_cap_gib=63, ctx=2400, chunk=1024)
+    assert a["tier"] == "C" and a["vram_ranks"] == 297 and a["dyn_slots"] == 710 and a["ram_ranks"] == 60 and a["ring_slots"] == 177
+    assert abs(a["vram_prefix_bytes"] / GIB - 46.66) < 0.01 and abs(a["dyn_bytes"] / GIB - 4.0) < 0.05 and abs(a["ram_prefix_bytes"] / GIB - 8.96) < 0.01
+    assert abs(a["ssd_bytes"] / GIB - 21.2) < 0.05 and abs(a["vram_fixed"] / GIB - 6.28) < 0.01
+    assert a["notes"] == [] and a["gpu_cap_gib"] == 63         # the RAM tier is registered pages: not counted against the cap, so no overrun note
+
+
 def test_igpu_cap_replaces_the_carve_out_and_the_ram_floor_is_8_gib():
-    auto = F.plan(96, 31.6, gpu_cap_gib=63, chunk=256, ctx=8192)            # what DXGI says (96) is wrong: the card is the cap
-    assert auto["gpu_cap_gib"] == 63 and auto["vram_budget"] < 63 * GIB
-    assert abs(auto["ram_budget"] / GIB - (31.6 - 8)) < 0.01                 # not the 6 GiB of the discrete-card rule
-    assert F.plan(96, 31.6, chunk=256, ctx=8192)["ram_budget"] / GIB == pytest.approx(31.6 - 6, abs=0.01)
-    # pinned host memory counts against the same cap: the plan says so instead of promising more than the GPU can allocate
-    assert any("one cap of 63 GiB" in n for n in auto["notes"])
-    # a cap above the carve-out changes nothing (min), and a plan inside the cap has no note
-    assert F.plan(24, 64, gpu_cap_gib=63, chunk=256, ctx=8192)["vram_budget"] == F.plan(24, 64, chunk=256, ctx=8192)["vram_budget"]
-    fits = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=54, ram_budget_gib=4, chunk=256, ctx=8192)
-    assert fits["notes"] == []
+    # the carve-out (96) is not the card: the cap less 4 GiB is; the RAM tier is the available RAM less the 8 GiB floor and 1.5 GiB (a discrete card: less 6 GiB)
+    a = F.plan(96, 31.6, gpu_cap_gib=63, ctx=2400, chunk=1024)
+    discrete = F.plan(96, 31.6, ctx=2400, chunk=1024)
+    assert a["vram_budget"] < 63 * GIB - 4 * GIB and discrete["vram_budget"] > 95 * GIB - 1 * GIB * 0
+    assert a["ram_budget"] < discrete["ram_budget"] - 3 * GIB                 # 9.5 GiB held back against 6
+    # a floor of the person's own
+    assert F.plan(96, 31.6, gpu_cap_gib=63, ram_floor_gib=12, ctx=2400, chunk=1024)["ram_budget"] < a["ram_budget"]
+    # a cap above the card changes nothing for the card part (min), explicit budgets win
+    big = F.plan(24, 64, gpu_cap_gib=200, ctx=8192, chunk=256)
+    assert big["vram_budget"] == F.plan(24, 64, ctx=8192, chunk=256)["vram_budget"]
+    own = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=54, ram_budget_gib=4, ctx=8192, chunk=256, tier="C")      # the earlier example: 54 GiB / 4 GiB
+    assert own["vram_budget"] == 54 * GIB and own["ram_budget"] == 4 * GIB and own["dyn_slots"] == 710 and own["ring_slots"] == 88 and abs(own["vram_ranks"] - 277) <= 2
+    # the card part and the ring must fit the cap less 4 GiB: a person's budget above it says so
+    over = F.plan(96, 31.6, gpu_cap_gib=63, vram_budget_gib=62, ram_budget_gib=4, ctx=8192, chunk=256, tier="C")
+    assert any("can allocate" in n for n in over["notes"])
+
+
+def test_probe_cap_line_and_the_engine_call():
+    assert F.parse_probe_cap("gpu_alloc_cap_gib=63.0 runtime_total_gib=107.9\n") == {"gpu_alloc_cap_gib": 63.0, "runtime_total_gib": 107.9}
+    assert F.parse_probe_cap("") == {} and F.parse_probe_cap("runtime_total_gib=1") == {} and F.parse_probe_cap("gpu_alloc_cap_gib=oops") == {}
+    import subprocess
+    from unittest import mock
+    done = mock.Mock(stdout="gpu_alloc_cap_gib=62.0 runtime_total_gib=107.9\n", returncode=0)
+    with mock.patch.object(subprocess, "run", return_value=done) as run:
+        assert F.probe_cap("/x/strata-ling32") == 62.0
+    assert run.call_args[0][0] == ["/x/strata-ling32", "--probe-cap"]
+    with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout="strata-ling32: unknown option --probe-cap", returncode=2)):
+        assert F.probe_cap("/x/strata-ling32") is None                         # an engine before the flag: no cap, the launcher plans as before
+    with mock.patch.object(subprocess, "run", side_effect=OSError):
+        assert F.probe_cap("/x/strata-ling32") is None
+    assert F.probe_cap(None) is None
 
 
 # ---- the prefill chunk (f-ling32-int 2b47393e1: the engine picks 4096 from 70 GiB, 2048 from 30 GiB, else 1024, when it gets no --chunk) ----

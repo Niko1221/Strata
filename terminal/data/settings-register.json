@@ -58552,6 +58552,18 @@
     "terminal/setup.py": "\"--vision-device\"",
     "terminal/strata_control/ling32_family.py": "VISION_DEVICES"
    }
+  },
+  {
+   "name": "--probe-cap",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on (Windows integrated GPU only)",
+   "note": "asked once by setup on a Windows integrated GPU (Strix Halo): the engine allocates 1 GiB pieces until the driver refuses and frees them (a few seconds); the answer, gpu_alloc_cap_gib, is the cap the plan follows (card budget = min(free, cap - 4 GiB), RAM tier = available RAM - 9.5 GiB)",
+   "where": {
+    "terminal/strata_control/ling32_fit.py": "\"--probe-cap\"",
+    "terminal/setup.py": "probe_cap("
+   }
   }
  ]
 }

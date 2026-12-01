@@ -168,6 +168,7 @@ class Install(unittest.TestCase):
             mine.write_bytes(b"STRATA\x00\x01" + b"\x00" * 100)
             if kw.pop("vision_beside", False):
                 (root / ling32_family.VISION_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
+            igpu_cap = kw.pop("igpu_cap", None)                      # a Windows integrated GPU whose engine answers --probe-cap with this many GiB
             written = {}
             says = []
             gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
@@ -175,14 +176,16 @@ class Install(unittest.TestCase):
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
             eng.mkdir()
+            if igpu_cap:
+                (eng / ling32_family.EXE).write_bytes(b"exe")
             tok = root / "data" / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
                            pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
                            engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-ling32", run_tag=lambda a, family, fam, model: fam["tag"] + model,
-                           ling32_tokenizer_dir=lambda *x, **y: tok, hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
-            with mock.patch.multiple(setup, **patches):
+                           ling32_tokenizer_dir=lambda *x, **y: tok, hy4_pc=(lambda g, r: (None, float(r), True)) if igpu_cap else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [], WIN=bool(igpu_cap))
+            with mock.patch.multiple(setup, **patches), mock.patch.object(ling32_fit, "probe_cap", return_value=igpu_cap):
                 rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, False, [], None, False, 8080, kw.get("ram", 64), None)
             return rc, written, says, mine
 
@@ -233,6 +236,19 @@ class Install(unittest.TestCase):
     def test_the_plan_names_the_encoder_by_the_card(self):
         _, w, says, _ = self.run_install(vision_beside=True, vram_gb=16.0, ram=64)
         self.assertTrue(any("pictures on" in s and "processor" in s for s in says))      # under 24 GB the picture reader runs on the processor
+
+    def test_a_windows_igpu_plans_with_the_cap_the_engine_probes(self):
+        rc, w, says, _ = self.run_install(igpu_cap=63.0, ram=27.3, context=2400)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(s.startswith("ok Windows integrated GPU: a process can allocate 63.0 GiB") and "tier C" in s for s in says))
+        args = w["cfg"]["args"]
+        self.assertEqual(args[args.index("--chunk") + 1], "1024")
+        self.assertNotIn("--map-experts", args)                                 # the plan is tier C: the file is not mapped whole
+
+    def test_an_engine_without_the_probe_plans_as_before(self):
+        rc, w, says, _ = self.run_install(igpu_cap=None, ram=64)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any("Windows integrated GPU" in s for s in says))
 
     def test_a_card_that_cannot_hold_it_is_told_not_refused(self):
         rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
