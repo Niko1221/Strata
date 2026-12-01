@@ -301,6 +301,7 @@ TierRequestOpts make_request(const RunOpts& o) {
     rq.prefetch_width = o.prefetch_width;
     rq.io_qd = o.io_qd;
     rq.pool = o.tier_pool;
+    if (!o.mtp_file.empty()) { std::error_code ec; const auto sz = std::filesystem::file_size(o.mtp_file, ec); if (!ec) rq.mtp_bytes = static_cast<uint64_t>(sz); }
     return rq;
 }
 
@@ -341,7 +342,7 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.lookahead_k = plan.mode == TierMode::A ? 0 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
         if (o.prefetch_width < 0) plan.prefetch_width = 4;
-        if (o.force_dyn >= 0) plan.dyn_slots = o.force_dyn;
+        if (o.force_dyn >= 0) { plan.dyn_slots = o.force_dyn; plan.dyn_big = 0; plan.slot_small = 0; }
         else if (plan.dyn_slots < 24) plan.dyn_slots = 24;
         plan.slot_bytes = rt.max_slab;
         plan.dyn_bytes = static_cast<uint64_t>(plan.dyn_slots) * rt.max_slab;

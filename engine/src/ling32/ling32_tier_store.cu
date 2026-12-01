@@ -53,6 +53,9 @@ struct ExpertStore::Impl {
     bool host_registered = false;    // Windows HIP: VirtualAlloc + cudaHostRegister instead of cudaHostAlloc
     size_t host_bytes = 0;
     uint8_t* dynb = nullptr;
+    uint8_t* dynb_big = nullptr;     // the big size class (max_slab slots), after the small ones in the dyn[] index space
+    int n_small = 0;                 // dyn[0, n_small): slots of slot_small bytes; dyn[n_small, size): slots of slot_bytes (n_small == dyn.size(): one size)
+    uint64_t slot_small = 0;
     uint8_t* ringb = nullptr;        // pinned
     const uint8_t** d_tab = nullptr; // device table [n_gi]
     std::vector<const uint8_t**> h_tab;   // pinned, one [E] window per pass
@@ -210,8 +213,15 @@ struct ExpertStore::Impl {
         if (vp && !cu(cudaMalloc(reinterpret_cast<void**>(&vram), vp), "cudaMalloc (hot prefix)", err)) return false;
         gpu_alloc += vp;
         if (plan.dyn_slots > 0) {
-            if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb), static_cast<size_t>(plan.dyn_slots) * slot_bytes), "cudaMalloc (dynamic slots)", err)) return false;
-            gpu_alloc += static_cast<uint64_t>(plan.dyn_slots) * slot_bytes;
+            const int nbig = plan.dyn_big > 0 && plan.dyn_big < plan.dyn_slots && plan.slot_small > 0 ? plan.dyn_big : 0;
+            n_small = plan.dyn_slots - nbig;
+            slot_small = nbig ? plan.slot_small : slot_bytes;
+            if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb), static_cast<size_t>(n_small) * slot_small), "cudaMalloc (dynamic slots)", err)) return false;
+            gpu_alloc += static_cast<uint64_t>(n_small) * slot_small;
+            if (nbig) {
+                if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb_big), static_cast<size_t>(nbig) * slot_bytes), "cudaMalloc (big dynamic slots)", err)) return false;
+                gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
+            }
             dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
             for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
         }
@@ -329,22 +339,26 @@ struct ExpertStore::Impl {
             for (int e = 0; e < E; ++e) order[static_cast<size_t>(l)][static_cast<size_t>(e)] = e;
             std::sort(order[static_cast<size_t>(l)].begin(), order[static_cast<size_t>(l)].end(), [&](int a, int b) { return ed[static_cast<size_t>(l * E + a)].off < ed[static_cast<size_t>(l * E + b)].off; });
         }
-        std::vector<int> pick;   // gi in decreasing value
-        for (int r = 0; r < E && pick.size() < dyn.size(); ++r)
-            for (int l = 0; l < n_moe_l && pick.size() < dyn.size(); ++l) {
+        const size_t n_big_slots = dyn.size() - static_cast<size_t>(n_small);
+        std::vector<int> pick, pick_big;   // gi in decreasing value: the small size class, the big one
+        for (int r = 0; r < E && (pick.size() < static_cast<size_t>(n_small) || pick_big.size() < n_big_slots); ++r)
+            for (int l = 0; l < n_moe_l; ++l) {
                 const int gi = l * E + order[static_cast<size_t>(l)][static_cast<size_t>(r)];
                 const ExpertDesc& d = ed[static_cast<size_t>(gi)];
-                if (d.off >= vp && d.off + d.body_bytes <= vp + rp) pick.push_back(gi);
+                if (!(d.off >= vp && d.off + d.body_bytes <= vp + rp)) continue;
+                if (is_big(d.body_bytes)) { if (pick_big.size() < n_big_slots) pick_big.push_back(gi); }
+                else if (pick.size() < static_cast<size_t>(n_small)) pick.push_back(gi);
             }
-        size_t s = 0;
-        for (size_t q = pick.size(); q-- > 0; ++s) {
-            const int gi = pick[q];
+        auto put = [&](size_t s, int gi) {
             const ExpertDesc& d = ed[static_cast<size_t>(gi)];
             cudaMemcpyAsync(dyn_ptr(static_cast<int>(s)), host + (d.off - vp), d.body_bytes, cudaMemcpyHostToDevice, pf);
             Dyn& dd = dyn[s];
             dd.gi = gi; dd.state = 2; dd.pf = false; dd.used = true; dd.ev_valid = false; dd.tag = 0;
             dyn_of[static_cast<size_t>(gi)] = static_cast<int>(s);
-        }
+        };
+        for (size_t q = pick.size(), s = 0; q-- > 0; ++s) put(s, pick[q]);
+        for (size_t q = pick_big.size(), s = static_cast<size_t>(n_small); q-- > 0; ++s) put(s, pick_big[q]);
+        pick.insert(pick.end(), pick_big.begin(), pick_big.end());
         cudaStreamSynchronize(pf);
         std::printf("tier store: STRATA_L32_PRELOAD: %zu of %zu dynamic slots start filled with the best-ranked experts\n", pick.size(), dyn.size());
     }
@@ -467,6 +481,7 @@ struct ExpertStore::Impl {
         if (cpu_stream) cudaStreamDestroy(cpu_stream);
         if (vram) cudaFree(vram);
         if (dynb) cudaFree(dynb);
+        if (dynb_big) cudaFree(dynb_big);
         if (d_tab) cudaFree(d_tab);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (host) {
@@ -483,14 +498,17 @@ struct ExpertStore::Impl {
     }
 
     // ------------------------------------------------------------------ slots (mu held)
-    uint8_t* dyn_ptr(int s) const { return dynb + static_cast<size_t>(s) * slot_bytes; }
+    uint8_t* dyn_ptr(int s) const { return s < n_small ? dynb + static_cast<size_t>(s) * slot_small : dynb_big + static_cast<size_t>(s - n_small) * slot_bytes; }
+    bool is_big(uint64_t bytes) const { return n_small < static_cast<int>(dyn.size()) && bytes > slot_small; }
     uint8_t* ring_ptr(int s) const { return ringb + static_cast<size_t>(s) * slot_bytes; }
 
     // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
-    int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr) {
+    int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr, uint64_t need = 0) {
         int best = -1;
         double best_score = 1e300;
-        for (int s = 0; s < static_cast<int>(dyn.size()); ++s) {
+        const bool big = is_big(need);
+        const int s_lo = big ? n_small : 0, s_hi = big ? static_cast<int>(dyn.size()) : n_small;
+        for (int s = s_lo; s < s_hi; ++s) {
             const Dyn& d = dyn[static_cast<size_t>(s)];
             if (d.state == 1) continue;
             double score;
@@ -792,38 +810,40 @@ struct ExpertStore::Impl {
         }
         // stage groups: group 0 runs in pass 0 with the hits; the slots it may use are the free ones now
         groups.clear();
-        int free0 = 0, ringfree0 = 0;
+        int free0 = 0, free0b = 0, ringfree0 = 0;   // free slots of the small size class / of the big one
         for (int s = 0; s < static_cast<int>(dyn.size()); ++s) {
             const Dyn& d = dyn[static_cast<size_t>(s)];
-            if (d.state == 0 || (d.state == 2 && d.tag < step)) ++free0;
+            if (d.state == 0 || (d.state == 2 && d.tag < step)) { if (s < n_small) ++free0; else ++free0b; }
         }
         for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
             const Ring& r = ring[static_cast<size_t>(s)];
             if (r.state == 0 || (r.state == 2 && r.tag < step) || r.state == 3) ++ringfree0;
         }
-        const int cap_dyn_later = static_cast<int>(dyn.size());
+        const int cap_dyn_later = n_small, cap_big_later = static_cast<int>(dyn.size()) - n_small;
         int cap_ring_later = static_cast<int>(ring.size());
         size_t at = 0;
         int held_ring = 0;
         for (int si : stage) if (!items[static_cast<size_t>(si)].src_host && items[static_cast<size_t>(si)].rslot >= 0) ++held_ring;
-        int cap_d = free0, cap_r = ringfree0;   // group 0: the free ring slots, which only the experts without a slot of their own consume; later groups: the whole ring, every SSD expert takes one
+        int cap_d = free0, cap_b = free0b, cap_r = ringfree0;   // group 0: the free ring slots, which only the experts without a slot of their own consume; later groups: the whole ring, every SSD expert takes one
         for (int gidx = 0; at < stage.size(); ++gidx) {
             groups.emplace_back();
             while (at < stage.size()) {
                 Item& it = items[static_cast<size_t>(stage[at])];
                 const bool ssd = !it.src_host && (gidx > 0 || it.rslot < 0);
-                if (cap_d <= 0 || (ssd && cap_r <= 0)) break;
-                --cap_d;
+                const bool bigit = is_big(it.bytes);
+                if ((bigit ? cap_b : cap_d) <= 0 || (ssd && cap_r <= 0)) break;
+                if (bigit) --cap_b; else --cap_d;
                 if (ssd) --cap_r;
                 it.group = gidx;
                 groups.back().push_back(stage[at]);
                 ++at;
             }
             if (groups.back().empty()) {
-                if (gidx == 0) { groups.pop_back(); cap_d = cap_dyn_later; cap_r = cap_ring_later; groups.emplace_back(); continue; }   // pass 0 has no free slot: its group is empty, later passes get them all
+                if (gidx == 0) { groups.pop_back(); cap_d = cap_dyn_later; cap_b = cap_big_later; cap_r = cap_ring_later; groups.emplace_back(); continue; }   // pass 0 has no free slot: its group is empty, later passes get them all
                 fatal("the dynamic slots / ring are too small for one expert");
             }
             cap_d = cap_dyn_later;
+            cap_b = cap_big_later;
             cap_r = cap_ring_later;
         }
         n_pass = std::max<int>(1, static_cast<int>(groups.size()));
@@ -913,10 +933,10 @@ struct ExpertStore::Impl {
             for (int ii : groups[static_cast<size_t>(j)]) {
                 Item& it = items[static_cast<size_t>(ii)];
                 cudaEvent_t old_ev = nullptr;
-                int ds = alloc_dyn(true, j, &old_ev);
+                int ds = alloc_dyn(true, j, &old_ev, it.bytes);
                 for (int tries = 0; ds < 0 && tries < 10000; ++tries) {   // a slot is still being filled by a prefetch: it frees within microseconds
                     cv.wait_for(lk, std::chrono::milliseconds(1));
-                    ds = alloc_dyn(true, j, &old_ev);
+                    ds = alloc_dyn(true, j, &old_ev, it.bytes);
                 }
                 if (ds < 0) fatal("no dynamic slot for a staged expert: pass " + std::to_string(j) + " of " + std::to_string(n_pass) + ", group " + std::to_string(groups[static_cast<size_t>(j)].size()) + " items");
                 if (old_ev) waits.push_back(old_ev);
@@ -1176,7 +1196,7 @@ struct ExpertStore::Impl {
                 if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                 const bool in_host = off >= vp && off + bytes <= vp + rp;
                 if (in_host) {
-                    const int ds = alloc_dyn(false, 0);
+                    const int ds = alloc_dyn(false, 0, nullptr, bytes);
                     if (ds < 0) { ++S.pf_no_slot; break; }
                     Dyn& d = dyn[static_cast<size_t>(ds)];
                     d.gi = gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.il;
@@ -1235,7 +1255,7 @@ struct ExpertStore::Impl {
             r.state = 2;
             if (r.promote) { S.rd_lat_pf_s += now_s() - r.t_sub; ++S.rd_n_pf; } else { S.rd_lat_dem_s += now_s() - r.t_sub; ++S.rd_n_dem; }
             if (r.promote && !pf_nopromote && r.fwd == fwd_id && r.layer > cur_layer && dyn_of[static_cast<size_t>(r.gi)] < 0) {
-                ds = alloc_dyn(false, 0);
+                ds = alloc_dyn(false, 0, nullptr, ed[static_cast<size_t>(r.gi)].body_bytes);
                 if (ds >= 0) {
                     Dyn& d = dyn[static_cast<size_t>(ds)];
                     d.gi = r.gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.layer;
