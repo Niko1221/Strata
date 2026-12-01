@@ -86,9 +86,28 @@ int main(int argc, char** argv) {
         hw.vram_bytes = 24 * GiB; hw.ram_bytes = 128 * GiB;
         p = plan_tier(hw, rq, rt, sz);
         std::printf("%s\n", p.describe().c_str());
-        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 4 && p.vram_ranks > 0 && p.vram_ranks < n_exp);
+        // the default for cards up to 30 GiB is the pool layout: no static prefix, every card byte for experts is a slot
+        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 4 && p.pool_mode && p.vram_ranks == 0 && p.dyn_slots > 1000);
+        CHECK(p.vram_prefix_bytes == 0 && p.ram_prefix_bytes == rt.total && p.ssd_bytes == 0 && p.ring_slots == 0);
+        CHECK(p.vram_total_planned <= p.vram_budget);
+        // the old layout (hot prefix + a small pool) is --tier-pool off
+        rq.pool = 0;
+        p = plan_tier(hw, rq, rt, sz);
+        std::printf("%s\n", p.describe().c_str());
+        CHECK(p.ok && p.mode == TierMode::B && p.lookahead_k == 4 && !p.pool_mode && p.vram_ranks > 0 && p.vram_ranks < n_exp);
         CHECK(p.vram_prefix_bytes + p.ram_prefix_bytes == rt.total && p.ssd_bytes == 0 && p.ring_slots == 0);
         CHECK(p.vram_total_planned <= p.vram_budget);
+        rq.pool = -1;
+        // an MTP sidecar takes its bytes out of the pool
+        {
+            const int s0 = p.dyn_slots;
+            (void)s0;
+            TierPlan q0 = plan_tier(hw, rq, rt, sz);
+            rq.mtp_bytes = 1ull * GiB;
+            TierPlan q1 = plan_tier(hw, rq, rt, sz);
+            rq.mtp_bytes = 0;
+            CHECK(q1.dyn_slots < q0.dyn_slots && q1.vram_total_planned <= q1.vram_budget);
+        }
         // 8 GiB card + 16 GiB RAM budget: Mode C, ring, SSD share
         hw.vram_bytes = 8 * GiB; hw.ram_bytes = 64 * GiB;
         rq.ram_budget = 16 * GiB;
