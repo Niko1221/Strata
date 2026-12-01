@@ -300,6 +300,8 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
+    int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
+    mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
     mtl::Buffer xh, xl;
     std::map<std::string, mtl::Pipeline> pipes;
@@ -352,6 +354,15 @@ struct Engine {
         rlog = cx.alloc(N * c.n_exp * 4); ridx = cx.alloc(N * c.top_k * 4); rw = cx.alloc(N * c.top_k * 4);
         gu = cx.alloc(N * c.top_k * 2 * c.I_moe * 4); actp = cx.alloc(N * c.top_k * c.I_moe * 4); ye = cx.alloc(N * c.top_k * D * 4);
         logits = cx.alloc(N * size_t(c.V) * 4);
+        {
+            const size_t Pm = N * c.top_k, rowsm = Pm + size_t(c.n_exp) * 32;
+            m_pos = cx.alloc(Pm * 4);
+            if (moe_mm_min > 0) {
+                m_srt = cx.alloc(rowsm * 4); m_rowexp = cx.alloc(rowsm * 4); m_tiles = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_meta = cx.alloc(256);
+                m_xh = cx.alloc(rowsm * D * 2); m_xl = cx.alloc(rowsm * D * 2); m_gu = cx.alloc(rowsm * 2 * c.I_moe * 4);
+                m_ah = cx.alloc(rowsm * c.I_moe * 2); m_al = cx.alloc(rowsm * c.I_moe * 2); m_ye = cx.alloc(rowsm * D * 4);
+            }
+        }
         const size_t kscr_per = 3 * 8 * c.hd + 2 * 8 * 8 + 8 + c.hd;
         kscr = cx.alloc(((N + 7) / 8) * c.H * kscr_per * 4);
         layer_out = cx.alloc(size_t(c.n_layers) * D * 4);
@@ -412,6 +423,12 @@ struct Engine {
             d.tg[0] = tgx;
             d.barrier = true;
             v.push_back(std::move(d));
+        }
+        // the grid (3 x uint32 threadgroup counts) comes from a GPU buffer
+        void add_ind(const std::string& kernel, std::vector<mtl::Arg> args, Ref grid, uint32_t tgx) {
+            add(kernel, std::move(args), 1, 1, 1, tgx);
+            v.back().indirect = grid.b;
+            v.back().ind_off = grid.off;
         }
     };
     static mtl::Arg B(const Ref& r) { return mtl::Arg::B(*r.b, r.off); }
@@ -490,11 +507,21 @@ struct Engine {
         gemv(t, L.sd, R(a), N, R(dlt), D, false);
         // routed experts
         const int base = (il - c.first_k_dense) * c.n_exp, P = N * c.top_k;
+        const bool last = il + 1 == c.n_layers;
+        if (moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
+            const std::string sfx = fmt("%d_%d", moe_tm, mm_terms >= 2 ? 2 : 1);
+            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64)}, 1, 1, 1, 512);
+            t.add_ind("moe_gather", {B(R(fa)), B(R(m_srt)), B(R(m_xh)), B(R(m_xl))}, R(m_meta, 9 * 4), 256);
+            t.add_ind("moe_mm_gu_" + sfx, {B(R(m.sec4)), B(R(m.desc)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles)), I(base)}, R(m_meta, 3 * 4), 128);
+            t.add_ind("moe_act_rows", {B(R(m.sec4)), B(R(m.desc)), B(R(m_rowexp)), B(R(m_srt)), B(R(m_gu)), B(R(m_ah)), B(R(m_al)), I(base), Fl(c.routed_limit(il))}, R(m_meta, 9 * 4), (c.I_moe / 128) * 32);
+            t.add_ind("moe_mm_dn_" + sfx, {B(R(m.sec4)), B(R(m.desc)), B(R(m_ah)), B(R(m_al)), B(R(m_ye)), B(R(m_tiles)), I(base)}, R(m_meta, 6 * 4), 128);
+            t.add("moe_combine_norm", {B(R(x)), B(R(m_ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(1)}, N, 1, 1, 256);
+            return;
+        }
         t.add("moe_gu", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(fa)), B(R(gu)), I(base)}, (2 * c.I_moe + 3) / 4, P, 1, 128);
         t.add("moe_act", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(gu)), B(R(actp)), I(base), Fl(c.routed_limit(il))}, P, 1, 1, (c.I_moe / 128) * 32);
         t.add("moe_dn", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(actp)), B(R(ye)), I(base)}, (D + 3) / 4, P, 1, 128);
-        const bool last = il + 1 == c.n_layers;
-        t.add("moe_combine_norm", {B(R(x)), B(R(ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1)}, N, 1, 1, 256);
+        t.add("moe_combine_norm", {B(R(x)), B(R(ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(0)}, N, 1, 1, 256);
     }
     void build(std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         Tape t{v, *this};
@@ -626,7 +653,7 @@ struct Opts {
     bool prefault = true, check = false;
     std::string dump;
     bool profile = false, bench_gemv = false;
-    int mm_min = 0, mm_terms = 2;
+    int mm_min = 0, mm_terms = 2, moe_mm_min = 0, moe_tm = 16;
     int bench_prompt = 0;
 };
 
@@ -761,6 +788,8 @@ int main(int argc, char** argv) {
         else if (a == "--profile") o.profile = true;
         else if (a == "--mm-min") o.mm_min = std::atoi(nx().c_str());
         else if (a == "--mm-terms") o.mm_terms = std::atoi(nx().c_str());
+        else if (a == "--moe-mm-min") o.moe_mm_min = std::atoi(nx().c_str());
+        else if (a == "--moe-tm") o.moe_tm = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -825,7 +854,7 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm;
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (!o.jobs.empty()) return run_jobs(E, o, f);

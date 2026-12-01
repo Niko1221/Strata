@@ -748,7 +748,7 @@ kernel void moe_dn(device const uchar* sec4 [[buffer(0)]], device const ExpertDe
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k], then (has_norm) y[t] = RMSNorm(x[t]) * gamma: the combine and the NEXT layer's input norm in one kernel.  grid N, 256 threads
 constexpr constant int NV_ = (L32_D + 255) / 256;
 kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* ye [[buffer(1)]], device const float* w [[buffer(2)]], device const float* ysh [[buffer(3)]],
-                             device const float* gamma [[buffer(4)]], device float* y [[buffer(5)]], constant int& has_norm [[buffer(6)]],
+                             device const float* gamma [[buffer(4)]], device float* y [[buffer(5)]], constant int& has_norm [[buffer(6)]], device const int* posmap [[buffer(7)]], constant int& use_pos [[buffer(8)]],
                              uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sm[32];
     float xv[NV_];
@@ -759,7 +759,7 @@ kernel void moe_combine_norm(device float* x [[buffer(0)]], device const float* 
         xv[j] = 0.0f;
         if (d < L32_D) {
             float s = 0.0f;
-            for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[((ulong)t * L32_TOPK + k) * L32_D + d];
+            for (int k = 0; k < L32_TOPK; ++k) s += w[t * L32_TOPK + k] * ye[(ulong)(use_pos ? posmap[t * L32_TOPK + k] : (t * L32_TOPK + k)) * L32_D + d];
             const ulong at = (ulong)t * L32_D + d;
             const float v = (x[at] + ysh[at]) + s;
             x[at] = v;

@@ -1,5 +1,5 @@
 // ling32_mpp.metal - prefill GEMMs on the M5's neural accelerators (Metal 4 MetalPerformancePrimitives matmul2d), compiled together with ling32_core.metal.
-// C[N][rows] = X[N][K] . W[rows][K]^T with W an S_K matrix.  The weights go to the matrix unit as small EXACT integers (S8: q, S4..S6: 2q - c, odd, exact in fp16) decoded tile by
+// C[rows_m][n] = X[rows_m][K] . W[n][K]^T with W an S_K matrix.  The weights go to the matrix unit as small EXACT integers (S8: q, S4..S6: 2q - c, odd, exact in fp16) decoded tile by
 // tile into threadgroup memory; the group scale (one per row and 64 weights = one K step) is applied to the fp32 group sum, element by element of the accumulator:
 //   acc += scale[n] * (X_group . Wint_group^T).   X is split in two fp16 numbers (hi, lo = the rounding remainder), so a product costs two MMAs and has fp32-like accuracy.
 // TERMS: 1 = xh only (fast, ~fp16 activations), 2 = xh and xl.
@@ -15,19 +15,17 @@ kernel void x_to_half(device const float* x [[buffer(0)]], device half* xh [[buf
     xl[i] = half(v - float(h));
 }
 
+// one 64-wide output tile n0 .. n0 + TN of a TM-row tile row0 .. row0 + TM: W [n rows][K] S_K (CODE), X halves (row stride K), C float (row stride ldc)
 template <int CODE, int TM, int TN, int SG, int TERMS>
-kernel void mm_dense(device const uchar* W [[buffer(0)]], device const half* xh [[buffer(1)]], device const half* xl [[buffer(2)]], device float* C [[buffer(3)]],
-                     constant int& rows [[buffer(4)]], constant int& K [[buffer(5)]], constant int& N [[buffer(6)]],
-                     uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+static inline void mm_body(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n0, ushort tid,
+                           threadgroup half* wi, threadgroup float* effs) {
     constexpr int TK = 64, NTH = SG * 32, TPR = NTH / TN, WPT = TK / TPR;
     constexpr int SBB = sb_ct_(CODE);
     constexpr float QC = CODE == 8 ? 0.0f : CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f;   // S4..S6: weight = (2 b - QC) * eff / 2
     constexpr float ESC = CODE == 8 ? 1.0f : 0.5f;
-    threadgroup half wi[TN * TK];
-    threadgroup float effs[TN];
-    const int n0 = int(tg.x) * TN, row0 = int(tg.y) * TM, nsb = K >> 8;
+    const int nsb = K >> 8;
     const int r = int(tid) / TPR, kq = (int(tid) % TPR) * WPT;
-    const bool rvalid = n0 + r < rows;
+    const bool rvalid = n0 + r < nrows;
     device const uchar* wrow = W + (ulong)(rvalid ? n0 + r : 0) * nsb * SBB;
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<SG>> op;
@@ -63,8 +61,149 @@ kernel void mm_dense(device const uchar* W [[buffer(0)]], device const half* xh 
         for (uint16_t i = 0; i < cap; ++i) acc[i] += tmp[i] * effs[colof[i]];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(rows, 1 << 30));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(ldc, 1 << 30));
     acc.store(tC.slice(n0, row0));
+}
+
+template <int CODE, int TM, int TN, int SG, int TERMS>
+kernel void mm_dense(device const uchar* W [[buffer(0)]], device const half* xh [[buffer(1)]], device const half* xl [[buffer(2)]], device float* C [[buffer(3)]],
+                     constant int& rows [[buffer(4)]], constant int& K [[buffer(5)]], constant int& N [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half wi[TN * 64];
+    threadgroup float effs[TN];
+    mm_body<CODE, TM, TN, SG, TERMS>(W, rows, xh, xl, C, rows, K, int(tg.y) * TM, int(tg.x) * TN, tid, wi, effs);
 }
 #define MMD(C, T) template [[host_name("mm_dense_" #C "_" #T)]] kernel decltype(mm_dense<C, 64, 64, 4, T>) mm_dense<C, 64, 64, 4, T>;
 MMD(4, 1) MMD(4, 2) MMD(5, 1) MMD(5, 2) MMD(6, 1) MMD(6, 2) MMD(8, 1) MMD(8, 2)
+
+// ------------------------------------------------------------------------------------------------ routed experts for prompt chunks: pairs grouped by expert
+// moe_plan: one threadgroup of 512 threads.  idx [P] expert of every pair.  Every expert gets ceil(count / TM) tiles of TM rows (padded with -1).
+//   srt_pair [row] = pair (or -1), pos [pair] = its row, row_exp [row] = expert, tiles [tile] = (expert, row0), meta: [0..2] = indirect grid of the row kernels (prows, 1, 1) as threadgroups
+//   of 256 rows... (see below), [3..5] = grid (1, ntiles, 1) for 1 column tile (the host sets x), [8] = ntiles, [9] = prows
+kernel void moe_plan(device const int* idx [[buffer(0)]], constant int& P [[buffer(1)]], constant int& TMr [[buffer(2)]], device int* srt_pair [[buffer(3)]], device int* pos [[buffer(4)]],
+                     device int* row_exp [[buffer(5)]], device int2* tiles [[buffer(6)]], device uint* meta [[buffer(7)]], constant int& gx_gu [[buffer(8)]], constant int& gx_dn [[buffer(9)]],
+                     uint t [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_int cnt[512];
+    threadgroup atomic_int fill[512];
+    threadgroup int sr[512], st[512];
+    if (t < 512) { atomic_store_explicit(&cnt[t], 0, memory_order_relaxed); atomic_store_explicit(&fill[t], 0, memory_order_relaxed); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(t); i < P; i += 512) atomic_fetch_add_explicit(&cnt[idx[i]], 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int cv = atomic_load_explicit(&cnt[t], memory_order_relaxed);
+    const int nt = (cv + TMr - 1) / TMr, rows = nt * TMr;
+    sr[t] = rows;
+    st[t] = nt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int d = 1; d < 512; d <<= 1) {
+        int a = 0, b = 0;
+        if (int(t) >= d) { a = sr[t - d]; b = st[t - d]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sr[t] += a;
+        st[t] += b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int roff = sr[t] - rows, toff = st[t] - nt;
+    if (t == 511) {
+        meta[0] = (uint(sr[t]) + 255u) / 256u; meta[1] = 1; meta[2] = 1;          // row kernels: 256 rows per threadgroup (not used: they run one row per threadgroup below)
+        meta[3] = uint(gx_gu); meta[4] = uint(st[t]); meta[5] = 1;                // gate/up matmul grid
+        meta[6] = uint(gx_dn); meta[7] = uint(st[t]); meta[8] = 1;                // down matmul grid
+        meta[9] = uint(sr[t]); meta[10] = 1; meta[11] = 1;                        // one threadgroup per sorted row
+        meta[12] = uint(st[t]); meta[13] = uint(sr[t]);
+    }
+    for (int j = 0; j < nt; ++j) tiles[toff + j] = int2(int(t), roff + j * TMr);
+    for (int r = 0; r < rows; ++r) { srt_pair[roff + r] = -1; row_exp[roff + r] = int(t); }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    sr[t] = roff;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(t); i < P; i += 512) {
+        const int e = idx[i];
+        const int s = atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
+        const int row = sr[e] + s;
+        srt_pair[row] = i;
+        pos[i] = row;
+    }
+}
+// XS[row] = hi / lo halves of fa[token of the row's pair] (zero rows for padding).  One threadgroup per sorted row (indirect grid meta[9..11]), 256 threads
+kernel void moe_gather(device const float* fa [[buffer(0)]], device const int* srt_pair [[buffer(1)]], device half* xh [[buffer(2)]], device half* xl [[buffer(3)]],
+                       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const int p = srt_pair[row];
+    for (int k = int(tid); k < L32_D; k += 256) {
+        const float v = p >= 0 ? fa[(ulong)(p / L32_TOPK) * L32_D + k] : 0.0f;
+        const half h = half(v);
+        xh[(ulong)row * L32_D + k] = h;
+        xl[(ulong)row * L32_D + k] = half(v - float(h));
+    }
+}
+
+template <int CODE, int TM, int SG, int TERMS>
+static inline void moe_mm_tile(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n0, ushort tid,
+                               threadgroup half* wi, threadgroup float* effs) {
+    mm_body<CODE, TM, 64, SG, TERMS>(W, nrows, xh, xl, C, ldc, K, row0, n0, tid, wi, effs);
+}
+
+// gate / up: GU[row][2I] = XS[row] . Wgu(e)^T.  grid (2I / 64, ntiles) (indirect meta[3..5]), 128 threads
+template <int TM, int TERMS>
+kernel void moe_mm_gu(device const uchar* sec4 [[buffer(0)]], device const ExpertDesc* desc [[buffer(1)]], device const half* xh [[buffer(2)]], device const half* xl [[buffer(3)]],
+                      device float* GU [[buffer(4)]], device const int2* tiles [[buffer(5)]], constant int& layer_base [[buffer(6)]],
+                      uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half wi[64 * 64];
+    threadgroup float effs[64];
+    const int2 tl = tiles[tg.y];
+    const ExpertDesc ed = desc[layer_base + tl.x];
+    device const uchar* W = sec4 + ed.off + 2 * L32_I;
+    const int n0 = int(tg.x) * 64;
+    switch (ed.gu_code) {
+        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
+        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
+        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
+        default: moe_mm_tile<8, TM, 4, TERMS>(W, 2 * L32_I, xh, xl, GU, 2 * L32_I, L32_D, tl.y, n0, tid, wi, effs); break;
+    }
+}
+// down: YE[row][D] = ACT[row] . Wdn(e)^T.  grid (D / 64, ntiles) (indirect meta[6..8])
+template <int TM, int TERMS>
+kernel void moe_mm_dn(device const uchar* sec4 [[buffer(0)]], device const ExpertDesc* desc [[buffer(1)]], device const half* ah [[buffer(2)]], device const half* al [[buffer(3)]],
+                      device float* YE [[buffer(4)]], device const int2* tiles [[buffer(5)]], constant int& layer_base [[buffer(6)]],
+                      uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half wi[64 * 64];
+    threadgroup float effs[64];
+    const int2 tl = tiles[tg.y];
+    const ExpertDesc ed = desc[layer_base + tl.x];
+    device const uchar* W = sec4 + ed.off + ed.dn_off;
+    const int n0 = int(tg.x) * 64;
+    switch (ed.dn_code) {
+        case 4: moe_mm_tile<4, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
+        case 5: moe_mm_tile<5, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
+        case 6: moe_mm_tile<6, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
+        default: moe_mm_tile<8, TM, 4, TERMS>(W, L32_D, ah, al, YE, L32_D, L32_I, tl.y, n0, tid, wi, effs); break;
+    }
+}
+#define MOEMM(TM, T) template [[host_name("moe_mm_gu_" #TM "_" #T)]] kernel decltype(moe_mm_gu<TM, T>) moe_mm_gu<TM, T>; \
+                     template [[host_name("moe_mm_dn_" #TM "_" #T)]] kernel decltype(moe_mm_dn<TM, T>) moe_mm_dn<TM, T>;
+MOEMM(16, 2) MOEMM(32, 2) MOEMM(16, 1) MOEMM(32, 1)
+
+// ACT = swiglu(GU) / S_xd -> FWHT-128 -> halves hi / lo, one threadgroup per sorted row (indirect meta[9..11]), (I/128)*32 threads.  Padding rows (pair < 0) give zeros.
+kernel void moe_act_rows(device const uchar* sec4 [[buffer(0)]], device const ExpertDesc* desc [[buffer(1)]], device const int* row_exp [[buffer(2)]], device const int* srt_pair [[buffer(3)]],
+                         device const float* GU [[buffer(4)]], device half* ah [[buffer(5)]], device half* al [[buffer(6)]], constant int& layer_base [[buffer(7)]], constant float& lim [[buffer(8)]],
+                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid & 31, b = tid >> 5;
+    const int p = srt_pair[row];
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (p >= 0) {
+        device const half* sxd = (device const half*)(sec4 + desc[layer_base + row_exp[row]].off);
+        device const float* g = GU + (ulong)row * 2 * L32_I;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = int(b) * 128 + int(lane) * 4 + i;
+            v[i] = swiglu1(g[e], g[L32_I + e], lim) / float(sxd[e]);
+        }
+    }
+    fwht128_simd(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const half h = half(v[i]);
+        const ulong at = (ulong)row * L32_I + b * 128 + lane * 4 + i;
+        ah[at] = h;
+        al[at] = half(v[i] - float(h));
+    }
+}
