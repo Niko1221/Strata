@@ -12,6 +12,14 @@
 #include <cstdio>
 #include <cstdlib>
 
+// AMD: the compiler hoists the shared-memory operand loads of a fully unrolled 128 x CH loop far ahead and spills the state registers (kda_chunk_seq_kernel: 256 VGPRs, 3.3 KB of scratch per
+// lane, 205 us per 8-token chunk).  A scheduling barrier every few columns keeps the loads near their use; the arithmetic and its order are untouched.
+#if defined(STRATA_USE_HIP)
+#define L32_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
+#else
+#define L32_SCHED_BARRIER() ((void)0)
+#endif
+
 namespace strata::ling32::gpu {
 namespace {
 
@@ -491,6 +499,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 const float sd = s[d];
 #pragma unroll
                 for (int t = 0; t < CH; ++t) accd[t] += kE_s[t * LD + d] * sd;   // rows t >= c hold stale tiles: their results are never used
+                if ((d & 15) == 15) L32_SCHED_BARRIER();
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -513,6 +522,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 const float sd = s[d];
 #pragma unroll
                 for (int t = 0; t < CH; ++t) O[t] += qE_s[t * LD + d] * sd;
+                if ((d & 15) == 15) L32_SCHED_BARRIER();
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -547,6 +557,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
             for (int i = 0; i < CH; ++i)
                 if (i < c) acc += k_s[i * LD + d] * U[i];
             s[d] = acc;
+            if ((d & 15) == 15) L32_SCHED_BARRIER();
         }
         __syncthreads();
     }
