@@ -45,9 +45,17 @@ public:
 
     int effective_chunk() const override { return effective_chunk_; }
 
-    bool supports_candidates() const noexcept override { return ink_sycl::arc_cfg().active; }
+    bool supports_candidates() const noexcept override {
+        return ink_sycl::arc_cfg().active || ink_sycl::is_bmg_gpu();
+    }
 
-    bool supports_sampled_spec() const noexcept override { return runner_.use_dflash2 && ink_sycl::arc_cfg().active; }
+    bool prefers_candidate_rows() const noexcept override {
+        return ink_sycl::arc_cfg().active || ink_sycl::is_bmg_gpu();
+    }
+
+    bool supports_sampled_spec() const noexcept override {
+        return runner_.use_dflash2 && (ink_sycl::arc_cfg().active || ink_sycl::is_bmg_gpu());
+    }
 
     std::string device_info() const override {
         const auto& d = ink_sycl::dev_caps();

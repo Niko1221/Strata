@@ -76,14 +76,17 @@ inline bool seek_abs(FILE* fp, uint64_t off) {
 #endif
 }
 
-// Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when OFF.
-// Under STRATA_INK_INTELARC=1 (zero-oneMKL native SG16 joint_matrix XMX), opt into Level Zero V2 + immediate command lists!
+inline bool bmg_defaults_disabled() noexcept {
+    return env_truthy_arc("STRATA_INK_NO_B70_DEFAULTS") || env_truthy_arc("STRATA_INK_B70_OFF");
+}
+
+// Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when oneMKL is linked.
+// In zero-oneMKL builds (Windows default and STRATA_SYCL_NO_ONEMKL=ON), opt into Level Zero V2 + immediate command lists by default!
 // Preserves any explicit user override of UR_LOADER_USE_LEVEL_ZERO_V2.
 inline void ensure_l0_v1_default() {
     if (!std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
 #ifndef INK_SYCL_USE_ONEMKL
-        // only a zero-oneMKL build may opt into V2: with oneMKL linked, V2 is the SIGSEGV the line above describes (release builds link oneMKL)
-        if (intelarc_env_requested()) {
+        if (!bmg_defaults_disabled()) {
             sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
             if (!std::getenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")) {
                 sy_setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
@@ -176,18 +179,21 @@ struct SyQueue : sycl::queue {
     using sycl::queue::queue;
     template <int D, typename F>
     sycl::event parallel_for(sycl::nd_range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::parallel_for(r, std::forward<F>(f));
         sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
         sy_kp_note(e, line, file);
         return e;
     }
     template <int D, typename F>
     sycl::event parallel_for(sycl::range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::parallel_for(r, std::forward<F>(f));
         sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
         sy_kp_note(e, line, file);
         return e;
     }
     template <typename F>
     sycl::event submit(F&& cgf, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        if (!sy_kprof().on) return sycl::queue::submit(std::forward<F>(cgf));
         sycl::event e = sycl::queue::submit(std::forward<F>(cgf));
         sy_kp_note(e, line, file);
         return e;
@@ -437,6 +443,16 @@ inline const SyDevCaps& dev_caps() {
         return c;
     }();
     return d;
+}
+
+inline bool is_bmg_gpu() {
+    static const bool v = [] {
+        if (bmg_defaults_disabled()) return false;
+        const int a = intelarc_arch_is_battlemage(Q().get_device());
+        if (a >= 0) return a == 1;
+        return dev_caps().has_xmx_sg16;
+    }();
+    return v;
 }
 
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }

@@ -190,6 +190,14 @@ struct InkSyRunner {
     int* b_argmax = nullptr;
     float* b_taps4 = nullptr;
 
+    // Pinned host USM staging for zero-wait H2D/D2H step metadata, argmax & top-128 candidates
+    int* h_meta_stage = nullptr;
+    int* h_argmax_stage = nullptr;
+    float* h_cand_val = nullptr;
+    int32_t* h_cand_idx = nullptr;
+    uint8_t* h_cand_fin = nullptr;
+    bool b_is_img_dirty = true;
+
     int8_t* xq_s8_dev = nullptr;
     float* xsc_dev = nullptr;
 
@@ -286,6 +294,11 @@ struct InkSyRunner {
         dfree(h_ep_w); h_ep_w = nullptr;
         dfree(h_ep_y1); h_ep_y1 = nullptr;
         dfree(b_h_out); dfree(b_h_norm); dfree(b_logits); dfree(b_argmax); dfree(b_taps4);
+        dfree(h_meta_stage); dfree(h_argmax_stage);
+        dfree(h_cand_val); dfree(h_cand_idx); dfree(h_cand_fin);
+        h_meta_stage = nullptr; h_argmax_stage = nullptr;
+        h_cand_val = nullptr; h_cand_idx = nullptr; h_cand_fin = nullptr;
+        b_is_img_dirty = true;
         dfree(xq_s8_dev); dfree(xsc_dev);
         dsp_frnn_slot = nullptr; b_cur = nullptr;
     }
@@ -423,6 +436,13 @@ struct InkSyRunner {
         b_cand_val = dalloc<float>(64ul * 128);
         b_cand_idx = dalloc<int32_t>(64ul * 128);
         b_cand_fin = dalloc<uint8_t>(64);
+        h_meta_stage = halloc<int>(4 * MB + 3 * (size_t)max_slots + 16);
+        h_argmax_stage = halloc<int>(MB);
+        h_cand_val = halloc<float>(64ul * 128);
+        h_cand_idx = halloc<int32_t>(64ul * 128);
+        h_cand_fin = halloc<uint8_t>(64);
+        dzero(b_is_img, MB);
+        b_is_img_dirty = false;
 
         if (!df2_path.empty()) {
             const int df2_cap_m = acfg.active ? acfg.dflash2_max_m : 8;
@@ -613,9 +633,17 @@ struct InkSyRunner {
     const float* tf32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get(n).dev_ptr); }
     const float* df32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get_d(n).dev_ptr); }
 
-    static bool sy_graph_enabled() {
-        static const bool v = [] { const char* e = std::getenv("INK_SY_GRAPH"); return e && e[0] == '1'; }();
+    static int sy_graph_env_mode() {
+        static const int v = [] {
+            const char* e = std::getenv("INK_SY_GRAPH");
+            if (!e || !e[0]) return -1;
+            return (e[0] == '0') ? 0 : 1;
+        }();
         return v;
+    }
+
+    static bool sy_graph_enabled() {
+        return sy_graph_env_mode() == 1;
     }
 
     // Records enqueue() into a command graph (once per key) and submits it. False when the graph extension or the backend
@@ -668,18 +696,43 @@ struct InkSyRunner {
         const int block_stride = max_batch * D;
         const int M_stride = M * D;
 
-        // Upload metadata & build per-slot token index lists for race-free multi-slot ShortConv
-        std::unordered_map<int, std::vector<int>> by_slot;
-        for (int m = 0; m < M; ++m) by_slot[slot_ids[m]].push_back(m);
-        std::vector<int> h_as, h_off, h_cnt, h_idx;
-        int cur_t = 0;
-        for (const auto& kv : by_slot) {
-            h_as.push_back(kv.first);
-            h_off.push_back(cur_t);
-            h_cnt.push_back((int)kv.second.size());
-            for (int m : kv.second) { h_idx.push_back(m); ++cur_t; }
+        // Upload metadata & build per-slot token index lists via pinned USM staging (zero host wait()s!)
+        const size_t MB = (size_t)max_batch;
+        int* st_tok = h_meta_stage;
+        int* st_slt = st_tok + MB;
+        int* st_pos = st_slt + MB;
+        int* st_idx = st_pos + MB;
+        int* st_as  = st_idx + MB;
+        int* st_off = st_as + max_slots;
+        int* st_cnt = st_off + max_slots;
+
+        std::memcpy(st_tok, tok_ids, (size_t)M * sizeof(int));
+        std::memcpy(st_slt, slot_ids, (size_t)M * sizeof(int));
+        std::memcpy(st_pos, positions, (size_t)M * sizeof(int));
+
+        bool single_slot_fast = true;
+        for (int m = 1; m < M; ++m) {
+            if (slot_ids[m] != slot_ids[0]) { single_slot_fast = false; break; }
         }
-        const int n_active_slots = (int)h_as.size();
+        int n_active_slots = 1;
+        if (single_slot_fast) {
+            st_as[0] = slot_ids[0];
+            st_off[0] = 0;
+            st_cnt[0] = M;
+            for (int m = 0; m < M; ++m) st_idx[m] = m;
+        } else {
+            std::unordered_map<int, std::vector<int>> by_slot;
+            for (int m = 0; m < M; ++m) by_slot[slot_ids[m]].push_back(m);
+            int cur_t = 0, si = 0;
+            for (const auto& kv : by_slot) {
+                st_as[si] = kv.first;
+                st_off[si] = cur_t;
+                st_cnt[si] = (int)kv.second.size();
+                for (int m : kv.second) st_idx[cur_t++] = m;
+                ++si;
+            }
+            n_active_slots = si;
+        }
         const int save_ring = (n_active_slots == 1 && M > 1 && M <= 8) ? 1 : 0;
         if (save_ring) {
             last_ver_slot = slot_ids[0];
@@ -695,31 +748,41 @@ struct InkSyRunner {
         }
         const int swa_chunk_pos0 = single_contig ? positions[0] : -1;
 
-        h2d(b_tok_ids, tok_ids, (size_t)M * 4);
-        h2d(b_slot_ids, slot_ids, (size_t)M * 4);
-        h2d(b_pos, positions, (size_t)M * 4);
-        h2d_sync(b_active_slots, h_as.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_off, h_off.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_cnt, h_cnt.data(), (size_t)n_active_slots * 4);
-        h2d_sync(b_slot_tok_idx, h_idx.data(), (size_t)M * 4);
+        h2d(b_tok_ids, st_tok, (size_t)M * 4);
+        h2d(b_slot_ids, st_slt, (size_t)M * 4);
+        h2d(b_pos, st_pos, (size_t)M * 4);
+        h2d(b_active_slots, st_as, (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_off, st_off, (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_cnt, st_cnt, (size_t)n_active_slots * 4);
+        h2d(b_slot_tok_idx, st_idx, (size_t)M * 4);
         if (is_img_host && img_emb_host) {
             h2d(b_is_img, is_img_host, (size_t)M);
             h2d(b_img_emb, img_emb_host, (size_t)M * D * 4);
-        } else {
-            dzero(b_is_img, (size_t)M);
+            b_is_img_dirty = true;
+        } else if (b_is_img_dirty) {
+            dzero(b_is_img, (size_t)max_batch);
+            b_is_img_dirty = false;
         }
 
         const bool dbg = (std::getenv("INK_SY_DEBUG") && std::getenv("INK_SY_DEBUG")[0] == '1' && M == 1);
-        const bool want_graph = sy_graph_enabled() || (acfg.active && acfg.use_graph);
-        const bool graph_m_ok = (M == 1) || (acfg.active && n_active_slots == 1 &&
-                                (M == 4 || M == 5 || M == 6 || M == 8 || M == 12 || M == 16));
+        const bool bmg_def = is_bmg_gpu();
+        const int g_env = sy_graph_env_mode();
+        const bool want_graph = (g_env == 1) || (g_env < 0 && ((acfg.active && acfg.use_graph) || bmg_def));
+        const bool graph_m_ok = (M == 1) || (n_active_slots == 1 && M >= 2 && M <= 16 && ((acfg.active && acfg.use_graph) || bmg_def));
+        const bool cand_last_only = (out_cand_val != nullptr && logits_mode == 2 && n_want == 1 && want_idx_host && want_idx_host[0] == M - 1);
+        const bool cand_all_small = (out_cand_val != nullptr && logits_mode == 2 && !(want_idx_host && n_want > 0) && M <= 16);
+        const bool argmax_all_small = (!out_cand_val && !out_logits_host && out_argmax_host != nullptr && logits_mode == 2 && !(want_idx_host && n_want > 0) && M <= 16);
+        const bool graph_logits_ok = (logits_mode <= 1 && !out_cand_val) || cand_last_only || cand_all_small || argmax_all_small;
         const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on && !sy_kprof().on && !hybrid.active &&
-                              !(mod->ep2_active && mod->q_peer) && logits_mode <= 1 && !out_cand_val && !out_taps4_host &&
+                              !(mod->ep2_active && mod->q_peer) && graph_logits_ok && !out_taps4_host &&
                               !(is_img_host && img_emb_host);
         const uint64_t graph_key = (uint64_t)(record_dspark_ctx && (use_dspark || use_dflash2) ? 1 : 0) |
                                    ((uint64_t)logits_mode << 1) |
                                    ((uint64_t)(out_argmax_host ? 1 : 0) << 3) |
                                    ((uint64_t)(out_logits_host ? 1 : 0) << 4) |
+                                   ((uint64_t)(cand_last_only ? 1 : 0) << 5) |
+                                   ((uint64_t)(cand_all_small ? 1 : 0) << 6) |
+                                   ((uint64_t)(argmax_all_small ? 1 : 0) << 7) |
                                    ((uint64_t)(M & 0xFF) << 8) |
                                    ((uint64_t)((record_dspark_ctx && use_dspark) ? (slot_ids[0] + 1) : 0) << 16);
         auto enqueue_all = [&](bool capturing) {
@@ -1169,11 +1232,27 @@ struct InkSyRunner {
                 k_softcap_sg16(b_logits, V_un, c.logit_softcap);
                 if (out_argmax_host) {
                     k_argmax_rows_sg16(b_logits, b_argmax, V_un, 1);
-                    if (!capturing) d2h(out_argmax_host, b_argmax, 4);
+                    if (!capturing) d2h(h_argmax_stage, b_argmax, 4);
                 }
                 if (out_logits_host && !capturing) {
                     d2h(out_logits_host, b_logits, (size_t)V_un * 4);
                 }
+            } else if (cand_last_only || cand_all_small) {
+                const int rc = cand_last_only ? 1 : M;
+                const float* x_un = cand_last_only ? (b_h_norm + (size_t)(M - 1) * D) : b_h_norm;
+                dispatch_linear(man.get("model.llm.unembed.weight"), x_un, b_logits, rc, V_un);
+                k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
+                k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
+                if (!capturing) {
+                    d2h(h_cand_val, b_cand_val, (size_t)rc * 128 * sizeof(float));
+                    d2h(h_cand_idx, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                    d2h(h_cand_fin, b_cand_fin, (size_t)rc);
+                }
+            } else if (argmax_all_small) {
+                dispatch_linear(man.get("model.llm.unembed.weight"), b_h_norm, b_logits, M, V_un);
+                k_softcap_sg16(b_logits, M * V_un, c.logit_softcap);
+                k_argmax_rows_sg16(b_logits, b_argmax, V_un, M);
+                if (!capturing) d2h(h_argmax_stage, b_argmax, (size_t)M * 4);
             } else {
                 const int total_out = (want_idx_host && n_want > 0) ? n_want : (logits_mode == 1 ? 1 : M);
                 const int logit_cap = std::min(max_batch, 64);
@@ -1192,18 +1271,28 @@ struct InkSyRunner {
                     k_softcap_sg16(b_logits, rc * V_un, c.logit_softcap);
                     if (out_cand_val && out_cand_idx && out_cand_fin) {
                         k_top128_rows_sg16(b_logits, V_un, rc, b_cand_val, b_cand_idx, b_cand_fin);
-                        d2h(out_cand_val + (size_t)r0 * 128, b_cand_val, (size_t)rc * 128 * sizeof(float));
-                        d2h(out_cand_idx + (size_t)r0 * 128, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
-                        d2h(out_cand_fin + r0, b_cand_fin, (size_t)rc);
+                        d2h(h_cand_val, b_cand_val, (size_t)rc * 128 * sizeof(float));
+                        d2h(h_cand_idx, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                        d2h(h_cand_fin, b_cand_fin, (size_t)rc);
                     }
                     if (out_argmax_host) {
                         k_argmax_rows_sg16(b_logits, b_argmax, V_un, rc);
-                        d2h(out_argmax_host + r0, b_argmax, (size_t)rc * 4);
+                        d2h(h_argmax_stage, b_argmax, (size_t)rc * 4);
                     }
                     if (out_logits_host) {
                         d2h(out_logits_host + (size_t)r0 * V_un, b_logits, (size_t)rc * V_un * 4);
                     }
-                    wait();
+                    if (r0 + logit_cap < total_out) {
+                        wait();
+                        if (out_cand_val && out_cand_idx && out_cand_fin) {
+                            std::memcpy(out_cand_val + (size_t)r0 * 128, h_cand_val, (size_t)rc * 128 * sizeof(float));
+                            std::memcpy(out_cand_idx + (size_t)r0 * 128, h_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                            std::memcpy(out_cand_fin + r0, h_cand_fin, (size_t)rc);
+                        }
+                        if (out_argmax_host) {
+                            std::memcpy(out_argmax_host + r0, h_argmax_stage, (size_t)rc * 4);
+                        }
+                    }
                 }
             }
         }
@@ -1212,17 +1301,26 @@ struct InkSyRunner {
         bool graph_done = false;
         if (graph_ok) {
             graph_done = run_graph(graph_key, [&] { enqueue_all(true); });
-            if (graph_done && logits_mode == 1) {
+            if (graph_done) {
                 const int V_un = c.vocab_unpadded;
-                if (out_argmax_host) d2h(out_argmax_host, b_argmax, 4);
-                if (out_logits_host) d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                if (logits_mode == 1 && !out_cand_val) {
+                    if (out_argmax_host) d2h(h_argmax_stage, b_argmax, 4);
+                    if (out_logits_host) d2h(out_logits_host, b_logits, (size_t)V_un * 4);
+                } else if (cand_last_only || cand_all_small) {
+                    const int rc = cand_last_only ? 1 : M;
+                    d2h(h_cand_val, b_cand_val, (size_t)rc * 128 * sizeof(float));
+                    d2h(h_cand_idx, b_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                    d2h(h_cand_fin, b_cand_fin, (size_t)rc);
+                } else if (argmax_all_small) {
+                    d2h(h_argmax_stage, b_argmax, (size_t)M * 4);
+                }
             }
         }
         if (!graph_done) enqueue_all(false);
 
         if (record_dspark_ctx && use_dflash2) {
             df2.update_ctx_hi(slot_ids, positions, M);
-            if (acfg.active && n_active_slots == 1) {
+            if ((acfg.active || bmg_def) && n_active_slots == 1) {
                 df2.record_pld_tokens(slot_ids[0], tok_ids, M);
             }
         }
@@ -1230,6 +1328,33 @@ struct InkSyRunner {
         sy_prof_mark(PF_HEAD);
         sy_prof_before_wait();
         wait();
+        if (logits_mode > 0) {
+            if (logits_mode == 1 && !out_cand_val) {
+                if (out_argmax_host) out_argmax_host[0] = h_argmax_stage[0];
+            } else if (cand_last_only || cand_all_small) {
+                const int rc = cand_last_only ? 1 : M;
+                std::memcpy(out_cand_val, h_cand_val, (size_t)rc * 128 * sizeof(float));
+                std::memcpy(out_cand_idx, h_cand_idx, (size_t)rc * 128 * sizeof(int32_t));
+                std::memcpy(out_cand_fin, h_cand_fin, (size_t)rc);
+            } else if (argmax_all_small) {
+                std::memcpy(out_argmax_host, h_argmax_stage, (size_t)M * 4);
+            } else {
+                const int total_out = (want_idx_host && n_want > 0) ? n_want : (logits_mode == 1 ? 1 : M);
+                const int logit_cap = std::min(max_batch, 64);
+                const int last_r0 = ((total_out - 1) / logit_cap) * logit_cap;
+                const int last_rc = total_out - last_r0;
+                if (last_rc > 0) {
+                    if (out_cand_val && out_cand_idx && out_cand_fin) {
+                        std::memcpy(out_cand_val + (size_t)last_r0 * 128, h_cand_val, (size_t)last_rc * 128 * sizeof(float));
+                        std::memcpy(out_cand_idx + (size_t)last_r0 * 128, h_cand_idx, (size_t)last_rc * 128 * sizeof(int32_t));
+                        std::memcpy(out_cand_fin + last_r0, h_cand_fin, (size_t)last_rc);
+                    }
+                    if (out_argmax_host) {
+                        std::memcpy(out_argmax_host + last_r0, h_argmax_stage, (size_t)last_rc * 4);
+                    }
+                }
+            }
+        }
         sy_prof_end();
         return true;
     }
