@@ -592,7 +592,7 @@ int cmd_run(const RunOpts& o) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         win_igpu = integrated;
 #endif
-        uint64_t plan_vram = fr, plan_ram = host_ram_available();
+        uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
             const uint64_t cap = probe_gpu_alloc_cap(o.device);
@@ -600,11 +600,28 @@ int cmd_run(const RunOpts& o) {
             const uint64_t floor_ram = 8 * kGiBu + kGiBu * 3 / 2;   // 8 GiB of Windows RAM stay free (+ the ring, staging and the process itself)
             plan_vram = std::min<uint64_t>(fr, cap > reserve ? cap - reserve : 0);
             plan_ram = plan_ram > floor_ram ? plan_ram - floor_ram : 0;
+#if defined(_WIN32)
+            {   // The RAM tier is Windows memory registered with the GPU: the driver keeps GPU-visible pinned memory (this tier + the ring + the staging buffers) below half of the system RAM;
+                // above that the card fill stalls (measured on the Strix: 31.6 GiB of Windows RAM, 15.3 GiB pinned fine, 15.8 GiB stalls).  Planner RAM budget: the RAM that is free
+                // minus the 8 GiB floor, at most half of the system RAM minus 0.5 GiB; it is explicit, so the planner's own 6 GiB headroom (for page cache on Linux) does not apply.
+                MEMORYSTATUSEX ms;
+                ms.dwLength = sizeof ms;
+                if (GlobalMemoryStatusEx(&ms)) {
+                    const uint64_t avail = ms.ullAvailPhys;
+                    uint64_t b = avail > 8 * kGiBu ? avail - 8 * kGiBu : 0;
+                    b = std::min<uint64_t>(b, ms.ullTotalPhys / 2 > kGiBu / 2 ? ms.ullTotalPhys / 2 - kGiBu / 2 : 0);
+                    win_ram_budget = b;
+                    plan_ram = std::min<uint64_t>(std::max<uint64_t>(plan_ram, b), avail);
+                }
+            }
+#endif
             std::printf("Windows integrated GPU: GPU allocation cap probed %.1f GiB (device + pinned host draw from it): card budget %.1f GiB, RAM tier budget %.1f GiB (registered pages, 8 GiB of RAM stay free)\n", cap / double(kGiBu), plan_vram / double(kGiBu), plan_ram / double(kGiBu));
         }
         if (!o.map_experts && (!integrated || asked || (win_igpu && o.tier != "vram"))) {
             std::string perr;
-            if (!make_plan(f, o, plan_vram, plan_ram, plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
+            RunOpts plan_opts = o;
+            if (win_igpu && o.tier != "vram" && o.ram_budget_gib <= 0 && win_ram_budget > 0) plan_opts.ram_budget_gib = win_ram_budget / double(1ull << 30);
+            if (!make_plan(f, plan_opts, plan_vram, plan_ram, plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
             std::printf("%s\n", plan.describe().c_str());
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
             tiered = plan.mode != TierMode::A;

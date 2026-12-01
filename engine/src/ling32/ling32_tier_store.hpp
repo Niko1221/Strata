@@ -53,6 +53,7 @@ public:
     void end_forward() override;
     // DemandSink
     void on_prediction(int target_layer, int k, const int* ranked, int n_tokens, int top_n) override;
+    bool wants_prediction(int n_tokens) const override;
 
     TierStats stats() const;
     void reset_stats();

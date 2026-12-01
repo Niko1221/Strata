@@ -167,7 +167,8 @@ struct ExpertStore::Impl {
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
     int pf_ssd_cap = 0;                                   // prefetch: at most this many SSD prefetch reads unfinished (0: no limit)   STRATA_L32_PF_SSD_INFLIGHT
-    std::atomic<bool> gated{false};                      // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
+    int pf_verify = 0;                                    // experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
+    std::atomic<bool> gated{false};                     // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
     bool pf_nossd = false, pf_nopromote = false;         // experiments: no SSD prefetch at all (STRATA_L32_PF_NOSSD=1) / SSD prefetch reads stay in the ring, no copy to a slot (STRATA_L32_PF_NOPROMOTE=1)
     bool pf_ssd_idle = false;                            // prefetch: no SSD prefetch while a demand read is unfinished               STRATA_L32_PF_SSD_IDLE=1
     std::vector<int> pred_buf, pred_fwd;           // the last decode prediction per (predictor, layer): ranked ids, forward id
@@ -244,11 +245,23 @@ struct ExpertStore::Impl {
         // Windows iGPU: hipHostMalloc memory draws from the same ~63 GiB per-process cap as device memory; ordinary pages registered with the driver do not (and the GPU reads them at the
         // same speed), so the warm prefix is VirtualAlloc'ed and registered as one range.  The slabs are always staged by DMA from this CPU address (miss_stage), never read in place.
         if (rp) {
+            constexpr uint64_t kGiBw = 1ull << 30;
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof ms;
+            const bool have_ms = GlobalMemoryStatusEx(&ms) != 0;
+            const uint64_t ring_need = static_cast<uint64_t>(std::max(0, plan.ring_slots)) * slot_bytes;
+            if (!so.quiet) std::printf("tier store: Windows RAM %.1f GiB free of %.1f GiB; warm prefix %.2f GiB, ring %.2f GiB\n", have_ms ? ms.ullAvailPhys / double(kGiBw) : -1.0, have_ms ? ms.ullTotalPhys / double(kGiBw) : -1.0, rp / double(kGiBw), ring_need / double(kGiBw));
+            if (have_ms && ms.ullAvailPhys < rp + ring_need + 8 * kGiBw) {   // the owner rule: 8 GiB of Windows RAM stay free; fail fast instead of paging the box to death
+                err = "tier store: not enough free Windows RAM for the warm prefix (" + std::to_string(ms.ullAvailPhys / kGiBw) + " GiB free, " + std::to_string((rp + ring_need) / kGiBw) + " GiB needed plus the 8 GiB floor)";
+                return false;
+            }
+            const double tw0 = now_s();
             host = static_cast<uint8_t*>(VirtualAlloc(nullptr, rp, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (!host) { err = "tier store: VirtualAlloc failed for the warm prefix"; return false; }
             host_registered = true;
             // ONE registration of the whole range: a DMA copy of a slab that straddles two separate registrations fails with "invalid argument"
             if (!cu(cudaHostRegister(host, rp, cudaHostRegisterPortable), "cudaHostRegister (warm prefix in RAM)", err)) return false;
+            if (!so.quiet) std::printf("tier store: warm prefix allocated and registered in %.2f s\n", now_s() - tw0);
         }
 #else
         if (rp && !cu(cudaHostAlloc(reinterpret_cast<void**>(&host), rp, cudaHostAllocPortable), "cudaHostAlloc (warm prefix in RAM)", err)) return false;
@@ -268,7 +281,9 @@ struct ExpertStore::Impl {
         const size_t max_pairs = static_cast<size_t>(so.max_tokens) * top_k;
         if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&h_ridx), max_pairs * sizeof(int), cudaHostAllocPortable), "cudaHostAlloc", err)) return false;
         // window tables per pass: grown on demand
+        if (!so.quiet) std::printf("tier store: filling the hot prefix on the card (%.2f GiB)\n", vp / 1073741824.0);
         if (vp && !fill_vram(err)) return false;
+        if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)\n", rp / 1073741824.0);
         if (rp && !fill_host(err)) return false;
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
@@ -278,6 +293,7 @@ struct ExpertStore::Impl {
         if (const char* e = std::getenv("STRATA_L32_PF_SCAN")) pf_scan = std::max(1, std::min(std::atoi(e), 32));
         if (const char* e = std::getenv("STRATA_L32_PF_SSD_INFLIGHT")) pf_ssd_cap = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("STRATA_L32_PF_SSD_IDLE")) pf_ssd_idle = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_VERIFY")) pf_verify = std::max(0, std::min(std::atoi(e), 64));
         if (const char* e = std::getenv("STRATA_L32_PF_NOSSD")) pf_nossd = e[0] == '1';
         if (const char* e = std::getenv("STRATA_L32_PF_NOPROMOTE")) pf_nopromote = e[0] == '1';
         cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
@@ -364,6 +380,7 @@ struct ExpertStore::Impl {
                 if (!cs[i].ok || cs[i].bytes != len) { err = "tier store: a read of the warm prefix failed"; return false; }
                 ++finished;
                 last_progress = now_s();
+                if (!so.quiet && finished % 128 == 0) std::printf("tier store: warm prefix read %.1f of %.1f GiB\n", finished * double(kPiece) / 1073741824.0, rp / 1073741824.0);
             }
             if (now_s() - last_progress > 300) { err = "tier store: the warm-prefix read stalled"; return false; }
         }
@@ -978,6 +995,9 @@ struct ExpertStore::Impl {
     }
 
     // ------------------------------------------------------------------ the prefetcher
+    bool wants(int n) const {   // are the predictions of an n-token forward used?  decode (also the hints and the coverage counters), large batches, and small ones only with PF_VERIFY
+        return n <= 1 || n >= so.prefill_min_batch || (pf_verify > 0 && n <= 16);
+    }
     void on_prediction(int il, int k, const int* ranked, int n, int top_n) {
         Req r;
         {
@@ -1002,7 +1022,7 @@ struct ExpertStore::Impl {
                 }
             }
             if (n == 1 && plan.prefetch_width <= 0) return;   // decode prefetch off
-            if (n > 1 && n < so.prefill_min_batch) return;     // too small a batch for a union prefetch to pay
+            if (n > 1 && n < so.prefill_min_batch && !(pf_verify > 0 && n <= 16)) return;     // too small a batch for a union prefetch to pay
         }
         r.il = il;
         r.k = k;
@@ -1179,21 +1199,22 @@ struct ExpertStore::Impl {
             std::lock_guard<std::mutex> lk(mu);
             if (r.fwd != fwd_id || r.il <= cur_layer) { ++S.pf_stale; return; }
             const int base = (r.il - first_k) * E;
-            const int limit = r.n == 1 ? plan.prefetch_width : so.prefill_budget;
+            const bool decodeish = r.n == 1 || r.n < so.prefill_min_batch;   // a decode token or a speculative verify batch (small): decode-style limits
+            const int limit = r.n == 1 ? plan.prefetch_width : (decodeish ? pf_verify : so.prefill_budget);
             int issued = 0;
             uint64_t inflight = 0;   // bytes of prefetch copies that have not finished: demand copies must not queue behind a long prefetch queue
             if (inflight_cap)
                 for (const Dyn& d : dyn)
                     if (d.state == 2 && d.pf && !d.used && d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) inflight += ed[static_cast<size_t>(d.gi)].body_bytes;
             int rd_pf = 0, rd_dem = 0;   // SSD reads not finished: prefetch ones, demand ones (a demand read queues behind everything issued before it)
-            if (r.n == 1 && (pf_ssd_cap || pf_ssd_idle))
+            if (decodeish && (pf_ssd_cap || pf_ssd_idle))
                 for (const Ring& rg : ring) if (rg.state == 1) { if (rg.promote) ++rd_pf; else ++rd_dem; }
             const size_t scan_n = r.n == 1 ? std::min<size_t>(r.ranked.size(), static_cast<size_t>(std::max(1, pf_scan))) : r.ranked.size();   // the rank cut-off is the confidence gate
             for (size_t qi = 0; qi < scan_n; ++qi) {
                 const int e = r.ranked[qi];
                 if (e < 0 || e >= E) continue;
                 if (issued >= limit) break;
-                if (inflight_cap && inflight + ed[static_cast<size_t>(base + e)].body_bytes > inflight_cap && r.n == 1) { ++S.pf_inflight_skips; break; }
+                if (inflight_cap && inflight + ed[static_cast<size_t>(base + e)].body_bytes > inflight_cap && decodeish) { ++S.pf_inflight_skips; break; }
                 const int gi = base + e;
                 const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
                 if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
@@ -1216,7 +1237,7 @@ struct ExpertStore::Impl {
                 } else {
                     if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
                     if (ring.empty() || pf_nossd) continue;
-                    if (r.n == 1 && ((pf_ssd_cap && rd_pf >= pf_ssd_cap) || (pf_ssd_idle && rd_dem > 0))) { ++S.pf_inflight_skips; break; }
+                    if (decodeish && ((pf_ssd_cap && rd_pf >= pf_ssd_cap) || (pf_ssd_idle && rd_dem > 0))) { ++S.pf_inflight_skips; break; }
                     const int rs = alloc_ring(false, 0);
                     if (rs < 0) { ++S.pf_no_slot; break; }
                     Ring& rg = ring[static_cast<size_t>(rs)];
@@ -1321,6 +1342,7 @@ void ExpertStore::set_span_hint(bool on) { std::lock_guard<std::mutex> lk(p_->mu
 void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
 void ExpertStore::end_forward() { p_->end_forward(); }
 void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }
+bool ExpertStore::wants_prediction(int n) const { return p_->wants(n); }
 TierStats ExpertStore::stats() const { return p_->snapshot(); }
 void ExpertStore::reset_stats() { p_->reset_stats(); }
 void ExpertStore::set_prefetch_width(int w) { std::lock_guard<std::mutex> lk(p_->mu); p_->plan.prefetch_width = std::max(0, w); }
