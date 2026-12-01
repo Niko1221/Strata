@@ -931,7 +931,7 @@ def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) ->
             tmp_link = target.with_name(f".hl-{uuid.uuid4().hex[:8]}-{target.name}")
             try:
                 os.link(cand, tmp_link)
-                os.replace(tmp_link, target)
+                _atomic_mod.replace(tmp_link, target)
                 saved_bytes += size
                 break
             except OSError:
@@ -2157,7 +2157,7 @@ def _dedupe_control_python(target_dir: Path, previous_dir: Path) -> int:
             tmp_link = item.with_name(f".hl-{uuid.uuid4().hex[:8]}-{item.name}")
             try:
                 os.link(cand, tmp_link)
-                os.replace(tmp_link, item)
+                _atomic_mod.replace(tmp_link, item)
                 saved += t_stat.st_size
             except OSError:
                 try:

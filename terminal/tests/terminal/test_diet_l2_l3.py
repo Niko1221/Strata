@@ -111,6 +111,7 @@ class ControlAndPackagingDietTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 exe_bytes = f"EXE_{ver}".encode()
                 (folder / "strata.exe").write_bytes(exe_bytes)
+                (folder / "strata.exe").chmod(0o755)            # verify() wants an executable entry point on Linux and macOS
                 bad = bytearray(lib_bytes)
                 bad[0] ^= 0xFF
                 (folder / "cudart.dll").write_bytes(bytes(bad) if corrupt else lib_bytes)
