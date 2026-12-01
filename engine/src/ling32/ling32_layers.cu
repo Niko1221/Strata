@@ -555,19 +555,20 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
 }
 
 // The same chunk walk with TWO threads per state column (256 threads per head): thread (v, hf) keeps the state rows d in [hf * HD / 2, (hf + 1) * HD / 2) of column v, i.e. 64 registers instead of 128.
-// kda_chunk_seq_kernel needs more than the 256 VGPRs a wave can have on AMD and spills 3.3 KB per lane.  The arithmetic and its ORDER are unchanged: every sum over d keeps the order d = 0 .. HD - 1
-// (the first half accumulates d < HD / 2 from 0 and hands its partial sums to the second half through shared memory, which continues them), and the U recurrence, the norms and the
-// state update are the same expressions.  The second half owns the row results (U, O) and writes the output; the state update runs on both halves.
+// kda_chunk_seq_kernel needs more than the 256 VGPRs a wave can have on AMD and spills 3.3 KB per lane: the shared-memory tile reads (kE_s[t][d] for 8 rows and 128 columns, one dword at a time)
+// were merged in pairs by the load optimizer, each pair with its own base address, and those address registers were hoisted out of the chunk loop.  Here the tiles have a row stride of 132
+// floats and every read is one float4 (ds_load_b128, immediate offset), 4 consecutive columns d of one row.
+// The arithmetic and its ORDER are unchanged: every sum over d keeps the order d = 0 .. HD - 1 (the first half accumulates d < HD / 2 from 0 and hands its partial sums to the second half through
+// shared memory, which continues them), and the U recurrence, the norms and the state update are the same expressions.  The second half owns the row results (U, O) and writes the output; the
+// state update runs on both halves.
 template <int HD, int CH>
 __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restrict__ S, const float* __restrict__ vc, const float* __restrict__ g_raw, int gs, const float* __restrict__ o_norm, float eps,
                                                                 float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
-    constexpr int LD = HD + 1, NW = HD / 32, HH = HD / 2;
+    static_assert(CH % 4 == 0 && HD % 8 == 0, "float4 tiles");
+    constexpr int LD = HD + 4, NW = HD / 32, HH = HD / 2;
     const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
-    extern __shared__ float dyn[];
-    // blockIdx.y is always 0 (the grid is H x 1); the compiler does not know it, so every shared-memory address below is ONE unknown base plus a constant (immediate ds offsets).  With a constant base it
-    // materialised hundreds of distinct address registers, hoisted them out of the chunk loop and spilled them (3.3 KB of scratch per lane).
-    const int zb = static_cast<int>(blockIdx.y) * 4096;
-    float* kE_s = dyn + zb;
+    extern __shared__ __attribute__((aligned(16))) float dyn[];
+    float* kE_s = dyn;
     float* qE_s = kE_s + CH * LD;
     float* k_s = qE_s + CH * LD;
     float* vc_s = k_s + CH * LD;
@@ -617,14 +618,20 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
             for (int t = 0; t < CH; ++t) { accd[t] = 0.0f; O[t] = 0.0f; }
 #pragma unroll
-            for (int d = 0; d < HH; ++d) {
-                const float sd = s[d];
+            for (int d = 0; d < HH; d += 4) {
 #pragma unroll
                 for (int t = 0; t < CH; ++t) {
-                    accd[t] += kE_s[t * LD + d] * sd;
-                    O[t] += qE_s[t * LD + d] * sd;
+                    const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + d]);
+                    const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + d]);
+                    accd[t] += ke.x * s[d];
+                    accd[t] += ke.y * s[d + 1];
+                    accd[t] += ke.z * s[d + 2];
+                    accd[t] += ke.w * s[d + 3];
+                    O[t] += qe.x * s[d];
+                    O[t] += qe.y * s[d + 1];
+                    O[t] += qe.z * s[d + 2];
+                    O[t] += qe.w * s[d + 3];
                 }
-                if ((d & 1) == 1) asm volatile("" ::: "memory");   // keep the shared-memory loads next to their FMAs (the compiler hoists all of them and spills)
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
@@ -635,14 +642,20 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
             for (int t = 0; t < CH; ++t) { accd[t] = pacc[t * HD + v]; O[t] = pO[t * HD + v]; }
 #pragma unroll
-            for (int d = 0; d < HH; ++d) {
-                const float sd = s[d];
+            for (int d = 0; d < HH; d += 4) {
 #pragma unroll
                 for (int t = 0; t < CH; ++t) {
-                    accd[t] += kE_s[t * LD + HH + d] * sd;
-                    O[t] += qE_s[t * LD + HH + d] * sd;
+                    const float4 ke = *reinterpret_cast<const float4*>(&kE_s[t * LD + HH + d]);
+                    const float4 qe = *reinterpret_cast<const float4*>(&qE_s[t * LD + HH + d]);
+                    accd[t] += ke.x * s[d];
+                    accd[t] += ke.y * s[d + 1];
+                    accd[t] += ke.z * s[d + 2];
+                    accd[t] += ke.w * s[d + 3];
+                    O[t] += qe.x * s[d];
+                    O[t] += qe.y * s[d + 1];
+                    O[t] += qe.z * s[d + 2];
+                    O[t] += qe.w * s[d + 3];
                 }
-                if ((d & 1) == 1) asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -684,15 +697,26 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     out[tok * C + h * HD + v] = O[t] * r * o_norm[v] * sigmoidf(g_raw[tok * gs + h * HD + v]);
                 }
         }
+        {   // the state update of this half's rows
+            float Uv[CH];
 #pragma unroll
-        for (int j = 0; j < HH; ++j) {
-            const int d = hf * HH + j;
-            float acc = eGl[d] * s[j];
+            for (int i = 0; i < CH; ++i) Uv[i] = Ush[i * HD + v];
 #pragma unroll
-            for (int i = 0; i < CH; ++i)
-                if (i < c) acc += k_s[i * LD + d] * Ush[i * HD + v];
-            s[j] = acc;
-            if ((j & 1) == 1) asm volatile("" ::: "memory");
+            for (int j = 0; j < HH; j += 4) {
+                const int d0 = hf * HH + j;
+                const float4 eg = *reinterpret_cast<const float4*>(&eGl[d0]);
+                float a0 = eg.x * s[j], a1 = eg.y * s[j + 1], a2 = eg.z * s[j + 2], a3 = eg.w * s[j + 3];
+#pragma unroll
+                for (int i = 0; i < CH; ++i)
+                    if (i < c) {
+                        const float4 kk = *reinterpret_cast<const float4*>(&k_s[i * LD + d0]);
+                        a0 += kk.x * Uv[i];
+                        a1 += kk.y * Uv[i];
+                        a2 += kk.z * Uv[i];
+                        a3 += kk.w * Uv[i];
+                    }
+                s[j] = a0; s[j + 1] = a1; s[j + 2] = a2; s[j + 3] = a3;
+            }
         }
         __syncthreads();
     }
@@ -1476,7 +1500,7 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
             const int CHv = 8, HDv = 128;
             const int nch = (N + CHv - 1) / CHv;
             const size_t fl = kda_chunk_scr_floats<128, 8>();
-            const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (4ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv + 3ull * CHv * HDv) * sizeof(float);
+            const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (4ull * CHv * (HDv + 4) + 2ull * CHv * CHv + CHv + HDv + 3ull * CHv * HDv) * sizeof(float);   // seq2: tiles with a row stride of HD + 4
             const size_t static2 = (static_cast<size_t>(CHv) * (HDv / 32) + CHv) * sizeof(float);
             if (static_cast<size_t>(nch) * H * fl > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
             set_dyn_smem(kda_chunk_pre_kernel<128, 8>, smem1, 0, "kda_chunk_pre_kernel");
