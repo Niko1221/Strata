@@ -58357,5 +58357,248 @@
    "retire_after": "",
    "retired_in": ""
   }
+ ],
+ "launch_settings": [
+  {
+   "name": "--thinking on|off",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "off",
+   "note": "whether Ling-3.2-Air thinks before it answers (reasoning_content); off by default, a request can ask the other way. Goes to the run config key `thinking`, not to the engine",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--thinking\"",
+    "terminal/serve/ling32_dialect.py": "enable_thinking"
+   }
+  },
+  {
+   "name": "--tier auto|A|B|C",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "auto",
+   "note": "where the experts live: auto lets Strata choose from video memory, RAM and disk (the engine's planner, strata_control/ling32_fit.py); A all in video memory, B card + RAM, C card + RAM + SSD",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--tier\""
+   }
+  },
+  {
+   "name": "--vram-budget-gib N",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "use at most N GiB of the card for the engine (default: what is free less 600 MiB)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--vram-budget-gib\""
+   }
+  },
+  {
+   "name": "--ram-budget-gib N",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--ram-budget-gib\""
+   }
+  },
+  {
+   "name": "--turbo-ssd",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "faster, may change answers: in tier C the engine skips a cold expert read from the SSD once memory covers enough of the routing weight; off unless asked",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--turbo-ssd\"",
+    "terminal/strata_control/ling32_fit.py": "faster, may change answers"
+   }
+  },
+  {
+   "name": "--cpu-coexec N",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "N CPU threads work on the experts that are not on the card; answers stay identical; off unless asked",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--cpu-coexec\""
+   }
+  },
+  {
+   "name": "--tier / --vram-budget-gib / --ram-budget-gib / --turbo-ssd / --cpu-coexec / --thinking",
+   "kind": "setup-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "the same options for setup.py (the first install writes them into the run config)",
+   "where": {
+    "terminal/setup.py": "\"--cpu-coexec\""
+   }
+  },
+  {
+   "name": "--tier vram|hybrid|nvme",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "auto",
+   "note": "the engine's own words for tiers A / B / C (strata-ling32 --tier); passed only when the person chose one",
+   "where": {
+    "terminal/strata_control/ling32_fit.py": "\"--tier\""
+   }
+  },
+  {
+   "name": "--vram-budget-gib / --ram-budget-gib / --turbo-ssd / --cpu-coexec",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "passed to strata-ling32 only when given",
+   "where": {
+    "terminal/strata_control/ling32_fit.py": "\"--cpu-coexec\""
+   }
+  },
+  {
+   "name": "--map-experts",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "",
+   "note": "maps the model file in place on a unified-memory PC that holds all of it (DGX Spark, Strix Halo): later starts take seconds",
+   "where": {
+    "terminal/strata_control/ling32_fit.py": "\"--map-experts\"",
+    "terminal/setup.py": "map_experts="
+   }
+  },
+  {
+   "name": "--tc 16 --tc-moe 128 --graph --mla-kernel simt",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on",
+   "note": "the fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C",
+   "where": {
+    "terminal/setup.py": "\"--mla-kernel\", \"simt\""
+   }
+  },
+  {
+   "name": "STRATA_LING32_SOURCE",
+   "kind": "env",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "a base URL that holds the Ling-3.2-Air files (the model is not published; nothing is built in)",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "SOURCE_ENV = \"STRATA_LING32_SOURCE\""
+   }
+  },
+  {
+   "name": "STRATA_LING32_SHOW",
+   "kind": "env",
+   "family": "ling-3.2-air",
+   "status": "research",
+   "default": "",
+   "note": "1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it)",
+   "where": {
+    "terminal/tools/strata_mcp.py": "STRATA_LING32_SHOW"
+   }
+  },
+  {
+   "name": "--vision on/off/gpu/cpu",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on",
+   "note": "pictures: on by default (the Vision shard Ling-3.2-Air-Vision.strata, 869 MB, is in the download set); off leaves the shard out; gpu / cpu name the picture encoder's device (the engine's --vision-device). A card of 24 GB or more reads on the card (about 1.6 GiB of its memory, freed when idle), a smaller one on the processor (about 1 GiB of RAM)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--vision\"",
+    "terminal/strata_cli/launch/runner.py": "--vision-device"
+   }
+  },
+  {
+   "name": "--vision FILE",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on",
+   "note": "the Vision shard the engine reads pictures with; setup writes it, serve takes it out when the engine does not say images=1",
+   "where": {
+    "terminal/setup.py": "\"--vision\", str(vis_path)",
+    "terminal/serve/ling32_kind.py": "NO_IMAGES_NOTE"
+   }
+  },
+  {
+   "name": "--vision-device auto/cpu/gpu",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "auto",
+   "note": "where the picture encoder runs (auto: the card from 24 GiB of device memory, the processor below); written only when --vision gpu|cpu is given",
+   "where": {
+    "terminal/setup.py": "\"--vision-device\"",
+    "terminal/strata_control/ling32_family.py": "VISION_DEVICES"
+   }
+  },
+  {
+   "name": "--probe-cap",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on (Windows integrated GPU only)",
+   "note": "asked once by setup on a Windows integrated GPU (Strix Halo): the engine allocates 1 GiB pieces until the driver refuses and frees them (a few seconds); the answer, gpu_alloc_cap_gib, is the cap the plan follows (card budget = min(free, cap - 4 GiB), RAM tier = available RAM - 9.5 GiB)",
+   "where": {
+    "terminal/strata_control/ling32_fit.py": "\"--probe-cap\"",
+    "terminal/setup.py": "probe_cap("
+   }
+  },
+  {
+   "name": "--mtp on/off",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on, except off on a discrete card of 12 GB or less",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. On by default in every tier when the sidecar is there, EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner (a machine with one shared memory pool, such as a Strix, a Spark or a Mac, keeps it on). `--mtp on` forces it, `--mtp off` always turns it off",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
+    "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = True"
+   }
+  },
+  {
+   "name": "ling32_mtp (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "the sidecar's path when MTP is on",
+   "note": "the sidecar's path in the run config; serve makes `--mtp FILE --spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_CONFIG_KEY = \"ling32_mtp\"",
+    "terminal/serve/ling32_kind.py": "def _mtp_args"
+   }
+  },
+  {
+   "name": "ling32_spec_block (run config key)",
+   "kind": "launcher-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "4",
+   "note": "a ceiling for the adaptive K (the engine's default, the one measured, is 4)",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "MTP_SPEC_BLOCK_KEY",
+    "terminal/serve/ling32_kind.py": "ling32_spec_block"
+   }
+  },
+  {
+   "name": "--mtp FILE --spec mtp --spec-adaptive [--spec-block K]",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on (off on a card of 12 GB or less)",
+   "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
+   "where": {
+    "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""
+   }
+  }
  ]
 }

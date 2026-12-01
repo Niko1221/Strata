@@ -1,0 +1,403 @@
+"""inclusionAI Ling-3.2-Air in setup.py and the catalog (tools/strata_mcp.py): the family table, when it is offered, the file fetch from a configured source (and never without one),
+the engine arguments from the memory-tier plan, the model row and the install plan, the config choices read back, the setup flags.
+
+    python -m pytest tools/test_setup_ling32.py
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+import strata_mcp as M  # noqa: E402
+from strata_control import ling32_family, ling32_fit  # noqa: E402
+
+GIB = ling32_fit.GIB
+
+
+def ns(**kw) -> argparse.Namespace:
+    base = dict(tier=None, vram_budget_gib=None, ram_budget_gib=None, turbo_ssd=False, cpu_coexec=None, thinking=None, gguf_dir=None, models_dir=None, model=None, context=None, yes=True)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class Table(unittest.TestCase):
+    def test_the_family_matches_the_data(self):
+        fam = setup.LING32_FAMILIES["ling-3.2-air"]
+        self.assertEqual(list(fam["models"]), ["SQ-96"])
+        self.assertEqual((fam["arch"], fam["tag"], fam["name"]), ("ling32", "ling-3.2-air-", "ling-3.2-air"))
+        self.assertTrue(fam["ling32"])
+        self.assertIs(fam["vision"], True)                    # pictures are on by default (L32-VISION)
+        for name, (size, sha) in ling32_family.FILES.items():
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
+            self.assertGreater(size, 10 ** 8)
+
+    def test_it_is_not_in_the_tables_other_tests_pin(self):
+        for table in (setup.FAMILIES, setup.OWN_PATH_FAMILIES, setup.HY4_FAMILIES, setup.INKLING_FAMILIES):
+            self.assertNotIn("ling-3.2-air", table)
+
+    def test_the_cli_takes_the_family_and_the_flags(self):
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--help"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0)
+        for flag in ("ling-3.2-air", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec", "--thinking"):
+            self.assertIn(flag, r.stdout)
+        self.assertIn("faster, may change answers", " ".join(r.stdout.split()))
+        bad = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "ling-3.2-air", "--model", "SQ-64", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(bad.returncode, 0)                  # SQ-64 is a Hy4-Flash size: setup stops before any step, in plain words
+        out = bad.stdout + bad.stderr
+        if "no NVIDIA GPU" not in out:                          # a box with no card stops at step 1, before the family is looked at (the same skip the Hy4 tests make)
+            self.assertIn("has no SQ-64 model file", out)
+
+    def test_the_model_flag_without_a_family_still_means_hy4(self):
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--model", "SQ-96", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--family hy4-flash", r.stderr)
+
+
+class Offered(unittest.TestCase):
+    def test_nothing_is_offered_without_a_source_or_a_file(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            self.assertFalse(setup.ling32_offered(ns(models_dir=d)))
+            self.assertFalse(M.Strata(HERE.parent).ling32_visible() and not os.environ.get("STRATA_LING32_SHOW"))
+
+    def test_a_source_or_a_whole_file_offers_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: "https://example.invalid/x"}):
+                self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            folder = Path(d) / "ling-3.2-air"
+            folder.mkdir()
+            f = folder / ling32_family.MODEL_FILE
+            with open(f, "wb") as fh:                      # a sparse file of the pinned size: the check is by size
+                fh.truncate(ling32_family.size_of(ling32_family.MODEL_FILE))
+            self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
+
+
+class Fetch(unittest.TestCase):
+    def tiny(self, blob: bytes):
+        return mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: (len(blob), hashlib.sha256(blob).hexdigest())})
+
+    def test_no_source_is_a_plain_failure_naming_the_variable(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), self.assertRaises(SystemExit):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                try:
+                    setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d), False)
+                finally:
+                    self.assertIn(ling32_family.SOURCE_ENV, fail.call_args[0][1])
+
+    def test_one_file_from_a_configured_source_is_downloaded_and_hash_checked(self):
+        blob = (b"ling" * 5000)[:12345]
+        with tempfile.TemporaryDirectory() as d, self.tiny(blob):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / ling32_family.MODEL_FILE).write_bytes(blob)
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    dst = setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d) / "models", False)
+                self.assertEqual(dst.read_bytes(), blob)
+                with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "download", side_effect=AssertionError("downloaded twice")):
+                    self.assertEqual(setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d) / "models", False), dst)
+            finally:
+                srv.shutdown()
+
+    def test_the_mtp_sidecar_is_downloaded_with_the_set_and_a_cut_off_copy_is_replaced(self):
+        blob = (b"mtp!" * 5000)[:7777]
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MTP_FILE: pin}), mock.patch.dict(ling32_family.MTP_PINS, {ling32_family.MTP_FILE: pin}):
+            served = Path(d) / "served"
+            served.mkdir()
+            (served / ling32_family.MTP_FILE).write_bytes(blob)
+            folder = Path(d) / "models"
+            folder.mkdir()
+            (folder / ling32_family.MTP_FILE).write_bytes(blob[:100])                  # a cut-off copy is not the file
+            self.assertIsNone(ling32_family.find_mtp(folder / ling32_family.MODEL_FILE))
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: f"http://127.0.0.1:{srv.server_address[1]}"}):
+                    got = setup.ling32_fetch_mtp(ns(), folder, False, folder / ling32_family.MODEL_FILE)
+                self.assertEqual(got.read_bytes(), blob)
+                with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "download", side_effect=AssertionError("downloaded twice")):
+                    self.assertEqual(setup.ling32_fetch_mtp(ns(), folder, False, folder / ling32_family.MODEL_FILE), got)
+            finally:
+                srv.shutdown()
+
+    def test_a_missing_sidecar_that_cannot_be_fetched_is_a_warning_and_mtp_off(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)), mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), False, Path(d) / ling32_family.MODEL_FILE))
+            self.assertIn("MTP is off", warn.call_args[0][0])
+            with mock.patch.object(setup, "warn") as warn:
+                self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), True, Path(d) / "Mine.strata"))        # the person's own file: nothing is downloaded for it
+            self.assertIn("not beside your file", warn.call_args[0][0])
+
+    def test_a_wrong_hash_is_refused(self):
+        blob = b"x" * 999
+        with tempfile.TemporaryDirectory() as d, self.tiny(blob):
+            (Path(d) / ling32_family.MODEL_FILE).write_bytes(b"y" * 999)
+            with self.assertRaises(SystemExit):
+                setup.ling32_verify(Path(d) / ling32_family.MODEL_FILE, ling32_family.MODEL_FILE, False)
+
+
+class EngineArgs(unittest.TestCase):
+    def test_the_fast_path_and_nothing_else_by_default(self):
+        args, adv = setup.ling32_engine_args(ns(), 96.0, 128.0, False, 32768)
+        self.assertEqual(adv["tier"], "A")
+        self.assertEqual(args, ["--ctx", "32768", "--chunk", "4096", "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"])
+
+    def test_a_small_card_gets_a_small_chunk_and_the_plan_is_in_the_result(self):
+        args, adv = setup.ling32_engine_args(ns(), 8.0, 16.0, False, 32768)
+        self.assertEqual(args[args.index("--chunk") + 1], "256")
+        self.assertEqual(adv["tier"], "C")
+        self.assertNotIn("--tier", args)                         # auto: the engine plans by itself with the same rule
+
+    def test_the_persons_choices_are_flags(self):
+        args, _ = setup.ling32_engine_args(ns(tier="C", vram_budget_gib=10.0, ram_budget_gib=16.0, turbo_ssd=True, cpu_coexec=4), 24.0, 64.0, False, 32768)
+        tail = args[args.index("--tier"):]
+        self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
+
+    def test_a_unified_pool_that_holds_it_maps_the_file(self):
+        args, adv = setup.ling32_engine_args(ns(), None, 121.0, True, 32768)
+        self.assertEqual(adv["tier"], "A")
+        self.assertIn("--map-experts", args)
+        args2, adv2 = setup.ling32_engine_args(ns(), None, 64.0, True, 32768)
+        self.assertEqual(adv2["tier"], "C")
+        self.assertNotIn("--map-experts", args2)
+
+
+class Install(unittest.TestCase):
+    """install_ling32_air steps 2-7 end to end with the outside world replaced (engine fetch, pip, the config writer): the config it writes is what serve and the launcher read."""
+
+    def setUp(self):                                                       # the test sidecars are a few bytes: no pin to check them against
+        patcher = mock.patch.dict(ling32_family.MTP_PINS, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_install(self, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mine = root / "Ling-3.2-Air-Mine.strata"
+            mine.write_bytes(b"STRATA\x00\x01" + b"\x00" * 100)
+            if kw.pop("vision_beside", False):
+                (root / ling32_family.VISION_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
+            igpu_cap = kw.pop("igpu_cap", None)                      # a Windows integrated GPU whose engine answers --probe-cap with this many GiB
+            if kw.pop("mtp_beside", False):
+                (root / ling32_family.MTP_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
+            written = {}
+            says = []
+            gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
+            a = ns(gguf_dir=str(mine), context=kw.pop("context", 65536), model="SQ-96", rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+                   backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            eng = root / "engine"
+            eng.mkdir()
+            if igpu_cap:
+                (eng / ling32_family.EXE).write_bytes(b"exe")
+            tok = root / "data" / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
+                           engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
+                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           engine_exe=lambda e: "component:strata-ling32", run_tag=lambda a, family, fam, model: fam["tag"] + model,
+                           ling32_tokenizer_dir=lambda *x, **y: tok, hy4_pc=(lambda g, r: (None, float(r), True)) if igpu_cap else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [], WIN=bool(igpu_cap))
+            with mock.patch.multiple(setup, **patches), mock.patch.object(ling32_fit, "probe_cap", return_value=igpu_cap):
+                rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, False, [], None, False, 8080, kw.get("ram", 64), None)
+            return rc, written, says, mine
+
+    def test_the_config_is_what_serve_and_the_launcher_read(self):
+        rc, w, says, mine = self.run_install()
+        self.assertEqual(rc, 0)
+        cfg = w["cfg"]
+        self.assertEqual((cfg["arch"], cfg["exe"], cfg["model_name"], cfg["drafting"], cfg["thinking"]), ("ling32", "component:strata-ling32", "ling-3.2-air-sq-96", "off", "off"))
+        self.assertEqual(cfg["args"][:2], ["--model", str(mine)])
+        self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
+        self.assertIn("--graph", cfg["args"])
+        for flag in ("--tier", "--turbo-ssd", "--cpu-coexec"):
+            self.assertNotIn(flag, cfg["args"])                                   # nothing the person did not ask for
+        self.assertEqual(w["path"].name, "strata-ling-3.2-air-sq-96.json")
+        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+
+    def test_the_persons_choices_reach_the_config(self):
+        rc, w, says, _ = self.run_install(tier="C", vram_budget_gib=10.0, ram_budget_gib=16.0, turbo_ssd=True, cpu_coexec=4, thinking="on")
+        cfg = w["cfg"]
+        self.assertEqual(cfg["thinking"], "on")
+        tail = cfg["args"][cfg["args"].index("--tier"):]
+        self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
+        self.assertTrue(any(ling32_fit.TURBO_SSD_NOTE in s for s in says))        # said before it starts: faster, may change answers
+
+    def test_pictures_are_on_by_default_when_the_vision_shard_is_there(self):
+        rc, w, says, mine = self.run_install(vision_beside=True)
+        args = w["cfg"]["args"]
+        self.assertEqual(args[args.index("--vision") + 1], str(mine.parent / ling32_family.VISION_FILE))
+        self.assertNotIn("--vision-device", args)                                # on a card of 24 GB the engine's own choice (the GPU encoder)
+        self.assertTrue(any("pictures on" in s and "graphics card" in s for s in says))
+        self.assertTrue(any(s.startswith("ok pictures: on") for s in says))
+
+    def test_gpu_and_cpu_name_the_encoder_and_no_leaves_the_shard_out(self):
+        _, w, says, _ = self.run_install(vision_beside=True, vision="cpu")
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--vision-device") + 1], "cpu")
+        _, w, says, _ = self.run_install(vision_beside=True, vision="gpu", vram_gb=12.0)
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--vision-device") + 1], "gpu")
+        _, w, says, _ = self.run_install(vision_beside=True, vision="no")
+        self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertTrue(any(s == "    pictures off" for s in says))
+
+    def test_a_missing_vision_shard_is_a_warning_not_a_stop(self):
+        rc, w, says, _ = self.run_install()                                       # the person's own file, no Vision shard beside it
+        self.assertEqual(rc, 0)
+        self.assertNotIn("--vision", w["cfg"]["args"])
+        self.assertTrue(any(s.startswith("warn") and "pictures are off" in s for s in says))
+
+    def test_the_mtp_sidecar_is_a_config_key_on_by_default(self):
+        _, w, says, _ = self.run_install(mtp="off")
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(s == "ok MTP: off" for s in says))
+        _, w, says, mine = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)  # nothing said: on
+        self.assertEqual(w["cfg"][ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
+        self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
+        _, w, says, mine = self.run_install(mtp="on", mtp_beside=True)
+        cfg = w["cfg"]
+        self.assertEqual(cfg[ling32_family.MTP_CONFIG_KEY], str(mine.parent / ling32_family.MTP_FILE))
+        for flag in ("--mtp", "--spec", "--spec-adaptive"):
+            self.assertNotIn(flag, cfg["args"])                                  # Control reads --mtp <folder> as Flash-Next's draft layer: serve makes the flags
+        self.assertTrue(any(s.startswith("ok MTP: on (Ling-3.2-Air-MTP.strata); licence MIT") for s in says))
+        self.assertTrue(any("The MTP sidecar's licence: MIT. Derived from the MTP" in s and "ff099487" in s for s in says))
+        _, w, says, _ = self.run_install(mtp="off", mtp_beside=True)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+
+    def test_with_the_default_on_nothing_said_means_every_tier(self):
+        """The owner's rule (2026-12-01): MTP is ON by default in tier A, B and C when the sidecar is there; --mtp off turns it off."""
+        self.assertIs(ling32_family.DEFAULT_MTP, True)
+        key = ling32_family.MTP_CONFIG_KEY
+        for vram, ram, tier in ((96.0, 128, "A"), (24.0, 128, "B"), (24.0, 16, "C")):
+            _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
+            self.assertIn(key, w["cfg"], tier)                                              # on by default, also in tier B and C
+            _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertIn(key, w["cfg"])
+            _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertNotIn(key, w["cfg"])                                                 # --mtp off always turns it off
+        with mock.patch.object(ling32_family, "DEFAULT_MTP", False):
+            _, w, _, _ = self.run_install(mtp_beside=True, vram_gb=96.0, ram=128)
+            self.assertNotIn(key, w["cfg"])                                                 # the constant is the one switch
+
+    def test_a_card_of_12_gb_or_less_starts_without_mtp_unless_asked(self):
+        key = ling32_family.MTP_CONFIG_KEY
+        for vram, ram, want in ((8.0, 64, False), (12.0, 64, False), (16.0, 64, True), (24.0, 128, True), (32.0, 128, True), (96.0, 128, True)):
+            _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertEqual(key in w["cfg"], want, vram)                                  # nothing said
+            if not want:
+                self.assertTrue(any(s.startswith("ok MTP: off (a card of 12 GB or less") for s in says), says)
+            _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertIn(key, w["cfg"], vram)                                             # --mtp on forces it
+            _, w, _, _ = self.run_install(mtp="off", mtp_beside=True, vram_gb=vram, ram=ram)
+            self.assertNotIn(key, w["cfg"], vram)                                          # --mtp off wins
+        _, w, _, _ = self.run_install(mtp_beside=True, igpu_cap=63.0, ram=128)             # one shared memory pool (a Strix): not a small card
+        self.assertIn(key, w["cfg"])
+
+    def test_a_small_card_does_not_download_the_sidecar_by_default(self):
+        with mock.patch.object(setup, "ling32_fetch_mtp", side_effect=AssertionError("fetched")):
+            _, w, _, _ = self.run_install(vram_gb=8.0, ram=64)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+
+    def test_mtp_on_without_the_file_warns_and_goes_on(self):
+        rc, w, says, _ = self.run_install(mtp="on")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says))
+
+    def test_the_plan_counts_the_sidecar(self):
+        _, w, says, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=24.0, ram=128)
+        args_on = w["cfg"]["args"]
+        _, w2, _, _ = self.run_install(vram_gb=24.0, ram=128)
+        self.assertEqual(args_on[args_on.index("--chunk") + 1], w2["cfg"]["args"][w2["cfg"]["args"].index("--chunk") + 1])      # a 24 GB card: same chunk, a few hot ranks fewer
+
+    def test_the_plan_names_the_encoder_by_the_card(self):
+        _, w, says, _ = self.run_install(vision_beside=True, vram_gb=16.0, ram=64)
+        self.assertTrue(any("pictures on" in s and "processor" in s for s in says))      # under 24 GB the picture reader runs on the processor
+
+    def test_a_windows_igpu_plans_with_the_cap_the_engine_probes(self):
+        rc, w, says, _ = self.run_install(igpu_cap=63.0, ram=27.3, context=2400)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(s.startswith("ok Windows integrated GPU: a process can allocate 63.0 GiB") and "tier C" in s for s in says))
+        args = w["cfg"]["args"]
+        self.assertEqual(args[args.index("--chunk") + 1], "1024")
+        self.assertNotIn("--map-experts", args)                                 # the plan is tier C: the file is not mapped whole
+
+    def test_an_engine_without_the_probe_plans_as_before(self):
+        rc, w, says, _ = self.run_install(igpu_cap=None, ram=64)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any("Windows integrated GPU" in s for s in says))
+
+    def test_a_card_that_cannot_hold_it_is_told_not_refused(self):
+        rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("warn" in s and "read from the SSD" in s for s in says))
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], "256")
+
+
+class ConfigAndCatalog(unittest.TestCase):
+    def test_choices_are_read_back_from_a_ling_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-ling-3.2-air-sq-96.json"
+            p.write_text(json.dumps({"exe": "component:strata-ling32", "arch": "ling32", "model_name": "ling-3.2-air-sq-96", "port": 8080, "host": "127.0.0.1",
+                                     "args": ["--model", "C:/m/Ling-3.2-Air-SQ-96.strata", "--ctx", "65536", "--chunk", "256"]}), encoding="utf-8")
+            got = setup.choices_from_config(p)
+            self.assertEqual((got["family"], got["model"], got["context"]), ("ling-3.2-air", "SQ-96", 65536))
+
+    def test_the_catalog_lists_the_family_when_shown(self):
+        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
+            s = M.Strata(HERE.parent)
+            fams = s.own_families()
+            self.assertTrue(fams["ling-3.2-air"]["ling32"])
+            self.assertIn("SQ-96", s.own_size_names())
+            size = s.own_size("ling-3.2-air", "SQ-96")
+            self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
+            self.assertGreater(size["footprint_gb"], 82.0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_LING32_SHOW", None)
+            os.environ.pop(ling32_family.SOURCE_ENV, None)
+            with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
+                self.assertNotIn("ling-3.2-air", M.Strata(HERE.parent).own_families())
+
+    def test_expected_files_are_the_one_model_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), False)
+            self.assertEqual([Path(f["path"]).name for f in files], [ling32_family.MODEL_FILE])
+            self.assertEqual(files[0]["bytes"], 86_845_456_384)
+            self.assertEqual(Path(files[0]["path"]).parent, Path(d) / "ling-3.2-air")
+            both = M.expected_files(setup, "ling-3.2-air", "SQ-96", Path(d), True)             # pictures on: the Vision shard is a file of the install
+            self.assertEqual([(Path(f["path"]).name, f["role"], f["bytes"]) for f in both],
+                             [(ling32_family.MODEL_FILE, "model", 86_845_456_384), (ling32_family.VISION_FILE, "vision", 869_351_424)])
+
+
+if __name__ == "__main__":
+    unittest.main()
