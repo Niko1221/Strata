@@ -3,6 +3,7 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #include "../ink_backend.h"
 #include "../ink_vision.h"
+#include "strata/core/ink_kv_rule.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -86,8 +87,20 @@ public:
         ink_sycl::apply_gpu_index(opts.gpu_index, opts.gpus);
         const auto& acfg = ink_sycl::arc_cfg();
         kv_dtype_ = opts.kv_dtype;
-        if (acfg.fast && acfg.use_fp8_kv_auto && opts.kv_dtype_auto) {
-            kv_dtype_ = KvDtype::FP8_E4M3;
+        {
+            // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule). The SYCL runner has FP8 K/V pages (use_fp8_kv) but they have only run in the Intel Arc fast set; FP8 stays opt-in
+            // (--kv fp8) here until it is measured on the A750 / B70, so this backend states "no FP8" to the rule: FP16, as before (the fast set still takes FP8).
+            std::string kv_why = "--kv given";
+            if (opts.kv_dtype_auto) {
+                strata::core::InkKvAutoIn ai;
+                ai.has_fp8 = acfg.fast && acfg.use_fp8_kv_auto;      // PENDING the A750 / B70 measurement (RESULTS.md): the rule's has_fp8 becomes true for every SYCL start when FP8 passes
+                ai.no_fp8_why = "FP8 K/V is opt-in on SYCL (--kv fp8); the Intel Arc fast set takes it";
+                const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
+                kv_dtype_ = ao.kind == strata::core::InkKvKind::FP8 ? KvDtype::FP8_E4M3 : KvDtype::FP16;
+                kv_why = ao.why;
+            }
+            std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("sycl", kv_dtype_ == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16,
+                                                                          !opts.kv_dtype_auto, kv_why).c_str());
         }
         const bool want_fp8_kv = (kv_dtype_ == KvDtype::FP8_E4M3);
         const int par = std::max(1, std::min(64, opts.parallel));

@@ -23,6 +23,7 @@ CARD = 15.9           # an RX 9070 XT: what the planner is given (AMD has no fre
 
 def hip(build="SQ-15", ctx=32768, **kw):
     kw.setdefault("ram_free_gib", 45.0)
+    kw.setdefault("fp8_kv", False)      # these plans were written for the FP16 K/V (the default before 0.2.24); FP8 is HipFp8Default below
     return F.place(build, CARD, 64, False, ctx, True, parallel=kw.pop("parallel", 1), backend="hip", **kw)
 
 
@@ -63,8 +64,8 @@ class HipWindow(unittest.TestCase):
 
     def test_the_unified_memory_path_is_not_windowed(self):
         # Strix Halo (HIP on a unified pool): the K/V is in the same memory, nothing to spill to
-        small = F.place("SQ-15", None, 24, True, 32768, True, backend="hip")
-        big = F.place("SQ-15", None, 24, True, 262144, True, backend="hip")
+        small = F.place("SQ-15", None, 24, True, 32768, True, backend="hip", fp8_kv=False)
+        big = F.place("SQ-15", None, 24, True, 262144, True, backend="hip", fp8_kv=False)
         self.assertGreater(small["vram_gb"], big["vram_gb"])
 
     def test_cuda_plan_still_depends_on_the_context(self):
@@ -91,11 +92,12 @@ class HipKvChoice(unittest.TestCase):
                 self.assertEqual(self.kv(asked, backend), {}, (backend, asked))
 
     def test_fp8_gives_the_card_more_experts(self):
-        auto = hip(ctx=131072)
+        fp16 = hip(ctx=131072, fp8_kv=False)
         fp8 = hip(ctx=131072, fp8_kv=True)
-        self.assertGreater(fp8["vram_gb"], auto["vram_gb"])
+        self.assertGreater(fp8["vram_gb"], fp16["vram_gb"])
         self.assertEqual(fp8["kv_dtype"], "fp8")
-        self.assertEqual(hip(ctx=131072, fp8_kv=False), auto)           # the 16 GB card's rule is FP16: an explicit fp16 changes nothing there
+        self.assertEqual(fp16["kv_dtype"], "fp16")
+        self.assertEqual(hip(ctx=131072, fp8_kv=None), fp8)             # 0.2.24: the auto K/V is FP8 on HIP at every size and slot count
 
 
 if __name__ == "__main__":

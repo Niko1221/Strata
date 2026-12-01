@@ -137,6 +137,7 @@ def is_big_uma_arch(arch: str | None, name: str | None = None) -> bool:
 SLOT_WORKSPACE_EXTRA_GB = 0.54          # the extra 512 MiB of workspaces CUDA reserves from 8 slots on (applied to every backend: not measured elsewhere)
 DSPARK_KV_BYTES_PER_TOK_SYCL = 12288    # 3 drafter layers x K+V x 1024 x FP16, per slot and token (ink_sy_runner.h dsp_ctx_k/v)
 SLOT_BACKENDS_FULL_CTX = ("sycl",)      # backends that allocate every slot's K/V at the full context, in FP16
+FP16_AUTO_BACKENDS = ("sycl", "metal")  # backends whose `--kv auto` is FP16 (the engine's [kv] start-up line says why); the others are FP8
 
 
 def _full_ctx_slots(backend: str | None) -> bool:
@@ -174,17 +175,12 @@ def kv_cache_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False,
 
 def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 1, kv_offload: str = "auto",
                 backend: str | None = None) -> bool:
-    """Whether FP8 KV is auto-selected. With Host KV Offload ('auto'/'on'), lossless FP16 stays default (#552)
-    except at high concurrency (parallel >= 16) where 40 SWA rings dominate VRAM."""
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
-    if _full_ctx_slots(backend):
-        return False                    # the SYCL runner has no FP8 K/V
-    if slots >= 16:
-        return True
-    if str(kv_offload or "auto").lower() == "off":
-        v = float(vram_gib or 0.0)
-        return 0.0 < v <= 13.0
-    return False
+    """Whether `--kv auto` is FP8 (0.2.24, the engine's one rule, engine/include/strata/core/ink_kv_rule.hpp): FP8 on every card and slot count where the backend stores FP8 K/V
+    (CUDA, HIP), FP16 where it does not by default: SYCL (FP8 is opt-in there, `--kv fp8`) and Metal (FP8 only in the M5 Max set, which the plan cannot see). K8V8 / K8V4 are
+    only ever asked for (`--kv`), and take the bytes of FP8 / less. The arguments stay for the callers; the answer no longer depends on the card, the context or the slots."""
+    if str(backend or "").strip().lower() in FP16_AUTO_BACKENDS:
+        return False
+    return True
 
 
 def global_kv_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
@@ -331,7 +327,7 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     # HIP and SYCL keep global KV in VRAM (#6613).
     supports_host_kv = backend_low not in ("hip", "sycl")
     effective_offload = offload_mode if supports_host_kv else "off"
-    if fp8_kv is None:      # None: the planner's rule (FP16 unless the card is small or the slots many); True / False: the caller's choice
+    if fp8_kv is None:      # None: the planner's rule (auto_fp8_kv: FP8 except SYCL and Metal, 0.2.24); True / False: the caller's choice
         fp8_kv = auto_fp8_kv(v_gib, ctx, parallel, kv_offload=effective_offload, backend=backend_low)
     elif _full_ctx_slots(backend_low):
         fp8_kv = False
@@ -425,12 +421,15 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
 
 
 def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision: bool = False,
-                    parallel: int = 1, dspark: bool = True, backend: str | None = None) -> dict:
+                    parallel: int = 1, dspark: bool = True, backend: str | None = None, fp8_kv: bool | None = None) -> dict:
     """Placement on a unified-memory / coherent-UMA host (Apple Silicon, Strix Halo, Strix Point 890M, Radeon 780M, DGX Spark)."""
     info = BUILDS[build]
     extra_dspark = DSPARK_GGUF_GB if (dspark and info.get("format") == "gguf") else 0.0
     need_total = info["dense_gb"] + bodies_gb_for(build, backend) + extra_dspark
-    fp8_kv = auto_fp8_kv(None, ctx, parallel, backend=backend)
+    if fp8_kv is None:      # None: the planner's rule (auto_fp8_kv); True / False: the caller's choice (--kv fp8 / --kv fp16)
+        fp8_kv = auto_fp8_kv(None, ctx, parallel, backend=backend)
+    elif _full_ctx_slots(backend):
+        fp8_kv = False
     room = max(
         0.0,
         float(pool_gib or 0.0) * GIB_TO_GB
@@ -457,7 +456,7 @@ def place(build: str, vram_gib: float | None, ram_gib: float, unified: bool = Fa
           extra_vram_gib: float = 0.0, backend: str | None = None,
           desktop: bool = False, ram_free_gib: float | None = None, fp8_kv: bool | None = None, sm: int | None = None) -> dict:
     if unified:
-        return compute_unified(build, ram_gib, ctx, vision, parallel, dspark, backend=backend)
+        return compute_unified(build, ram_gib, ctx, vision, parallel, dspark, backend=backend, fp8_kv=fp8_kv)
     return compute(build, vram_gib or 0.0, ram_gib, ctx, vision, parallel, dspark,
                    extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, fp8_kv=fp8_kv, sm=sm)
 
@@ -489,7 +488,7 @@ def fits(build: str, vram_gib: float | None, ram_gib: float, unified: bool = Fal
 def recommend(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx: int | None = None,
               vision: bool = False, *, preference: str = "quality", igpu: bool = False, arch: str | None = None,
               parallel: int = 1, extra_vram_gib: float = 0.0, backend: str | None = None,
-              desktop: bool = False, ram_free_gib: float | None = None, sm: int | None = None) -> dict:
+              desktop: bool = False, ram_free_gib: float | None = None, sm: int | None = None, fp8_kv: bool | None = None) -> dict:
     """Automatic hardware auto-selection for Inkling-2-Mini (docs/10-GUI-TUI.md + Track 1E):
       - Radeon 780M (gfx1103) / Strix Point (gfx1150) iGPUs -> SQ-10 (coherent UMA/GTT, zero BIOS carve-out OOM)
       - >= 24 GiB discrete GPU (or combined multi-GPU VRAM) OR >= 32 GiB UMA -> SQ-20
@@ -532,12 +531,12 @@ def recommend(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx
             best = "SQ-10"
             for cand in STRATA_ORDER:
                 pc = place(cand, vram_gib, ram_gib, False, ctx, vision, parallel, extra_vram_gib=extra_vram_gib, backend=backend,
-                           desktop=desktop, ram_free_gib=ram_free_gib, sm=sm)
+                           desktop=desktop, ram_free_gib=ram_free_gib, sm=sm, fp8_kv=fp8_kv)
                 if pc.get("full_vram") and pc["ssd_gb"] <= 0.05:
                     best = cand
                     break
     placed = place(best, vram_gib, ram_gib, use_unified, ctx, vision, parallel,
-                   extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm)
+                   extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, sm=sm, fp8_kv=fp8_kv)
     return {
         "build": best,
         "placement": placed,

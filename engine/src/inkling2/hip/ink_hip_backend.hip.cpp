@@ -23,6 +23,7 @@
 #include "ink_hip_r9700_state.hpp"
 #include "ink_hip_strixhalo_megakernel.hip.h"
 #include "ink_hip_df2.hip.h"
+#include "strata/core/ink_kv_rule.hpp"
 #include "strata/hip_uma_guard.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
@@ -931,17 +932,18 @@ public:
                          (int)halo_->npu_probe.directml_present, (int)halo_->npu_probe.xrt_present);
         }
 
-        // Auto-select FP8_E4M3 KV when high concurrency (>= 16) on <= 32 GiB GPU. The K/V stays FP16 on the 8 / 10 / 12 GB cards (it was FP8 there before 0.2.23: the teacher-forced
-        // KL of the CUDA 8 / 12 GB rows shows the FP8 K/V is the costly part of a small-card setup); the post-load check below still picks FP8 when the FP16 K/V does not fit.
-        // STRATA_HIP_KV_FP8_SMALL=1 brings the old default back.
+        // The K/V type: FP8 for `--kv auto` on every card and slot count (0.2.24; before: FP16 below 16 slots, and FP8 on the <= 13 GB cards only with a small-card env switch, which is
+        // retired). An explicit --kv fp16 / fp8 wins. The measurement: teacher-forced KL of FP8 against FP16 K/V on an R9700, phaseA-tests/rel0224/ink-kv/RESULTS.md.
         default_kv_dtype_ = opts.kv_dtype;
-        const bool kv_fp8_small = std::getenv("STRATA_HIP_KV_FP8_SMALL") && std::getenv("STRATA_HIP_KV_FP8_SMALL")[0] == '1';
-        if (opts.kv_dtype_auto &&
-            ((opts.parallel >= 16 && mem_info_.effective_total_bytes <= 36ULL * 1073741824ULL) ||
-             (kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) ||
-             (halo_ && halo_->cfg.fp8_kv_c64 && opts.parallel >= 16))) {
+        std::string kv_why = "--kv given";
+        if (opts.kv_dtype_auto) {
+            // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule): FP8 on every card and slot count (this backend stores FP8 K/V everywhere; K8V8 / K8V4 are refused above).
+            const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(strata::core::InkKvAutoIn());
             default_kv_dtype_ = KvDtype::FP8_E4M3;
+            kv_why = ao.why;
         }
+        std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("hip", default_kv_dtype_ == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16,
+                                                                      !opts.kv_dtype_auto, kv_why).c_str());
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         max_ctx_ = std::max(256, opts.max_ctx);
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a

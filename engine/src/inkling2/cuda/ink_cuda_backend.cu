@@ -18,6 +18,7 @@
 #include "strata/core/arch_probe.hpp"
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
+#include "strata/core/ink_kv_rule.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -142,6 +143,7 @@ struct VramPlanIn {
 
 struct VramPlan {
     KvDtype kv_dtype = KvDtype::FP16;
+    std::string kv_why;         // why auto chose it (the start-up line)
     strata::ink::InkKvDtype cuda_kvd = strata::ink::InkKvDtype::FP16;
     int eff_chunk = 64;
     size_t swa_r = 0;
@@ -158,29 +160,22 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     const BackendOpts& opts = *in.opts;
     const auto& opt5060 = *in.c5060;
     VramPlan p;
-    // Keep lossless FP16 KV as default when Host KV Offload handles capacity (#552)!
+    // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule): FP8 on every card and slot count (CUDA stores FP8 K/V everywhere). K8V8 and K8V4 only when asked for (--kv, or the
+    // tester's STRATA_INK_ELASTIC_1M=1 + STRATA_INK_KV_K8V4=1 for K8V4). An explicit --kv wins (opts.kv_dtype_auto is false then and nothing below changes it).
     p.kv_dtype = opts.kv_dtype;
     if (opts.kv_dtype_auto) {
-        if (in.max_slots >= 16) {
-            p.kv_dtype = KvDtype::FP8_E4M3;
-        } else if (in.kv_offload_mode < 0) {
-            if (in.total_vram <= (13ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
-            } else if (in.sm_cc >= 89 && opts.max_ctx > 16384 && in.total_vram < (40ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
+        const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(strata::core::InkKvAutoIn());
+        p.kv_dtype = KvDtype::FP8_E4M3;
+        p.kv_why = ao.why;
+        if (strata::ink::ink_elastic_1m_enabled(in.gpu_id)) {
+            const auto dt = strata::ink::ink_elastic_select_kv_dtype(strata::ink::InkKvDtype::FP8, true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
+            if (dt == strata::ink::InkKvDtype::K8V4) {
+                p.kv_dtype = KvDtype::K8V4;
+                p.kv_why = "STRATA_INK_KV_K8V4 (elastic 1M)";
             }
         }
-    }
-    if (opt5060.c64_spec && in.max_slots >= 16 && opts.kv_dtype_auto) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (opt5060.compact_vram && opt5060.compact_kv && in.max_slots == 1 && opts.kv_dtype_auto && strata::ink::ink_elastic_ram_cap_bytes() == 0) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (strata::ink::ink_elastic_1m_enabled(in.gpu_id) && opts.kv_dtype_auto) {
-        auto dt = strata::ink::ink_elastic_select_kv_dtype(
-            p.kv_dtype == KvDtype::FP8_E4M3 ? strata::ink::InkKvDtype::FP8 : strata::ink::InkKvDtype::FP16,
-            true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
-        if (dt == strata::ink::InkKvDtype::FP8) p.kv_dtype = KvDtype::FP8_E4M3;
-        else if (dt == strata::ink::InkKvDtype::K8V4) p.kv_dtype = KvDtype::K8V4;
+    } else {
+        p.kv_why = "--kv given";
     }
     auto map_kvd = [](KvDtype d) -> strata::ink::InkKvDtype {
         if (d == KvDtype::FP8_E4M3) return strata::ink::InkKvDtype::FP8;
@@ -639,6 +634,11 @@ public:
             }
         }
         kv_dtype_ = plan.kv_dtype;
+        {   // the one start-up line: the K/V type and why
+            const strata::core::InkKvKind kk = plan.kv_dtype == KvDtype::K8V8 ? strata::core::InkKvKind::K8V8 : plan.kv_dtype == KvDtype::K8V4 ? strata::core::InkKvKind::K8V4
+                                             : plan.kv_dtype == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
+            std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("cuda", kk, !opts.kv_dtype_auto, plan.kv_why).c_str());
+        }
         const auto cuda_kvd = plan.cuda_kvd;
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;

@@ -2,6 +2,7 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #include "../ink_backend.h"
 #include "../ink_vision.h"
+#include "strata/core/ink_kv_rule.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -250,6 +251,22 @@ public:
                           enable_draft, opts.vision_path, "",
                           opts.kv_dtype == KvDtype::FP8_E4M3, err)) {
             return false;
+        }
+        {
+            // The one K/V start-up line (strata/core/ink_kv_rule.hpp). Metal stores FP8 K/V only in the M5 Max set (runner_.kv_is_fp8); K8V8 / K8V4 are refused above.
+            // So `--kv auto` is FP8 there and FP16 everywhere else, and an explicit `--kv fp8` outside that set cannot be honoured: the K/V stays FP16 (said here).
+            strata::core::InkKvAutoIn ai;
+            ai.has_fp8 = runner_.kv_is_fp8;
+            ai.no_fp8_why = "Metal stores FP8 K/V only in the M5 Max fast set (STRATA_INK_M5MAX=1)";
+            const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
+            const strata::core::InkKvKind kk = runner_.kv_is_fp8 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
+            std::string why = opts.kv_dtype_auto ? ao.why : std::string();
+            if (opts.kv_dtype_auto && runner_.kv_is_fp8) why = "the M5 Max fast set stores FP8 K/V";
+            if (!opts.kv_dtype_auto && opts.kv_dtype == KvDtype::FP8_E4M3 && !runner_.kv_is_fp8)
+                why = "--kv fp8 given, but Metal stores FP8 K/V only in the M5 Max fast set (STRATA_INK_M5MAX=1): the K/V stays fp16";
+            std::string line = strata::core::ink_kv_choice_line("metal", kk, !opts.kv_dtype_auto, why);
+            if (!opts.kv_dtype_auto && !why.empty()) line += " - " + why;
+            fprintf(stderr, "%s\n", line.c_str());
         }
         snaps_.resize((size_t)par);
         frnn_snaps_.resize((size_t)par);
