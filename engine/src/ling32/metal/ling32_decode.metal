@@ -164,9 +164,10 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
 
 // split-K attention for FOUR heads per threadgroup: every cache row is read once for the four queries (the rows are the same for all heads).  grid (N, H / 4, S), 256 threads, kc <= 256
 kernel void mla_attn_part4(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
-                           device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
+                           device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]], constant int& reg_lo [[buffer(8)]], constant int& reg_hi [[buffer(9)]],
                            uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr int W = L32_KVL + L32_ROPE, HG = 4;
+    if (*d_pos0 < reg_lo || *d_pos0 >= reg_hi) return;
     const int t = int(gid.x), h0 = int(gid.y) * HG, s = int(gid.z), L = *d_pos0 + t + 1;
     const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
     if (j_lo >= L) {

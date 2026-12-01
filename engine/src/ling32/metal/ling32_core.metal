@@ -580,8 +580,9 @@ kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* w
     qabs[(ulong)th * L32_KVL + k] = acc;
 }
 // combine the splits: ctx[th][k] = sum_s acc_s[k] e^(m_s - M) / sum_s l_s e^(m_s - M).  grid N*H, 256 threads
-kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], uint th [[threadgroup_position_in_grid]],
-                             uint tid [[thread_index_in_threadgroup]]) {
+kernel void mla_attn_combine(device const float* part [[buffer(0)]], device float* ctx [[buffer(1)]], constant int& S [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
+                             constant int& reg_lo [[buffer(4)]], constant int& reg_hi [[buffer(5)]], uint th [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 < reg_lo || *d_pos0 >= reg_hi) return;   // the context regime of the attention kernel pair that wrote part
     device const float* pp = part + (ulong)th * S * (L32_KVL + 2);
     float M = -FLT_MAX;
     for (int s = 0; s < S; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);

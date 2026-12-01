@@ -7,15 +7,10 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
                          uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr int W = L32_KVL + L32_ROPE, KB = 64;
     const int t0 = int(gid.x) * 8, h = int(gid.y), pos0 = *d_pos0;
-    threadgroup float Qs[8 * W], Ss[8 * KB], Dm[64], Os[4 * 64], mrow[8], lrow[8], corr[8];
+    threadgroup float Ss[8 * KB], Dm[64], Os[4 * 64], mrow[8], lrow[8], corr[8];
     threadgroup int changed;
-    // the 8 queries: [qabs (512) | rope part of q (64)]; rows past the chunk are zero
-    for (int i = int(tid); i < 8 * W; i += 128) {
-        const int r = i / W, k = i % W, t = t0 + r;
-        float v = 0.0f;
-        if (t < N) v = k < L32_KVL ? qabs[((ulong)t * L32_H + h) * L32_KVL + k] : q[((ulong)t * L32_H + h) * (L32_NOPE + L32_ROPE) + L32_NOPE + (k - L32_KVL)];
-        Qs[i] = v;
-    }
+    device const float* qb = qabs + ((ulong)t0 * L32_H + h) * L32_KVL;
+    device const float* qr = q + ((ulong)t0 * L32_H + h) * (L32_NOPE + L32_ROPE) + L32_NOPE;
     if (tid < 8) { mrow[tid] = -FLT_MAX; lrow[tid] = 0.0f; }
     simdgroup_float8x8 O[16];
 #pragma unroll
@@ -30,7 +25,8 @@ kernel void mla_attn_mma(device const float* qabs [[buffer(0)]], device const fl
             device const float* kbase = cache + cidx_(kb + kt * 8, 0);   // the key tile: 72 dim tiles of 64 contiguous floats
             for (int k = 0; k < W; k += 8) {
                 simdgroup_float8x8 qf, kf;
-                simdgroup_load(qf, Qs + k, W);
+                if (k < L32_KVL) simdgroup_load(qf, qb + k, L32_H * L32_KVL);   // the queries straight from device memory (a threadgroup copy of them would limit the occupancy)
+                else simdgroup_load(qf, qr + (k - L32_KVL), L32_H * (L32_NOPE + L32_ROPE));
                 simdgroup_load(kf, kbase + (k >> 3) * 64, 8, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, qf, kf, acc);
             }
@@ -220,4 +216,122 @@ kernel void kda_chunk_seq_mma(device float* S [[buffer(0)]], device const float*
     for (int dt = 0; dt < 16; ++dt)
 #pragma unroll
         for (int c2 = 0; c2 < 2; ++c2) simdgroup_store(St[dt][c2], Sh + dt * 8 * HD + int(sg) * 16 + c2 * 8, HD);
+}
+
+// Decode / verify attention on simdgroup matrices: the 8 rows of the matrix products are 8 HEADS of one token (they all see the same keys), so a cache tile is read once for 8 heads.
+// Split-K like mla_attn_part4: grid (N, H / 8, S), 128 threads, split s covers the keys [s * kc, (s + 1) * kc), kc a multiple of 64; part[((t * H + h) * S + s) * (KVL + 2)] = acc[KVL], m, l.
+kernel void mla_attn_mmah(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
+                          device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]], constant int& reg_lo [[buffer(8)]], constant int& reg_hi [[buffer(9)]],
+                          uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE, KB = 64;
+    if (*d_pos0 < reg_lo || *d_pos0 >= reg_hi) return;
+    const int t = int(gid.x), h0 = int(gid.y) * 8, s = int(gid.z), L = *d_pos0 + t + 1;
+    const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
+    device float* pbase = part + (((ulong)t * L32_H + h0) * S + s) * (L32_KVL + 2);   // head r: + r * S * (KVL + 2)
+    const ulong hstride = (ulong)S * (L32_KVL + 2);
+    threadgroup float Ss[8 * KB], Dm[64], Os[4 * 64], mrow[8], lrow[8], corr[8];
+    threadgroup int changed;
+    if (j_lo >= L) {   // an empty split
+        for (int r = 0; r < 8; ++r) {
+            device float* po = pbase + r * hstride;
+            for (int k = int(tid); k < L32_KVL; k += 128) po[k] = 0.0f;
+            if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
+        }
+        return;
+    }
+    device const float* qb = qabs + ((ulong)t * L32_H + h0) * L32_KVL;
+    device const float* qr = q + ((ulong)t * L32_H + h0) * (L32_NOPE + L32_ROPE) + L32_NOPE;
+    if (tid < 8) { mrow[tid] = -FLT_MAX; lrow[tid] = 0.0f; }
+    simdgroup_float8x8 O[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kb = j_lo; kb < j_hi; kb += KB) {
+        for (int tl = 0; tl < 2; ++tl) {
+            const int kt = int(sg) * 2 + tl;
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            device const float* kbase = cache + cidx_(kb + kt * 8, 0);
+            for (int k = 0; k < W; k += 8) {
+                simdgroup_float8x8 qf, kf;
+                if (k < L32_KVL) simdgroup_load(qf, qb + k, L32_KVL);
+                else simdgroup_load(qf, qr + (k - L32_KVL), L32_NOPE + L32_ROPE);
+                simdgroup_load(kf, kbase + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, qf, kf, acc);
+            }
+            simdgroup_store(acc, Ss + kt * 8, KB);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const int r = int(tid) >> 4, c0 = (int(tid) & 15) * 4;
+            float sv[4];
+            float mb = -FLT_MAX;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sv[j] = (kb + c0 + j < j_hi) ? Ss[r * KB + c0 + j] * scale : -INFINITY;
+                mb = max(mb, sv[j]);
+            }
+            for (ushort o = 8; o >= 1; o >>= 1) mb = max(mb, simd_shuffle_xor(mb, o));
+            const float mold = mrow[r];
+            const float mnew = max(mold, mb);
+            float ps = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float p = exp(sv[j] - mnew);
+                Ss[r * KB + c0 + j] = p;
+                ps += p;
+            }
+            for (ushort o = 8; o >= 1; o >>= 1) ps += simd_shuffle_xor(ps, o);
+            if ((tid & 15) == 0) {
+                const float cr = exp(mold - mnew);
+                corr[r] = cr;
+                lrow[r] = lrow[r] * cr + ps;
+                mrow[r] = mnew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int ch = 0;
+            for (int r = 0; r < 8; ++r) ch |= corr[r] != 1.0f;
+            changed = ch;
+        }
+        if (tid < 64) Dm[tid] = (tid / 8 == tid % 8) ? corr[tid / 8] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (changed) {
+            simdgroup_float8x8 dm;
+            simdgroup_load(dm, Dm, 8);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                simdgroup_float8x8 tmp = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(tmp, dm, O[i], tmp);
+                O[i] = tmp;
+            }
+        }
+        for (int s8 = 0; s8 < KB / 8; ++s8) {
+            simdgroup_float8x8 pf;
+            simdgroup_load(pf, Ss + s8 * 8, KB);
+            device const float* vbase = cache + cidx_(kb + s8 * 8, int(sg) * 128);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, vbase + i * 64, 8);
+                simdgroup_multiply_accumulate(O[i], pf, vf, O[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // the unnormalised accumulators and (m, l) of the 8 heads
+    for (int i = 0; i < 16; ++i) {
+        simdgroup_store(O[i], Os + sg * 64, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(lane); e < 64; e += 32) {
+            const int r = e / 8, c = e % 8;
+            (pbase + r * hstride)[int(sg) * 128 + i * 8 + c] = Os[sg * 64 + e];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < 8) {
+        device float* po = pbase + tid * hstride;
+        po[L32_KVL] = mrow[tid];
+        po[L32_KVL + 1] = lrow[tid];
+    }
 }
