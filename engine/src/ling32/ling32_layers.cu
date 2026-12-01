@@ -632,6 +632,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     O[t] += qe.z * s[d + 2];
                     O[t] += qe.w * s[d + 3];
                 }
+                asm volatile("" ::: "memory");   // the tile reads of the next 4 columns stay behind this point (the scheduler otherwise hoists them all and spills)
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
@@ -656,6 +657,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                     O[t] += qe.z * s[d + 2];
                     O[t] += qe.w * s[d + 3];
                 }
+                asm volatile("" ::: "memory");   // the tile reads of the next 4 columns stay behind this point (the scheduler otherwise hoists them all and spills)
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
@@ -716,6 +718,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                         a3 += kk.w * Uv[i];
                     }
                 s[j] = a0; s[j + 1] = a1; s[j + 2] = a2; s[j + 3] = a3;
+                asm volatile("" ::: "memory");
             }
         }
         __syncthreads();
