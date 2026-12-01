@@ -21050,9 +21050,9 @@
    "since": null,
    "last_commit": "e473dc980a",
    "last_date": "2026-11-27",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "inkling2",
+   "note": "[reviewed] diagnostic: any value prints one [ADMIT] line per serve step and the CUDA backend admission timings to stderr; no effect on the output",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22365,6 +22365,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DYNAMIC_PINNED_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 1087,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:306"
+   ],
+   "first_commit": "a7fdddffda",
+   "first_date": "2026-11-24",
+   "since": null,
+   "last_commit": "a7fdddffda",
+   "last_date": "2026-11-24",
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "[reviewed] #7100: N MiB of extra page-locked host RAM for a frequency-replaced cache of streamed experts (native CUDA packs with pageable RAM experts, no SSD tier); 0 / unset = off, nothing changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_ELASTIC_1M",
    "backends": [
     "cuda-hip"
@@ -23142,9 +23177,9 @@
    "since": null,
    "last_commit": "93e5e3932a",
    "last_date": "2026-11-28",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "research",
+   "owner": "inkling2",
+   "note": "[reviewed] 93e5e3932a: token groups per weight decode in the RCO tensor-core prefill kernels (default 8); a tuning knob for measurements",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23658,6 +23693,39 @@
    "status": "research",
    "owner": "owner-m5max",
    "note": "Metal M5 Max: per-stage GPU profile dump (measurement only).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_MAX_PREFILL_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 837,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8b0a7f4cc9",
+   "first_date": "2026-11-25",
+   "since": null,
+   "last_commit": "8b0a7f4cc9",
+   "last_date": "2026-11-25",
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "[reviewed] #7110: N >= 64 sets the HIP dispatch guard's prompt chunk cap by hand (an R9700's 64 CUs read as 32, so it lands in the <= 36 class, 2048); unset = the guard's own number",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24189,9 +24257,9 @@
    "since": null,
    "last_commit": "e473dc980a",
    "last_date": "2026-11-27",
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "rollback",
+   "owner": "inkling2",
+   "note": "[reviewed] e473dc980a: with many prompts queued, read at least N prompt tokens of a slot per step (the backend's own number, 128 on CUDA, 0 elsewhere); 0 = the old split of the step budget over all slots",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28635,6 +28703,72 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid (0221 INKPLACE): swaps per tier round, for sweeps.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_TOPUP_MAXB",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1106,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "256",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "252324e322",
+   "first_date": "2026-11-24",
+   "since": null,
+   "last_commit": "252324e322",
+   "last_date": "2026-11-24",
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "[reviewed] #7009: the largest prefill chunk (rows, default 256, at least 64) that STRATA_INK_TOPUP_MOE=1 sends to the 8-wave int8 grouped-MoE kernels; no effect while TOPUP_MOE is off",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_TOPUP_MOE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1104,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "252324e322",
+   "first_date": "2026-11-24",
+   "since": null,
+   "last_commit": "252324e322",
+   "last_date": "2026-11-24",
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "[reviewed] #7009: 1 = prefill chunks of 64..TOPUP_MAXB rows use the 8-wave int8 grouped-MoE kernels (author: bit-identical to the BM=128 kernels); default off",
    "retire_after": "",
    "retired_in": ""
   },
