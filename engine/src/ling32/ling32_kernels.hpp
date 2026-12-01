@@ -71,6 +71,7 @@ inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const ch
     }
     check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
 }
+extern int g_kda_seq2_fmode;    // tests: explicit-operation variant of the two-threads-per-column KDA walk (0..8, -1: env / default)
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
 // Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).

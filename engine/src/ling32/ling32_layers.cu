@@ -1605,7 +1605,9 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 
 int g_kda_chunk_force = 0;
 // the two-threads-per-column chunk walk (kda_chunk_seq2_kernel): on by default on AMD, where the one-thread form spills; STRATA_L32_KDA_SEQ2=0 / 1 forces it off / on
-static int kda_seq2_fmode() {   // the explicit-operation variants of kda_chunk_seq2_kernel (see there); STRATA_L32_SEQ2_FMODE=0..8 for the experiment
+int g_kda_seq2_fmode = -1;   // tests: config part fmN of the jobs mode sets it; -1: STRATA_L32_SEQ2_FMODE or 0
+static int kda_seq2_fmode() {   // the explicit-operation variants of kda_chunk_seq2_kernel (see there)
+    if (g_kda_seq2_fmode >= 0) return std::min(8, g_kda_seq2_fmode);
     static const int m = [] { const char* e = std::getenv("STRATA_L32_SEQ2_FMODE"); return e ? std::max(0, std::min(8, std::atoi(e))) : 0; }();
     return m;
 }
