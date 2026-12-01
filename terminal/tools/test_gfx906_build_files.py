@@ -26,6 +26,28 @@ class Gfx906CMake(unittest.TestCase):
             before = text[:match.start()]
             self.assertGreater(before.rfind("#if defined(STRATA_HAVE_QWEN35)"), before.rfind("#endif"), match.group(0))
 
+    def test_the_compat_build_reports_archs_and_cannot_run(self):
+        # #7440: the terminal's Automatic card choice and setup's card detection read `arch gfx…, N GiB` and
+        # `cannot run:` back out of `strata-device --list-devices`.  A gfx906 build printed only "compute capability
+        # 9.0, 32.0 GiB", so on a gfx906 box the fit had no card to follow while the engine skipped the card it has no
+        # code for by itself.  Both lines read STRATA_HIP_ARCHS, the list the wave32 backend exports as well.
+        start = HIP_TEXT.index("macro(strata_hip_gfx906_toolchain)")
+        block = HIP_TEXT[start:HIP_TEXT.index("endmacro()", start)]
+        self.assertIn('string(REPLACE ";" "," _strata_hip_archs_list "${CMAKE_HIP_ARCHITECTURES}")', block)
+        self.assertIn('add_compile_definitions(STRATA_HIP_ARCHS="${_strata_hip_archs_list}")', block)
+        dev = (ROOT.parent / "engine" / "src" / "core" / "device.cu").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)\n#define STRATA_HIP_ARCH_REPORTING 1", dev)
+        # the arch line of the probe, and the "cannot run" line, are the reporting switch's, not wave32's alone
+        self.assertIn('#if defined(STRATA_HIP_ARCH_REPORTING)\n    std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d"', dev)
+        self.assertIn("std::string gpu_arch_problem(int ordinal) {\n#if defined(STRATA_HIP_ARCH_REPORTING)", dev)
+        self.assertIn("const char* compiled_gpu_archs() {\n#if defined(STRATA_HIP_ARCH_REPORTING)", dev)
+        # arch_problem (the text of the refusal) sits in the block that the switch opens, with the arch list checked there
+        self.assertIn("#if defined(STRATA_HIP_ARCH_REPORTING)\n#if !defined(STRATA_HIP_ARCHS)", dev)
+        self.assertGreater(dev.index("std::string arch_problem"), dev.index("#if defined(STRATA_HIP_ARCH_REPORTING)\n#if !defined(STRATA_HIP_ARCHS)"))
+        # the wave check follows the backend: wave32 kernels need wave32, the compat layer needs wave64
+        self.assertIn("Strata's HIP kernels need wave32", dev)
+        self.assertIn("the gfx906 compat build needs wave64", dev)
+
     def test_the_f16_stub_is_in_the_gfx906_build(self):
         # 0.2.16: llama.cpp's MMQ (and with it the trellis overlay and the W4A4 unit) is out of the tree; strata_pf_own, Strata's own prompt
         # kernels, takes moe_f16_kq.cu and moe_p1a.cu on gfx906 (moe_fused_iq.cu calls them), and every .cu of src/ is compiled as HIP

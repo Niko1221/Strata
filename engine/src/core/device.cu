@@ -6,6 +6,15 @@
 #include <cstdio>
 #include <cstring>
 
+// Which cards this engine has code for is the same question on both HIP backends: the wave32 one (STRATA_USE_HIP) and
+// the gfx906 wave64 compat build (STRATA_HIP_GFX906).  The answer is the build's own architecture list, and the terminal
+// reads it back from `strata-device --list-devices` ("arch gfx…, N GiB" and "cannot run: …") to pick an Automatic start's
+// card.  A compat build printed neither line before this, so on a gfx906 box the automatic choice found no card while the
+// engine skipped the card it has no code for on its own.
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#define STRATA_HIP_ARCH_REPORTING 1
+#endif
+
 namespace strata::core {
 
 namespace {
@@ -26,9 +35,9 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 }
 #endif
 
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_ARCH_REPORTING)
 #if !defined(STRATA_HIP_ARCHS)
-#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
+#error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake and cmake/backends/hip.cmake"
 #endif
 // "gfx1201:sramecc-:xnack-" -> "gfx1201"
 std::string base_arch(const char* gcn_arch_name) {
@@ -58,9 +67,15 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
                "); compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=" + arch +
                ", docs/AMD_HIP.md) or choose another GPU with HIP_VISIBLE_DEVICES";
     }
+#if defined(STRATA_USE_HIP)
     if (p.warpSize != 32) {
         return card + " runs wave" + std::to_string(p.warpSize) + "; Strata's HIP kernels need wave32";
     }
+#else
+    if (p.warpSize != 64) {                       // gfx906: the compat layer maps a CUDA warp onto a half of the wave
+        return card + " runs wave" + std::to_string(p.warpSize) + "; the gfx906 compat build needs wave64";
+    }
+#endif
     return "";
 }
 #endif
@@ -68,7 +83,7 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 }  // namespace
 
 const char* compiled_gpu_archs() {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_ARCH_REPORTING)
     return STRATA_HIP_ARCHS;
 #else
     return "";
@@ -98,7 +113,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
         return false;
     }
     char buf[160];
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_ARCH_REPORTING)
     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
 #else
@@ -222,7 +237,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
 namespace strata::core {
 
 std::string gpu_arch_problem(int ordinal) {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_ARCH_REPORTING)
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
         cudaGetLastError();
