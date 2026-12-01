@@ -1,7 +1,5 @@
-# The clean-room round (P2), packet P-8: unit tests of the rewritten NEON tier (arm/dot_neon_clean.cpp -> dot_neon.cpp, arm/arm_act_clean.inc -> arm_act.inc).
-# arm64 only; link strata_quant, so they test whatever tier files the build has (before the integration that is the old ones: the tests then pass trivially for
-# the dots, because the old optimised kernels are bit-identical to their oracles too).  Include it after quant.cmake in engine/CMakeLists.txt:
-#   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2_neon.cmake)
+# The clean-room round (P2), packet P-8: unit tests of the NEON tier (arm/dot_neon.cpp, arm/arm_act.inc).
+# arm64 only; they link strata_quant, so they test whatever tier files the build has.
 if(STRATA_BUILD_TESTS AND NOT STRATA_CPU_X86 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   set(_cp2_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests/clean_p2)
   # the four optimised dots against their in-TU oracles, bit for bit (1.2 million random rows each, edge rows included), and the dispatcher's pick
