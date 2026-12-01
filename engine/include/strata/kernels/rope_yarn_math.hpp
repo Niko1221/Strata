@@ -10,6 +10,19 @@
 
 #include <math.h>
 
+// SYCL: the kernels use sycl::cos / sycl::sin / sycl::log (found by comparing with the previous SYCL kernel's outputs: those are the functions it calls;
+// the plain C names compile to a different, less accurate sequence on the Intel GPU).  Everywhere else the C float functions.
+#if defined(SYCL_LANGUAGE_VERSION)
+#include <sycl/sycl.hpp>
+#define STRATA_YARN_COSF(x) sycl::cos((float)(x))
+#define STRATA_YARN_SINF(x) sycl::sin((float)(x))
+#define STRATA_YARN_LOGF(x) sycl::log((float)(x))
+#else
+#define STRATA_YARN_COSF(x) cosf(x)
+#define STRATA_YARN_SINF(x) sinf(x)
+#define STRATA_YARN_LOGF(x) logf(x)
+#endif
+
 #include "strata/kernels/rope_scaling_type.hpp"
 
 namespace strata::kernels::yarn {
@@ -62,10 +75,10 @@ STRATA_ROPE_SCALING_HD inline void scaled_angle(float theta_extrap, float freq_s
     if (ext_factor != 0.0f) {
         const float mix = ramp(corr_low, corr_high, pair) * ext_factor;
         theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
-        mag = mag * (1.0f + 0.1f * logf(1.0f / freq_scale));
+        mag = mag * (1.0f + 0.1f * STRATA_YARN_LOGF(1.0f / freq_scale));
     }
-    cos_out = cosf(theta) * mag;
-    sin_out = sinf(theta) * mag;
+    cos_out = STRATA_YARN_COSF(theta) * mag;
+    sin_out = STRATA_YARN_SINF(theta) * mag;
 }
 
 }  // namespace strata::kernels::yarn
