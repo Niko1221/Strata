@@ -132,6 +132,9 @@ public:
     bool spec_trim_to(int fed_target, std::string& err);
     bool spec_calibrate(std::string& err);   // MTP: time every verify length on a synthetic request (called by spec_init for adaptive runs)
     bool spec_cycle(std::vector<int>& committed, std::string& err);
+    // MTP on, nothing to gain from it (the calibrated cost model says every K >= 1 loses against a plain decode step): the request runs as plain decode steps through forward() (lookahead prefetch,
+    // CUDA graph where the tier store allows it, no top-k / accept kernels, no MTP layer, no extra host sync); same ids as MTP off.  spec_start decides, spec_cycle runs one step.
+    bool spec_plain() const { return plain_on_; }
     const SpecStats& spec_stats() const { return sstats_; }
     std::string mtp_controller_report() const;   // MTP: per-slot acceptance EMAs and the measured steady cycle times (ms) per verify length
     void spec_reset_stats() { sstats_ = SpecStats{}; }
@@ -185,6 +188,11 @@ private:
     std::vector<LayerCapture> cap_;
     bool spec_on_ = false;
     SpecStats sstats_;
+    bool plain_on_ = false;           // the current request runs as plain decode steps (see spec_plain)
+    int plain_tok_ = 0;               // the committed token that the next plain step feeds
+    std::vector<float> plain_lg_;
+    bool plain_cycle(std::vector<int>& committed, std::string& err);
+    bool plain_measure(std::string& err);   // calibration: the time of a plain decode step on the synthetic request
 };
 
 }  // namespace strata::ling32
