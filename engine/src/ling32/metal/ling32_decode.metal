@@ -133,3 +133,80 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
         out_w[(ulong)t * top_n + tid] = sig[chosen[tid]] * (L32_SCALE / (tot + 1e-20f));
     }
 }
+
+// split-K attention for FOUR heads per threadgroup: every cache row is read once for the four queries (the rows are the same for all heads).  grid (N, H / 4, S), 256 threads, kc <= 256
+kernel void mla_attn_part4(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
+                           device float* part [[buffer(4)]], constant float& scale [[buffer(5)]], constant int& S [[buffer(6)]], constant int& kc [[buffer(7)]],
+                           uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE, HG = 4;
+    const int t = int(gid.x), h0 = int(gid.y) * HG, s = int(gid.z), L = *d_pos0 + t + 1;
+    const int j_lo = s * kc, j_hi = min(L, j_lo + kc);
+    if (j_lo >= L) {
+        for (int hh = 0; hh < HG; ++hh) {
+            device float* po = part + (((ulong)t * L32_H + h0 + hh) * S + s) * (L32_KVL + 2);
+            if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
+            for (int r = 0; r < 2; ++r) po[int(tid) + r * 256] = 0.0f;
+        }
+        return;
+    }
+    threadgroup float qa[HG * L32_KVL], qp[HG * L32_ROPE], sc[HG * 256], pr[HG * 256], mx[HG], ls[HG];
+    for (int i = int(tid); i < HG * L32_KVL; i += 256) { const int hh = i / L32_KVL, k = i % L32_KVL; qa[i] = qabs[((ulong)t * L32_H + h0 + hh) * L32_KVL + k]; }
+    for (int i = int(tid); i < HG * L32_ROPE; i += 256) { const int hh = i / L32_ROPE, k = i % L32_ROPE; qp[i] = q[((ulong)t * L32_H + h0 + hh) * (L32_NOPE + L32_ROPE) + L32_NOPE + k]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int nk = j_hi - j_lo;
+    const uint lane = tid & 31, w = tid >> 5;
+    for (int j = int(w); j < nk; j += 8) {
+        device const float* row = cache + (ulong)(j_lo + j) * W;
+        float a[HG] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < L32_KVL; k += 32) {
+            const float rv = row[k + lane];
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) a[hh] += qa[hh * L32_KVL + k + lane] * rv;
+        }
+#pragma unroll
+        for (int k = 0; k < L32_ROPE; k += 32) {
+            const float rv = row[L32_KVL + k + lane];
+#pragma unroll
+            for (int hh = 0; hh < HG; ++hh) a[hh] += qp[hh * L32_ROPE + k + lane] * rv;
+        }
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) {
+            const float tot = simd_sum(a[hh]);
+            if (lane == 0) sc[hh * 256 + j] = tot * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (w < HG) {   // simdgroup hh: the row maximum and the probabilities of head hh
+        float m = -FLT_MAX;
+        for (int j = int(lane); j < nk; j += 32) m = max(m, sc[w * 256 + j]);
+        m = simd_max(m);
+        float l = 0.0f;
+        for (int j = int(lane); j < nk; j += 32) {
+            const float p = exp(sc[w * 256 + j] - m);
+            pr[w * 256 + j] = p;
+            l += p;
+        }
+        l = simd_sum(l);
+        if (lane == 0) { mx[w] = m; ls[w] = l; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[HG][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (int i = 0; i < nk; ++i) {
+        device const float* row = cache + (ulong)(j_lo + i) * W;
+        const float v0 = row[tid], v1 = row[tid + 256];
+#pragma unroll
+        for (int hh = 0; hh < HG; ++hh) {
+            const float pi = pr[hh * 256 + i];
+            acc[hh][0] += pi * v0;
+            acc[hh][1] += pi * v1;
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < HG; ++hh) {
+        device float* po = part + (((ulong)t * L32_H + h0 + hh) * S + s) * (L32_KVL + 2);
+        po[tid] = acc[hh][0];
+        po[tid + 256] = acc[hh][1];
+        if (tid == 0) { po[L32_KVL] = mx[hh]; po[L32_KVL + 1] = ls[hh]; }
+    }
+}
