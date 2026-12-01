@@ -23,6 +23,8 @@ if(STRATA_BUILD_TESTS)
   strata_clean_p2_test(rope_yarn_golden_test ${_cp2_dir}/rope_yarn_golden_test.cpp)
   # P-1: hip_compat/dp4a_rdna1.hpp, host emulation of the RDNA1 form
   strata_clean_p2_test(dp4a_rdna1_host_test ${_cp2_dir}/dp4a_rdna1_host_test.cpp)
+  # P-5: src/kernels/cpu/expert_oracle_parts.hpp
+  strata_clean_p2_test(expert_oracle_parts_test ${_cp2_dir}/expert_oracle_parts_test.cpp)
   # TRANSITION (delete with the old artifact/dequant.hpp): the clean dequantisers against the old header, bit for bit
   strata_clean_p2_test(dequant_oracle_cmp_test ${_cp2_dir}/dequant_oracle_cmp_test.cpp ${_cp2_dir}/dequant_oracle_tu.cpp)
 endif()
