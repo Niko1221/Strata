@@ -150,7 +150,8 @@ struct ExpertStore::Impl {
     float* h_rwt = nullptr;                 // pinned: the layer router weights read back
     float* d_rw_route = nullptr;            // device (engine): router weights [N * top_k], rewritten when experts are skipped
     float* d_ye_route = nullptr;            // device (engine): ye pair rows, cleared for skipped pairs
-    bool fake_floor = false;                // STRATA_L32_TIER_FAKE=1: timing floor (see prepare)
+    FILE* trace = nullptr;                  // STRATA_L32_ROUTE_TRACE=FILE (measurement only)
+    bool fake_floor = false;               // STRATA_L32_TIER_FAKE=1: timing floor (see prepare)
     std::vector<int> fake_eid;
     std::vector<Item> items;
     std::vector<std::vector<int>> groups;   // stage items per group (item indices)
@@ -270,6 +271,10 @@ struct ExpertStore::Impl {
         // window tables per pass: grown on demand
         if (vp && !fill_vram(err)) return false;
         if (rp && !fill_host(err)) return false;
+        if (!dyn.empty() && rp) {
+            const char* pl = std::getenv("STRATA_L32_PRELOAD");   // =1 forces, =0 forbids; otherwise the plan's pool mode decides
+            if (pl && pl[0] ? pl[0] == '1' : plan.pool_mode) preload_pool();
+        }
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
         if (const char* sp = std::getenv("STRATA_L32_TIER_SPIN")) if (sp[0] == '1') spin_sync = true;
@@ -289,8 +294,59 @@ struct ExpertStore::Impl {
                     if (ed[static_cast<size_t>(l * E + e)].off + ed[static_cast<size_t>(l * E + e)].body_bytes <= vp) { fake_eid[static_cast<size_t>(l)] = e; break; }
             std::printf("tier store: STRATA_L32_TIER_FAKE on: every expert is read from a slab on the card (timing floor, wrong answers)\n");
         }
+        if (const char* tr = std::getenv("STRATA_L32_ROUTE_TRACE")) if (tr[0]) {   // measurement only: the true routing of every single-token (decode) layer -> FILE (int16 records), FILE.meta (the rank and size of every expert)
+            trace = std::fopen(tr, "wb");
+            if (trace) {
+                const std::string mp = std::string(tr) + ".meta";
+                if (FILE* mf = std::fopen(mp.c_str(), "wb")) {
+                    const int32_t hd[4] = {c.n_moe(), E, first_k, static_cast<int32_t>(vp / 1024)};
+                    std::fwrite(hd, sizeof hd, 1, mf);
+                    for (int l = 0; l < c.n_moe(); ++l) {
+                        std::vector<int> ord(static_cast<size_t>(E));
+                        for (int e = 0; e < E; ++e) ord[static_cast<size_t>(e)] = e;
+                        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return ed[static_cast<size_t>(l * E + a)].off < ed[static_cast<size_t>(l * E + b)].off; });
+                        std::vector<int32_t> rk(static_cast<size_t>(E)), by(static_cast<size_t>(E));
+                        for (int r = 0; r < E; ++r) rk[static_cast<size_t>(ord[static_cast<size_t>(r)])] = r;
+                        for (int e = 0; e < E; ++e) by[static_cast<size_t>(e)] = static_cast<int32_t>(ed[static_cast<size_t>(l * E + e)].body_bytes);
+                        std::fwrite(rk.data(), 4, rk.size(), mf);
+                        std::fwrite(by.data(), 4, by.size(), mf);
+                    }
+                    std::fclose(mf);
+                }
+                std::printf("tier store: STRATA_L32_ROUTE_TRACE on: %s\n", tr);
+            }
+        }
         worker = std::thread([this] { worker_main(); });
         return true;
+    }
+
+    // STRATA_L32_PRELOAD=1: the dynamic slots start filled with the best-ranked experts that are not on the card (copied from the warm prefix in RAM, lowest value in the lowest slot index, so the
+    // LRU victim scan evicts them first): the pool is then an LRU cache that starts warm instead of empty (with --force-vram-ranks 0 it replaces the static hot prefix)
+    void preload_pool() {
+        const int n_moe_l = n_gi / E;
+        std::vector<std::vector<int>> order(static_cast<size_t>(n_moe_l), std::vector<int>(static_cast<size_t>(E)));
+        for (int l = 0; l < n_moe_l; ++l) {
+            for (int e = 0; e < E; ++e) order[static_cast<size_t>(l)][static_cast<size_t>(e)] = e;
+            std::sort(order[static_cast<size_t>(l)].begin(), order[static_cast<size_t>(l)].end(), [&](int a, int b) { return ed[static_cast<size_t>(l * E + a)].off < ed[static_cast<size_t>(l * E + b)].off; });
+        }
+        std::vector<int> pick;   // gi in decreasing value
+        for (int r = 0; r < E && pick.size() < dyn.size(); ++r)
+            for (int l = 0; l < n_moe_l && pick.size() < dyn.size(); ++l) {
+                const int gi = l * E + order[static_cast<size_t>(l)][static_cast<size_t>(r)];
+                const ExpertDesc& d = ed[static_cast<size_t>(gi)];
+                if (d.off >= vp && d.off + d.body_bytes <= vp + rp) pick.push_back(gi);
+            }
+        size_t s = 0;
+        for (size_t q = pick.size(); q-- > 0; ++s) {
+            const int gi = pick[q];
+            const ExpertDesc& d = ed[static_cast<size_t>(gi)];
+            cudaMemcpyAsync(dyn_ptr(static_cast<int>(s)), host + (d.off - vp), d.body_bytes, cudaMemcpyHostToDevice, pf);
+            Dyn& dd = dyn[s];
+            dd.gi = gi; dd.state = 2; dd.pf = false; dd.used = true; dd.ev_valid = false; dd.tag = 0;
+            dyn_of[static_cast<size_t>(gi)] = static_cast<int>(s);
+        }
+        cudaStreamSynchronize(pf);
+        std::printf("tier store: STRATA_L32_PRELOAD: %zu of %zu dynamic slots start filled with the best-ranked experts\n", pick.size(), dyn.size());
     }
 
     // the O_DIRECT pump of the start-up reads: handle completions (tag = piece index)
@@ -396,6 +452,7 @@ struct ExpertStore::Impl {
     }
 
     ~Impl() {
+        if (trace) { std::fclose(trace); trace = nullptr; }
         if (!mirror.empty()) std::printf("tier store: STRATA_L32_TIER_CHECK compared %llu slab reads, %llu wrong\n", static_cast<unsigned long long>(check_n), static_cast<unsigned long long>(check_fail));
         stop = true;
         df.wake();
@@ -539,6 +596,12 @@ struct ExpertStore::Impl {
             cnt[static_cast<size_t>(items[i].eid)] = 0;
         }
         S.uniq += items.size();
+        if (trace && n_tokens == 1) {   // [fwd, layer index, n, 8 expert ids] as int16
+            int16_t rec[11];
+            rec[0] = static_cast<int16_t>(fwd_id & 0x7fff); rec[1] = static_cast<int16_t>(il - first_k); rec[2] = static_cast<int16_t>(items.size());
+            for (int q = 0; q < 8; ++q) rec[3 + q] = q < static_cast<int>(items.size()) ? static_cast<int16_t>(items[static_cast<size_t>(q)].eid) : static_cast<int16_t>(-1);
+            std::fwrite(rec, sizeof rec, 1, trace);
+        }
         if (n_tokens == 1) {   // how well the predictions that had arrived in time covered the true top-8 (all experts, and the ones not on the card)
             const double tnow = now_s();
             const int cbase = (il - first_k) * E;

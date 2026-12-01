@@ -92,6 +92,7 @@ struct TierRequestOpts {
     bool prefetch = true;          // lookahead prefetch on (false: demand loads only; the A/B switch of the measurements)
     int prefetch_width = -1;       // experts per layer prefetched for a decode token; -1: the mode decides (B: 0, C: 4), measured on a 5090: more bytes than the PCIe has to spare make decode slower (see P2-RESULTS)
     int io_qd = 16;                // O_DIRECT reads in flight (8-16)
+    int pool = -1;                 // --tier-pool on|off|auto (-1): the card holds ONE LRU pool of expert slots, preloaded with the best-ranked experts, instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
 };
 
 // what the engine itself needs on the card besides the expert slabs
@@ -118,6 +119,7 @@ struct TierPlan {
     int vram_ranks = 0, ram_ranks = 0;   // ranks of every layer on the card / pinned in RAM (the rest: SSD)
     uint64_t vram_prefix_bytes = 0, ram_prefix_bytes = 0, ssd_bytes = 0;
     int dyn_slots = 0;                   // VRAM slots for prefetched / promoted slabs (each max_slab bytes)
+    bool pool_mode = false;              // no static prefix: all card expert memory is dynamic slots, preloaded with the best-ranked experts
     uint64_t slot_bytes = 0, dyn_bytes = 0;
     int ring_slots = 0;                  // pinned O_DIRECT bounce ring (Mode C)
     uint64_t ring_bytes = 0;
@@ -188,10 +190,16 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     uint64_t dyn_target = std::min<uint64_t>(4096 * MiB, p.vram_budget / 8);   // a bigger LRU pool beat a bigger static prefix on a 5090 (decode +5..20 %, prefill with prefetch +7 %)
     int slots = static_cast<int>(dyn_target / std::max<uint64_t>(1, rt.max_slab));
     slots = std::max(24, std::min(slots, 800));
+    const bool pool_mode = rq.pool == 1 || (rq.pool == -1 && p.vram_budget <= 30 * GiB);   // measured on a 4090 (24 GB): one preloaded LRU pool decodes +34 % over prefix + 500 slots, same tokens
+    if (pool_mode) {
+        slots = static_cast<int>(vram_free_for_experts / std::max<uint64_t>(1, rt.max_slab));
+        slots = std::max(24, std::min(slots, 8192));
+        p.pool_mode = true;
+    }
     p.dyn_slots = slots;
     p.dyn_bytes = static_cast<uint64_t>(slots) * rt.max_slab;
     const uint64_t prefix_budget = vram_free_for_experts > p.dyn_bytes ? vram_free_for_experts - p.dyn_bytes : 0;
-    p.vram_ranks = rt.ranks_fitting(prefix_budget);
+    p.vram_ranks = pool_mode ? 0 : rt.ranks_fitting(prefix_budget);
     p.vram_prefix_bytes = rt.bytes_of_ranks(p.vram_ranks);
     const uint64_t rest = rt.total - p.vram_prefix_bytes;
     p.vram_total_planned = p.vram_fixed + p.dyn_bytes + p.vram_prefix_bytes + margin;
