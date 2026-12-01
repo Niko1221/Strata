@@ -417,13 +417,14 @@ struct Engine {
     struct Tape {
         std::vector<mtl::Dispatch>& v;
         Engine& E;
+        bool nb_next = false;   // the next dispatch needs no barrier before it (independent of everything since the last barrier)
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
             mtl::Dispatch d;
             d.p = &E.P(kernel);
             d.args = std::move(args);
             d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz;
             d.tg[0] = tgx;
-            d.barrier = true;
+            d.barrier = !nb_next; nb_next = false;
             v.push_back(std::move(d));
         }
         // the grid (3 x uint32 threadgroup counts) comes from a GPU buffer
@@ -439,6 +440,9 @@ struct Engine {
     Ref ar(size_t off) { return {&m.arena, off}; }
     Ref R(const mtl::Buffer& b, size_t off = 0) { return {&b, off}; }
 
+    // concurrency: with the matrix-unit paths on (they share the half-precision activation buffers) every dispatch keeps its barrier
+    bool conc(int N) const { return !(mm_min > 0 && N >= mm_min) && !(moe_mm_min > 0 && N >= moe_mm_min); }
+    void NB(Tape& t, int N) { if (conc(N)) t.nb_next = true; }
     void gemv(Tape& t, const Mat& W, Ref in, int N, Ref out, int out_stride, bool acc) {
         if (mm_min > 0 && N >= mm_min && !acc && W.rows % 64 == 0 && W.cols % 64 == 0 && out_stride == W.rows && (W.code == 4 || W.code == 5 || W.code == 6 || W.code == 8)) {
             t.add("x_to_half", {B(in), B(R(xh)), B(R(xl)), I(N * W.cols)}, (N * W.cols + 255) / 256, 1, 1, 256);
@@ -462,6 +466,7 @@ struct Engine {
         const KdaW& K = m.L[il].kda;
         const int H = c.H;
         gemv(t, K.qkvfg, R(h), N, R(proj), 5 * C, false);
+        NB(t, N);
         gemv_f32(t, K.b_proj, H, D, R(h), N, R(beta));
         const Ref S = R(S_pool, s_off[il]), hist = R(hist_pool, h_off[il]);
         if (N <= 16) {
@@ -479,10 +484,14 @@ struct Engine {
         const MlaW& M = m.L[il].mla;
         const int H = c.H, W = c.mla_latent_vals();
         gemv(t, M.q, R(h), N, R(q), c.mla_q_dim(), false);
+        NB(t, N);
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
+        NB(t, N);
         gemv_f32(t, M.g_proj, H, D, R(h), N, R(gate));
         t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cache[il])), B(R(rope)), B(R(pos)), I(W)}, N, 1, 1, 256);
+        NB(t, N);
         t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(R(pos))}, N, H, 1, 32);
+        NB(t, N);
         t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs))}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
             const int S = (max_ctx + mla_kc - 1) / mla_kc;
@@ -497,6 +506,7 @@ struct Engine {
     void dense_ffn(Tape& t, int il, int N) {
         const LayerW& L = m.L[il];
         gemv(t, L.dg, R(cur), N, R(g), c.I_dense, false);
+        NB(t, N);
         gemv(t, L.du, R(cur), N, R(u), c.I_dense, false);
         swiglu(t, R(g), R(u), R(a), N, c.I_dense, 0.0f);
         gemv(t, L.dd, R(a), N, R(dlt), D, false);
@@ -506,11 +516,15 @@ struct Engine {
     void moe_ffn(Tape& t, int il, int N) {
         const LayerW& L = m.L[il];
         gemv_f32(t, L.gate_w, c.n_exp, D, R(cur), N, R(rlog));
-        t.add("alflb_route", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 32);
+        NB(t, N);
         t.add("fwht128_rows", {B(R(cur)), B(R(fa)), I(N * D / 128)}, (N * D / 128 + 3) / 4, 1, 1, 128);
-        // shared expert: x += down(swiglu(gate cur, up cur))
+        // shared expert: dlt = down(swiglu(gate cur, up cur)), added to x by the combine
+        NB(t, N);
         gemv(t, L.sg, R(cur), N, R(g), c.I_shared, false);
+        NB(t, N);
         gemv(t, L.su, R(cur), N, R(u), c.I_shared, false);
+        t.add("alflb_route", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 32);
+        NB(t, N);
         swiglu(t, R(g), R(u), R(a), N, c.I_shared, c.shared_limit(il));
         gemv(t, L.sd, R(a), N, R(dlt), D, false);
         // routed experts
@@ -526,8 +540,9 @@ struct Engine {
             t.add("moe_combine_norm", {B(R(x)), B(R(m_ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(1)}, N, 1, 1, 256);
             return;
         }
+        NB(t, N);
         t.add("moe_gu", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(fa)), B(R(gu)), I(base)}, (2 * c.I_moe + 3) / 4, P, 1, 128);
-        t.add("moe_act", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(gu)), B(R(actp)), I(base), Fl(c.routed_limit(il))}, P, 1, 1, (c.I_moe / 128) * 32);
+        t.add("moe_act",{B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(gu)), B(R(actp)), I(base), Fl(c.routed_limit(il))}, P, 1, 1, (c.I_moe / 128) * 32);
         t.add("moe_dn", {B(R(m.sec4)), B(R(m.desc)), B(R(ridx)), B(R(actp)), B(R(ye)), I(base)}, (D + 3) / 4, P, 1, 128);
         t.add("moe_combine_norm", {B(R(x)), B(R(ye)), B(R(rw)), B(R(dlt)), B(ar(last ? 0 : m.L[il + 1].in_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(0)}, N, 1, 1, 256);
     }
