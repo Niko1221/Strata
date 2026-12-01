@@ -428,7 +428,7 @@ test('plain words in the app: codes, hashes and exit codes stay in details, neve
     assert.ok(plain.next.length > 0);
   }
   assert.match(plainUpdateError(new Error(raw[0])).message, /internet connection/);
-  assert.match(plainUpdateError(new Error(raw[4])).message, /Unload the model/);
+  assert.match(plainUpdateError(new Error(raw[4])).message, /Unload (?:the model|it in Models)/);
 });
 
 test('a failed update job shows plain words and keeps the technical reason as details', async () => {

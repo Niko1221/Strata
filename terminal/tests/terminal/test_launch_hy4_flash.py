@@ -132,16 +132,45 @@ def test_q8_pool_savings_with_192k_mtp_and_prefill_loans(tmp_path):
         assert cfg["env"]["STRATA_HY4_FLASH_PREFILL_LM_R"] == "vram"
 
 
-def test_import_uses_architecture_and_expert_format(tmp_path):
+def test_import_uses_architecture_and_expert_format(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATA_ENGINE_BACKEND", "cuda")           # the Hy4 GGUF engine exists in the NVIDIA builds
     path = tmp_path / "renamed.gguf"
     path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=12))
     plan = models.plan_import(str(path))
     assert not plan["issues"]
     assert plan["candidate_selection"]["family"] == "hy4-flash"
+    # on NVIDIA the files are accepted, and the plan says the app does not start them: `strata launch` does
+    assert plan["candidate_selection"]["launch_only"] is True
+    assert any(m.startswith("Hy4-Flash GGUF runs from the terminal") and "strata launch --family hy4-flash --model-path" in m and str(path) in m
+               for m in plan["messages"])
     path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=42))
     assert models.plan_import(str(path))["issues"]
     path.write_bytes(gguf_fixture(architecture="unknown", expert_type=12))
     assert "unsupported_or_missing_architecture" in models.plan_import(str(path))["issues"]
+
+
+@pytest.mark.parametrize("backend", ["hip", "sycl", "metal"])
+def test_import_offers_no_hy4_gguf_candidate_without_nvidia(tmp_path, monkeypatch, backend):
+    """The Hy4 GGUF engine is in the NVIDIA builds only: elsewhere the plan gives the reason, not a candidate the installer refuses."""
+    monkeypatch.setenv("STRATA_ENGINE_BACKEND", backend)
+    path = tmp_path / "hy4.gguf"
+    path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=12))
+    plan = models.plan_import(str(path))
+    assert plan["candidate_selection"] is None
+    assert plan["file_set_status"] == "invalid_or_incomplete"
+    assert plan["issues"] == ["hy4_flash_gguf_needs_nvidia"]
+    assert plan["plain_issues"] == ["Hy4-Flash GGUF needs an NVIDIA GPU in this release"]
+    assert "Hy4-Flash GGUF needs an NVIDIA GPU in this release." in plan["messages"]
+    assert "NVIDIA" in models.problem_words(plan["issues"])
+
+
+def test_import_without_a_known_backend_says_nvidia_too(tmp_path, monkeypatch):
+    monkeypatch.delenv("STRATA_ENGINE_BACKEND", raising=False)
+    monkeypatch.setattr("strata_control.engine_component.detect_backend", lambda environ=None: (None, "no GPU tool answered"))
+    path = tmp_path / "hy4.gguf"
+    path.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=12))
+    assert models.plan_import(str(path))["candidate_selection"] is None
+    assert "hy4_flash_gguf_needs_nvidia" in models.plan_import(str(path))["issues"]
 
 
 def test_local_runner_writes_real_config_and_plan_is_read_only():

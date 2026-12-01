@@ -636,6 +636,21 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
     return {"config": str(cfg) if cfg else None, **{k: (str(v) if v else None) for k, v in beside.items()}}
 
 
+#: the one sentence for a Hy4-Flash GGUF on a computer where the Hy4 GGUF engine does not exist (it is in the NVIDIA CUDA engines only)
+HY4_GGUF_NEEDS_NVIDIA = "Hy4-Flash GGUF needs an NVIDIA GPU in this release"
+
+
+def hy4_gguf_runs_here() -> bool:
+    """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
+    family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
+    computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
+    from strata_control import engine_component as ec
+    try:
+        return ec.detect_backend()[0] == "cuda"
+    except Exception:                                    # noqa: BLE001 - a probe that fails means "not known to be NVIDIA"
+        return False
+
+
 ISSUE_WORDS = {
     "multiple_model_groups": "the folder holds more than one model",
     "incomplete_or_invalid_shard_set": "some parts of the model are missing",
@@ -643,6 +658,7 @@ ISSUE_WORDS = {
     "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
+    "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -1098,6 +1114,15 @@ def plan_import(raw_path: str) -> dict:
         elif (sys.platform == "darwin" and observed_experts
               and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts):
             candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
+        if candidate is not None and not hy4_gguf_runs_here():
+            # The Hy4 GGUF engine is in the NVIDIA builds only: no candidate the installer would refuse, one plain reason instead.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_nvidia")
+            messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+        elif candidate is not None:
+            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
+            candidate["launch_only"] = True
+            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
@@ -1107,7 +1132,7 @@ def plan_import(raw_path: str) -> dict:
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
         expected = set(candidate["expected_expert_types"])
