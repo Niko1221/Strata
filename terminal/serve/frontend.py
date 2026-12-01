@@ -439,7 +439,8 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
-    inline) keeps that one block as the model's markers, as before."""
+    inline) keeps that one block as the model's markers, as before. An assistant's thinking is a field a client reads
+    back as text, so its tool tags are marked like any other role's."""
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
@@ -447,10 +448,13 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        mine = own if m.get("role") == "assistant" else tags
+        assistant = m.get("role") == "assistant"
+        mine = own if assistant else tags
         for k, v in m.items():
-            if k != "role":
-                m[k] = _mark_deep(v, mine)
+            if k == "role":
+                continue
+            # (its thinking is private text: a tag in it is what the model wrote about, never markup)
+            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine)
         if m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags)
             if kept is not None:
