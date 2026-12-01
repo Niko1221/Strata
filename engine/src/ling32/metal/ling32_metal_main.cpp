@@ -307,6 +307,7 @@ struct Engine {
     mtl::Buffer xh, xl, mpart, trace, mtp_arena;
     std::map<const void*, std::vector<size_t>> lbeg;   // build(): per tape, the index of the first dispatch of every layer (the profile of single layers)
     bool mla_mma = true;   // prefill attention on simdgroup matrices
+    int logits_rows = 0;   // rows of the logits buffer (0: Nmax + 128)
     int mm_tm128 = 128;   // N >= this: 128-token tiles in the dense matrix-unit GEMM
     bool no_mm_now = false, mm_shared = true;   // mm_shared false: the shared experts keep the plain GEMV in the matrix-unit modes (bisecting)
     int trace_pos = -1, trace_row = -1;   // --trace-pos T: for token T the router input, logits and routing of every MoE layer (trace_words() per layer)
@@ -367,7 +368,7 @@ struct Engine {
         g = cx.alloc(N * Ig * 4); u = cx.alloc(N * Ig * 4); a = cx.alloc(N * Ig * 4);
         rlog = cx.alloc(N * c.n_exp * 4); ridx = cx.alloc(N * c.top_k * 4); rw = cx.alloc(N * c.top_k * 4);
         gu = cx.alloc(N * c.top_k * 2 * c.I_moe * 4); actp = cx.alloc(N * c.top_k * c.I_moe * 4); ye = cx.alloc(N * c.top_k * D * 4);
-        logits = cx.alloc(N * size_t(c.V) * 4);
+        logits = cx.alloc(size_t(logits_rows > 0 ? logits_rows : int(N)) * size_t(c.V) * 4);   // golden runs need a row per chunk token, serving a few
         {
             const size_t Pm = N * c.top_k, rowsm = Pm + size_t(c.n_exp) * 32;
             m_pos = cx.alloc(Pm * 4);
@@ -767,6 +768,7 @@ struct Opts {
     bool mm_shared = true;
     int mm_tm128 = 128;
     bool mla_mma = true;
+    int logits_rows = 0;
     int bench_prompt = 0;
 };
 
@@ -930,6 +932,7 @@ int main(int argc, char** argv) {
         else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--no-mm-shared") o.mm_shared = false;
         else if (a == "--no-mla-mma") o.mla_mma = false;
+        else if (a == "--logits-rows") o.logits_rows = std::atoi(nx().c_str());
         else if (a == "--mm-tm128") o.mm_tm128 = std::atoi(nx().c_str());
         else if (a == "--trace-pos") o.trace_pos = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
@@ -1031,7 +1034,8 @@ int main(int argc, char** argv) {
     Model m;
     if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.logits_rows = o.logits_rows;
+    if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (!o.mtp.empty()) {
