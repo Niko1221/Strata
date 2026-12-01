@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -149,15 +150,62 @@ inline std::vector<sycl::device> enum_gpu_devices() {
     return filtered;
 }
 
-inline sycl::queue& Q() {
-    static sycl::queue q = [] {
+// ---- Per-kernel profiler (INK_SY_KPROF=1; off by default, then the cost is one bool test per launch) ----------------------------------------
+// The primary queue is a SyQueue: a sycl::queue whose parallel_for / submit remember the returned event and the call site (file:line, taken by default
+// arguments, so no call site changes). A single-token decode step is processed at its end: kernel time = command_end - command_start of each event,
+// idle gap = start - end of the previous kernel (the queue is in order). A table per call site (sorted by time) goes to stderr every 64 steps.
+// The queue is made with enable_profiling only when the variable is set. Graph replay is off while profiling (the graph has no per-kernel events).
+struct SyKRec { sycl::event ev; int line; const char* file; };
+struct SyKAgg { double ns = 0, gap_ns = 0; long n = 0; const char* file = ""; };
+struct SyKProf {
+    bool on = false, rec = false;
+    std::vector<SyKRec> pend;
+    std::map<std::pair<const char*, int>, SyKAgg> agg;
+    long steps = 0;
+    double busy_ns = 0, span_ns = 0;
+};
+inline SyKProf& sy_kprof() {
+    static SyKProf p = [] { SyKProf q; const char* e = std::getenv("INK_SY_KPROF"); q.on = e && e[0] == '1'; return q; }();
+    return p;
+}
+inline void sy_kp_note(const sycl::event& e, int line, const char* file) {
+    SyKProf& p = sy_kprof();
+    if (p.on && p.rec) p.pend.push_back({e, line, file});
+}
+struct SyQueue : sycl::queue {
+    using sycl::queue::queue;
+    template <int D, typename F>
+    sycl::event parallel_for(sycl::nd_range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+    template <int D, typename F>
+    sycl::event parallel_for(sycl::range<D> r, F&& f, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        sycl::event e = sycl::queue::parallel_for(r, std::forward<F>(f));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+    template <typename F>
+    sycl::event submit(F&& cgf, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
+        sycl::event e = sycl::queue::submit(std::forward<F>(cgf));
+        sy_kp_note(e, line, file);
+        return e;
+    }
+};
+
+inline SyQueue& Q() {
+    static SyQueue q = [] {
         ensure_l0_v1_default();
         auto devs = enum_gpu_devices();
+        const bool prof = sy_kprof().on;
+        sycl::property_list pl = prof ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}
+                                      : sycl::property_list{sycl::property::queue::in_order()};
         if (!devs.empty()) {
             const int idx = std::min(std::max(primary_gpu_index(), 0), (int)devs.size() - 1);
-            return sycl::queue{devs[idx], sycl::property_list{sycl::property::queue::in_order()}};
+            return SyQueue{devs[idx], pl};
         }
-        return sycl::queue{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}};
+        return SyQueue{sycl::gpu_selector_v, pl};
     }();
     return q;
 }
@@ -247,7 +295,54 @@ inline SyProf& sy_prof() {
     }();
     return p;
 }
+inline void sy_kprof_begin(int M) {
+    SyKProf& k = sy_kprof();
+    if (!k.on) return;
+    k.pend.clear();
+    k.rec = (M == 1);
+}
+// End of a single-token step (all events are complete: the step ended with a wait): fold the events into the per-call-site table.
+inline void sy_kprof_end() {
+    SyKProf& k = sy_kprof();
+    if (!k.on || !k.rec) return;
+    k.rec = false;
+    if (k.pend.empty()) return;
+    uint64_t prev_end = 0, first_start = 0, last_end = 0;
+    for (size_t i = 0; i < k.pend.size(); ++i) {
+        auto& r = k.pend[i];
+        const uint64_t s = r.ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+        const uint64_t e = r.ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+        SyKAgg& a = k.agg[{r.file, r.line}];
+        a.file = r.file;
+        a.n += 1;
+        a.ns += (double)(e - s);
+        if (i > 0 && s > prev_end) a.gap_ns += (double)(s - prev_end);
+        k.busy_ns += (double)(e - s);
+        if (i == 0) first_start = s;
+        prev_end = e; last_end = e;
+    }
+    k.span_ns += (double)(last_end - first_start);
+    k.pend.clear();
+    ++k.steps;
+    if (k.steps % 64 == 0) {
+        const double n = (double)k.steps;
+        std::vector<std::pair<std::pair<const char*, int>, SyKAgg>> v(k.agg.begin(), k.agg.end());
+        std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second.ns > y.second.ns; });
+        long nk = 0; for (auto& x : v) nk += x.second.n;
+        std::fprintf(stderr, "[ink_sy_kprof] steps=%ld kernels/step=%.0f span=%.2f ms/step gpu-busy=%.2f ms/step (idle gaps %.2f ms/step)\n", k.steps,
+                     (double)nk / n, k.span_ns / n * 1e-6, k.busy_ns / n * 1e-6, (k.span_ns - k.busy_ns) / n * 1e-6);
+        int shown = 0;
+        for (auto& x : v) {
+            const char* f = x.second.file; const char* b = f; for (const char* c = f; *c; ++c) if (*c == '/' || *c == '\\') b = c + 1;
+            std::fprintf(stderr, "[ink_sy_kprof]   %-22s:%-5d n/step=%5.1f  avg=%7.1f us  gap-before=%6.1f us  total=%6.3f ms/step\n", b, x.first.second,
+                         (double)x.second.n / n, x.second.ns / (double)x.second.n * 1e-3, x.second.gap_ns / (double)x.second.n * 1e-3, x.second.ns / n * 1e-6);
+            if (++shown >= 40) break;
+        }
+        k.agg.clear(); k.steps = 0; k.busy_ns = 0; k.span_ns = 0;
+    }
+}
 inline void sy_prof_begin(int M) {
+    sy_kprof_begin(M);
     SyProf& p = sy_prof();
     p.step = (M == 1) && (p.on || p.timing);
     if (!p.step) return;
@@ -272,6 +367,7 @@ inline void sy_prof_before_wait() {
     p.t_submit = now_s();
 }
 inline void sy_prof_end() {
+    sy_kprof_end();
     SyProf& p = sy_prof();
     if (!p.step) return;
     const double t = now_s();

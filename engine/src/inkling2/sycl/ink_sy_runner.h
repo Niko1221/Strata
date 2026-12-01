@@ -713,7 +713,7 @@ struct InkSyRunner {
         const bool want_graph = sy_graph_enabled() || (acfg.active && acfg.use_graph);
         const bool graph_m_ok = (M == 1) || (acfg.active && n_active_slots == 1 &&
                                 (M == 4 || M == 5 || M == 6 || M == 8 || M == 12 || M == 16));
-        const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on && !hybrid.active &&
+        const bool graph_ok = want_graph && !graph_failed && graph_m_ok && !dbg && !sy_prof().on && !sy_kprof().on && !hybrid.active &&
                               !(mod->ep2_active && mod->q_peer) && logits_mode <= 1 && !out_cand_val && !out_taps4_host &&
                               !(is_img_host && img_emb_host);
         const uint64_t graph_key = (uint64_t)(record_dspark_ctx && (use_dspark || use_dflash2) ? 1 : 0) |
