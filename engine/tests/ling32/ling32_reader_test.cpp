@@ -130,7 +130,7 @@ void test_v10() {
     std::vector<uint8_t> body;
     check(rd.read_expert_body(5, body, err) && body.size() == 4096 && body[0] == 0x35, "expert body 5 from Section 4");
     check(strata_file_family(rd) == ModelFamily::Hy4Flash, "family from arch: Hy4Flash");
-    std::filesystem::remove(b.path);
+    { std::error_code ec_; std::filesystem::remove(b.path, ec_); }   // Windows cannot delete a file the reader still holds open: do not throw
 }
 
 void test_v11_skippable() {
@@ -155,7 +155,7 @@ void test_v11_skippable() {
     std::vector<uint8_t> body;
     check(rd.read_expert_body(7, body, err) && body.size() == 16384 && body[0] == 0x37, "expert body 7 from Section 4");
     check(strata_file_family(rd) == ModelFamily::Ling32Air, "family from strata_family: Ling32Air");
-    std::filesystem::remove(b.path);
+    { std::error_code ec_; std::filesystem::remove(b.path, ec_); }   // Windows cannot delete a file the reader still holds open: do not throw
 
     Ling32File lf;
     Built b2 = build("ling32_rt_v11b.strata", true, kLingMini);
@@ -164,15 +164,15 @@ void test_v11_skippable() {
     check(lf.cfg().is_mla(2) && lf.cfg().is_mla(5) && !lf.cfg().is_mla(3) && lf.cfg().routed_limit(3) == 4.0f && lf.cfg().routed_limit(2) == 0.0f, "layer kinds and clamp list");
     check(lf.man().chat_template == "a { b } \"c\"", "chat_template string unescaped");
     check(lf.man().find("model.norm.weight") && lf.man().find("model.norm.weight")->fmt == Fmt::F32, "trunk tensor table");
-    std::filesystem::remove(b2.path);
+    { std::error_code ec_; std::filesystem::remove(b2.path, ec_); }   // Windows cannot delete a file the reader still holds open: do not throw
 
     Built b3 = build("ling32_rt_v10_as_ling.strata", false, kLingMini);  // a 4 KiB file is not a Ling file
     Ling32File lf3;
     check(!lf3.open(b3.path.string(), err) && err.find("v1.1") != std::string::npos, "a v1.0 file is refused by Ling32File with a reason");
-    std::filesystem::remove(b3.path);
+    { std::error_code ec_; std::filesystem::remove(b3.path, ec_); }   // Windows cannot delete a file the reader still holds open: do not throw
     Built b4 = build("ling32_rt_hy4_16k.strata", true, kHy4Manifest);  // a 16 KiB file of another family
     check(!lf3.open(b4.path.string(), err) && err.find("not a Ling-3.2-Air") != std::string::npos, "a v1.1 file of another family is refused");
-    std::filesystem::remove(b4.path);
+    { std::error_code ec_; std::filesystem::remove(b4.path, ec_); }   // Windows cannot delete a file the reader still holds open: do not throw
 }
 
 void test_fixture(const std::string& path) {
