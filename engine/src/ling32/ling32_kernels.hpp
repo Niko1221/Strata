@@ -155,6 +155,15 @@ size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora
 void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32,
                    int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s);
 void mla_out(const float* ctx, const uint16_t* wv_b, const float* gate_logit, float* out, int N, int H, int vhead, int kv_lora, cudaStream_t s);
+#if defined(STRATA_USE_HIP)
+// ---- expanded-form MLA prefill on AMD (WMMA), ling32_mla_exp_hip.cu: per-head K / V projected per key slab, 192-deep scores.  q [N][H][192] (nope, rope; as mla_prep leaves it), cache fp32 [kv][lat_stride],
+// wk16 / wv16 = the BF16 wk_b / wv_b as fp16 x 256 (mla_exph_convert_weights), gate [N][H] logits, out [N][H][128] (times sigmoid(gate)); pos0 = cache position of token 0 (host).
+bool mla_exph_ok(int nope, int rope, int vhead, int kv_lora);
+size_t mla_exph_workspace_bytes(int nmax, int H, int slab);
+void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s);
+void mla_exph_prefill(const float* q, const float* cache, int lat_stride, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
+                      size_t ws_bytes, int slab, cudaStream_t s);
+#endif
 
 // ---- ALF-LB router and ranking.  logits [N, E] (+ add_bias, the lookahead router's bias); out_idx [N, top_n] best first; out_w [N, top_n] when weights is set.
 // Fused decode router (N = 1): rmsnorm + fp32 gate GEMV + ALF-LB top-8 in one launch, bit-identical to the three kernels. router_fused_ok: the shapes it supports (Ling-3.2-Air).

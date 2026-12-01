@@ -91,7 +91,7 @@ if(Python3_FOUND)
 endif()
 
 if(LING32_CUDA OR LING32_HIP)
-  set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_model.cu ling32_spec.cu ling32_engine.cu ling32_tier_store.cu ling32_vision_gpu.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
+  set(_ling32_gpu_srcs ling32_kernels.cu ling32_layers.cu ling32_moe_tc.cu ling32_mla_exp_hip.cu ling32_model.cu ling32_spec.cu ling32_engine.cu ling32_tier_store.cu ling32_vision_gpu.cu ${engine_root}/src/kernels/cuda/mla_latent_attn.cu)
   if(LING32_HIP)
     set(CMAKE_HIP_STANDARD 17)
     enable_language(HIP)

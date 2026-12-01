@@ -141,6 +141,8 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
+    bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (opt-in)
+    int mla_hipx_slab = 2048;
     bool tier_grouped = false;          // --tier-tc-moe: grouped tensor-core experts also in tier B / C (L32-PREFILL)
     bool span = false;                  // --span: layer-major prefill (forward_span) in jobs mode; --span-max N tokens per span
     int span_max = 32768;
@@ -684,6 +686,8 @@ int cmd_run(const RunOpts& o) {
     eo.tc_mode = o.tc_mode;
     eo.moe_q8 = o.moe_q8;
     eo.tc_moe_min_n = o.tc_moe_min_n;
+    eo.mla_hipx = o.mla_hipx;
+    eo.mla_hipx_slab = o.mla_hipx_slab;
     eo.tier_grouped = o.tier_grouped || std::getenv("STRATA_L32_TIER_GROUPED") != nullptr;
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
@@ -1076,6 +1080,7 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
+                else if (part == "hx" || part == "nohx") e2.mla_hipx = part == "hx";   // expanded-form WMMA MLA on / off
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off
                 else if (part == "sh0" || part == "sh1") { if (store) store->set_span_hint(part == "sh1"); }   // next-layer hint of the span off / on
@@ -1380,6 +1385,8 @@ int main(int argc, char** argv) {
         else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
         else if (a == "--tier-tc-moe") o.tier_grouped = true;
+        else if (a == "--mla-hipx") o.mla_hipx = true;
+        else if (a == "--mla-hipx-slab") o.mla_hipx_slab = std::atoi(nx().c_str());
         else if (a == "--span") o.span = true;
         else if (a == "--span-max") o.span_max = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
