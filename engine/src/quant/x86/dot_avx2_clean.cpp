@@ -252,7 +252,6 @@ void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     for (int i = 0; i < nb; ++i) {
         const uint8_t* xb = x + (size_t)i * 34;
         const uint8_t* yb = y + (size_t)i * 34;
-        d2_::prefetch2(xb + 8 * 34);
         const float D = h2f(d2_::ld16(xb)) * h2f(d2_::ld16(yb));
         acc = d2_::acc_step(acc, D, d2_::q8_0_lanes(xb, yb));
     }
@@ -438,7 +437,7 @@ const DotKernel kTable[] = {
     ENTRY(Q4_1, Q8_1, q4_1_q8_1),
     ENTRY(Q5_0, Q8_0, q5_0_q8_0),
     ENTRY(Q5_1, Q8_1, q5_1_q8_1),
-    ENTRY_OPT(Q8_0, Q8_0, q8_0_q8_0),
+    ENTRY(Q8_0, Q8_0, q8_0_q8_0),   // the plain kernel: the optimised one measures at the same latency floor (see P2-RESULTS.md), so no slowdown risk
     ENTRY(IQ4_NL, Q8_0, iq4_nl_q8_0),
     ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
