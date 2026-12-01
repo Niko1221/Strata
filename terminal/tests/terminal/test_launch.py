@@ -982,6 +982,20 @@ class FlagsCommand(unittest.TestCase):
         self.assertEqual(p["settings"]["extra"], {"STRATA_INK_FAST_KERNELS": "0"})         # the person's own --set wins, with a warning
         self.assertTrue(any("is ignored" in w for w in p["warnings"]), p["warnings"])
 
+    def test_deterministic_flag_is_listed_planned_and_copyable(self):
+        """ioq-sweep 2026-12-01 (owner decision): --deterministic is the opt-in repeatable-answers mode, STRATA_DETERMINISTIC=1; never the default."""
+        code, out, err = run_cli(["launch", "--help"])
+        self.assertIn("--deterministic", out)
+        self.assertEqual(self.plan("--model", "q2_0")["settings"]["extra"], {})              # off by default
+        p = self.plan("--model", "q2_0", "--deterministic")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_DETERMINISTIC": "1"})
+        self.assertIn("--deterministic", p["flags"])                                          # the copyable line says what was typed
+        self.assertNotIn("--set STRATA_DETERMINISTIC", p["flags"])
+        self.assertTrue(any("same answer on every run" in w for w in p["warnings"]), p["warnings"])
+        p = self.plan("--model", "q2_0", "--deterministic", "--set", "STRATA_DETERMINISTIC=0")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_DETERMINISTIC": "0"})              # the person's own --set wins, with a warning
+        self.assertTrue(any("is ignored" in w for w in p["warnings"]), p["warnings"])
+
     def test_vision_help_says_the_picture_rule(self):
         code, out, err = run_cli(["launch", "--help"])
         text = " ".join(out.split())
