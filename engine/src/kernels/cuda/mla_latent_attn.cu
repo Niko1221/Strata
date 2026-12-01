@@ -839,6 +839,9 @@ void set_smem(K kernel, size_t bytes) {
     std::lock_guard<std::mutex> lk(mu);
     for (auto& p : done) if (p.first == key && p.second == dev) return;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+#if defined(STRATA_USE_HIP)
+    (void)hipGetLastError();   // a refused attribute must not become the error of the next launch
+#endif
     done.emplace_back(key, dev);
 }
 

@@ -264,7 +264,10 @@ int main(int argc, char** argv) {
             };
             std::vector<float> o_ref, s_ref, o32, s32, o16, s16;
             run(false, 0, o_ref, s_ref);
-            run(true, 32, o32, s32);
+            const size_t need32 = (5ull * 32 * (hd + 1) + 2ull * 32 * 32 + 32 + hd) * sizeof(float) + 256;
+            const bool has32 = need32 <= static_cast<size_t>(device_smem_optin());   // a 64 KiB device (RDNA) cannot run the 32-token form at head dim 128: it is not selected there either
+            if (has32) run(true, 32, o32, s32);
+            else { o32 = o_ref; s32 = s_ref; std::printf("  (32-token KDA chunks need %zu bytes of shared memory: not run on this device)\n", need32); }
             run(true, 16, o16, s16);
             g_kda_chunk_force = 0;
             auto relerr = [](const std::vector<float>& x, const std::vector<float>& y) {

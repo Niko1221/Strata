@@ -886,6 +886,9 @@ __global__ void __launch_bounds__(256, 2) k_gemv_s4_r4(const uint8_t* __restrict
 }
 
 bool pdl_supported() {
+#if defined(STRATA_USE_HIP)
+    return false;   // no programmatic dependent launch on AMD (the runtime reports compute capability 11 / 12 for gfx11 / gfx12: not the NVIDIA numbering)
+#endif
     static const bool on = [] {
         int dev = 0, major = 0;
         cudaGetDevice(&dev);

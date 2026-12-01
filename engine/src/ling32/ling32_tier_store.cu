@@ -5,6 +5,9 @@
 #include "strata/platform/direct_file.hpp"
 #include "ling32_cpu_expert.hpp"
 
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,6 +50,8 @@ struct ExpertStore::Impl {
     // memory
     uint8_t* vram = nullptr;
     uint8_t* host = nullptr;         // warm prefix, pinned
+    bool host_registered = false;    // Windows HIP: VirtualAlloc + cudaHostRegister instead of cudaHostAlloc
+    size_t host_bytes = 0;
     uint8_t* dynb = nullptr;
     uint8_t* ringb = nullptr;        // pinned
     const uint8_t** d_tab = nullptr; // device table [n_gi]
@@ -188,8 +193,10 @@ struct ExpertStore::Impl {
         slot_bytes = plan.slot_bytes;
         if (static_cast<int>(ed.size()) != n_gi) { err = "tier store: the model's expert table has the wrong size"; return false; }
         if (!cu(cudaSetDevice(so.device), "cudaSetDevice", err)) return false;
+#if !defined(STRATA_USE_HIP)   // HIP reports unifiedAddressing = 0 on Windows although pinned host pointers work in kernels (probed on gfx1151)
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, so.device) == cudaSuccess && !prop.unifiedAddressing) { err = "tier store: the device has no unified addressing (zero-copy reads need it)"; return false; }
+#endif
         const double t0 = now_s();
         if (!df.open(f.path(), err)) return false;
         if (!cu(cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking), "stream", err)) return false;
@@ -228,7 +235,20 @@ struct ExpertStore::Impl {
             pool.start(cpu_nthreads);
             if (!so.quiet) std::printf("tier store: CPU co-execution of up to %d cold experts per decode layer on %d threads\n", cpu_max, cpu_nthreads);
         }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Windows iGPU: hipHostMalloc memory draws from the same ~63 GiB per-process cap as device memory; ordinary pages registered with the driver do not (and the GPU reads them at the
+        // same speed), so the warm prefix is VirtualAlloc'ed and registered as one range.  The slabs are always staged by DMA from this CPU address (miss_stage), never read in place.
+        if (rp) {
+            host = static_cast<uint8_t*>(VirtualAlloc(nullptr, rp, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!host) { err = "tier store: VirtualAlloc failed for the warm prefix"; return false; }
+            host_registered = true;
+            // ONE registration of the whole range: a DMA copy of a slab that straddles two separate registrations fails with "invalid argument"
+            if (!cu(cudaHostRegister(host, rp, cudaHostRegisterPortable), "cudaHostRegister (warm prefix in RAM)", err)) return false;
+        }
+#else
         if (rp && !cu(cudaHostAlloc(reinterpret_cast<void**>(&host), rp, cudaHostAllocPortable), "cudaHostAlloc (warm prefix in RAM)", err)) return false;
+#endif
+        host_bytes = rp;
         pinned_alloc += rp;
         if (plan.ring_slots > 0) {
             if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&ringb), static_cast<size_t>(plan.ring_slots) * slot_bytes, cudaHostAllocPortable), "cudaHostAlloc (ring)", err)) return false;
@@ -380,7 +400,14 @@ struct ExpertStore::Impl {
         if (vram) cudaFree(vram);
         if (dynb) cudaFree(dynb);
         if (d_tab) cudaFree(d_tab);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (host) {
+            cudaHostUnregister(host);
+            VirtualFree(host, 0, MEM_RELEASE);
+        }
+#else
         if (host) cudaFreeHost(host);
+#endif
         if (ringb) cudaFreeHost(ringb);
         if (h_ridx) cudaFreeHost(h_ridx);
         for (auto* t : h_tab) cudaFreeHost(t);

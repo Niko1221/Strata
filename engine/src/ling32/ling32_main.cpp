@@ -130,7 +130,7 @@ int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
 struct RunOpts {
     std::string model, ids_csv, tokens_file, jobs, out;
     bool serve = false;                 // --serve: the engine line protocol on stdin / stdout (ling32_serve.hpp)
-    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (4096 from 70 GiB, 2048 from 30 GiB, else 1024)
+    int gen = 0, ctx = 8192, chunk = 0, device = 0, topk = 64;   // chunk 0 = by the card (2048 from 30 GiB, else 1024; AMD: at most 1024)
     bool act_q8 = false, clamp_after = true, lookahead = false, selfcheck = true;
     float temp = 0, top_p = 1.0f;
     int top_k = 0;
@@ -161,7 +161,7 @@ struct RunOpts {
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
-    int mla_prefill_kernel = 2;         // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default tc)
+    int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     bool latent_f16 = false;           // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -205,6 +205,34 @@ std::vector<int> parse_ids(const std::string& s) {
 }
 
 // ------------------------------------------------------------------------------------------------ the memory-tier plan
+// ---- device defaults (the same rule for every backend; each flag stays an override)
+// MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
+int default_mla_prefill_kernel(int device) {
+#if defined(STRATA_USE_HIP)
+    (void)device;
+    return 1;
+#else
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaGetLastError();
+    return major >= 8 ? 2 : 1;
+#endif
+}
+// Prefill chunk (tokens per forward): by the card's memory as before (the grouped-expert tiles fill better the more tokens a chunk holds, the activations cost ~0.6 MB per token), but never
+// more than the scratch of the AMD WMMA kernels is sized for (1024 tokens, ling32_wmma2.inc / w2_reserve) and, on a Windows integrated GPU, never more than the real allocatable memory
+// allows: the runtime reports 108 GiB there while a process can allocate about 63 (the planner probes the cap; here the visible size is not trusted).
+int default_prefill_chunk(int device) {
+    cudaDeviceProp dp{};
+    double gib = 24.0;
+    if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
+    cudaGetLastError();
+    int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
+#if defined(STRATA_USE_HIP)
+    chunk = std::min(chunk, 1024);
+#endif
+    return chunk;
+}
+
 uint64_t host_ram_available() {
 #if defined(_WIN32)
     MEMORYSTATUSEX ms;
@@ -221,6 +249,21 @@ uint64_t host_ram_available() {
     }
     return 0;
 #endif
+}
+
+// Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
+// Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
+uint64_t probe_gpu_alloc_cap(int device) {
+    cudaSetDevice(device);
+    std::vector<void*> v;
+    constexpr size_t kGiB = 1ull << 30;
+    for (int i = 0; i < 512; ++i) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, kGiB) != cudaSuccess) { cudaGetLastError(); break; }
+        v.push_back(p);
+    }
+    for (void* p : v) cudaFree(p);
+    return static_cast<uint64_t>(v.size()) * kGiB;
 }
 
 constexpr double kGiB = 1073741824.0;
@@ -536,9 +579,23 @@ int cmd_run(const RunOpts& o) {
         cudaDeviceProp prop;
         const bool integrated = cudaGetDeviceProperties(&prop, o.device) == cudaSuccess && prop.integrated != 0;
         const bool asked = o.tier == "hybrid" || o.tier == "nvme";
-        if (!o.map_experts && (!integrated || asked)) {
+        bool win_igpu = false;   // Windows + HIP + integrated: plan with the probed allocation cap and the RAM floor, whatever --tier says (auto included)
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        win_igpu = integrated;
+#endif
+        uint64_t plan_vram = fr, plan_ram = host_ram_available();
+        if (win_igpu && o.tier != "vram") {
+            constexpr uint64_t kGiBu = 1ull << 30;
+            const uint64_t cap = probe_gpu_alloc_cap(o.device);
+            const uint64_t reserve = 4 * kGiBu;   // the engine's buffers beyond the planner's own "fixed" figure; hipMalloc blocks instead of failing when the pool is full
+            const uint64_t floor_ram = 8 * kGiBu + kGiBu * 3 / 2;   // 8 GiB of Windows RAM stay free (+ the ring, staging and the process itself)
+            plan_vram = std::min<uint64_t>(fr, cap > reserve ? cap - reserve : 0);
+            plan_ram = plan_ram > floor_ram ? plan_ram - floor_ram : 0;
+            std::printf("Windows integrated GPU: GPU allocation cap probed %.1f GiB (device + pinned host draw from it): card budget %.1f GiB, RAM tier budget %.1f GiB (registered pages, 8 GiB of RAM stay free)\n", cap / double(kGiBu), plan_vram / double(kGiBu), plan_ram / double(kGiBu));
+        }
+        if (!o.map_experts && (!integrated || asked || (win_igpu && o.tier != "vram"))) {
             std::string perr;
-            if (!make_plan(f, o, fr, host_ram_available(), plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
+            if (!make_plan(f, o, plan_vram, plan_ram, plan, rt, perr)) { std::fprintf(stderr, "strata-ling32: %s\n", perr.c_str()); return 1; }
             std::printf("%s\n", plan.describe().c_str());
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
             tiered = plan.mode != TierMode::A;
@@ -1284,8 +1341,16 @@ int cmd_vision_encode(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 0.2.24\n"); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
+    if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
+        const uint64_t cap = probe_gpu_alloc_cap(0);
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
+        return 0;
+    }
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
@@ -1393,13 +1458,8 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.chunk == 0) {   // prefill chunk by the card: the grouped-expert tiles are filled better the more tokens a chunk holds, the activations cost ~0.6 MB per token
-        cudaDeviceProp dp{};
-        double gib = 24.0;
-        if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
-        cudaGetLastError();
-        o.chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
-    }
+    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.dump_jobs.empty() && !o.serve && o.mm_runs.empty())) {
