@@ -366,6 +366,8 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import req_timeline as req_tl  # noqa: E402  (STRATA_REQ_TIMELINE=1: one timeline line per request, default off)
+from serve import gen_line as gen_line_api  # noqa: E402  (STRATA_GEN_LINE_CACHE=1: the GEN line's id text reuses an earlier prompt's, default off)
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -514,6 +516,15 @@ class ReadyDeadline:
 
 # A stalled peer must release the request turn; 0 preserves unbounded socket waits.
 PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
+
+
+def tcp_nodelay_enabled() -> bool:
+    """STRATA_TCP_NODELAY=1: the HTTP handler sets TCP_NODELAY on every connection (default off: socketserver's own default)."""
+    on = os.environ.get("STRATA_TCP_NODELAY") == "1"
+    if on:
+        print("[strata] STRATA_TCP_NODELAY=1: TCP_NODELAY is set on every HTTP connection (a streamed answer's small writes are sent at once)",
+              flush=True)
+    return on
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -2774,6 +2785,8 @@ class StrataEngine:
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
+        req_tl.mark("gen0")                              # STRATA_REQ_TIMELINE
+        req_tl.set_ids(len(ids))
         lines_q, stop_line = self.lines, "STOP\n"
         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
@@ -2792,10 +2805,20 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        if gen_line_api.ENABLED:                         # STRATA_GEN_LINE_CACHE: the same text, the earlier prompt's join reused
+            if getattr(self, "gen_lines", None) is None:
+                self.gen_lines = gen_line_api.GenLineCache()
+            line = f"{head} {self.gen_lines.join(ids)}\n"
+            if self.gen_lines.last_reused:
+                print(f"[strata] STRATA_GEN_LINE_CACHE: {self.gen_lines.last_reused} of {len(ids)} ids taken from the earlier prompt's joined text",
+                      flush=True)
+        else:
+            line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        req_tl.mark("gen_built")
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
+            req_tl.mark("gen_written")
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
@@ -2848,6 +2871,8 @@ class StrataEngine:
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
+                if req_tl.ENABLED:
+                    req_tl.engine_line(line)              # STRATA_REQ_TIMELINE
                 if stall_state:
                     stall_state.clear()
                 if line.startswith("T "):
@@ -5769,13 +5794,17 @@ class Service(LoopGuardService):
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        req_tl.mark("rendered")
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+            ids = self.prompts.encode(prompt, plain, store)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(prompt, parse_special=True)
+        req_tl.mark("encoded")
+        return ids
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -5841,6 +5870,7 @@ class Service(LoopGuardService):
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        req_tl.mark("prepare0")
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -6414,6 +6444,7 @@ class Service(LoopGuardService):
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         turn.callback(self.fifo.release)
+                        req_tl.mark("fifo")
                     else:
                         yield "ping", None
             with turn:
@@ -7685,6 +7716,10 @@ def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        # STRATA_TCP_NODELAY=1 (default off = the socketserver default, Nagle on): a streamed answer is many small writes, and with Nagle on a write
+        # that follows an unacknowledged one waits for its ACK (a client that delays its ACKs holds each token event up to 40 ms on Linux, 200 ms on
+        # Windows).  The bytes sent are the same; only when the kernel sends them changes.
+        disable_nagle_algorithm = tcp_nodelay_enabled()
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -8428,10 +8463,13 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
+            req_tl.begin(self.path.split("?")[0])             # STRATA_REQ_TIMELINE (a no-op unless 1)
             try:
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            finally:
+                req_tl.emit()
 
         def _post(self):
             if not self._authorized():
@@ -8839,6 +8877,8 @@ def make_handler(svc: Service):
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
+            if req_tl.ENABLED:
+                self.wfile = req_tl.wrap_writer(self.wfile)   # STRATA_REQ_TIMELINE: the writes of the answer are stamped
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
