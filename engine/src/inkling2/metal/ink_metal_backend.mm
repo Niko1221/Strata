@@ -247,7 +247,8 @@ public:
                 fprintf(stderr, "[ink_metal] DFlash 2 is not available on Metal in this release; decoding without a drafter.\n");
         }
         if (!runner_.init(cx_, mod_, par, std::max(256, opts.max_ctx), batch_cap,
-                          enable_draft, opts.vision_path, "", err)) {
+                          enable_draft, opts.vision_path, "",
+                          opts.kv_dtype == KvDtype::FP8_E4M3, err)) {
             return false;
         }
         snaps_.resize((size_t)par);

@@ -282,7 +282,7 @@ struct InkMetalRunner {
 
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
-              const std::string& kernel_dir, std::string& err) {
+              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err) {
         cx = &ctx;
         mod = &m;
         m5 = M5MaxCfg::detect(*cx);
@@ -296,7 +296,9 @@ struct InkMetalRunner {
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes());
         max_ctx = std::max(256, ctx_len);
         max_batch = std::max(64, batch_cap);
-        kv_is_fp8 = (m5.active && m5.use_fp8_kv);
+        // FP8 KV: the M5 Max fast path picks it by itself; an explicit --kv fp8 asks for it on any GPU
+        // (the CLI flag reached no Metal runner before 3dca18b19's kernels landed, and stayed unwired after them).
+        kv_is_fp8 = (m5.active && m5.use_fp8_kv) || kv_fp8_asked;
         const bool want_df2 = kMetalDflash2Available && enable_dspark && strata::ink::df2_requested();
         use_dspark = enable_dspark && !want_df2 && m.man.c.has_dspark;
         use_dflash2 = false;
@@ -1936,7 +1938,8 @@ struct InkMetalRunner {
                                        mtl::Arg::V(M), mtl::Arg::V(M_pad), mtl::Arg::V(sc)};
                             ds.push_back(std::move(dp));
                         }
-                        if (m5.active && (m5.use_reg_relpos_pf || use_swa_pf_kv || kv_is_fp8)) {
+                        if (kv_is_fp8 || (m5.active && (m5.use_reg_relpos_pf || use_swa_pf_kv))) {
+                            // kv_is_fp8 must take v2 on every GPU: v1 reads the cache as half unconditionally (garbage with 1-byte pages)
                             InkMppAttnArgsV2 ma{};
                             ma.M = M;
                             ma.M_pad = M_pad;
