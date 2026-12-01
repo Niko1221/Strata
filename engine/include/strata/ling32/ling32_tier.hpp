@@ -40,6 +40,9 @@ struct TierStats {
     double lead_ms[3] = {};         // summed time between a prediction's arrival and the routing of its layer
     uint64_t lead_n[3] = {};
     uint64_t hint_marked = 0, pf_inflight_skips = 0;
+    // read latency as the worker sees it (submit to the completion being processed), demand / prefetch reads, and the time the worker spends in the prefetch handler
+    double rd_lat_dem_s = 0, rd_lat_pf_s = 0, handle_s = 0;
+    uint64_t rd_n_dem = 0, rd_n_pf = 0, handle_n = 0;
     // CPU co-execution of cold misses (decode layers): experts computed by the CPU, and the time the compute thread waited for the CPU gu / dn / the activation read-back
     uint64_t cpu_experts = 0, cpu_layers = 0;
     double cpu_wait_gu_s = 0, cpu_wait_dn_s = 0, cpu_sync_s = 0;

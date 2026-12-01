@@ -77,6 +77,7 @@ struct ExpertStore::Impl {
         int gi = -1;
         uint8_t state = 0;           // 0 free, 1 reading, 2 filled, 3 copying out (ev)
         bool promote = false, ev_valid = false;
+        double t_sub = 0;            // when the read was submitted (statistics)
         uint64_t tag = 0;
         int pass_used = 0, fwd = -1, layer = -1;
         cudaEvent_t ev = nullptr;
@@ -165,6 +166,10 @@ struct ExpertStore::Impl {
     int pf_k = 0;                                   // which predictor drives prefetching and hints (0: the mode own: B k = 2, C k = 4); 1 / 2 / 4 for the measurements
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
+    int pf_ssd_cap = 0;                                   // prefetch: at most this many SSD prefetch reads unfinished (0: no limit)   STRATA_L32_PF_SSD_INFLIGHT
+    std::atomic<bool> gated{false};                      // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
+    bool pf_nossd = false, pf_nopromote = false;         // experiments: no SSD prefetch at all (STRATA_L32_PF_NOSSD=1) / SSD prefetch reads stay in the ring, no copy to a slot (STRATA_L32_PF_NOPROMOTE=1)
+    bool pf_ssd_idle = false;                            // prefetch: no SSD prefetch while a demand read is unfinished               STRATA_L32_PF_SSD_IDLE=1
     std::vector<int> pred_buf, pred_fwd;           // the last decode prediction per (predictor, layer): ranked ids, forward id
     std::vector<double> pred_t;
     std::mutex qmu;
@@ -268,6 +273,12 @@ struct ExpertStore::Impl {
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
         if (const char* sp = std::getenv("STRATA_L32_TIER_SPIN")) if (sp[0] == '1') spin_sync = true;
+        if (const char* e = std::getenv("STRATA_L32_PF_LEAD")) pf_lead = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_L32_PF_SCAN")) pf_scan = std::max(1, std::min(std::atoi(e), 32));
+        if (const char* e = std::getenv("STRATA_L32_PF_SSD_INFLIGHT")) pf_ssd_cap = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_L32_PF_SSD_IDLE")) pf_ssd_idle = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_NOSSD")) pf_nossd = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_NOPROMOTE")) pf_nopromote = e[0] == '1';
         cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
         if (const char* fk = std::getenv("STRATA_L32_TIER_FAKE")) if (fk[0] == '1' && vp > 0) {
@@ -486,6 +497,7 @@ struct ExpertStore::Impl {
     bool submit_read(int rs, int gi, bool prefetch, std::string& err) {
         const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
         ++S.ssd_reads;
+        ring[static_cast<size_t>(rs)].t_sub = now_s();
         (prefetch ? S.b_ssd_prefetch : S.b_ssd_demand) += bytes;
         return df.submit(sec4_off + off, ring_ptr(rs), static_cast<uint32_t>(bytes), static_cast<uint64_t>(rs), err);
     }
@@ -509,6 +521,7 @@ struct ExpertStore::Impl {
         std::unique_lock<std::mutex> lk(mu);
         ++step;
         cur_layer = il;
+        if (gated.load(std::memory_order_acquire)) df.wake();   // the prefetch worker holds lead-gated requests: the layer advanced
         cur_il = il;
         cur_np = np;
         ++S.layers;
@@ -1040,8 +1053,25 @@ struct ExpertStore::Impl {
                     }
                 }
             }
-            if (have) { handle(r); had = true; }
-            if (!had && waiting) { std::this_thread::sleep_for(std::chrono::microseconds(40)); continue; }
+            if (have) {
+                const double h0 = now_s();
+                handle(r);
+                const double h1 = now_s();
+                { std::lock_guard<std::mutex> lk(mu); S.handle_s += h1 - h0; ++S.handle_n; }
+                had = true;
+            }
+            if (!had && waiting) {
+                // lead-gated requests are queued: wait on the completion port (demand reads finishing are seen at once; a sleep here delayed them by a timer tick, a few ms on Windows)
+                // and be woken by the compute thread when the layer advances
+                gated.store(true, std::memory_order_release);
+                const int n3 = df.wait(cs, 16, 2);
+                for (int i = 0; i < n3; ++i) {
+                    if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                    on_read_done(static_cast<int>(cs[i].tag), cs[i].ok);
+                }
+                continue;
+            }
+            gated.store(false, std::memory_order_relaxed);
             if (!had) {
                 const int n2 = df.wait(cs, 16, 20);
                 for (int i = 0; i < n2; ++i) {
@@ -1068,6 +1098,9 @@ struct ExpertStore::Impl {
             if (inflight_cap)
                 for (const Dyn& d : dyn)
                     if (d.state == 2 && d.pf && !d.used && d.ev_valid && cudaEventQuery(d.ev) != cudaSuccess) inflight += ed[static_cast<size_t>(d.gi)].body_bytes;
+            int rd_pf = 0, rd_dem = 0;   // SSD reads not finished: prefetch ones, demand ones (a demand read queues behind everything issued before it)
+            if (r.n == 1 && (pf_ssd_cap || pf_ssd_idle))
+                for (const Ring& rg : ring) if (rg.state == 1) { if (rg.promote) ++rd_pf; else ++rd_dem; }
             const size_t scan_n = r.n == 1 ? std::min<size_t>(r.ranked.size(), static_cast<size_t>(std::max(1, pf_scan))) : r.ranked.size();   // the rank cut-off is the confidence gate
             for (size_t qi = 0; qi < scan_n; ++qi) {
                 const int e = r.ranked[qi];
@@ -1095,7 +1128,8 @@ struct ExpertStore::Impl {
                     inflight += bytes;
                 } else {
                     if (ring_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
-                    if (ring.empty()) continue;
+                    if (ring.empty() || pf_nossd) continue;
+                    if (r.n == 1 && ((pf_ssd_cap && rd_pf >= pf_ssd_cap) || (pf_ssd_idle && rd_dem > 0))) { ++S.pf_inflight_skips; break; }
                     const int rs = alloc_ring(false, 0);
                     if (rs < 0) { ++S.pf_no_slot; break; }
                     Ring& rg = ring[static_cast<size_t>(rs)];
@@ -1103,6 +1137,7 @@ struct ExpertStore::Impl {
                     ring_of[static_cast<size_t>(gi)] = rs;
                     reads.emplace_back(rs, gi);
                     ++S.pf_issued_ssd;
+                    ++rd_pf;
                     ++issued;
                 }
             }
@@ -1135,7 +1170,8 @@ struct ExpertStore::Impl {
             std::lock_guard<std::mutex> lk(mu);
             Ring& r = ring[static_cast<size_t>(rs)];
             r.state = 2;
-            if (r.promote && r.fwd == fwd_id && r.layer > cur_layer && dyn_of[static_cast<size_t>(r.gi)] < 0) {
+            if (r.promote) { S.rd_lat_pf_s += now_s() - r.t_sub; ++S.rd_n_pf; } else { S.rd_lat_dem_s += now_s() - r.t_sub; ++S.rd_n_dem; }
+            if (r.promote && !pf_nopromote && r.fwd == fwd_id && r.layer > cur_layer && dyn_of[static_cast<size_t>(r.gi)] < 0) {
                 ds = alloc_dyn(false, 0);
                 if (ds >= 0) {
                     Dyn& d = dyn[static_cast<size_t>(ds)];
@@ -1250,6 +1286,13 @@ std::string ExpertStore::report() const {
         std::snprintf(c4, sizeof c4, "\n  CPU co-execution: %llu experts in %llu layers (%.2f per layer); compute thread waited %.2f s for the CPU gu, %.2f s for the CPU dn, %.2f s on read-backs",
                       static_cast<unsigned long long>(s.cpu_experts), static_cast<unsigned long long>(s.cpu_layers), s.cpu_experts / std::max<double>(1.0, static_cast<double>(s.cpu_layers)), s.cpu_wait_gu_s, s.cpu_wait_dn_s, s.cpu_sync_s);
         out += c4;
+    }
+    if (s.rd_n_dem || s.rd_n_pf) {
+        char c5[300];
+        std::snprintf(c5, sizeof c5, "\n  SSD read latency seen by the worker: demand %.2f ms (%llu reads), prefetch %.2f ms (%llu reads); prefetch handler %.3f s in %llu calls",
+                      1000.0 * s.rd_lat_dem_s / std::max<double>(1.0, static_cast<double>(s.rd_n_dem)), static_cast<unsigned long long>(s.rd_n_dem),
+                      1000.0 * s.rd_lat_pf_s / std::max<double>(1.0, static_cast<double>(s.rd_n_pf)), static_cast<unsigned long long>(s.rd_n_pf), s.handle_s, static_cast<unsigned long long>(s.handle_n));
+        out += c5;
     }
     if (s.hint_marked || s.pf_inflight_skips) {
         char c3[200];
