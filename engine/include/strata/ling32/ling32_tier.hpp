@@ -40,6 +40,13 @@ struct TierStats {
     double lead_ms[3] = {};         // summed time between a prediction's arrival and the routing of its layer
     uint64_t lead_n[3] = {};
     uint64_t hint_marked = 0, pf_inflight_skips = 0;
+    uint64_t ssd_layer_dem[64] = {};   // demand SSD reads per layer (statistics)
+    uint64_t ad_promos = 0, ad_promo_bytes = 0, ad_dropped = 0;   // adaptive warm tier: promotions into the RAM tier, bytes, candidates dropped
+    // STRATA_L32_PF_COV=1: ceiling of an ADAPTIVE warm tier: uses of experts outside the card prefix, by where the static tiers keep them and by a usage-counted tier of the same size (decay 0.99 / 0.998 per token)
+    uint64_t ad_uses = 0, ad_static_ram = 0, ad_adapt[2] = {}, ad_ssd_uses = 0, ad_ssd_rep[3] = {};   // ad_ssd_rep: SSD-resident uses that were used before within 64 / 256 / 1024 tokens (at least twice)
+    // STRATA_L32_PF_COV=1: coverage of the experts of a decode / verify layer that are NOT in the card prefix, by the previous forward of the same layer ("history") and by the top 8 / 16 / 24 / 32 of the union of the
+    // predicted lists of the batch rows; buckets: 0 one token, 1 two or three tokens, 2 four to sixteen
+    uint64_t pc_n[3] = {}, pc_true[3] = {}, pc_hist[3] = {}, pc_both[3] = {}, pc_pred[3][4] = {};
     // read latency as the worker sees it (submit to the completion being processed), demand / prefetch reads, and the time the worker spends in the prefetch handler
     double rd_lat_dem_s = 0, rd_lat_pf_s = 0, handle_s = 0;
     uint64_t rd_n_dem = 0, rd_n_pf = 0, handle_n = 0;
