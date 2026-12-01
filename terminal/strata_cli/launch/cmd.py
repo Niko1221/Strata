@@ -142,6 +142,11 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--fast-kernels", action="store_true",
                    help="Inkling-2-Mini on a Radeon AI PRO R9700: run the card's whole fast kernel set (Q8 trunk, fast attention, fast MoE, fast unembed screen, fast DFlash 2). "
                         "The faster mode: quicker DFlash 2 decode and quicker prompt reading than the default, answers differ slightly from the default (which keeps the 0.2.23 answers and a memory-safe prompt step: 512 tokens at more than four users or when VRAM is short). Off unless you ask. On any other card the engine says so and nothing changes")
+    g.add_argument("--deterministic", action="store_true",
+                   help="Qwen models on NVIDIA and AMD cards: the same prompt and settings give the same answer on every run. Every expert that is not on the graphics card "
+                        "is computed on the graphics card (a --pcie-frac 1) and the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0). "
+                        "Decode about 3 percent slower with the model mostly cached, no slower with a small expert cache; prompt speed not measured yet. "
+                        "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
     g.add_argument("--pool-cores", metavar="LIST",
@@ -369,6 +374,14 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.extra = {**s.extra, "STRATA_INK_FAST_KERNELS": "1"}
             notices.append(S.Notice("warn", "--fast-kernels is on: answers differ slightly from the default. It only works for Inkling-2-Mini on a Radeon AI PRO R9700.",
                                     "Take the flag away to get the default answers again."))
+    if getattr(a, "deterministic", False):
+        if str(s.extra.get("STRATA_DETERMINISTIC") or "") not in ("", "1"):
+            notices.append(S.Notice("warn", "--deterministic is ignored because STRATA_DETERMINISTIC is set with --set.", "The setting you wrote wins."))
+        else:
+            s.extra = {**s.extra, "STRATA_DETERMINISTIC": "1"}
+            notices.append(S.Notice("warn", "--deterministic is on: every expert that is not on the graphics card is computed on the graphics card and the prompt does not use CPU experts, "
+                                            "so the same prompt gives the same answer on every run. Decode is about 3 percent slower with the model mostly cached.",
+                                    "Take the flag away for the default speed."))
     if a.pool_cores:
         text = a.pool_cores.replace(" ", "")
         if not re.fullmatch(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*", text):
