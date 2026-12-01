@@ -58571,7 +58571,7 @@
    "family": "ling-3.2-air",
    "status": "opt-in",
    "default": "off",
-   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, MIT, next to the model): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 percent faster in tier A (DGX Spark, adaptive); no prefix reuse yet. Off for now: it flips when L32-MTP's sampling gate has passed",
+   "note": "the MTP sidecar (Ling-3.2-Air-MTP.strata, 0.99 GB, MIT, next to the model): the model's own multi-token-prediction layer drafts words ahead, the model checks them in one pass; greedy answers are identical, decode about 36 percent faster in tier A (DGX Spark, adaptive); prefix reuse with it is in L32-MTP's engine branch and not yet in the integration tree. Off for now: it flips when L32-MTP's sampling gate has passed",
    "where": {
     "terminal/strata_cli/launch/cmd.py": "Ling-3.2-Air: on starts with its MTP sidecar",
     "terminal/strata_control/ling32_family.py": "DEFAULT_MTP = False"

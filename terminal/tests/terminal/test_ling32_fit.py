@@ -311,7 +311,7 @@ def test_advise_says_what_mtp_is_and_counts_its_download():
     a = F.advise(96, 128, mtp=True)
     assert F.MTP_NOTE in a["warnings"] and a["download_gb"] == round(F.disk_gb() + 0.99, 2)
     assert F.MTP_NOTE_TIERED in F.advise(24, 64, mtp=True)["warnings"]
-    assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "prefix reuse" in F.MTP_NOTE      # the measured gain, and the cost nobody should be surprised by
+    assert "faster" in F.MTP_NOTE and "identical" in F.MTP_NOTE and "1.0 GB" in F.MTP_NOTE      # the measured gain and the cost
     assert not any("MTP" in w for w in F.advise(96, 128)["warnings"])
     assert F.advise(96, 128, mtp=True, mtp_variant="s4")["download_gb"] == round(F.disk_gb() + 1.65, 2)
 

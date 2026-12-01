@@ -42,8 +42,8 @@ DEFAULT_DRAFTER = "off"
 DRAFTERS = ("off", "dfly")
 #: The MTP sidecar (L32-MTP): the upstream model's own multi-token-prediction layer (layer 42), re-encoded with Strata's codecs, as a second small `.strata` file next to the model.  The
 #: engine drafts with it (`--mtp FILE --spec mtp --spec-adaptive`, INFO `spec=mtp`) and verifies in one batch: greedy output is identical to a plain run (16 of 16 golden prompts, K = 1..4
-#: and adaptive); +36 % decode (adaptive, S2 / S6 + S2 draft head) on a DGX Spark in Mode A.  Optional download.  OFF by default: the sampling gate has not passed (L32-MTP will say), and
-#: a start with it has no prefix reuse yet (every chat turn re-reads its history), so the family default flips to ON only when both are settled (`DEFAULT_MTP`, one line).
+#: and adaptive); +36 % decode (adaptive, S2 / S6 + S2 draft head) on a DGX Spark in Mode A.  Optional download.  OFF by default: the sampling gate has not passed (L32-MTP will say) and the gain was measured in tier A only
+#: (prefix reuse with MTP is in L32-MTP's branch, not yet in the integration tree), so the family default flips to ON when they say so (`DEFAULT_MTP`, one line).
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 MTP_S4_FILE = "Ling-3.2-Air-MTP-S4.strata"      # the larger one: S4 experts + S8 non-expert, exact head, 1.65 GB
 DEFAULT_MTP = False

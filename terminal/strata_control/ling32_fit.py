@@ -357,7 +357,7 @@ def tier_args(*, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gi
 
 
 MTP_NOTE = ("MTP: the model's own multi-token-prediction layer drafts words ahead and the model checks them in one pass: greedy answers are identical, decode is about 36 % faster "
-            "(measured on a DGX Spark, tier A, adaptive). It adds 1.0 GB (a file next to the model) and a little cache to graphics memory. No prefix reuse yet: every turn of a long chat re-reads its history.")
+            "(measured on a DGX Spark, tier A, adaptive). It adds 1.0 GB (a file next to the model) and a little cache to graphics memory.")
 MTP_NOTE_TIERED = ("MTP in tier B or C: the gain was measured only in tier A (a verify of several words reads the union of their experts, which costs more when they come from RAM or the SSD); "
                    "the engine's controller falls back to one draft by itself when that does not pay.")
 TURBO_SSD_NOTE = ("--turbo-ssd: faster, may change answers. In tier C the engine skips a cold expert read from the SSD once the experts already in memory cover enough of the routing "
