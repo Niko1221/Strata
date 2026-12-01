@@ -819,6 +819,7 @@ int cmd_run(const RunOpts& o) {
         std::ifstream jf(o.genjobs);
         std::string line;
         long tot_tok = 0, tot_cyc = 0, tot_dr = 0, tot_acc = 0, tot_hist[17] = {};
+        if (store) store->reset_stats();   // the tier report printed after the loop covers the whole job file (prefills included, the same in every mode)
         double tot_s = 0;
         while (std::getline(jf, line)) {
             if (line.find('{') == std::string::npos) continue;
@@ -873,6 +874,7 @@ int cmd_run(const RunOpts& o) {
         if (E.spec_active()) std::printf("  | %ld verifies, %.2f tokens / verify, acceptance %.3f", tot_cyc, tot_cyc ? static_cast<double>(tot_tok) / tot_cyc : 0.0, tot_dr ? static_cast<double>(tot_acc) / tot_dr : 0.0);
         std::printf("\n");
         { const std::string cr = E.mtp_controller_report(); if (!cr.empty()) std::printf("%s\n", cr.c_str()); }
+        if (store) std::printf("%s\n", store->report().c_str());
         }
         return 0;
     }
