@@ -382,8 +382,8 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
 def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
     if is_hy4_gguf(s):
-        if s.context and s.context > 8192:
-            out.append(Notice("warn", "hy4-flash launch has been validated at 4K and 8K context; larger contexts need more GPU memory.", ""))
+        if s.context and s.context > 131072:
+            out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
         return out
     if s.context is not None and s.context > 262144:
         out.append(Notice("warn", f"{context_label(s.context)} is more than the model was trained on (256K).",

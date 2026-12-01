@@ -26,7 +26,7 @@ def computer():
 def test_single_gpu_and_slot_defaults_do_not_use_all_cards():
     s = S.LaunchSettings(family="hy4-flash", model="Q4_K_M")
     hy4_flash.defaults(s, computer())
-    assert s.gpus == [0] and s.parallel == 1 and s.context == 4096
+    assert s.gpus == [0] and s.parallel == 1 and s.context == 131072         # 128K by default, like every model
     assert s.vision == s.mtp == s.drafting == s.split_engine == "off"
     assert 0 < s.expert_vram < 96
 
@@ -483,7 +483,7 @@ def test_48g_4090_uses_three_drafts_with_cpu_windows_and_respects_explicit_width
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)):
         for cap, explicit, expected in (("0", None, 1), ("0", 3, 3), ("8", None, 3), ("8", 1, 1), (None, None, 3)):
             extra = {} if cap is None else {"STRATA_HY4_FLASH_CPU_MISS_MAX": cap}
-            s = S.LaunchSettings(family="hy4-flash", mtp="on", model_path="fixture", expert_vram=30, gpus=[0],
+            s = S.LaunchSettings(family="hy4-flash", mtp="on", model_path="fixture", expert_vram=30, gpus=[0], context=4096,
                                  resident_experts=True, draft_tokens=explicit, extra=extra)
             hy4_flash.defaults(s,c)
             cfg = {"backend":"cuda", "mtp_resident_bytes": 3980025984,
@@ -726,6 +726,46 @@ def test_hy4_gguf_needs_an_nvidia_card_and_says_what_it_found(tmp_path):
     none = Computer(ram_gb=64, engine_vendor="cpu", gpus=[])
     with mock.patch.object(hy4_flash.sys, "platform", "linux"), pytest.raises(ValueError, match=r"no usable NVIDIA GPU\. "):
         hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model_path="model.gguf", engine_path=str(exe)), none)
+
+
+def _plan_for(gb, avail, **choices):
+    s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", gpus=[0], kv="fp16", **choices)
+    machine = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+        {"index": 0, "vendor": "nvidia", "name": "NVIDIA Test GPU", "vram_gb": gb, "usable": True}])
+    with mock.patch.object(hy4_flash, "available_vram_gib", return_value=avail):
+        with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+            hy4_flash.defaults(s, machine)
+    return s
+
+
+@pytest.mark.parametrize("gb,avail,context,pool", [
+    # 128K by default, fp16 KV (KV 6.59 GiB at 128K): the expert pool is what is left after the reserve (0.25 + 9.65 + KV + the chunk's extra)
+    (96, 95.4, 131072, 77.91),
+    (48, 47.4, 131072, 27.41),
+    (32, 31.4, 131072, 11.41),
+    (24, 23.4, 131072, 5.91),
+    # a card that cannot hold 128K and a working pool (at least 2 GiB) gets the largest step below that does
+    (16, 15.4, 65536, 2.2),
+    # not even 8K leaves 2 GiB: the smallest step, with the little that is left (the launcher says so)
+    (12, 11.4, 8192, 1.09),
+])
+def test_default_context_is_128k_and_the_plan_sizes_the_pool_for_it(gb, avail, context, pool):
+    s = _plan_for(gb, avail)
+    assert s.context == context
+    assert s.expert_vram == pytest.approx(pool, abs=0.02)
+    assert s.expert_vram + hy4_flash.trunk_reserve_gib(s.context, s.kv) + hy4_flash.wide_reserve_gib(s, avail) == pytest.approx(avail, abs=0.02)
+
+
+def test_a_context_the_person_names_is_never_changed():
+    small = _plan_for(24, 23.4, context=4096)              # --context 4096 still works: a bigger pool, not 128K
+    assert small.context == 4096 and small.expert_vram == pytest.approx(12.29, abs=0.02)
+    huge = _plan_for(12, 11.4, context=131072)             # asked for 128K on a card that cannot hold it: kept, with an empty pool
+    assert huge.context == 131072 and huge.expert_vram == 0
+
+
+def test_the_launch_catalog_starts_hy4_flash_gguf_at_128k_like_every_model():
+    with Home():
+        assert catalog().max_context("hy4-flash", "Q4_K_M", {}) == 131072
 
 
 def test_hy4_flash_uses_free_memory_without_changing_physical_gpu_identity():

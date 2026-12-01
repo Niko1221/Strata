@@ -416,7 +416,12 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     hw = comp.raw
     if S.is_hy4_gguf(s):
         from strata_control import hy4_flash
+        asked_context = s.context
         hy4_flash.defaults(s, comp, catalog.src)
+        if asked_context is None and s.context and s.context < hy4_flash.DEFAULT_CONTEXT:
+            notices.append(S.Notice("warn", f"{S.context_label(s.context)} context was chosen, not 128K: 128K and a working expert pool do not fit "
+                                            "this card's memory with the Hy4-Flash GGUF engine.",
+                                    "A card with more memory takes 128K; --context sets another size."))
     elif s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
     elif s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model")):

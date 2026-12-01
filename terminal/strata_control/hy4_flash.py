@@ -14,6 +14,11 @@ PACK_FILES = ("index.txt", "dense.bin", "native_experts.txt", "engram_token_map.
               "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
               "tokenizer/tokenizer.json", "tokenizer/chat_template.jinja")
 
+#: The start context when none is named: 128K, as for every model of Strata (owner, 2026-12-01; the person can always choose less).  The expert
+#: pool is sized for the context in use; a card that cannot hold 128K plus a working pool gets the largest step below that fits (CONTEXT_STEPS).
+DEFAULT_CONTEXT = 131072
+CONTEXT_STEPS = (131072, 65536, 32768, 16384, 8192)
+
 RUNTIME_KEYS = (
     "STRATA_HY4_FLASH_GPU_SAMPLE", "STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH",
     "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", "STRATA_HY4_FLASH_MTP_GRAPH",
@@ -101,6 +106,31 @@ def measured_extra_reserve_gib(card: dict | None) -> float:
     return 0.0
 
 
+def wide_reserve_gib(s, vram: float) -> float:
+    """Extra room for the prefill chunk the plan (or the person) chose."""
+    chunk = str(s.extra.get("STRATA_HY4_FLASH_PREFILL_CHUNK", preferred_prefill_chunk(vram)))
+    if chunk.isdecimal() and int(chunk) >= 2048:
+        return PREFILL_2048_EXTRA_GIB
+    if (chunk.isdecimal() and int(chunk) >= 1024) or chunk == "auto":
+        return PREFILL_1024_EXTRA_GIB
+    return 0.0
+
+
+def fit_default_context(s, card, vram: float | None, pictures: bool) -> int:
+    """The start context when none was named: DEFAULT_CONTEXT (128K) when the card holds its KV cache and still leaves the expert pool at least
+    MIN_EXPERT_VRAM_GIB, else the largest of CONTEXT_STEPS that does (as the other families pick the largest context that fits); the smallest
+    step when none does.  A context the person names is never changed here.  Sets s.context while it tries (the DFly reserve reads it)."""
+    if vram is None:
+        return DEFAULT_CONTEXT
+    wide = wide_reserve_gib(s, vram)
+    for ctx in CONTEXT_STEPS:
+        s.context = ctx
+        reserve = (trunk_reserve_gib(ctx, s.kv) + (2.0 if pictures else 0.0) + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
+        if vram - reserve >= MIN_EXPERT_VRAM_GIB:
+            return ctx
+    return CONTEXT_STEPS[-1]
+
+
 def prefill_loan_profile(s, card, available: float):
     """Return (chunk, minimum pool, reserve credit) for measured ordinary 4090 plans."""
     if (not card or not is_48g_4090(card) or s.resident_experts
@@ -169,9 +199,9 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             env[borrow_key] = auto[borrow_key] = "1"
         residual = "STRATA_HY4_FLASH_PREFILL_LM_R"
         superchunk = str(env.get("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK", "8192"))
-        reserve = trunk_reserve_gib(s.context or 4096, s.kv or "fp16") + dfly_reserve_gib(s)
+        reserve = trunk_reserve_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16") + dfly_reserve_gib(s)
         if mtp:
-            reserve += draft_workspace_gib(s.context or 4096, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
+            reserve += draft_workspace_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
         if (residual not in s.extra and residual not in env and on(borrow_key)
                 and "device_residual" in caps and superchunk.isdecimal() and 0 < int(superchunk) <= 8192
                 and s.expert_vram <= available - reserve + credit + 0.005):
@@ -182,7 +212,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
         if s.expert_vram == 0:
             env[chunk_key] = auto[chunk_key] = "256"
         elif card is not None and s.expert_vram is not None:
-            context = s.context or 4096
+            context = s.context or DEFAULT_CONTEXT
             available = available_vram_gib(card)
             spare = available - s.expert_vram - trunk_reserve_gib(context, s.kv or "fp16") - dfly_reserve_gib(s)
             if mtp:
@@ -324,18 +354,15 @@ def defaults(s, computer, src: Path | None = None):
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)
     if card is None:
         raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available CUDA GPU.")
-    s.context = s.context or 4096
     s.kv = kv_format(s, src)
     vram = available_vram_gib(card) if s.expert_vram is None or s.mtp is None else None
+    if not s.context:
+        s.context = fit_default_context(s, card, vram, pictures)      # 128K, or the largest step the card holds with a working pool
     draft_reserve = draft_workspace_gib(s.context, s.kv)
     reserve = trunk_reserve_gib(s.context, s.kv) + (2.0 if pictures else 0.0) + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
     if vram is not None:
-        chunk = str(s.extra.get("STRATA_HY4_FLASH_PREFILL_CHUNK", preferred_prefill_chunk(vram)))
-        if chunk.isdecimal() and int(chunk) >= 2048:
-            wide_reserve = PREFILL_2048_EXTRA_GIB
-        elif (chunk.isdecimal() and int(chunk) >= 1024) or chunk == "auto":
-            wide_reserve = PREFILL_1024_EXTRA_GIB
+        wide_reserve = wide_reserve_gib(s, vram)
         reserve += wide_reserve
     auto_mtp = not s.dfly_model and s.mtp is None and s.drafting in (None, "auto")
     resolve_layout = auto_mtp or (mtp and s.draft_tokens is None)
@@ -395,7 +422,7 @@ def _metal_defaults(s, src: Path | None) -> None:
         if not exe or "vision" not in runtime_capabilities(str(exe)):
             raise ValueError("This Metal engine was built without the hy4-flash vision tower; use --vision off.")
         vision_shard(s)
-    s.context = s.context or 4096
+    s.context = s.context or DEFAULT_CONTEXT
     s.kv = kv_format(s, src)           # the binary is probed for Q8_0 KV, so a Metal build resolves to fp16
     if s.kv != "fp16":
         raise ValueError("The Metal hy4-flash engine keeps its latent KV cache as fp16; use --kv fp16.")
@@ -545,7 +572,7 @@ def dfly_reserve_gib(s) -> float:
     # and one int32 key-position table spanning the requested context.
     if not s.dfly_model:
         return 0.0
-    return (Path(s.dfly_model).stat().st_size + 4 * (s.context or 4096)) / 2**30 + 0.125
+    return (Path(s.dfly_model).stat().st_size + 4 * (s.context or DEFAULT_CONTEXT)) / 2**30 + 0.125
 
 
 def draft_workspace_gib(context: int, kv: str) -> float:
@@ -601,7 +628,7 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     so the engine's own default stands unless a person names one.
     """
     chunk = int(s.extra.get("HY4_FLASH_PREFILL_CHUNK", METAL_PREFILL_CHUNK))
-    args = ["--native", str(model), "--pack", str(pack), "--context", str(s.context or 4096),
+    args = ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
             "--prefill-chunk", str(chunk), "--serve"]
     # terminal/serve/server.py selects Hy4FlashPictures on `--vision-shard` being in these args, so this is also what
     # turns pictures on for the server side.
@@ -637,13 +664,13 @@ def config(s, src: Path) -> dict:
     vision_args = ["--vision-shard", str(vision_shard(s))] if s.vision == "on" else []
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": "cuda",
             "model_name": "hy4-flash", "tokenizer": str(pack / "tokenizer"),
-            "args": ["--native", str(model), "--pack", str(pack), "--context", str(s.context or 4096),
+            "args": ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
                      "--expert-vram", str(s.expert_vram)] +
                     vision_args +
                     (["--resident-experts"] if s.resident_experts else []) +
                     (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
                     (["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []),
-            "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or 4096),
+            "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
                     "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
             "kv": s.kv or "fp16",
             "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": draft_bytes,

@@ -701,8 +701,6 @@ class Catalog:
     def max_context(self, family: str, model: str, hw: dict | None = None) -> int | None:
         """The context a model starts with: 128K on every card, or the largest size the model offers under it (strata_control/default_context.py,
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
-        if family == "hy4-flash" and model == "Q4_K_M":
-            return 4096                                        # the GGUF engine only; the native hy4-flash (.strata) default stays 128K
         from strata_control import default_context
         hw = hw or self.hardware()
         if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini"):
