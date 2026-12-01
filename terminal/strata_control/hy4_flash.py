@@ -26,8 +26,23 @@ RUNTIME_KEYS = (
 )
 
 
+_CAPABILITY_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
 def runtime_capabilities(exe: str) -> set[str]:
-    """Read compiled feature markers without starting CUDA or executing an old binary."""
+    """Read compiled feature markers without starting CUDA or executing an old binary. The answer is remembered per file (path, size, mtime):
+    an installed engine is several hundred MB and a launch asks several times."""
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return set()
+    key = (os.path.abspath(exe), st.st_size, st.st_mtime_ns)
+    if key not in _CAPABILITY_CACHE:
+        _CAPABILITY_CACHE[key] = frozenset(_read_capabilities(exe))
+    return set(_CAPABILITY_CACHE[key])
+
+
+def _read_capabilities(exe: str) -> set[str]:
     try:
         with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             return {name for name, marker in (
@@ -436,16 +451,46 @@ def _metal_defaults(s, src: Path | None) -> None:
     s.expert_vram = 0.0
 
 
+def _source_builds(src: Path) -> list[Path]:
+    """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
+    names = ("strata.exe", "strata") if os.name == "nt" else ("strata",)
+    folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
+               src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
+    return [folder / name for folder in folders for name in names]
+
+
+def installed_engine() -> Path | None:
+    """The engine of the installed engine component for this computer (the one every other model starts: strata_control/engine_component.py,
+    Windows strata.exe and Linux strata), or None when none is installed or none fits this computer. Never downloads."""
+    try:
+        from strata_control import engine_component as ec
+        exe = ec.resolve().exe
+        return exe if exe.is_file() else None
+    except Exception:                                    # noqa: BLE001 - no usable installed engine: the caller says what to do
+        return None
+
+
 def find_engine(s, src: Path) -> Path | None:
+    """The engine program for a Hy4-Flash GGUF start: --engine-path or STRATA_BIN when given (only that one), else a source build, else the
+    installed engine component. When several exist, the first one that carries the Hy4 GGUF engine wins; when none does, the first one found is
+    returned so the caller can refuse it by name (require_gguf_engine)."""
     explicit = s.engine_path or os.environ.get("STRATA_BIN")
-    candidates = [Path(explicit).expanduser()] if explicit else [
-        src.parent / "engine/build/strata", src.parent / "build/strata", src / "build/strata",
-        src / "build-4090/strata", src / "build-local-h20/strata",
-    ]
-    for path in candidates:
-        if path.is_file() and os.access(path, os.X_OK):
-            return path.resolve()
-    return None
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        candidates = _source_builds(src)
+    found = [path for path in candidates if path.is_file() and os.access(path, os.X_OK)]
+    if not explicit:
+        installed = installed_engine()
+        if installed is not None and installed.resolve() not in {p.resolve() for p in found}:
+            found.append(installed)
+    if not found:
+        return None
+    if len(found) > 1:
+        for path in found:
+            if "gguf" in runtime_capabilities(str(path)):
+                return path.resolve()
+    return found[0].resolve()
 
 
 def engine_path(s, src: Path) -> Path:
@@ -453,7 +498,8 @@ def engine_path(s, src: Path) -> Path:
     if path is not None:
         s.engine_path = str(path)
         return path
-    raise ValueError("hy4-flash needs a local engine build: pass --engine-path /path/to/build/strata. See the README build command.")
+    raise ValueError("hy4-flash needs an engine with Hy4-Flash GGUF support: install the NVIDIA engine (`strata update`), or use a local engine build "
+                     "(pass --engine-path /path/to/build/strata; see the README build command).")
 
 
 def model_file(path: str) -> Path:
