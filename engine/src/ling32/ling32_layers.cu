@@ -713,7 +713,11 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
               const float* dt_bias, const float* o_norm, float lower_bound, float eps, float* out, int N, int H, int hd, bool chunked, cudaStream_t s, float* snap) {
     if (chunked && N > 1 && !snap) {
+#if defined(STRATA_USE_HIP)
+        constexpr int CH = 16;   // the 32-token chunk needs 91 KB of shared memory at head dim 128; RDNA has 64 KB per workgroup (CH = 16: 44 KB)
+#else
         constexpr int CH = 32;
+#endif
         auto launch = [&](auto kern, int HDv) {
             const size_t smem = (5ull * CH * (HDv + 1) + 2ull * CH * CH + CH + HDv) * sizeof(float);
             cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));

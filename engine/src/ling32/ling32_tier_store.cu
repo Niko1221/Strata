@@ -188,8 +188,10 @@ struct ExpertStore::Impl {
         slot_bytes = plan.slot_bytes;
         if (static_cast<int>(ed.size()) != n_gi) { err = "tier store: the model's expert table has the wrong size"; return false; }
         if (!cu(cudaSetDevice(so.device), "cudaSetDevice", err)) return false;
+#if !defined(STRATA_USE_HIP)   // HIP reports unifiedAddressing = 0 on Windows although pinned host pointers work in kernels (probed on gfx1151)
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, so.device) == cudaSuccess && !prop.unifiedAddressing) { err = "tier store: the device has no unified addressing (zero-copy reads need it)"; return false; }
+#endif
         const double t0 = now_s();
         if (!df.open(f.path(), err)) return false;
         if (!cu(cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking), "stream", err)) return false;

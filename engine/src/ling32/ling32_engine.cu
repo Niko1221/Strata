@@ -154,7 +154,10 @@ struct Ling32Engine::StageCtx {
 
     StageCtx(Ling32Engine& e, GpuModel& mm, int dev, int lf, int ll) : E(e), m(mm), c(mm.cfg), device(dev), layer_first(lf), layer_last(ll), has_embed(lf == 0), has_head(ll == mm.cfg.n_layers) {}
 
-    template <class T> bool alloc(T*& p, size_t n, std::string& err) { return cu(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)), "cudaMalloc", err); }
+    template <class T> bool alloc(T*& p, size_t n, std::string& err) {
+        if (std::getenv("STRATA_L32_TRACE")) std::fprintf(stderr, "ling32: alloc %.1f MiB\n", n * sizeof(T) / 1048576.0);
+        return cu(cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)), "cudaMalloc", err);
+    }
 
     bool init(std::string& err) {
         const EngineOptions& o = E.opt;
@@ -630,6 +633,7 @@ bool Ling32Engine::forward(const int* ids, int N, int n_logits, std::vector<floa
     const auto t0 = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = true;
+    (void)cudaGetLastError();   // HIP has one sticky last-error for all calls: drop what an earlier handled failure (a refused attribute, a not-ready query) left, the checks below look at launches only
     I.set_pos(pos_);
     cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
     I.nev = 0;

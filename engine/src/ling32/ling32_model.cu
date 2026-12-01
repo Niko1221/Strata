@@ -507,6 +507,7 @@ struct LoaderImpl {
         std::fprintf(stderr, "ling32: planned %zu chunks, uploading\n", ch.size());
         const uint64_t sbase = f.section_offset(4);
         std::vector<const uint8_t*> tab(nexp);
+        std::vector<const uint8_t*> host_of(nexp, nullptr);   // the CPU address of a slab that lives in pinned host memory
         size_t i0 = 0;
         while (i0 < nexp) {
             const uint64_t first = m.experts[ord[i0]].off;
@@ -529,12 +530,14 @@ struct LoaderImpl {
                     if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); return false; }
                 }
                 tab[ord[k]] = c.dev + de.off;
+                if (c.is_host) host_of[ord[k]] = c.host + de.off;
             }
             i0 = i1;
             if (((first >> 30) / 4) != ((m.experts[ord[i0 < nexp ? i0 : nexp - 1]].off >> 30) / 4)) std::fprintf(stderr, "ling32: uploaded %.1f GiB\n", (first + span) / 1073741824.0);
         }
         m.seg_tab_host_ = std::move(tab);
         m.experts_segmented = true;
+        std::fprintf(stderr, "ling32: all slabs uploaded, verifying\n");
         if (opt.verify_upload) {
             std::vector<uint8_t> a, b;
             for (size_t k = 0; k < nexp; k += std::max<size_t>(1, nexp / 7)) {
@@ -542,10 +545,12 @@ struct LoaderImpl {
                 a.resize(d.body_bytes);
                 b.resize(d.body_bytes);
                 if (!f.reader().read_at(sbase + d.off, a.data(), a.size(), err)) return false;
-                cudaMemcpy(b.data(), m.seg_tab_host_[k], b.size(), cudaMemcpyDefault);
+                if (host_of[k]) std::memcpy(b.data(), host_of[k], b.size());   // (a device-side copy out of the registered pages is not needed and stalled on Windows)
+                else cudaMemcpy(b.data(), m.seg_tab_host_[k], b.size(), cudaMemcpyDeviceToHost);
                 if (a != b) ++verify_fail;
             }
         }
+        std::fprintf(stderr, "ling32: %s\n", "segmented upload verified"); 
         return true;
     }
 
@@ -625,6 +630,7 @@ struct LoaderImpl {
 #if defined(_WIN32)
             if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
 #endif
+            std::fprintf(stderr, "ling32: %s\n", "staging buffers released"); 
             if (!sok) return false;
             m.expert_bytes = total;
             return true;
@@ -746,9 +752,11 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     // everything not loaded is counted: the trunk table minus what the layer table named
     trunk_tensors_skipped = f.man().trunk.size() > trunk_tensors_loaded ? f.man().trunk.size() - trunk_tensors_loaded : 0;
     if (opt.load_experts && !L.experts()) return false;
+    std::fprintf(stderr, "ling32: %s\n", "experts() returned");
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), experts.size() * sizeof(ExpertDesc));
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc"); d_experts = nullptr; return false; }
     cudaMemcpy(d_experts, experts.data(), experts.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+    std::fprintf(stderr, "ling32: %s\n", "expert descriptors copied");
     d_sec4 = experts_mapped ? sec4_mapped_ : sec4_;
     if (opt.load_experts) {  // the slab table the MoE kernels read (a tiered store replaces it per layer)
         std::vector<const uint8_t*> tab(experts.size());
