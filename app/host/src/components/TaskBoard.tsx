@@ -210,8 +210,6 @@ export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query
         </section>;
       })}
     </div>
-    {board.upcoming.length ? <div className="upnext" role="region" aria-label={tr('Coming up')}><Icon name="clock" size={18}/><span className="navgroup__label">{tr('Coming up')}</span>
-      {board.upcoming.map((u, i) => <span className="upnext__item" key={u.id}>{i ? <span className="sep" aria-hidden="true"/> : null}<a href={`#/tasks/${u.id}`}>{u.title}</a> <span className="i">{day(u.at, now)}</span>{onDeleteTask ? <button type="button" className="upnext__del" aria-label={tr('Delete {0}', [u.title])} title={tr('Delete {0}', [u.title])} onClick={() => onDeleteTask(u.id)}><Icon name="trash" size={13}/></button> : null}</span>)}</div> : null}
     {menu ? <FloatingMenu anchor={menu.anchor} title={tr('More actions for {0}', [menu.card.title])} width={230} onClose={() => setMenu(null)}>
       {menu.card.menu.map(action => <div key={action}>{action === 'dismiss' && menu.card.menu.length > 1 ? <hr className="board-menu-sep"/> : null}<button type="button" role="menuitem" className="menu__item" onClick={() => { const card = menu.card; setMenu(null); void run(card, action); }}><Icon name={ACTION[action].icon ?? 'x'}/>{tr(ACTION[action].label)}</button></div>)}
       {menu.card.source === 'task' && !menu.card.busy && onDeleteTask ? <><hr className="board-menu-sep"/><button type="button" role="menuitem" className="menu__item menu__item--danger" onClick={() => { const id = menu.card.id; setMenu(null); onDeleteTask(id); }}><Icon name="trash"/>{tr('Remove task')}</button></> : null}

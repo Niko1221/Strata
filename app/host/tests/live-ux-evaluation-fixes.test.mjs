@@ -140,3 +140,20 @@ test('UI source contracts: deduplicated deliverables, sticky mode, protected mod
   assert.match(liquidCss, /\.md-file__name \{\s*flex: none;\s*white-space: nowrap;/);
   assert.match(liquidCss, /\.st-toasts \{\s*top: 72px;/);
 });
+
+test('Tasks Board removes model banner and upcoming strip, shows info in hover popover, and Chat modes carry icons', () => {
+  const tasksSrc = readFileSync(join(root, 'src/screens/Tasks.tsx'), 'utf8');
+  assert.match(tasksSrc, /view !== 'board' && !canRun && tasks\.length && !editor/);
+  assert.match(tasksSrc, /function BoardInfoPopover\(\)/);
+  assert.match(tasksSrc, /view === 'board' \? <BoardInfoPopover \/>/);
+
+  const boardSrc = readFileSync(join(root, 'src/components/TaskBoard.tsx'), 'utf8');
+  assert.doesNotMatch(boardSrc, /className="upnext"/, 'Board tab leaves upcoming scheduled runs to Schedule tab');
+
+  const composerSrc = readFileSync(join(root, 'src/components/ComposerControls.tsx'), 'utf8');
+  for (const icon of ["icon: 'chat'", "icon: 'shield'", "icon: 'search'", "icon: 'bolt'"]) {
+    assert.ok(composerSrc.includes(icon), `Composer mode includes ${icon}`);
+  }
+  assert.match(composerSrc, /className="composer-mode-icon"/);
+});
+
