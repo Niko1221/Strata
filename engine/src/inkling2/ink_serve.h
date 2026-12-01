@@ -1322,6 +1322,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
         for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        // A backend whose candidate rows come from an approximate screen (HIP R9700 FAST) must take the exact full-vocabulary rows when any wanted row samples.
+        batch.sampled_rows = false;
+        for (int wi = 0; wi < n_want; ++wi) if (!reqs[logit_slots[wi]].s.greedy()) { batch.sampled_rows = true; break; }
         std::string ferr;
         CandRows cand;
         bool fwd_ok = true;

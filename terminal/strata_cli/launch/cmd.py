@@ -132,6 +132,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--turbo-max", action="store_true",
                    help="like --turbo but skips about 16 percent of the expert reads in every pass: faster still, answers differ more (the exact setting is in docs/INKLING_TURBO.md). "
                         "Off unless you ask")
+    g.add_argument("--fast-kernels", action="store_true",
+                   help="Inkling-2-Mini on a Radeon AI PRO R9700: run the card's whole fast kernel set (Q8 trunk, fast attention, fast MoE, fast unembed screen, fast DFlash 2). "
+                        "The faster mode: quicker DFlash 2 decode and quicker prompt reading than the default, answers differ slightly from the default (which keeps the 0.2.23 answers and a memory-safe prompt step: 512 tokens at more than four users or when VRAM is short). Off unless you ask. On any other card the engine says so and nothing changes")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
     g.add_argument("--pool-cores", metavar="LIST",
@@ -338,6 +341,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.extra = {**s.extra, "STRATA_INK_TAIL_SKIP": word}
             notices.append(S.Notice("warn", f"--{word} is on: answers differ slightly from exact. It only works for Inkling-2-Mini on NVIDIA and AMD cards.",
                                     "Take the flag away to get exact answers again."))
+    if getattr(a, "fast_kernels", False):
+        if str(s.extra.get("STRATA_INK_FAST_KERNELS") or "") not in ("", "1"):
+            notices.append(S.Notice("warn", "--fast-kernels is ignored because STRATA_INK_FAST_KERNELS is set with --set.", "The setting you wrote wins."))
+        else:
+            s.extra = {**s.extra, "STRATA_INK_FAST_KERNELS": "1"}
+            notices.append(S.Notice("warn", "--fast-kernels is on: answers differ slightly from the default. It only works for Inkling-2-Mini on a Radeon AI PRO R9700.",
+                                    "Take the flag away to get the default answers again."))
     if a.pool_cores:
         text = a.pool_cores.replace(" ", "")
         if not re.fullmatch(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*", text):

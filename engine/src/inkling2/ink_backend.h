@@ -156,6 +156,8 @@ public:
     // forward_batch would have copied.  A backend that cannot do it returns false from supports_candidates() (the default).
     static constexpr int kInkCandidates = 128;
     virtual bool supports_candidates() const noexcept { return false; }
+    // true when this backend runs its card's opt-in fast kernel set (--fast-kernels / STRATA_INK_FAST_KERNELS=1): today the HIP R9700 only.
+    virtual bool fast_kernel_set_active() const noexcept { return false; }
     // true when the card table asks for candidate rows in the --bench decode loop (RTX 50 fast mode); false everywhere else, so --bench is the shipped loop.
     virtual bool prefers_candidate_rows() const noexcept { return false; }
     virtual bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) {

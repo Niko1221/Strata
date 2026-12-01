@@ -76,6 +76,12 @@ SWITCHES: tuple[Switch, ...] = (
            choices=(("turbo", "Turbo"), ("turbo-max", "Turbo max")),
            choice_note="Turbo skips about 3 percent of the expert reads; turbo-max about 16 percent, which is faster and changes answers more.",
            choice_sets="set turbo (about 3 percent of the reads skipped) or turbo-max (about 16 percent, faster, answers differ more)"),
+    # Inkling-2-Mini opt-in fast kernel set of the graphics card (owner 2026-11-30, "dont make it default, add a parameter like turbo"): the Terminal flag --fast-kernels writes
+    # STRATA_INK_FAST_KERNELS=1.  On a Radeon AI PRO R9700 the engine then runs its whole fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path);
+    # answers differ slightly.  Without it an R9700 runs what 0.2.23 ran.  Off by default and never the default; Terminal only.  The engine prints one line on any other card.
+    Switch("inkling_fast_kernels", "Inkling: this card's fast kernel set",
+           "Faster answers on Inkling-2-Mini on a Radeon AI PRO R9700: the card's extra fast kernels run. Answers differ slightly from the default. Off by default.",
+           (("STRATA_INK_FAST_KERNELS", "1"),), "inkling-fast", default="off", terminal_only=True),
     # (0.2.16: the "Picture reader" row, STRATA_VISION_TOWER=mtmd for llama.cpp's reader, is gone with llama.cpp's reader itself: Strata's own reader is the
     # only one.  A run config that still carries the entry starts as before; strata-vision no longer reads the name.)
     # Troubleshooting only, in the Terminal's Advanced table and nowhere else: every Qwen 0.2.7 default back to its 0.2.6 behaviour.
@@ -87,6 +93,7 @@ SWITCHES: tuple[Switch, ...] = (
 BY_ID = {s.id: s for s in SWITCHES}
 
 _GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
+_R9700 = re.compile(r"\bR97\d{2}\b", re.IGNORECASE)
 _RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
 
 
@@ -136,6 +143,10 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
     if sw.only == "inkling-tail":
         # the Inkling engine has the skip on CUDA and HIP (its direct MoE path)
         return str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend in ("cuda", "hip")
+    if sw.only == "inkling-fast":
+        # the Inkling engine has a fast kernel set on the HIP backend for the AI PRO R9700 only (gfx1201, 32 GB); any other card prints one line and changes nothing
+        return (str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend == "hip"
+                and any(_R9700.search(str(g.get("name") or "")) for g in (gpus or [])))
     if sw.only == "tail-skip":
         # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only
         return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))
