@@ -634,8 +634,8 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                         O[t] += qe.z * s[d + 2];
                         O[t] += qe.w * s[d + 3];
                     }
+                    asm volatile("" ::: "memory");
                 }
-                asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
@@ -662,8 +662,8 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                         O[t] += qe.z * s[d + 2];
                         O[t] += qe.w * s[d + 3];
                     }
+                    asm volatile("" ::: "memory");
                 }
-                asm volatile("" ::: "memory");
             }
 #pragma unroll
             for (int t = 0; t < CH; ++t) {
