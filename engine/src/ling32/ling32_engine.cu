@@ -522,6 +522,7 @@ struct Ling32Engine::StageCtx {
 
     // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
     void enqueue_body(int N, int n_logits, int pos0) {
+        h_ready = false;
         mark(L_EMBED);
         if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
         if (has_embed && mm_embed_on) gpu::embed_override(x, mm_emb, mm_flag, N, c.D, st);
@@ -758,7 +759,9 @@ bool Ling32Engine::run_layer(int il, const float* x_in, int N, std::vector<float
     const Cfg& c = m_->cfg;
     I.set_pos(pos0);
     cudaMemcpyAsync(I.x, x_in, static_cast<size_t>(N) * c.D * 4, cudaMemcpyHostToDevice, I.st);
+    I.h_ready = false;   // a single layer on its own input: no pending input norm of a previous layer
     I.layer(il, N, pos0);
+    I.h_ready = false;
     x_out.resize(static_cast<size_t>(N) * c.D);
     cudaMemcpyAsync(x_out.data(), I.x, x_out.size() * 4, cudaMemcpyDeviceToHost, I.st);
     const cudaError_t e = cudaStreamSynchronize(I.st);
