@@ -1060,6 +1060,7 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "kdaseq") e2.kda_chunked = false;
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off
+                else if (part == "sh0" || part == "sh1") { if (store) store->set_span_hint(part == "sh1"); }   // next-layer hint of the span off / on
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
                 else if (part.size() >= 2 && (part[0] == 's' || part[0] == 'h' || part[0] == 'i' || part[0] == 'l') && std::isdigit(static_cast<unsigned char>(part[1]))) {   // sN: rank cut-off, hN: residency hint ranks, iN: in-flight prefetch cap in MB

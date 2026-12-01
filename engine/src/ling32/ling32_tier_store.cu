@@ -1316,6 +1316,7 @@ void ExpertStore::set_route_buffers(float* d_rw, float* d_ye) { p_->d_rw_route =
 void ExpertStore::set_cpu(int n) { std::lock_guard<std::mutex> lk(p_->mu); p_->cpu_max = std::max(0, std::min(n, p_->cpu_cap)); }
 const uint8_t* const* ExpertStore::next_pass(int j, void* stream) { return p_->next_pass(j, stream); }
 void ExpertStore::layer_hint(int il, int n) { p_->layer_hint(il, n); }
+void ExpertStore::set_span_hint(bool on) { std::lock_guard<std::mutex> lk(p_->mu); p_->span_hint_off = !on; }
 void ExpertStore::begin_forward(int n) { p_->begin_forward(n); }
 void ExpertStore::end_forward() { p_->end_forward(); }
 void ExpertStore::on_prediction(int il, int k, const int* ranked, int n, int top_n) { p_->on_prediction(il, k, ranked, n, top_n); }
