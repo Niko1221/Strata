@@ -10,8 +10,6 @@ import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import type { ChatMode, Session } from '../lib/types';
 import { attachChatPhoto } from '../lib/chat-photos';
 import { uploadChatFile, FILE_ACCEPT } from '../lib/chat-attach-file';
-import { chooseChatFolder, setChatFolder, useChatFolder } from '../lib/chat-folder';
-import { plainFailureText } from '../lib/plain-errors';
 import { useNative } from '../lib/native';
 import { pictureStatus } from '../lib/pictures';
 import { busyDropKind } from '../lib/busy-drop';
@@ -44,7 +42,6 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
 }) {
     const remoteModel = useStore(s => s.remoteModel);
     const defaultMode = useStore(s => s.chatDefaults.mode);
-    const activeFolder = useChatFolder(session?.id);
     const native = useNative();
     const nativeModel = native?.instances.find(i => i.id === native.defaultId);
     const [toolsOpen, setToolsOpen] = useState(false);
@@ -201,8 +198,6 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     {tr(menu ? <FloatingMenu anchor={trigger.current} title={tr("Add or open")} width={292} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); files.current?.click(); }}><Icon name="attach"/><span>{tr("Add files or photos")}</span><kbd className="menu-shortcut">{tr(shortcut)}</kbd></button>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); folder.current?.click(); }}><Icon name="folder-plus"/>{tr("Add folder")}</button>
-      {tr(mode.value !== 'chat' && session?.id ? <button role="menuitem" className="menu__item" title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); void chooseChatFolder(session.id).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
-      {tr(mode.value !== 'chat' && session?.id && activeFolder ? <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); void setChatFolder(session.id, null).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="x"/><span>{tr("Use the default folder")}</span></button> : null)}
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); onSlash(); }}><span className="slash-command-icon" aria-hidden="true">/</span>{tr("Slash commands")}</button>
     </FloatingMenu> : null)}
     {tr(preferences ? <FloatingMenu anchor={preferences === 'mode' ? modeTrigger.current : thinkingTrigger.current} title={tr(preferences === 'mode' ? 'Mode' : 'Reasoning effort')} width={preferences === 'mode' ? 330 : 280} onClose={() => setPreferences(null)}>

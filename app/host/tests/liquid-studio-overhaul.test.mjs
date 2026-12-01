@@ -347,6 +347,8 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
 test('Markdown file/path split coloring, nested step lists, hidden FolderChip after initial choice, and minimal composer controls hold', async () => {
   const mdSrc = read('src/components/Markdown.tsx');
   const folderSrc = read('src/components/FolderChip.tsx');
+  const toolbarSrc = read('src/components/ChatToolbar.tsx');
+  const usageSrc = read('src/components/UsageDashboard.tsx');
   const controlsSrc = read('src/components/ComposerControls.tsx');
   const chatSrc = read('src/screens/Chat.tsx');
 
@@ -357,9 +359,14 @@ test('Markdown file/path split coloring, nested step lists, hidden FolderChip af
   assert.match(mdSrc, /className="md-file__loc"/);
   assert.match(mdSrc, /function parseList\(/);
 
-  // FolderChip hides once a folder is chosen, initially chosen, or messages exist unless missing
-  assert.match(folderSrc, /if \(!missing && \(folder \|\| initiallyChosen \|\| hasMessages\)\) return null;/);
-  assert.match(controlsSrc, /chooseChatFolder\(session\.id\)/);
+  // FolderChip shows on every new chat before messages exist, then tucks away; changing folders lives in ChatToolbar's 3-dots menu
+  assert.match(folderSrc, /if \(!missing && hasMessages\) return null;/);
+  assert.match(toolbarSrc, /chooseChatFolder\(/);
+  assert.doesNotMatch(controlsSrc, /chooseChatFolder\(/);
+
+  // New chat always opens directly to the "What do we start with?" activity screen with no alternate greeting screen
+  assert.match(usageSrc, /What do we start with\?/);
+  assert.doesNotMatch(usageSrc, /first-chat-start|Hello, I\\u2019m Strata\.|Hide activity/);
 
   // Composer order: + -> thinking effort -> mode -> spacer -> DictationControl, and conditional icon-only Send
   const addIdx = controlsSrc.indexOf('className="composer-add"');

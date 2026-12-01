@@ -1,27 +1,20 @@
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
 import { useMemo, useState } from 'react';
-import { Btn, Icon } from './ui';
-import { Brand } from './Brand';
+import { Btn } from './ui';
 import { useNative } from '../lib/native';
 import { go, useStore } from '../lib/store';
 import { tokens } from '../lib/format';
 import { calendarDays, usageDashboard, type UsagePeriod } from '../lib/usage-dashboard';
 const colors = ['#10a37f', '#19b68c', '#34c89f', '#60d6b3', '#8ee3c7', '#bceee0'];
-const STARTERS = [
-    { icon: 'file' as const, label: 'Summarize a file', prompt: 'Summarize the key points from a file or passage I share.' },
-    { icon: 'tool' as const, label: 'Write or review code', prompt: 'Write clean code or review a snippet for bugs and edge cases.' },
-    { icon: 'thinking' as const, label: 'Explain clearly', prompt: 'Explain a complex topic step by step with concrete examples.' },
-    { icon: 'check' as const, label: 'Plan next steps', prompt: 'Break a goal down into practical, ordered next steps.' },
-];
-export function UsageDashboard({ loaded, onPickPrompt }: {
+export function UsageDashboard({ loaded }: {
     loaded: boolean;
     onPickPrompt?: (prompt: string) => void;
 }) {
     const native = useNative(), remoteModel = useStore(s => s.remoteModel);
     const canChat = loaded || !!remoteModel || !!native?.instances.some(i => i.id === native.defaultId && i.status === 'ready');
     const sessions = useStore(s => s.sessions), library = useStore(s => s.library);
-    const [tab, setTab] = useState<'overview' | 'models'>('overview'), [period, setPeriod] = useState<UsagePeriod>('all'), [expanded, setExpanded] = useState(false), [showActivity, setShowActivity] = useState(false);
+    const [tab, setTab] = useState<'overview' | 'models'>('overview'), [period, setPeriod] = useState<UsagePeriod>('all'), [expanded, setExpanded] = useState(false);
     const now = new Date();
     const usage = useMemo(() => usageDashboard(sessions, period), [sessions, period]);
     const label = (id: string | null) => library?.variants.find(v => v.id === id)?.family ?? id ?? '—';
@@ -54,20 +47,8 @@ export function UsageDashboard({ loaded, onPickPrompt }: {
     const maxTokens = Math.max(1, ...bins.map(b => b.total));
     const dateLabel = (key: string) => new Date(`${key}T00:00:00`).toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
     const peak = usage.peakHour === null ? '—' : new Date(2026, 0, 1, usage.peakHour).toLocaleTimeString(localeTag(), { hour: 'numeric', minute: '2-digit' });
-    const firstChat = !sessions.some(s => !s.showcase && s.messages.some(m => m.role === 'user' && !m.example && !m.timeSkipId));
-    if (!showActivity)
-        return <section className="first-chat-start" aria-label={tr("Start your first chat")}>
-          <span className="first-chat-mark"><Brand variant="mark" height={38} decorative/>{canChat ? <span className="first-chat-status"><Icon name="check" size={11}/></span> : null}</span>
-          <h2>{tr("Hello, I\u2019m Strata.")}</h2>
-          <p>{tr(canChat ? "Say hello, or jump straight in." : "Choose or load a model to start chatting.")}</p>
-          {tr(onPickPrompt ? <div className="first-chat-starters">{tr(STARTERS.map(s => <button key={s.label} type="button" className="first-chat-starter" onClick={() => onPickPrompt(tr(s.prompt))}><span className="first-chat-starter__icon"><Icon name={s.icon} size={16}/></span><span>{tr(s.label)}</span></button>))}</div> : null)}
-          <div className="first-chat-actions">
-            {tr(!canChat ? <Btn variant="primary" size="sm" onClick={() => go('models')}>{tr("Choose a model")}</Btn> : null)}
-            {tr(!firstChat ? <Btn variant="ghost" size="sm" icon="activity" onClick={() => setShowActivity(true)}>{tr("Activity")}</Btn> : null)}
-          </div>
-        </section>;
     return <section className="usage-home" aria-label={tr("Usage dashboard")}>
-    <div className="usage-home__head"><h2>{tr("What do we start with?")}</h2><Btn variant="ghost" size="sm" onClick={() => setShowActivity(false)}>{tr("Hide activity")}</Btn></div>
+    <div className="usage-home__head"><h2>{tr("What do we start with?")}</h2></div>
     <div className="usage-card">
       <div className="usage-card__toolbar"><div role="tablist" aria-label={tr("Usage view")}>{tr((['overview', 'models'] as const).map(v => <button key={v} role="tab" id={`usage-tab-${v}`} aria-controls="usage-content" aria-selected={tab === v} tabIndex={tab === v ? 0 : -1} onKeyDown={e => {
                 if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {

@@ -55,10 +55,11 @@ export async function loadFolder(chatId: string) {
 }
 
 /** Ask the system for a folder (null when the person closes the dialog), then make it this chat's. */
-export async function chooseChatFolder(chatId: string): Promise<'chosen' | 'cancelled'> {
+export async function chooseChatFolder(chatId: string | (() => string)): Promise<'chosen' | 'cancelled'> {
   const picked = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };
   if (!picked.path) return 'cancelled';
-  await setChatFolder(chatId, picked.path);
+  const id = typeof chatId === 'function' ? chatId() : chatId;
+  await setChatFolder(id, picked.path);
   return 'chosen';
 }
 

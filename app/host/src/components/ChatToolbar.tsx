@@ -13,7 +13,8 @@ import { HeaderContextMeter } from './TelemetryPopover';
 import { allCodePreviews } from '../lib/code-preview';
 import { previewVersion } from '../lib/preview-merge';
 import { agentCounts } from '../lib/agents';
-import { dismissAgent, useStore } from '../lib/store';
+import { dismissAgent, newSession, pushToast, useStore } from '../lib/store';
+import { chooseChatFolder, setChatFolder, useChatFolder } from '../lib/chat-folder';
 import { recordOf, updateHelperRecords, useHelperRecords } from '../lib/helper-records';
 import { plainFailureText } from '../lib/plain-errors';
 import type { Session, SessionAgent } from '../lib/types';
@@ -34,6 +35,9 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     onExpand: () => void;
 }) {
     const remote = useStore(s => s.remoteModel);
+    const streaming = useStore(s => s.streaming);
+    const defaultMode = useStore(s => s.chatDefaults.mode);
+    const chatMode = session?.preferences?.mode ?? defaultMode;
     const [agents, setAgents] = useState(false), [menu, setMenu] = useState(false), [settings, setSettings] = useState(false);
     const [openHelperId, setOpenHelperId] = useState<string | null>(null);
     const [showArchived, setShowArchived] = useState(false);
@@ -41,6 +45,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const [archiveProblem, setArchiveProblem] = useState('');
     const agentsRef = useRef<HTMLButtonElement>(null), menuRef = useRef<HTMLButtonElement>(null);
     const sessionId = session && !session.showcase ? session.id : undefined;
+    const activeFolder = useChatFolder(sessionId);
     const records = useHelperRecords(sessionId);
     const rows = session?.agents ?? [];
     const busy = (a: SessionAgent) => a.status === 'working' || a.status === 'queued';
@@ -126,8 +131,13 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     {openHelper && <Dialog open title={tr('{0} · work', [openHelper.name])} wide className="subagent-work-dialog" onClose={() => setOpenHelperId(null)} actions={<Btn onClick={() => setOpenHelperId(null)}>{tr('Done')}</Btn>}>
       <SubagentRow agent={openHelper} now={now} sessionId={sessionId} record={recordOf(records, openHelper.id)} panel/>
     </Dialog>}
-    {tr(menu ? <FloatingMenu anchor={menuRef.current} title={tr("Chat options")} onClose={() => setMenu(false)}><button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button><button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
-        downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button></FloatingMenu> : null)}
+    {tr(menu ? <FloatingMenu anchor={menuRef.current} title={tr("Chat options")} width={272} onClose={() => setMenu(false)}>
+      <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>
+      {tr(chatMode !== 'chat' && !session?.showcase ? <button role="menuitem" className="menu__item" disabled={streaming} title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
+      {tr(chatMode !== 'chat' && sessionId && activeFolder ? <button role="menuitem" className="menu__item" disabled={streaming} onClick={() => { setMenu(false); void setChatFolder(sessionId, null).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="x"/><span>{tr("Use the default folder")}</span></button> : null)}
+      <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
+        downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
+    </FloatingMenu> : null)}
     <SamplingDrawer open={settings} onClose={() => setSettings(false)}/>
   </header>;
 }
