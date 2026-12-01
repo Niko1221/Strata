@@ -161,6 +161,7 @@ struct RunOpts {
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
+    int mla_prefill_kernel = 2;         // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default tc)
     int mla_kernel = 1;                 // --mla-kernel old|simt|tc|tcfast (default simt: Strata's multi-head latent-attention kernel, fp32)
     bool latent_f16 = false;           // --latent f16 (default f32)
     std::string configs = "base";      // jobs mode: engine variants, one after the other in this process (base, lat32, rope32, chunkN, before; joined with +)
@@ -599,6 +600,7 @@ int cmd_run(const RunOpts& o) {
     eo.capture = !o.layer_out.empty();
     eo.latent_fp32 = !o.latent_f16;
     eo.mla_kernel = o.mla_kernel;
+    eo.mla_prefill_kernel = o.mla_prefill_kernel;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     if (store) {
@@ -1314,7 +1316,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-fuse-router") o.fuse_router = false;
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
         else if (a == "--no-kda-par") o.kda_par = false;
-        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
+        else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
@@ -1360,6 +1362,7 @@ int main(int argc, char** argv) {
         else if (a == "--layer-out") o.layer_out = nx();
         else if (a == "--configs") o.configs = nx();
         else if (a == "--latent") o.latent_f16 = nx() == "f16";
+        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--mla-kernel") { const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") o.spec = nx() == "dfly";
