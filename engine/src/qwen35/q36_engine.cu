@@ -1389,8 +1389,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
+    if (m.g.family != strata::ModelFamily::Qwen35Moe && m.g.family != strata::ModelFamily::Qwen35) {
+        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3.5 / Qwen3.8 (qwen35) files only";
         return false;
     }
     size_t checked = 0;
@@ -1400,7 +1400,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const bool dense = strata::model_family_dense_ffn(g.family);
+    const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1480,6 +1481,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
         }
+        if (dense) {
+            y.sh_gate = mat(L(l, "ffn_gate.weight"));
+            y.sh_up = mat(L(l, "ffn_up.weight"));
+            y.sh_down = mat(L(l, "ffn_down.weight"));
+            continue;
+        }
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
@@ -1523,8 +1530,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
-    {
+    if (dense && !gm.find("output.weight")) {
+        m.head = mat("token_embd.weight");
+        m.embd = m.head.d;
+        m.embd_type = m.head.type;
+        m.embd_row = row_bytes(m.embd_type, m.head.n_in);
+    } else {
+        m.head = mat("output.weight");
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
@@ -1536,9 +1548,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.embd = d;
         bytes += nb;
     }
-    std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
-                 "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
-                 ms_since(t0) / 1000.0);
+    std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s%s\n", path.c_str(),
+                 checked, (double) bytes / (1 << 30), ms_since(t0) / 1000.0,
+                 dense ? "" : " (the routed experts are placed after the engine's buffers)");
     return true;
 }
 
@@ -1966,6 +1978,7 @@ struct Engine {
         vision = vision_;
         tmax = std::max(tmax_, kVerify);
         const auto& g = m->g;
+        const bool dense = strata::model_family_dense_ffn(g.family);
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -1975,10 +1988,15 @@ struct Engine {
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
         vx = dalloc(T * g.n_head_kv * g.head_dim); q = dalloc(T * g.n_head * g.head_dim);
         gate = dalloc(T * g.n_head * g.head_dim); att = dalloc(T * g.n_head * g.head_dim);
-        logits_r = dalloc(T * (g.n_expert + 1));
-        eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
+        moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
-        sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
+        logits = dalloc((size_t) kVerify * g.n_vocab);
+        if (!dense) {
+            logits_r = dalloc(T * (g.n_expert + 1));
+            eparts = dalloc(T * Kp * N);
+            sgate = dalloc(T);
+            ewts = dalloc(T * Kp);
+        }
         const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
@@ -1988,11 +2006,15 @@ struct Engine {
             std::exit(1);
         }
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        sk_part = dalloc((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, g.ssm_v_heads));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        if (dense) {
+            use_pf = false;
+            use_mmq = false;
+        } else {
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -2084,6 +2106,7 @@ struct Engine {
                          n_fused, n_state);
         else
             std::fprintf(stderr, "strata-q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        }
         {
             std::string gerr;
             int64_t big = 0;
@@ -2101,13 +2124,15 @@ struct Engine {
                 std::exit(1);
             }
         }
-        CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
-        ids = dalloc_t<int32_t>(T * Kp);
-        grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
-        grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
-        n_groups = dalloc_t<int32_t>(1);
-        ent_dst = dalloc_t<int32_t>(T * Kp);
-        ent_tok = dalloc_t<int32_t>(T * Kp);
+        if (!dense) {
+            CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+            ids = dalloc_t<int32_t>(T * Kp);
+            grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+            grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+            n_groups = dalloc_t<int32_t>(1);
+            ent_dst = dalloc_t<int32_t>(T * Kp);
+            ent_tok = dalloc_t<int32_t>(T * Kp);
+        }
         tok = dalloc_t<int32_t>(T);
         pos0 = dalloc_t<int32_t>(1);
         pick = dalloc_t<int32_t>(kVerify);
@@ -2163,11 +2188,13 @@ struct Engine {
                 const size_t kv_tok = kv_tok_1;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
-                for (const Layer& L : m->layers) {
-                    total_main += L.stride * ne + kMmqTail;
-                    max_layer = std::max(max_layer, L.stride * ne);
+                if (ne > 0) {
+                    for (const Layer& L : m->layers) {
+                        total_main += L.stride * ne + kMmqTail;
+                        max_layer = std::max(max_layer, L.stride * ne);
+                    }
+                    if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 }
-                if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const size_t peer_headroom = peer_device >= 1 ? ((size_t) 192 << 20) : 0;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
@@ -2508,8 +2535,9 @@ struct Engine {
         if (fast_k && T <= kGemmT) {
             if (verify_k) {
                 if (!vx_) {
-                    CK(cudaMalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                    CK(cudaMalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
+                    const size_t vn = (size_t) 8 * std::max(N, 2048) * 4;
+                    CK(cudaMalloc((void**) &vx_, vn));
+                    CK(cudaMalloc((void**) &vh_, vn));
                 }
                 CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                 k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
@@ -2693,6 +2721,21 @@ struct Engine {
         }
         xq_ready = false;
         k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps);
+    }
+    void dense_end(int T, const float* shared, const float* wn, float* hout) {
+        const int N = (int) m->g.n_embd;
+        if (wn == nullptr) {
+            xq_ready = false;
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, shared, (int64_t) T * N);
+            return;
+        }
+        if (fast_k && T <= kGemmT && hout == h) {
+            q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, shared, wn, hout, (q36k::QB*) xq, N, m->eps);
+            xq_ready = true;
+            return;
+        }
+        xq_ready = false;
+        k_add_rms<<<T, kThreads, 0, st>>>(x, shared, wn, hout, N, m->eps);
     }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
@@ -2892,6 +2935,25 @@ struct Engine {
             mm(L.wo, att, y, T);
         }
         add_rms_post(L, T);
+        if (strata::model_family_dense_ffn(g.family)) {
+            if (T > kGemmT) {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                apply(L.sh_gate, xq, sg, T);
+                apply(L.sh_up, xq, su, T);
+                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                mm(L.sh_down, shh, sy, T);
+            } else {
+                if (!xq_post) quant(h, N, T, xq);
+                if (!shared_gu(L, T)) {
+                    apply(L.sh_gate, xq, sg, T);
+                    apply(L.sh_up, xq, su, T);
+                    K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);
+                }
+                mmq(L.sh_down, q8, sy, T);
+            }
+            dense_end(T, sy, wn, hout);
+            return;
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -4250,6 +4312,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     const auto t0 = Clock::now();
     const auto& g = m.g;
     const int64_t ne = g.n_expert;
+    if (ne <= 0) {
+        if (E.peer_device >= 1) {
+            err = "--peer-device: this model has no routed experts to place";
+            return false;
+        }
+        return true;
+    }
     std::vector<Layer*> all;
     for (Layer& L : m.layers) all.push_back(&L);
     if (m.has_mtp) all.push_back(&m.mtp);
