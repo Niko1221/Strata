@@ -100,6 +100,7 @@ struct TierRequestOpts {
     int prefetch_width = -1;       // experts per layer prefetched for a decode token; -1: the mode decides (B: 0, C: 4), measured on a 5090: more bytes than the PCIe has to spare make decode slower (see P2-RESULTS)
     int io_qd = 16;                // O_DIRECT reads in flight (8-16)
     uint64_t mtp_bytes = 0;        // the MTP sidecar (--mtp FILE) that will sit on the card next to the pool
+    uint64_t pool_auto_max = 30ull << 30;   // --tier-pool auto: pool mode for cards whose budget is at most this (CUDA: 30 GiB, measured on 12-24 GB cards; HIP builds raise it to cover a 32 GB R9700: +27 % plain, +46 % MTP, L32-HIP)
     int pool = -1;                 // --tier-pool on|off|auto (-1): the card holds ONE LRU pool of expert slots, preloaded with the best-ranked experts, instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
 };
 
@@ -167,7 +168,7 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     p.vram_fixed = 450 * MiB + 100 * MiB + sz.trunk_bytes + sz.latent_bytes + kda_state + act + (rq.prefetch ? sz.lookahead_bytes : 0);
     // pool mode (see below) uses the card more tightly: measured at the end of the start-up on a 4090, an A4000, a 3060 and a 3060 Ti, 1.7 - 2.1 GiB of the card were still free with the
     // plan above (the 600 MiB reserve, the 2.5 % margin, and an activation estimate that is 0.55 - 0.8 GiB high).  So: 256 MiB reserve (auto budget only), 1 % margin, fixed - 512 MiB.
-    const bool pool_wanted = rq.pool == 1 || (rq.pool == -1 && p.vram_budget <= 30 * GiB);
+    const bool pool_wanted = rq.pool == 1 || (rq.pool == -1 && p.vram_budget <= rq.pool_auto_max);
     if (pool_wanted) {
         if (!rq.vram_budget) p.vram_budget = vram_total > 256 * MiB ? vram_total - 256 * MiB : 0;
         p.vram_fixed -= std::min<uint64_t>(p.vram_fixed, 512 * MiB);
