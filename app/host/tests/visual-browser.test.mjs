@@ -4,13 +4,28 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, validateBrowserTarget } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
   executeVisualBrowserTool,
 } from '../server/visual-browser-tools.mjs';
 import { findBrowser } from '../server/agent/browser-probe.mjs';
+
+test('a browser that hands its start to a new process (pending update) is found through DevToolsActivePort', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-port-'));
+  try {
+    assert.equal(readDevToolsPortFile(dir), null, 'no file yet');
+    writeFileSync(join(dir, 'DevToolsActivePort'), '60517\n/devtools/browser/40d82284-de39-4693-98e5-5cd3e4a0622d', 'utf8');
+    assert.equal(readDevToolsPortFile(dir), 'ws://127.0.0.1:60517/devtools/browser/40d82284-de39-4693-98e5-5cd3e4a0622d');
+    writeFileSync(join(dir, 'DevToolsActivePort'), '60517\n', 'utf8');                       // half written: not an address yet
+    assert.equal(readDevToolsPortFile(dir), null);
+    writeFileSync(join(dir, 'DevToolsActivePort'), '60517\n/somewhere/else', 'utf8');        // only the browser endpoint is taken
+    assert.equal(readDevToolsPortFile(dir), null);
+    const src = readFileSync(new URL('../server/visual-browser.mjs', import.meta.url), 'utf8');
+    assert.match(src, /if \(code === 0\) return;/, 'an exit with code 0 is a hand-over, not a failure');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('validateBrowserTarget blocks cloud metadata, internal Strata ports, and outside-workspace file:// URLs', () => {
   const ws = mkdtempSync(join(tmpdir(), 'strata-vb-ws-'));

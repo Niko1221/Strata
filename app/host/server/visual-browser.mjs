@@ -37,6 +37,14 @@ export const SCREENCAST_IDLE_MS = 10_000;
 export const TEMP_DIR_MAX_AGE_MS = 2 * 3600_000;
 const IDLE_TTL_MS = 5 * 60 * 1000;
 
+/** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
+export function readDevToolsPortFile(profileDir) {
+  try {
+    const [port, path] = readFileSync(join(profileDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/);
+    return /^\d{2,5}$/.test(port ?? '') && /^\/devtools\/browser\/[\w-]+$/.test(path ?? '') ? `ws://127.0.0.1:${port}${path}` : null;
+  } catch { return null; }
+}
+
 /** Delete stale `strata-vbrowser-*` folders in `tmpdir()` older than `maxAgeMs` (default 2 hours). */
 export function sweepTempDirs({ baseDir = tmpdir(), maxAgeMs = TEMP_DIR_MAX_AGE_MS, now = Date.now } = {}) {
   let swept = 0;
@@ -431,20 +439,23 @@ export function createVisualBrowserManager({
     sess.proc = proc;
 
     const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
-      let stderr = '';
-      const timer = setTimeout(() => rejectPromise(new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+      let stderr = '', settled = false;
+      const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
+      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
       const onData = chunk => {
         stderr += chunk.toString('utf8');
         const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
-        if (m) {
-          clearTimeout(timer);
-          proc.stderr.off('data', onData);
-          resolvePromise(m[1].trim());
-        }
+        if (m) finish(resolvePromise, m[1].trim());
       };
+      /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
+       * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
+      const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
       proc.stderr.on('data', onData);
-      proc.once('error', err => { clearTimeout(timer); rejectPromise(err); });
-      proc.once('exit', code => { clearTimeout(timer); rejectPromise(new Error(`${found.name} exited early (code ${code}).`)); });
+      proc.once('error', err => finish(rejectPromise, err));
+      proc.once('exit', code => {
+        if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
+        finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+      });
     });
 
     const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
