@@ -17,6 +17,7 @@ const entry = `
   export { polishEnglishActivity } from './src/components/Deliverables';
   export { activeStatusWords } from './src/lib/live-status';
   export { lastReasoningLine } from './src/lib/reasoning';
+  export { splitExpiredArchivedSessions, ARCHIVED_CHAT_RETENTION_MS } from './src/lib/store';
   export { setTranslationLanguage } from './src/lib/i18n';
 `;
 const built = await build({
@@ -32,7 +33,7 @@ const built = await build({
 });
 const tmp = mkdtempSync(join(tmpdir(), 'strata-live-ux-test-'));
 writeFileSync(join(tmp, 'mod.mjs'), built.outputFiles[0].text);
-const { compactDirLabel, polishEnglishActivity, activeStatusWords, lastReasoningLine, setTranslationLanguage } =
+const { compactDirLabel, polishEnglishActivity, activeStatusWords, lastReasoningLine, splitExpiredArchivedSessions, ARCHIVED_CHAT_RETENTION_MS, setTranslationLanguage } =
   await import(pathToFileURL(join(tmp, 'mod.mjs')).href);
 rmSync(tmp, { recursive: true, force: true });
 
@@ -141,19 +142,39 @@ test('UI source contracts: deduplicated deliverables, sticky mode, protected mod
   assert.match(liquidCss, /\.st-toasts \{\s*top: 72px;/);
 });
 
-test('Tasks Board removes model banner and upcoming strip, shows info in hover popover, and Chat modes carry icons', () => {
+test('Tasks Board and Schedule use info hover popovers without model banner, search includes archived chats, archived chats expire after 7 days, and Chat modes use unboxed duotone icons', () => {
   const tasksSrc = readFileSync(join(root, 'src/screens/Tasks.tsx'), 'utf8');
-  assert.match(tasksSrc, /view !== 'board' && !canRun && tasks\.length && !editor/);
-  assert.match(tasksSrc, /function BoardInfoPopover\(\)/);
-  assert.match(tasksSrc, /view === 'board' \? <BoardInfoPopover \/>/);
+  assert.doesNotMatch(tasksSrc, /Tasks run on a model loaded on this computer\. Load one in Models\./);
+  assert.match(tasksSrc, /function TasksInfoPopover\(/);
+  assert.match(tasksSrc, /view === 'board' \? <TasksInfoPopover label=\{tr\("How the board works"\)\}/);
+  assert.match(tasksSrc, /: <TasksInfoPopover label=\{tr\("How scheduled tasks work"\)\}/);
 
   const boardSrc = readFileSync(join(root, 'src/components/TaskBoard.tsx'), 'utf8');
   assert.doesNotMatch(boardSrc, /className="upnext"/, 'Board tab leaves upcoming scheduled runs to Schedule tab');
 
-  const composerSrc = readFileSync(join(root, 'src/components/ComposerControls.tsx'), 'utf8');
-  for (const icon of ["icon: 'chat'", "icon: 'shield'", "icon: 'search'", "icon: 'bolt'"]) {
-    assert.ok(composerSrc.includes(icon), `Composer mode includes ${icon}`);
-  }
-  assert.match(composerSrc, /className="composer-mode-icon"/);
+  const sidebarSrc = readFileSync(join(root, 'src/app/Sidebar.tsx'), 'utf8');
+  assert.doesNotMatch(sidebarSrc, /Include archived chats/, 'Search modal includes archived chats by default without checkbox');
+  assert.match(sidebarSrc, /allMatching\.map\(/);
+
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const base = { title: 't', createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z', messages: [], workspace: 'w', tokensIn: 0, tokensOut: 0 };
+  const { kept, expired } = splitExpiredArchivedSessions([
+    { ...base, id: 'active-old', archived: false },
+    { ...base, id: 'archived-recent', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS + 60_000).toISOString() },
+    { ...base, id: 'archived-expired', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS - 1_000).toISOString() },
+    { ...base, id: 'archived-live', archived: true, archivedAt: new Date(now - ARCHIVED_CHAT_RETENTION_MS - 50_000).toISOString() },
+  ], now, new Set(['archived-live']));
+  assert.deepEqual(kept.map(s => s.id), ['active-old', 'archived-recent', 'archived-live']);
+  assert.deepEqual(expired.map(s => s.id), ['archived-expired']);
+
+  const duoSrc = readFileSync(join(root, 'src/components/ModeDuotoneIcon.tsx'), 'utf8');
+  assert.match(duoSrc, /mode-duo--chat/);
+  assert.match(duoSrc, /mode-duo--manual/);
+  assert.match(duoSrc, /mode-duo--plan/);
+  assert.match(duoSrc, /mode-duo--auto/);
+
+  const fixesCss = readFileSync(join(root, 'src/styles/annotation-fixes.css'), 'utf8');
+  assert.match(fixesCss, /\.composer-mode-icon \{[^}]*background: transparent; border: 0;/);
+  assert.match(fixesCss, /transition: transform 700ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
 });
 

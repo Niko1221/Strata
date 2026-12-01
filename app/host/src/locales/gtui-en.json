@@ -69,5 +69,6 @@
  "tr34": "Tunnel service URL",
  "tr35": "Local network URL",
  "tr36": "Cloudflare tunnel URL",
- "tr37": "Request template"
+ "tr37": "Request template",
+ "tr38": "How scheduled tasks work"
 }

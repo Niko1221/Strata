@@ -990,8 +990,43 @@ export async function removeWorkspace(id: string) {
  * thirty of them and two matter. `Session.pinned` has existed in the type since
  * the beginning and was never written to.
  */
-export function toggleArchive(id: string) {
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, archived: !s.archived } : s));
+export const ARCHIVED_CHAT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function splitExpiredArchivedSessions(
+  sessions: Session[],
+  now = Date.now(),
+  liveIds: ReadonlySet<string> = new Set(),
+): { kept: Session[]; expired: Session[] } {
+  const kept: Session[] = [];
+  const expired: Session[] = [];
+  for (const s of sessions) {
+    if (!s.archived || liveIds.has(s.id)) {
+      kept.push(s);
+      continue;
+    }
+    const at = Date.parse(s.archivedAt ?? s.updatedAt ?? s.createdAt);
+    if (Number.isFinite(at) && now - at >= ARCHIVED_CHAT_RETENTION_MS) {
+      expired.push(s);
+    } else {
+      kept.push(s);
+    }
+  }
+  return { kept, expired };
+}
+
+export function pruneExpiredArchivedSessions(now = Date.now()): number {
+  const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
+  if (!expired.length) return 0;
+  for (const s of expired) deleteSession(s.id);
+  return expired.length;
+}
+
+export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
+  const sessions = state.sessions.map((s) => {
+    if (s.id !== id) return s;
+    const nextArchived = !s.archived;
+    return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
+  });
   persistSessions(sessions);
   set({ sessions });
 }
@@ -1523,6 +1558,8 @@ function leavingPage() {
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.addEventListener) {
   window.addEventListener('pagehide', leavingPage);
   document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') leavingPage(); });
+  const archiveSweep = setInterval(() => { pruneExpiredArchivedSessions(); }, 60 * 60 * 1000);
+  (archiveSweep as unknown as { unref?: () => void }).unref?.();
 }
 
 let chatsRead = false;
@@ -1541,6 +1578,7 @@ export async function loadChatsFromHost() {
     if (!state.sessions.length) { try { set({ sessions: readBrowserSessions(browserStorage).sessions.map(fixSession) }); } catch { /* none */ } }
     for (const s of state.sessions) sessionWriter.adopt(s, null);
     sessionWriter.enable();
+    pruneExpiredArchivedSessions();
     return;
   }
   chatsRead = true;
@@ -1555,6 +1593,7 @@ export async function loadChatsFromHost() {
   // Whatever the host does not have yet (a chat it refused during the move, a last-moment copy) is sent now; a refusal raises the notice.
   sessionWriter.schedule(sessions);
   sessionWriter.enable();
+  pruneExpiredArchivedSessions();
   void resumeSessions();
 }
 

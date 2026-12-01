@@ -14,7 +14,7 @@ import { continueTaskInNewChat, pushToast, useStore } from '../lib/store';
 import { blankTask as blank, type Task } from '../lib/tasks';
 import { TaskEditor } from '../components/TaskEditor';
 import { scheduleText, TaskDetail } from '../components/TaskDetail';
-function BoardInfoPopover() {
+function TasksInfoPopover({ label, text }: { label: string; text: string }) {
     const btnRef = useRef<HTMLButtonElement>(null);
     const [open, setOpen] = useState(false);
     const [pos, setPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -31,7 +31,7 @@ function BoardInfoPopover() {
         ref={btnRef}
         type="button"
         className="tasks-board-info__btn"
-        aria-label={tr("How the board works")}
+        aria-label={label}
         aria-expanded={open}
         onFocus={show}
         onBlur={() => setOpen(false)}
@@ -41,7 +41,7 @@ function BoardInfoPopover() {
       </button>
       {open && typeof document !== 'undefined' ? createPortal(
         <div role="tooltip" className="telepop tasks-board-pop" style={{ position: 'fixed', top: pos.top, left: pos.left }}>
-          {tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}
+          {text}
         </div>,
         document.body,
       ) : null}
@@ -126,9 +126,9 @@ export function TasksScreen() {
       {tr(currentTask.lastRunAt || currentTask.output || currentTask.error ? <Btn icon="chat" disabled={pending || currentTask.status === 'running'} onClick={() => continueTaskInNewChat(currentTask)}>{tr("Continue in a new chat")}</Btn> : null)}
       <Btn variant="primary" icon={currentTask.status === 'running' ? 'stop' : 'bolt'} disabled={pending || !canRun && currentTask.status !== 'running'} onClick={() => void action(() => api.post(`/api/tasks/${currentTask.id}/${currentTask.status === 'running' ? 'stop' : 'run'}`))}>{tr(currentTask.status === 'running' ? 'Stop' : 'Run now')}</Btn>
     </div> : null;
-    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <BoardInfoPopover /> : <span className="tasks-note"><Icon name="clock" size={14}/>{tr(library?.mode === 'simulated' && !nativeReady ? 'Example model · sample answers. ' : '')}{tr("Runs while Strata’s host is open. Runs saved instructions using the loaded model.")}</span>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(view === 'board' ? null : <Select ariaLabel={tr("Sort tasks")} value={sort} options={[{ value: 'next', label: 'Next run' }, { value: 'name', label: 'Name' }]} onChange={setSort}/>)}<Btn size="sm" variant="primary" icon="plus" onClick={() => open(blank())}>{tr("New task")}</Btn></div>}>
+    const scheduleInfoText = `${library?.mode === 'simulated' && !nativeReady ? tr('Example model · sample answers. ') : ''}${tr("Runs while Strata’s host is open. Runs saved instructions using the loaded model.")}`;
+    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <TasksInfoPopover label={tr("How the board works")} text={tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}/> : <TasksInfoPopover label={tr("How scheduled tasks work")} text={scheduleInfoText}/>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(view === 'board' ? null : <Select ariaLabel={tr("Sort tasks")} value={sort} options={[{ value: 'next', label: 'Next run' }, { value: 'name', label: 'Name' }]} onChange={setSort}/>)}<Btn size="sm" variant="primary" icon="plus" onClick={() => open(blank())}>{tr("New task")}</Btn></div>}>
     <div className="tasks-page">
-    {tr(view !== 'board' && !canRun && tasks.length && !editor ? <p className="small muted tasks-model-note" role="status">{tr("Tasks run on a model loaded on this computer. Load one in Models.")}</p> : null)}
     
     {tr(error && !editor ? <ErrorNotice message={error} onRetry={() => void refresh()}/> : null)}
     {tr(currentTask || view === 'board' ? null : !ready ? <p className="muted">{tr("Loading tasks\u2026")}</p> : !visible.length ? <div className="tasks-empty"><span className="tasks-empty__art"><Icon name="clock" size={30}/></span><h2 className="h3">{tr(query ? 'No matching tasks' : 'No scheduled tasks yet')}</h2>{tr(query ? <p className="muted">{tr('Try another search.')}</p> : <Btn variant="primary" icon="plus" onClick={() => open(blank())}>{tr("New task")}</Btn>)}</div> : <div className="task-list">{tr(visible.map(t => <article key={t.id} className="task-row"><span className="task-icon" data-state={t.status === 'running' ? 'running' : t.enabled ? 'active' : 'paused'}><Icon name="clock" size={20}/></span><div className="task-copy"><div className="task-row__head"><h2 className="h4"><button type="button" className="task-row__title-btn" onClick={() => navigate('tasks', t.id)}>{t.title}</button></h2><span className="task-cadence-badge">{scheduleText(t)}</span></div><p className="small muted">{tr(t.status === 'running' ? 'Running…' : t.enabled ? (t.nextRunAt ? `Next: ${new Date(t.nextRunAt).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' })}` : 'Scheduled · calculating next run') : 'Paused')} · {tr(t.timeZone)}</p>{tr(t.error ? <button className="task-failed text-action" onClick={() => setResult(t.id!)}>{tr("Last run failed \u00B7 View")}</button> : null)}{tr(t.output ? <button className="text-action" onClick={() => setResult(t.id!)}>{tr("View last result")}{tr(t.demo ? ' · Example' : '')}</button> : null)}</div><div className="row task-row__controls"><><IconBtn name="pencil" title={tr("Edit {0}", [t.title])} disabled={pending || t.status === 'running'} onClick={() => open(t)}/><IconBtn name="trash" title={tr("Delete {0}", [t.title])} disabled={pending || t.status === 'running'} onClick={() => setDeletingTask(t)}/><Btn size="sm" icon={t.status === 'running' ? 'stop' : 'bolt'} title={tr(t.status === 'running' ? `Stop ${t.title}` : `Run ${t.title} now`)} disabled={pending || !canRun && t.status !== 'running'} onClick={() => void action(() => api.post(`/api/tasks/${t.id}/${t.status === 'running' ? 'stop' : 'run'}`))}>{tr(t.status === 'running' ? 'Stop' : 'Run now')}</Btn><label className="row small task-row__switch"><span>{tr("On schedule")}</span><button className="st-toggle" role="switch" aria-label={tr("Schedule {0}", [t.title])} aria-checked={t.enabled} disabled={pending || t.status === 'running'} onClick={() => void action(() => api.patch(`/api/tasks/${t.id}`, { enabled: !t.enabled }))}/></label></></div></article>))}</div>)}

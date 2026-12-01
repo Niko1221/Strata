@@ -69,5 +69,6 @@
  "tr34": "URL du service de tunnel",
  "tr35": "URL du réseau local",
  "tr36": "URL du tunnel Cloudflare",
- "tr37": "Modèle de requête"
+ "tr37": "Modèle de requête",
+ "tr38": "Fonctionnement des tâches planifiées"
 }
