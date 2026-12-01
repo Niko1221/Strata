@@ -115,8 +115,8 @@ path it always did (same tokens, same speed).
 | `STRATA_PEER_AUTONOMOUS_LOSSY=1` | Keeps the autonomous window on when experts are on neither card. Those experts are **left out** of the window (their rows are stale or zero), so the answers change, and a repeat of the same prompt can differ. It is faster for that reason. | **Changes answers.** Not measured for quality; a research switch. |
 | `STRATA_PEER_AUTONOMOUS_FORCE=1` | Runs the autonomous window on a main card that is not sm_120 (and on HIP). For testers: on 2x RTX 4090 the start did not return. | |
 
-With `STRATA_ADAPT_OVERLAP=1` the autonomous window does not wait for the adaptive copies to land (the host loop that waits is not in it); do
-not combine them. `--spec` and the usual peer flags are unchanged. Release of a stuck window: the stall watchdog frees the doorbell word
+With `STRATA_ADAPT_OVERLAP=1` the autonomous window would not wait for the adaptive copies to land (the host loop that waits is not in it), so
+the engine refuses `STRATA_PEER_AUTONOMOUS` then, with one log line, and runs the normal peer path; `STRATA_PEER_AUTONOMOUS_FORCE=1` does not override this one. `--spec` and the usual peer flags are unchanged. Release of a stuck window: the stall watchdog frees the doorbell word
 as it frees the other waits; a killed engine leaves no memory behind (checked with SIGKILL and SIGTERM).
 ## The resident RAM mode with the helper caches
 
