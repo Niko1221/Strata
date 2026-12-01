@@ -151,6 +151,8 @@ public:
         // Multi-pass layers (L32-TIER): after prepare(), passes() >= 1 says how many times the engine runs gu / act / dn for this layer; pass j >= 1 uses next_pass(j, stream), a table
         // whose non-null entries are the experts of that pass.  A kernel skips a null entry, and the results of the other passes' pairs stay as they are.
         virtual int passes() { return 1; }
+        // the store also serves the MTP layer's experts (the sidecar's Section 4 in pinned RAM, GpuModel::mtp_pool): the engine then calls prepare() for il = n_layers as for a trunk layer
+        virtual bool serves_mtp() { return false; }
         // called right before prepare(): the device routing weights [N * top_k] and the pair rows of ye [N * top_k, D] of this layer (--turbo-ssd renormalises the weights and clears skipped rows)
         virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
         virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }

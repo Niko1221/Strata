@@ -47,7 +47,11 @@ struct ExpertStore::Impl {
     StoreOptions so;
     int E = 0, first_k = 0, top_k = 8, n_gi = 0;
     uint64_t sec4_off = 0, vp = 0, rp = 0, slot_bytes = 0;
+    std::vector<ExpertDesc> ed_own;   // the model's expert table, followed by the MTP layer's 512 experts when the store serves them (GpuModel::mtp_pool)
     const std::vector<ExpertDesc>& ed;
+    int n_gi_all = 0;                 // n_gi + E with the MTP experts, else n_gi
+    uint64_t rp_file = 0, mtp_host_bytes = 0;   // rp = rp_file (read from the file) + the sidecar's Section 4 copied behind it
+    bool mtp_in = false;
 
     // memory
     uint8_t* vram = nullptr;
@@ -211,7 +215,7 @@ struct ExpertStore::Impl {
     std::thread worker;
     std::atomic<bool> stop{false};
 
-    Impl(const Ling32File& ff, const GpuModel& mm) : f(ff), m(mm), ed(mm.experts) {}
+    Impl(const Ling32File& ff, const GpuModel& mm) : f(ff), m(mm), ed_own(mm.experts), ed(ed_own) {}
 
     // ------------------------------------------------------------------ setup
     bool init(const TierPlan& pl, const StoreOptions& o, std::string& err) {
@@ -228,9 +232,22 @@ struct ExpertStore::Impl {
         pred_t.assign(static_cast<size_t>(3) * n_moe, 0.0);
         sec4_off = f.section_offset(4);
         vp = plan.vram_prefix_bytes;
-        rp = plan.ram_prefix_bytes;
+        rp_file = plan.ram_prefix_bytes;
+        rp = rp_file;
         slot_bytes = plan.slot_bytes;
         if (static_cast<int>(ed.size()) != n_gi) { err = "tier store: the model's expert table has the wrong size"; return false; }
+        n_gi_all = n_gi;
+        if (m.mtp.loaded && m.mtp.h_sec4 && static_cast<int>(m.mtp.h_desc.size()) == E) {   // the MTP layer is table layer n_moe: gi = n_gi + eid, its slabs sit behind the warm prefix in the pinned block
+            mtp_in = true;
+            mtp_host_bytes = m.mtp.sec4_bytes;
+            rp = rp_file + mtp_host_bytes;
+            for (int e = 0; e < E; ++e) {
+                ExpertDesc d = m.mtp.h_desc[static_cast<size_t>(e)];
+                d.off += vp + rp_file;
+                ed_own.push_back(d);
+            }
+            n_gi_all = n_gi + E;
+        }
         if (!cu(cudaSetDevice(so.device), "cudaSetDevice", err)) return false;
 #if !defined(STRATA_USE_HIP)   // HIP reports unifiedAddressing = 0 on Windows although pinned host pointers work in kernels (probed on gfx1151)
         cudaDeviceProp prop;
@@ -255,9 +272,9 @@ struct ExpertStore::Impl {
             dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
             for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
         }
-        if (!cu(cudaMalloc(reinterpret_cast<void**>(&d_tab), static_cast<size_t>(n_gi) * sizeof(void*)), "cudaMalloc (slab table)", err)) return false;
-        cudaMemset(d_tab, 0, static_cast<size_t>(n_gi) * sizeof(void*));
-        gpu_alloc += static_cast<uint64_t>(n_gi) * sizeof(void*);
+        if (!cu(cudaMalloc(reinterpret_cast<void**>(&d_tab), static_cast<size_t>(n_gi_all) * sizeof(void*)), "cudaMalloc (slab table)", err)) return false;
+        cudaMemset(d_tab, 0, static_cast<size_t>(n_gi_all) * sizeof(void*));
+        gpu_alloc += static_cast<uint64_t>(n_gi_all) * sizeof(void*);
         Dm_all = c.D;
         if (so.turbo) {   // --turbo-ssd: pinned read-back of the router weights
             turbo_cap = turbo_on = true;
@@ -325,8 +342,8 @@ struct ExpertStore::Impl {
             ring.assign(static_cast<size_t>(plan.ring_slots), Ring{});
             for (auto& r : ring) if (!cu(cudaEventCreateWithFlags(&r.ev, cudaEventDisableTiming), "event", err)) return false;
         }
-        dyn_of.assign(static_cast<size_t>(n_gi), -1);
-        ring_of.assign(static_cast<size_t>(n_gi), -1);
+        dyn_of.assign(static_cast<size_t>(n_gi_all), -1);
+        ring_of.assign(static_cast<size_t>(n_gi_all), -1);
         cnt.assign(static_cast<size_t>(E), 0);
         item_of_eid.assign(static_cast<size_t>(E), -1);
         const size_t max_pairs = static_cast<size_t>(so.max_tokens) * top_k;
@@ -334,8 +351,10 @@ struct ExpertStore::Impl {
         // window tables per pass: grown on demand
         if (!so.quiet) std::printf("tier store: filling the hot prefix on the card (%.2f GiB)\n", vp / 1073741824.0);
         if (vp && !fill_vram(err)) return false;
-        if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)\n", rp / 1073741824.0);
-        if (rp && !fill_host(err)) return false;
+        if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)
+", rp_file / 1073741824.0);
+        if (rp_file && !fill_host(err)) return false;
+        if (mtp_in) std::memcpy(host + rp_file, m.mtp.h_sec4, static_cast<size_t>(mtp_host_bytes));
         adapt_on = so.zero_copy && so.adaptive_default && rp > 0;   // default: on where the RAM tier is read in place (the Windows iGPU); STRATA_L32_ADAPT=0 / 1 overrides
         if (const char* e = std::getenv("STRATA_L32_ADAPT")) adapt_on = e[0] == '1' && rp > 0;
         if (const char* e = std::getenv("STRATA_L32_AD_DECAY")) ad_decay = std::max(0.5, std::min(0.9999, std::atof(e)));
@@ -483,7 +502,7 @@ struct ExpertStore::Impl {
     }
 
     bool fill_host(std::string& err) {
-        const uint64_t P = (rp + kPiece - 1) / kPiece;
+        const uint64_t P = (rp_file + kPiece - 1) / kPiece;
         std::vector<char> done(P, 0);
         uint64_t finished = 0, next = 0;
         const uint64_t qd = 32;
@@ -491,14 +510,14 @@ struct ExpertStore::Impl {
         double last_progress = now_s();
         while (finished < P) {
             while (next < P && next - finished < qd) {
-                const uint64_t len = std::min<uint64_t>(kPiece, rp - next * kPiece);
+                const uint64_t len = std::min<uint64_t>(kPiece, rp_file - next * kPiece);
                 if (!df.submit(sec4_off + vp + next * kPiece, host + next * kPiece, static_cast<uint32_t>(len), next, err)) return false;
                 ++next;
             }
             const int n = df.wait(cs, 32, 1000);
             for (int i = 0; i < n; ++i) {
                 if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
-                const uint64_t p = cs[i].tag, len = std::min<uint64_t>(kPiece, rp - p * kPiece);
+                const uint64_t p = cs[i].tag, len = std::min<uint64_t>(kPiece, rp_file - p * kPiece);
                 if (!cs[i].ok || cs[i].bytes != len) { err = "tier store: a read of the warm prefix failed"; return false; }
                 ++finished;
                 last_progress = now_s();
@@ -780,7 +799,8 @@ struct ExpertStore::Impl {
         const int np = n_tokens * top_k_;
         const double t0 = now_s();
         cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
-        const bool turbo_here = turbo_on && n_tokens == 1 && d_rw_route && d_ye_route;
+        const bool mtl = il >= first_k + n_moe;   // the MTP layer (served from the pool): none of the trunk-only measurement / opt-in paths applies
+        const bool turbo_here = turbo_on && n_tokens == 1 && d_rw_route && d_ye_route && !mtl;
         if (turbo_here) cudaMemcpyAsync(h_rwt, d_rw_route, static_cast<size_t>(np) * sizeof(float), cudaMemcpyDeviceToHost, st);
         if (spin_sync) {   // spin on an event instead of cudaStreamSynchronize: no thread wake-up latency per layer (40 syncs per token)
             cudaEventRecord(route_ev, st);
@@ -811,7 +831,7 @@ struct ExpertStore::Impl {
             cnt[static_cast<size_t>(items[i].eid)] = 0;
         }
         S.uniq += items.size();
-        if (trace && n_tokens == 1) {   // [fwd, layer index, n, 8 expert ids] as int16
+        if (trace && n_tokens == 1 && !mtl) {   // [fwd, layer index, n, 8 expert ids] as int16
             int16_t rec[11];
             rec[0] = static_cast<int16_t>(fwd_id & 0x7fff); rec[1] = static_cast<int16_t>(il - first_k); rec[2] = static_cast<int16_t>(items.size());
             for (int q = 0; q < 8; ++q) rec[3 + q] = q < static_cast<int>(items.size()) ? static_cast<int16_t>(items[static_cast<size_t>(q)].eid) : static_cast<int16_t>(-1);
@@ -890,7 +910,7 @@ struct ExpertStore::Impl {
             hist_items[li].clear();
             for (const Item& it : items) hist_items[li].push_back(it.eid);
         }
-        if (n_tokens == 1) {   // how well the predictions that had arrived in time covered the true top-8 (all experts, and the ones not on the card)
+        if (n_tokens == 1 && !mtl) {   // how well the predictions that had arrived in time covered the true top-8 (all experts, and the ones not on the card)
             const double tnow = now_s();
             const int cbase = (il - first_k) * E;
             int nr = 0;
@@ -924,7 +944,7 @@ struct ExpertStore::Impl {
             it.off = ed[static_cast<size_t>(it.gi)].off;
             it.bytes = ed[static_cast<size_t>(it.gi)].body_bytes;
             if (it.off + it.bytes <= vp) { it.kind = 0; it.ptr = vram + it.off; ++S.hit_vram; S.b_vram_prefix += it.bytes; continue; }
-            if (fake_floor) {   // STRATA_L32_TIER_FAKE=1 (timing only, the answers are garbage): every expert is read from rank 0's slab of its layer on the card: the compute floor without any transfer
+            if (fake_floor && !mtl) {   // STRATA_L32_TIER_FAKE=1 (timing only, the answers are garbage): every expert is read from rank 0's slab of its layer on the card: the compute floor without any transfer
                 it.kind = 0; it.ptr = vram + ed[static_cast<size_t>(base + fake_eid[static_cast<size_t>(il - first_k)])].off; ++S.hit_vram; continue;
             }
             int ds = dyn_of[static_cast<size_t>(it.gi)];
@@ -1043,7 +1063,7 @@ struct ExpertStore::Impl {
         // CPU co-execution: of the misses of a single-token layer, up to cpu_max are computed on the CPU instead of being staged to the card (the ones in RAM first, then the SSD ones, which
         // wait for their read into the ring as before)
         ncpu = 0;
-        if (cpu_max > 0 && n_tokens == 1 && !stage.empty()) {
+        if (cpu_max > 0 && n_tokens == 1 && !stage.empty() && !mtl) {
             for (int phase = 0; phase < 2; ++phase) {
                 for (int si : stage) {
                     Item& it = items[static_cast<size_t>(si)];
@@ -1131,6 +1151,7 @@ struct ExpertStore::Impl {
     }
 
     int passes() { return n_pass; }
+    bool serves_mtp() const { return mtp_in; }
 
     // ---- CPU co-execution hooks (see Ling32Engine::ExpertProvider)
     bool cpu_pending() { return ncpu > 0; }
@@ -1680,6 +1701,7 @@ std::unique_ptr<ExpertStore> ExpertStore::create(const Ling32File& file, const G
 ExpertStore::~ExpertStore() { delete p_; }
 const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { return p_->prepare(il, n_tokens, d_ridx, top_k, stream); }
 int ExpertStore::passes() { return p_->passes(); }
+bool ExpertStore::serves_mtp() { return p_->serves_mtp(); }
 bool ExpertStore::cpu_pending() { return p_->cpu_pending(); }
 void ExpertStore::cpu_begin(int, int, const float* d_ah, float* d_gu, float* d_actp, float* d_ye, void*) { p_->cpu_begin(d_ah, d_gu, d_actp, d_ye); }
 void ExpertStore::cpu_after_gu(void* stream) { p_->cpu_after_gu(static_cast<cudaStream_t>(stream)); }

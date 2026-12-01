@@ -81,6 +81,10 @@ struct MtpWeights {
     int gu_code = 0, dn_code = 0, dense_code = 0, min_code = 8;   // codes declared by the manifest; min_code: the smallest code among the 512 experts (< 4: no grouped tensor-core path)
     uint64_t bytes = 0;
     std::string build, license_spdx;
+    // GpuModel::mtp_pool: the 512 experts are NOT on the card; they sit in this pinned block (the sidecar's Section 4) and the tier store serves them like trunk experts (LRU slots)
+    uint8_t* h_sec4 = nullptr;
+    uint64_t sec4_bytes = 0;
+    std::vector<ExpertDesc> h_desc;
 };
 
 struct LoadOptions {
@@ -108,6 +112,8 @@ public:
     // the MTP sidecar (Ling-3.2-Air-MTP.strata): uploads the MTP layer next to the loaded trunk (call after load()); fills `mtp`
     bool load_mtp(const std::string& path, std::string& err);
     MtpWeights mtp;
+    bool mtp_pool = false;            // set before load_mtp: keep the sidecar's experts in pinned RAM for the tier store instead of on the card
+    void drop_mtp_host();             // frees mtp.h_sec4 once the store copied it
     std::vector<void*> mtp_bufs_;
     // packed copies of the S8_K trunk matrices (gemv_s8p1); skipped (returns true, nothing built) when less than `keep_free` bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
