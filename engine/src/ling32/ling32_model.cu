@@ -691,7 +691,13 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
         experts[i] = {dir[i].body_offset, dir[i].gu_code_id, dir[i].dn_code_id, static_cast<int>(dir[i].dn_offset), static_cast<int>(dir[i].body_bytes)};
     {
         int mx = 4;
-        for (size_t i = 0; i < dir.size(); ++i) mx = std::max(mx, std::max<int>(dir[i].gu_code_id, dir[i].dn_code_id));
+        size_t cnt[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (size_t i = 0; i < dir.size(); ++i) {
+            mx = std::max(mx, std::max<int>(dir[i].gu_code_id, dir[i].dn_code_id));
+            ++cnt[std::min<int>(8, dir[i].gu_code_id)];
+            ++cnt[std::min<int>(8, dir[i].dn_code_id)];
+        }
+        std::fprintf(stderr, "ling32: routed expert matrices by code: S4 %zu, S5 %zu, S6 %zu, S8 %zu\n", cnt[4], cnt[5], cnt[6], cnt[8]);
         gpu::set_moe_max_code(mx);
         std::fprintf(stderr, "ling32: routed experts use S_K codes up to S%d_K\n", mx);
     }

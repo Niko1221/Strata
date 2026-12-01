@@ -1398,7 +1398,7 @@ int main(int argc, char** argv) {
         double gib = 24.0;
         if (cudaGetDeviceProperties(&dp, o.device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
         cudaGetLastError();
-        o.chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;
+        o.chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
     }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
