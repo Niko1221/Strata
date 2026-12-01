@@ -62,6 +62,9 @@ class DemandSink {
 public:
     virtual ~DemandSink() = default;
     virtual void on_prediction(int target_layer, int k, const int* ranked, int n_tokens, int top_n) = 0;
+    // false: a forward of n_tokens makes no use of the predictions, so the engine does not compute them (the predictor GEMV, router and host callback of every layer cost
+    // decode time).  The statistics and capture modes ignore this and always compute them.
+    virtual bool wants_prediction(int n_tokens) const { (void)n_tokens; return true; }
 };
 
 // Prediction against truth, per layer and per predictor: top-K hit rate and routing-mass coverage, per token and for the union over a batch.

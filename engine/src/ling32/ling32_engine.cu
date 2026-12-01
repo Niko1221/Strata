@@ -2,6 +2,8 @@
 #include "ling32_engine.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,9 +29,29 @@ struct CbCtx {
     int il, k, n;
     const int* host;
 };
+// STRATA_L32_LA_TIME=1: what the lookahead costs the compute thread (printed at exit)
+std::atomic<long long> g_la_cpu_ns{0}, g_la_sync_ns{0}, g_la_cb_ns{0}, g_la_calls{0}, g_la_cbs{0};
+bool la_time_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_L32_LA_TIME");
+        if (!e || e[0] != '1') return false;
+        std::atexit([] {
+            std::fprintf(stderr, "lookahead cost: %lld lookahead_at calls, %.3f s of compute-thread time in them (%.3f s waiting for a snapshot slot), %lld host callbacks %.3f s\n",
+                         g_la_calls.load(), g_la_cpu_ns.load() * 1e-9, g_la_sync_ns.load() * 1e-9, g_la_cbs.load(), g_la_cb_ns.load() * 1e-9);
+        });
+        return true;
+    }();
+    return on;
+}
+int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
+    static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
 void CUDART_CB la_callback(void* u) {
     const CbCtx* c = static_cast<const CbCtx*>(u);
+    const auto t0 = std::chrono::steady_clock::now();
     if (c->sink) c->sink->on_prediction(c->il, c->k, c->host, c->n, kLookaheadTopN);
+    if (la_time_on()) { g_la_cb_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); ++g_la_cbs; }
 }
 }  // namespace
 
@@ -80,6 +102,12 @@ struct Ling32Engine::StageCtx {
     std::vector<char> pred_ok[2];
     std::vector<std::vector<int>> la_targets[2];  // [ki][s] -> target layers
     std::vector<std::unique_ptr<CbCtx>> cbs;
+    struct PendingPred { int il, k, n; const int* host; };
+    std::vector<PendingPred> pend;   // predictions enqueued on the compute stream, delivered to the store after the next router sync
+    void flush_predictions() {
+        for (const PendingPred& p : pend) E.sink_->on_prediction(p.il, p.k, p.host, p.n, kLookaheadTopN);
+        pend.clear();
+    }
     std::vector<int*> h_ridx;
     std::vector<float*> h_rw;
     gpu::MoeTcWork tcw;
@@ -361,7 +389,7 @@ struct Ling32Engine::StageCtx {
                 }
             }
         }
-        if (o.lookahead || o.capture)
+        if (o.lookahead_stats || o.capture)   // the routing capture is only read by the statistics and the capture mode: two small D2H copies per MoE layer are not free
             for (int il = c.first_k_dense; il < c.n_layers; ++il) {
                 if (!cu(cudaMallocHost(reinterpret_cast<void**>(&h_ridx[il]), N * c.top_k * sizeof(int)), "pinned", err) ||
                     !cu(cudaMallocHost(reinterpret_cast<void**>(&h_rw[il]), N * c.top_k * sizeof(float)), "pinned", err))
@@ -550,6 +578,7 @@ struct Ling32Engine::StageCtx {
         const ExpertDesc* edesc = mt ? m.mtp.d_experts : m.d_experts;
         if (E.provider_ && !mt) E.provider_->set_route_buffers(rw, ye);   // the layer router weights and the pair rows of ye (the tiers read / rewrite them: --turbo-ssd)
         const uint8_t* const* slabs = mt ? m.mtp.d_slab_ptrs : (E.provider_ ? E.provider_->prepare(il, N, ridx, c.top_k, st) : m.d_slab_ptrs);
+        if (!pend.empty() && !mt && E.sink_) flush_predictions();   // prepare() has synchronized the stream: the predictions enqueued before this layer are on the host
         const int base = mt ? 0 : (il - c.first_k_dense) * c.n_exp;
         // CPU co-execution of cold misses (tiers): float activations and the plain kernels only
         const bool cpux = !mt && E.provider_ && E.provider_->cpu_pending();
@@ -596,30 +625,56 @@ struct Ling32Engine::StageCtx {
     void lookahead_at(int s, int N) {
         bool any = !la_targets[0][s].empty() || !la_targets[1][s].empty();
         if (!any) return;
+        if (la_dbg() & 4) return;
+        if (E.sink_ && !E.opt.lookahead_stats && !E.opt.capture && !E.sink_->wants_prediction(N)) return;   // nobody uses the predictions of this forward
+        if (E.sink_ && E.provider_ && !E.opt.lookahead_stats && !E.opt.capture && !(la_dbg() & 64)) {
+            // The tiers: the predictor runs on the compute stream, right where the residual is, and its result is handed to the store by the compute thread after the next
+            // layer router sync (flush_predictions).  No second stream, no snapshot copy, no events and no host callback: on the R9700 the second stream with its events cost
+            // 11 ms per decode token (a third of the step) although it did almost nothing.
+            for (int ki = 0; ki < 2; ++ki)
+                for (int il : la_targets[ki][s]) {
+                    const MoeLayer& M = m.layers[il].moe;
+                    gpu::rmsnorm(x, nullptr, 1e-6f, la_u, N, D, st);
+                    Act ac;
+                    if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, st); ac = {la_q8, true}; }
+                    else ac = {la_u, false};
+                    gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, st);
+                    gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, st);
+                    cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, st);
+                    pend.push_back({il, kLookaheadKs[ki], N, h_pred[ki][il]});
+                }
+            return;
+        }
+        const bool timed = la_time_on();
+        const auto lt0 = std::chrono::steady_clock::now();
         const int r = ring_next;
         ring_next = (ring_next + 1) % kRing;
-        if (snap_used[r]) cudaEventSynchronize(snap_done[r]);
-        cudaMemcpyAsync(snap[r], x, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToDevice, st);
-        cudaEventRecord(snap_ready[r], st);
-        cudaStreamWaitEvent(la, snap_ready[r], 0);
+        if (snap_used[r]) {
+            cudaEventSynchronize(snap_done[r]);
+            if (timed) g_la_sync_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lt0).count();
+        }
+        if (!(la_dbg() & 16)) cudaMemcpyAsync(snap[r], x, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        if (!(la_dbg() & 16)) cudaEventRecord(snap_ready[r], st);
+        if (!(la_dbg() & 16)) cudaStreamWaitEvent(la, snap_ready[r], 0);
         for (int ki = 0; ki < 2; ++ki)
             for (int il : la_targets[ki][s]) {
                 const MoeLayer& M = m.layers[il].moe;
-                gpu::rmsnorm(snap[r], nullptr, 1e-6f, la_u, N, D, la);
+                if (!(la_dbg() & 2)) gpu::rmsnorm(snap[r], nullptr, 1e-6f, la_u, N, D, la);
                 Act ac;
-                if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, la); ac = {la_q8, true}; }
+                if (la_dbg() & 2) ac = {la_u, false}; else if (E.opt.act_q8) { gpu::quant_q8(la_u, la_q8, N, D, false, la); ac = {la_q8, true}; }
                 else ac = {la_u, false};
-                gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, la);
-                gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, la);
-                cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, la);
+                if (!(la_dbg() & 2)) gpu::gemv_sk(M.look[ki].p, M.look[ki].code, M.look[ki].rows, M.look[ki].cols, ac.p, ac.q8, N, la_logits, c.n_exp, false, la);
+                if (!(la_dbg() & 2)) gpu::alflb_route(la_logits, M.look_bias[ki], M.gate_bias, c.n_exp, c.n_group, E.opt.lookahead_group_mask ? c.topk_group : c.n_group, kLookaheadTopN, c.routed_scale, false, d_pred[ki][il], nullptr, N, la);
+                if (!(la_dbg() & 32)) cudaMemcpyAsync(h_pred[ki][il], d_pred[ki][il], static_cast<size_t>(N) * kLookaheadTopN * sizeof(int), cudaMemcpyDeviceToHost, la);
                 pred_ok[ki][il] = 1;
-                if (E.sink_) {
+                if (E.sink_ && !(la_dbg() & 1)) {
                     cbs.push_back(std::unique_ptr<CbCtx>(new CbCtx{E.sink_, il, kLookaheadKs[ki], N, h_pred[ki][il]}));
                     cudaLaunchHostFunc(la, la_callback, cbs.back().get());
                 }
             }
         cudaEventRecord(snap_done[r], la);
         snap_used[r] = true;
+        if (timed) { g_la_cpu_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lt0).count(); ++g_la_calls; }
     }
 
     // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
@@ -802,6 +857,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     const auto t0 = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = true;
+    I.pend.clear();
     (void)cudaGetLastError();   // HIP has one sticky last-error for all calls: drop what an earlier handled failure (a refused attribute, a not-ready query) left, the checks below look at launches only
     I.set_pos(pos_);
     cudaMemcpyAsync(I.ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, I.st);
@@ -856,7 +912,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     if (e != cudaSuccess) { err = std::string("forward: ") + cudaGetErrorString(e); return false; }
     I.la_enabled = false;
     I.mm_embed_on = I.mm_mpos_on = false;
-    if (opt.lookahead) I.finish_lookahead(N);
+    if (opt.lookahead && !(la_dbg() & 8)) I.finish_lookahead(N);
     if (provider_) provider_->end_forward();
     pos_ += N;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1129,6 +1185,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     I.set_pos(pos_);
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = opt.lookahead;
+    I.pend.clear();
     const bool use_graph = opt.cuda_graph && !opt.lookahead && !provider_;
     bool done = false;
     if (use_graph) {
@@ -1154,7 +1211,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     if (!done) I.enqueue_cycle(N, Knext);
     const cudaError_t e = cudaStreamSynchronize(I.st);
     I.la_enabled = false;
-    if (opt.lookahead && e == cudaSuccess) I.finish_lookahead(N);
+    if (opt.lookahead && e == cudaSuccess && !(la_dbg() & 8)) I.finish_lookahead(N);
     if (provider_) provider_->end_forward();
     if (e != cudaSuccess) { err = std::string("spec_cycle: ") + cudaGetErrorString(e); return false; }
     const cudaError_t e2 = cudaGetLastError();
