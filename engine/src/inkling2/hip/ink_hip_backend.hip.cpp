@@ -9670,14 +9670,25 @@ private:
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
-                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && !is_fp8 && !is_swa && (c_.n_head == c_.n_kv * 3)) {
-                    k3_flash_gqa_splitkv_part_halo<3, 16><<<dim3(c_.n_kv, B, 16), 256, 0, stream_>>>(
-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
-                    k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
-                        sp_part, gatea, aout, B, c_.n_head);
+                static const bool gqa_swa_on = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_SWA", true);
+                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && !is_fp8 && (!is_swa || gqa_swa_on) && (c_.n_head == c_.n_kv * 3)) {
+                    if (is_swa) {
+                        k3_flash_gqa_splitkv_part_halo<3, 8><<<dim3(c_.n_kv, B, 8), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+                            sp_part, gatea, aout, B, c_.n_head);
+                    } else {
+                        k3_flash_gqa_splitkv_part_halo<3, 16><<<dim3(c_.n_kv, B, 16), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        k3_flash_splitkv_reduce<16><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+                            sp_part, gatea, aout, B, c_.n_head);
+                    }
                 } else {
                     if (is_fp8) {
                         k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
