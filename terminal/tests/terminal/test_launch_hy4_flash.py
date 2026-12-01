@@ -13,6 +13,9 @@ from strata_control import hy4_flash, models
 from tests.terminal.launch_support import Home, catalog
 from tests.terminal.test_models import gguf_fixture
 
+# what an engine build with the Hy4-Flash GGUF engine carries (hy4_flash.runtime_capabilities "gguf"): the fake engines below get it
+GGUF_ENGINE = b"\0HY4_FLASH_EXPERT_HOST mode=\0"
+
 
 def computer():
     return Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
@@ -44,7 +47,7 @@ def test_vision_requires_a_compiled_encoder_and_shard(tmp_path, monkeypatch):
     exe = tmp_path / "strata"
     shard = tmp_path / "mmproj-Hy4-flash-bf16.gguf"
     monkeypatch.setenv("STRATA_HY4_FLASH_VISION_SHARD", str(shard))
-    exe.write_bytes(b"HY4_FLASH_VISION encoded pictures")
+    exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_VISION encoded pictures")
     exe.chmod(0o755)
     def settings(vision):
         return S.LaunchSettings(family="hy4-flash", engine_path=str(exe), vision=vision)
@@ -83,9 +86,9 @@ def test_mmproj_discovery_and_override(tmp_path, monkeypatch):
 
 def test_kv_format_follows_the_engine_and_the_user(tmp_path):
     old = tmp_path / "old"
-    old.write_bytes(b"\0HY4_FLASH_GPU_SAMPLE enabled\0")
+    old.write_bytes(GGUF_ENGINE + b"\0HY4_FLASH_GPU_SAMPLE enabled\0")
     new = tmp_path / "new"
-    new.write_bytes(b"\0HY4_FLASH_KV_Q8 enabled\0")
+    new.write_bytes(GGUF_ENGINE + b"\0HY4_FLASH_KV_Q8 enabled\0")
     for exe in (old, new):
         exe.chmod(0o700)
     budgets = {}
@@ -109,7 +112,7 @@ def test_kv_format_follows_the_engine_and_the_user(tmp_path):
 def test_q8_pool_savings_with_192k_mtp_and_prefill_loans(tmp_path):
     exe = tmp_path / "build-4090" / "strata"
     exe.parent.mkdir()
-    exe.write_bytes(b"HY4_FLASH_KV_Q8 enabled\0prefill borrow: verify window drain failed\0STRATA_HY4_FLASH_PREFILL_LM_R")
+    exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_KV_Q8 enabled\0prefill borrow: verify window drain failed\0STRATA_HY4_FLASH_PREFILL_LM_R")
     exe.chmod(0o755)
     machine = computer()
     machine.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
@@ -153,7 +156,7 @@ def test_local_runner_writes_real_config_and_plan_is_read_only():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("fixture")
         exe = home.base / "strata"
-        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.write_text("#!/bin/sh\n# HY4_FLASH_EXPERT_HOST mode=\nexit 0\n")
         exe.chmod(0o700)
         s = S.LaunchSettings(name="hy4-flash-test", model_path=str(model), engine_path=str(exe),
                              pack_path=str(pack), context=8192, expert_vram=24, resident_experts=True)
@@ -222,7 +225,7 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
     draft = tmp_path / "draft.gguf"
     draft.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
     exe = tmp_path / "strata"
-    exe.write_bytes(b"--draft dfly requires F16 or Q8_0 KV / HY4_FLASH_KV_Q8 enabled / HY4_FLASH_WINDOW_SUPPLY initialized / HY4_FLASH_WINDOW_CPU enabled")
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV / HY4_FLASH_KV_Q8 enabled / HY4_FLASH_WINDOW_SUPPLY initialized / HY4_FLASH_WINDOW_CPU enabled")
     exe.chmod(0o755)
     s = S.LaunchSettings(family="hy4-flash", engine_path=str(exe), dfly_model=str(draft))
     plain = S.LaunchSettings(family="hy4-flash", engine_path=str(exe), mtp="off")
@@ -414,8 +417,8 @@ def test_runtime_capability_and_explicit_overrides(mtp, extra, model_ok, caps, e
 
 def test_feature_detection_does_not_execute_engine(tmp_path):
     exe = tmp_path / "engine"
-    exe.write_bytes(b"HY4_FLASH_GPU_SAMPLE enabled\0HY4_FLASH_WINDOW_SUPPLY initialized\0HY4_FLASH_WINDOW_CPU enabled\0HY4_FLASH_MTP_GRAPH captured\0")
-    assert hy4_flash.runtime_capabilities(str(exe)) == {"sample", "window", "draft", "window_cpu"}
+    exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_GPU_SAMPLE enabled\0HY4_FLASH_WINDOW_SUPPLY initialized\0HY4_FLASH_WINDOW_CPU enabled\0HY4_FLASH_MTP_GRAPH captured\0")
+    assert hy4_flash.runtime_capabilities(str(exe)) == {"sample", "window", "draft", "window_cpu", "gguf"}
     assert hy4_flash.runtime_capabilities(str(tmp_path / "missing")) == set()
 
 
@@ -430,7 +433,7 @@ def test_runner_default_config_matches_plan_and_keeps_overrides():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("fixture")
         exe = home.base / "strata"
-        exe.write_bytes(b"HY4_FLASH_GPU_SAMPLE enabled\0HY4_FLASH_WINDOW_SUPPLY initialized\0"
+        exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_GPU_SAMPLE enabled\0HY4_FLASH_WINDOW_SUPPLY initialized\0"
                         b"HY4_FLASH_MTP_GRAPH captured\0window conditional body capture failed\0")
         exe.chmod(0o700)
         s = S.LaunchSettings(name="hy4-flash-defaults", family="hy4-flash", model_path=str(model),
@@ -602,7 +605,7 @@ def test_automatic_pool_leaves_room_for_selected_chunk(free_gib, requested_chunk
 ])
 def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive, expected_pool, expected_borrow):
     exe = tmp_path / "strata"
-    exe.write_bytes(b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R" if capable else b"old engine")
+    exe.write_bytes(GGUF_ENGINE + (b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R" if capable else b"old engine"))
     exe.chmod(0o755)
     machine = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
         {"index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 4090", "vram_gb": 48, "usable": True}])
@@ -630,7 +633,7 @@ def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive,
 ])
 def test_4090_default_prefill_loans(tmp_path, free_mib, chunk, pool, borrow):
     exe = tmp_path / "strata"
-    exe.write_bytes(b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R")
+    exe.write_bytes(GGUF_ENGINE + b"prefill borrow: verify window drain failed STRATA_HY4_FLASH_PREFILL_LM_R")
     exe.chmod(0o755)
     machine = computer()
     machine.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
@@ -688,6 +691,41 @@ def test_any_cuda_card_mtp_enables_cpu_windows(name, vram_gb):
         hy4_flash.apply_runtime_defaults(cfg, s, c)
     assert s.draft_tokens == 3
     assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16" and cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+
+
+def _fake_engine(tmp_path, blob: bytes):
+    exe = tmp_path / "strata"
+    exe.write_bytes(blob)
+    exe.chmod(0o755)
+    return exe
+
+
+@pytest.mark.parametrize("blob", [b"\0HY4_FLASH_KV_Q8 enabled\0 an engine of another family or an NVIDIA build without Hy4-Flash GGUF",
+                                  b"STRATA_METAL_ARENA_GB (a Metal engine built without the Hy4-Flash GGUF option)"])
+def test_an_engine_without_the_hy4_gguf_engine_is_refused_with_a_clear_message(tmp_path, blob):
+    exe = _fake_engine(tmp_path, blob)
+    s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", engine_path=str(exe))
+    with pytest.raises(ValueError, match=r"no Hy4-Flash \(GGUF\) support.*NVIDIA \(CUDA\) engines only.*STRATA_BUILD_HY4_FLASH=ON"):
+        hy4_flash.defaults(s, computer())
+
+
+def test_an_engine_with_the_hy4_gguf_engine_is_accepted_and_both_markers_count(tmp_path):
+    for blob in (GGUF_ENGINE, b"hy4-flash requires a hy_v4_flash mmproj GGUF"):
+        exe = _fake_engine(tmp_path, blob)
+        assert "gguf" in hy4_flash.runtime_capabilities(str(exe))
+        with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+            hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model_path="model.gguf", engine_path=str(exe)), computer())
+
+
+def test_hy4_gguf_needs_an_nvidia_card_and_says_what_it_found(tmp_path):
+    exe = _fake_engine(tmp_path, GGUF_ENGINE)
+    amd = Computer(ram_gb=128, engine_vendor="amd", gpus=[{"index": 0, "vendor": "amd", "name": "Radeon RX 9070", "vram_gb": 16, "usable": True}])
+    s = S.LaunchSettings(family="hy4-flash", model_path="model.gguf", engine_path=str(exe))
+    with mock.patch.object(hy4_flash.sys, "platform", "linux"), pytest.raises(ValueError, match=r"NVIDIA GPUs only.*found: Radeon RX 9070"):
+        hy4_flash.defaults(s, amd)
+    none = Computer(ram_gb=64, engine_vendor="cpu", gpus=[])
+    with mock.patch.object(hy4_flash.sys, "platform", "linux"), pytest.raises(ValueError, match=r"no usable NVIDIA GPU\. "):
+        hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model_path="model.gguf", engine_path=str(exe)), none)
 
 
 def test_hy4_flash_uses_free_memory_without_changing_physical_gpu_identity():

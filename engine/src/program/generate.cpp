@@ -3771,8 +3771,9 @@ int main(int argc, char** argv) {
             std::printf(" qwen35moe");
 #endif
 #if defined(STRATA_HY4_FLASH_RUNS)
-            // Not STRATA_HAVE_HY4_FLASH: that path is compiled by default but still refuses to run, and this list
-            // is what setup and `strata launch` take as "a model of this family can be downloaded and served".
+            // Not STRATA_HAVE_HY4_FLASH: the NVIDIA (CUDA) builds with -DSTRATA_BUILD_HY4_FLASH=ON define STRATA_HY4_FLASH_RUNS
+            // (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what setup and `strata launch` take as
+            // "a model of this family can be downloaded and served".
             std::printf(" hy_v4_flash");
 #endif
             std::printf("\n");
@@ -3866,7 +3867,6 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
-#if defined(STRATA_HAVE_QWEN35) || defined(STRATA_HAVE_HY4_FLASH)
     // Dispatch models with dedicated engines before entering the Flash-Next path.
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
@@ -3884,10 +3884,16 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
+#else
+        if (family == strata::ModelFamily::Hy4Flash) {
+            std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
+                                 "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
+                                 "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
+            return 2;
+        }
 #endif
         break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
     }
-#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // #5162 / #5649 / #5718 / #6127: ROCm/TheRock dynamic queue assignment can colocate prompt H2D copy streams
     // onto the compute queue after a decode request (dropping prompt speed 10-25%, copy/kernel overlap -> 0.00 s)

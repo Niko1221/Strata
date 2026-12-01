@@ -35,12 +35,31 @@ def runtime_capabilities(exe: str) -> set[str]:
                 ("conditional", b"window conditional body capture failed"),
                 ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("kv_q8", b"HY4_FLASH_KV_Q8 enabled"),
+                # the engine's own text, present only in a build with the Hy4-Flash GGUF engine (CUDA: -DSTRATA_BUILD_HY4_FLASH=ON,
+                # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON); a build without it has neither string
+                ("gguf", b"HY4_FLASH_EXPERT_HOST mode="),
+                ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
                 ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
             ) if data.find(marker) >= 0}
     except (OSError, ValueError):
         return set()
+
+
+NO_GGUF_ENGINE = ("This Strata engine ({exe}) has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF is built into the NVIDIA (CUDA) engines only; "
+                  "the Metal, AMD (HIP), Intel (SYCL) and CPU-only engines do not include it. Use an NVIDIA CUDA engine, or pass --engine-path "
+                  "to a build made with -DSTRATA_BUILD_HY4_FLASH=ON.")
+NO_NVIDIA_GPU = ("Hy4-Flash (GGUF) runs on NVIDIA GPUs only in this release, and this computer has no usable NVIDIA GPU{found}. "
+                 "Pick another model, or use a computer with an NVIDIA card.")
+
+
+def require_gguf_engine(s, src) -> None:
+    """Refuse an engine build that does not carry the Hy4-Flash GGUF engine (the plan would otherwise promise a launch the engine cannot do).
+    No engine found: nothing is said here, the usual "needs a local engine build" text follows when one is wanted."""
+    exe = find_engine(s, src or Path(__file__).resolve().parents[1])
+    if exe is not None and "gguf" not in runtime_capabilities(str(exe)):
+        raise ValueError(NO_GGUF_ENGINE.format(exe=exe))
 
 
 def mtp_model_layout(path: str) -> tuple[bool, int]:
@@ -233,6 +252,7 @@ def defaults(s, computer, src: Path | None = None):
     """Resolve supported choices before a plan or a start; never silently discard a request."""
     if s.parallel not in (None, 1):
         raise ValueError("hy4-flash currently serves one inference request at a time; use --parallel 1 (HTTP requests can queue).")
+    require_gguf_engine(s, src)
     pictures = s.vision in ("on", "gpu")
     if s.vision not in (None, "off", "on", "gpu"):
         raise ValueError("hy4-flash pictures require the CUDA encoder; use --vision on or off.")
@@ -297,7 +317,8 @@ def defaults(s, computer, src: Path | None = None):
         _metal_defaults(s, src)
         return
     if not cards:
-        raise ValueError("hy4-flash requires a CUDA GPU and a local hy4-flash-enabled engine build.")
+        others = [str(g.get("name") or g.get("vendor") or "GPU") for g in computer.usable_gpus]
+        raise ValueError(NO_NVIDIA_GPU.format(found=" (found: " + ", ".join(others) + ")" if others else ""))
     if not s.gpus:
         s.gpus = [int(cards[0].get("index", 0))]
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)

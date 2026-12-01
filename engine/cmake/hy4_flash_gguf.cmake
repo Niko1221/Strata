@@ -45,7 +45,10 @@ target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)
-target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1)
+# HAVE: the family switch in generate.cpp calls the engine.  RUNS: `strata --families` lists hy_v4_flash, which is what setup, the
+# feed and `strata launch` read to decide that a Hy4-Flash GGUF may be offered with this engine.  This file is included only for the
+# CUDA (NVIDIA) builds with STRATA_BUILD_HY4_FLASH=ON, so only those engines say so; a build without it refuses a Hy4 file with a message.
+target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1 STRATA_HY4_FLASH_RUNS=1)
 add_executable(hy4_flash_verify_rows EXCLUDE_FROM_ALL ../tools/hy4_flash/verify_rows.cpp)
 target_link_libraries(hy4_flash_verify_rows PRIVATE strata_hy4_flash)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
