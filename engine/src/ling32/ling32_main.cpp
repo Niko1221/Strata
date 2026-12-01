@@ -164,7 +164,7 @@ struct RunOpts {
     bool fast_jobs = false;             // --fast-jobs: jobs mode with last-position logits only (speed and identity runs)
     std::string tier = "auto";
     double vram_budget_gib = 0, ram_budget_gib = 0, hw_vram_gib = 0, hw_ram_gib = 0;
-    bool turbo_ssd = false, prefetch = true, miss_stage = true, plan_table = false, plan_only = false;   // miss_stage: misses are DMA-copied into a card slot (measured 3x faster than reading them in place)
+    bool turbo_ssd = false, prefetch = true, miss_stage = true, miss_explicit = false, plan_table = false, plan_only = false;   // miss_stage: misses are DMA-copied into a card slot (measured 3x faster than reading them in place)
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
@@ -581,6 +581,7 @@ int cmd_run(const RunOpts& o) {
     TierPlan plan;
     RankTable rt;
     bool tiered = false;
+    bool igpu_zero_copy = false;   // Windows iGPU: the RAM tier and the ring are device-visible host memory of the same RAM: read in place unless --miss says otherwise
     {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
@@ -594,6 +595,7 @@ int cmd_run(const RunOpts& o) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         win_igpu = integrated;
 #endif
+        igpu_zero_copy = win_igpu && o.tier != "vram";
         uint64_t plan_vram = fr, plan_ram = host_ram_available(), win_ram_budget = 0;
         if (win_igpu && o.tier != "vram") {
             constexpr uint64_t kGiBu = 1ull << 30;
@@ -651,7 +653,7 @@ int cmd_run(const RunOpts& o) {
         StoreOptions so;
         so.device = o.device;
         so.max_tokens = o.chunk;
-        so.zero_copy = !o.miss_stage;
+        so.zero_copy = o.miss_explicit ? !o.miss_stage : (igpu_zero_copy ? true : !o.miss_stage);
         so.prefill_budget = o.prefill_budget;
         so.turbo = o.turbo_ssd && plan.mode == TierMode::C;
         so.turbo_threshold = o.turbo_threshold;
@@ -1404,7 +1406,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-width") o.prefetch_width = std::atoi(nx().c_str());
         else if (a == "--prefill-prefetch") o.prefill_budget = std::atoi(nx().c_str());
         else if (a == "--io-qd") o.io_qd = std::atoi(nx().c_str());
-        else if (a == "--miss") o.miss_stage = nx() != "zc";
+        else if (a == "--miss") { o.miss_stage = nx() != "zc"; o.miss_explicit = true; }
         else if (a == "--plan") { o.model = nx(); o.plan_only = true; }
         else if (a == "--plan-table") o.plan_table = true;
         else if (a == "--force-vram-ranks") o.force_vram_ranks = std::atoi(nx().c_str());
