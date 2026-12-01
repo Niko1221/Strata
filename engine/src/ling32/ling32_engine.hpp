@@ -76,6 +76,7 @@ public:
 
     void reset();                       // empty context: position 0, zero KDA state and conv history
     int pos() const { return pos_; }
+    int checkpoint_pos() const { return ckpt_pos_; }   // the position of the last checkpoint() (-1: none)
     // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
     // Pictures: the tokens of this call whose is_embed[t] != 0 take the host row embeds[t * D .. +D) instead of the embedding of their id (the placeholder), and, when mpos is given, their MLA

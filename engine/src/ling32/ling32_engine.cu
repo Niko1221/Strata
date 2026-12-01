@@ -1035,13 +1035,20 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     I.m_probe = 0;
     I.upd_hook = true;
     int last_n = 0;
-    for (int t0 = resume_from; t0 < n; t0 += chunk) {
-        const int nn = std::min(chunk, n - t0);
+    // a checkpoint of the KDA state 16 tokens before the prompt end: the next request of a chat is the re-rendered conversation, which usually diverges from the shown tokens in the last template tokens of
+    // this prompt, so it can still resume at the checkpoint (restore + spec_start(resume_from))
+    const int cp = n - resume_from > 24 ? n - 16 : -1;
+    for (int t0 = resume_from; t0 < n;) {
+        int nn = std::min(chunk, n - t0);
+        if (cp > t0 && t0 + nn > cp) nn = cp - t0;
+        if (t0 == cp) checkpoint();
         const bool last = t0 + nn >= n;
         I.mtp_next_tok = last ? -1 : prompt[t0 + nn];
         last_n = nn;
         if (!forward(prompt + t0, nn, last ? 1 : 0, nullptr, err)) { I.upd_hook = false; return false; }
+        t0 += nn;
     }
+    if (cp < 0 && resume_from == 0) ckpt_pos_ = -1;   // a resumed short suffix keeps the older checkpoint (still a prefix of this conversation)
     I.upd_hook = false;
     I.mtp_next_tok = -1;
     gpu::topk_rows(I.logits, 1, c.V, c.V, I.Kt, I.tv, I.ti, I.st);
