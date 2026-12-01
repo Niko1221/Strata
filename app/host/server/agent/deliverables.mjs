@@ -197,9 +197,9 @@ const KIND_OF = name => {
   if (name === 'pwsh' || name === 'bash') return 'command';
   if (name === 'read' || name === 'read_image') return 'read';
   if (name === 'write' || name === 'edit') return 'edit';
-  if (name === 'glob' || name === 'grep') return 'search';
+  if (name === 'glob' || name === 'grep' || name === 'mcp__strata-memory__workspace_search') return 'search';
   if (name === 'web_fetch' || name === 'web_search') return 'web';
-  if (String(name).startsWith('mcp__browser__')) return 'browser';
+  if (String(name).startsWith('mcp__browser__') || String(name).startsWith('mcp__strata-visual-browser__')) return 'browser';
   if (name === 'subagent') return 'helper';
   return 'other';
 };
@@ -227,6 +227,7 @@ export class ActivityGroups {
   /** A tool card frame (every state change). Counted once, when it is done or has failed. */
   card(tool, deliverable = null) {
     if (!tool || !['done', 'error', 'denied'].includes(tool.state)) return;
+    if (tool.name === 'todo_write') return;
     if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
     this.seen.add(tool.id);
     if (tool.state === 'denied') return;

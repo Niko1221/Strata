@@ -21,5 +21,16 @@
  "cm16": "Escolha um ficheiro de modelo de texto completo (.strata ou .gguf).",
  "cm17": "Remover este modelo do Strata?",
  "cm18": "Manter o modelo",
- "cm19": "Só a entrada no Strata é removida. Os seus ficheiros .strata ou .gguf ficam onde estão e não são alterados."
+ "cm19": "Só a entrada no Strata é removida. Os seus ficheiros .strata ou .gguf ficam onde estão e não são alterados.",
+ "stg01": "Etapa {0} de {1}",
+ "stg02": "{0} etapas concluídas",
+ "stg03": "Inspecionar espaço de trabalho e contexto",
+ "stg04": "Escrever e atualizar arquivos",
+ "stg05": "Verificar no navegador e na pré-visualização",
+ "stg06": "Executar comandos e verificações",
+ "stg07": "Consultar referências",
+ "stg08": "Executar ferramentas do projeto",
+ "stg09": "Sem atividade há {0}s",
+ "stg10": "Lendo o contexto…",
+ "stg11": "Gerando o próximo passo…"
 }

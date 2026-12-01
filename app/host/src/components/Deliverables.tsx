@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { tr } from '../lib/i18n';
+import { currentLanguage, tr } from '../lib/i18n';
 import { deliveryFolder, dirOf, fileAction, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
+import { browserTabId, useBrowserView } from '../lib/browser-view';
 import { draftSize, groupFromDraft } from '../lib/draft-view';
 import type { ToolDraft } from '../lib/types';
 import { pushToast } from '../lib/store';
@@ -110,22 +111,82 @@ export function SkillsUsed({ skills }: { skills: { name: string; description: st
   </div>;
 }
 
-/** A run of tool use between two pieces of text, as one quiet line: "Ran 2 commands, read monitor.png", with a thumbnail when it touched a picture. */
+function polishEnglishActivity(text: string): string {
+  if (currentLanguage() !== 'en' || !text) return text;
+  return text
+    .replace(/\bSearched a search\b/g, 'Searched files')
+    .replace(/\bsearched a search\b/g, 'searched files')
+    .replace(/\bSearched (\d+) searches\b/g, 'Searched $1 patterns')
+    .replace(/\bsearched (\d+) searches\b/g, 'searched $1 patterns')
+    .replace(/\bUsed the browser for a browser step\b/g, 'Checked in browser')
+    .replace(/\bused the browser for a browser step\b/g, 'checked in browser')
+    .replace(/\bUsed the browser for (\d+) browser steps\b/g, 'Checked in browser ($1 steps)')
+    .replace(/\bused the browser for (\d+) browser steps\b/g, 'checked in browser ($1 steps)');
+}
+
+/** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
+export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+  if (!files.length) return null;
+  const recent = [...files].sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  return (
+    <div className="working-files" role="region" aria-label={tr("Files")}>
+      {recent.map(f => (
+        <button
+          key={f.path}
+          type="button"
+          className="working-file"
+          title={f.path}
+          onClick={() => void showOf(f, sessionId, onPreview, f.kind)}
+        >
+          <span className="working-file__type">{fileTypeLabel(f)}</span>
+          <strong className="working-file__name">{f.name}</strong>
+          <span className="working-file__size">{fileSize(f.size)}</span>
+          {f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}
+          {f.kind !== 'other' ? <span className="working-file__cta"><Icon name="panel" size={12}/>{tr("Preview")}</span> : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A run of tool use between two pieces of text, as one quiet line: "Ran 2 commands, read monitor.png", with a thumbnail when it touched a picture or browser. */
 export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityGroup; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [open, setOpen] = useState(false);
   const picture = group.files.find(f => f.kind === 'image');
+  const isBrowserGroup = /\bbrowser\b/i.test(group.line);
+  const browserView = useBrowserView(isBrowserGroup && sessionId ? sessionId : undefined);
+  const browserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
   // The host's sentence may end with the numbers ("… +225 −0"): they are drawn as figures instead.
-  const sentence = groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, ''));
+  const sentence = polishEnglishActivity(groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')));
   // While the run is open this is the live step: the host's own words for it when it sends them, else the line it already had.
   const live = !group.closed;
-  return <><div className="act" data-open={open || undefined} data-live={live || undefined}>
-    <button type="button" className="act__line" aria-expanded={open} disabled={!group.files.length} onClick={() => setOpen(v => !v)}>
-      <span>{live && group.live?.label ? group.live.label : sentence}</span>{live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}{group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
-      {group.files.length ? <Icon name="chevron" size={14} className="act__chev"/> : null}
+  const singleFile = !live && group.files.length === 1 ? group.files[0] : null;
+  return <><div className="act" data-open={(open && !singleFile) || undefined} data-live={live || undefined}>
+    <button
+      type="button"
+      className="act__line"
+      aria-expanded={singleFile ? undefined : open}
+      disabled={!group.files.length}
+      onClick={() => {
+        if (singleFile) void showOf(singleFile, sessionId, onPreview, singleFile.kind);
+        else setOpen(v => !v);
+      }}
+    >
+      <span>{live && group.live?.label ? group.live.label : sentence}</span>
+      {singleFile ? (
+        <span className="act__single-file" title={singleFile.path}>
+          <Icon name="file" size={13}/>
+          <span className="act__fname">{singleFile.name}</span>
+        </span>
+      ) : null}
+      {live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}
+      {group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
+      {group.files.length > 1 || (live && group.files.length > 0) ? <Icon name="chevron" size={14} className="act__chev"/> : null}
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
     </button>
     {picture ? <img className="act__thumb" src={rawUrlOf(sessionId, picture.path)} alt="" loading="lazy" onClick={() => void showOf(picture, sessionId, onPreview)}/> : null}
-    {open ? <ul className="act__files">{group.files.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
+    {!picture && browserFrame ? <img className="act__thumb" src={browserFrame} alt="" loading="lazy" onClick={() => onPreview({ id: browserTabId(sessionId), kind: 'image', title: browserView?.title || tr('Live Browser'), url: browserFrame, at: Date.now() })}/> : null}
+    {open && !singleFile ? <ul className="act__files">{group.files.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
   </div>
     {live && group.live?.output ? <p className="act__output" title={group.live.output}>{group.live.output}</p> : null}
     {live && group.live?.tail !== undefined ? <div className="act__tail" aria-hidden="true">{group.live.tail.split('\n').filter(Boolean).map((line, i) => <span key={i}>{line}</span>)}</div> : null}

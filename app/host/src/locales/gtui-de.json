@@ -21,5 +21,16 @@
  "cm16": "Wählen Sie eine vollständige Textmodell-Datei (.strata oder .gguf).",
  "cm17": "Dieses Modell aus Strata entfernen?",
  "cm18": "Modell behalten",
- "cm19": "Es wird nur der Eintrag in Strata entfernt. Ihre .strata- oder .gguf-Dateien bleiben, wo sie sind, und werden nicht verändert."
+ "cm19": "Es wird nur der Eintrag in Strata entfernt. Ihre .strata- oder .gguf-Dateien bleiben, wo sie sind, und werden nicht verändert.",
+ "stg01": "Phase {0} von {1}",
+ "stg02": "{0} Phasen abgeschlossen",
+ "stg03": "Arbeitsbereich und Kontext prüfen",
+ "stg04": "Dateien schreiben und aktualisieren",
+ "stg05": "Im Browser und in der Vorschau prüfen",
+ "stg06": "Befehle und Prüfungen ausführen",
+ "stg07": "Referenzen nachschlagen",
+ "stg08": "Projektwerkzeuge ausführen",
+ "stg09": "Keine Aktivität seit {0}s",
+ "stg10": "Kontext wird gelesen…",
+ "stg11": "Nächster Schritt wird erstellt…"
 }

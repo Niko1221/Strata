@@ -21,5 +21,16 @@
  "cm16": "Choose a complete text model file (.strata or .gguf).",
  "cm17": "Remove this model from Strata?",
  "cm18": "Keep model",
- "cm19": "Only the entry in Strata is removed. Your .strata or .gguf files stay where they are and are not changed."
+ "cm19": "Only the entry in Strata is removed. Your .strata or .gguf files stay where they are and are not changed.",
+ "stg01": "Stage {0} of {1}",
+ "stg02": "Completed {0} stages",
+ "stg03": "Inspect workspace & context",
+ "stg04": "Write & update files",
+ "stg05": "Verify in browser & preview",
+ "stg06": "Run commands & checks",
+ "stg07": "Look up references",
+ "stg08": "Run project tools",
+ "stg09": "No activity for {0}s",
+ "stg10": "Reading context…",
+ "stg11": "Generating next step…"
 }
