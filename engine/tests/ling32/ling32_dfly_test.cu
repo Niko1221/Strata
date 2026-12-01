@@ -100,7 +100,8 @@ void test_probs() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::printf("usage: ling32_dfly_test FILE.strata OUTDIR [ctx_rows] [cut]\n"); return 2; }
+    if (argc >= 2 && std::string(argv[1]) == "gemv") { std::string rep; const int f = dfly_gemv_selftest(rep); std::printf("%s%s (%d failures)\n", rep.c_str(), f ? "FAIL" : "PASS", f); return f ? 1 : 0; }
+    if (argc < 3) { std::printf("usage: ling32_dfly_test FILE.strata OUTDIR [ctx_rows] [cut] | gemv\n"); return 2; }
     test_topk();
     test_probs();
     Ling32File f;

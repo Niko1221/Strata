@@ -97,6 +97,9 @@ void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, i
 
 namespace strata::ling32 {
 
+// random-matrix test of the N = 4..8 GEMV kernels (r4 / weight-streaming) against the row-per-warp reference; returns the failure count, the report has one line per case
+int dfly_gemv_selftest(std::string& report);
+
 class DflyDrafter {
 public:
     ~DflyDrafter() { destroy(); }
