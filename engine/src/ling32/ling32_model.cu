@@ -689,6 +689,12 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     experts.resize(dir.size());
     for (size_t i = 0; i < dir.size(); ++i)
         experts[i] = {dir[i].body_offset, dir[i].gu_code_id, dir[i].dn_code_id, static_cast<int>(dir[i].dn_offset), static_cast<int>(dir[i].body_bytes)};
+    {
+        int mx = 4;
+        for (size_t i = 0; i < dir.size(); ++i) mx = std::max(mx, std::max<int>(dir[i].gu_code_id, dir[i].dn_code_id));
+        gpu::set_moe_max_code(mx);
+        std::fprintf(stderr, "ling32: routed experts use S_K codes up to S%d_K\n", mx);
+    }
     if (!f.load_rank_map(rank_to_eid, eid_to_rank, err)) {  // the rank map is Section 2 (optional for Mode A)
         rank_to_eid.clear();
         eid_to_rank.clear();

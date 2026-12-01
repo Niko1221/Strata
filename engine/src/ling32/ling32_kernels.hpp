@@ -167,6 +167,7 @@ struct MoeTcWork {
 };
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp);
 void moe_tc_free(MoeTcWork& w);
+void set_moe_max_code(int code);   // the largest S_K code among the routed experts (4, 5, 6 or 8): sizes the shared memory of the grouped-expert tiles
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s);
 void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s);
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s);

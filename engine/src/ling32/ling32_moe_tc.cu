@@ -29,8 +29,12 @@ constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2 + 1
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
 // CUDA: tiles of TN pairs of one expert (16, 32 or 64): the decode of a weight tile is amortised over more tokens; the tile width follows the pairs per expert of the batch.
 // The staging area also holds the epilogue tile [TN][kCl] floats: S4 stages give 2 * 8576 B, so TN = 64 needs the S8-sized area (always allocated).
+// shared memory of a tile: two weight stages of the LARGEST code the model's routed experts use (g_moe_max_code, 8 until the model says otherwise: Stage<4..8>), the fp16 weight tile and two activation terms (hi, lo; the 3-term mode a third);
+// the epilogue tile [TN][kCl] floats reuses the beginning of it.  With codes up to 6 a TN = 16 / 32 tile needs ~40 / 44 KiB, so two blocks share an SM.
+static std::atomic<int> g_moe_max_code{8};
+static size_t moe_stage_bytes(int code) { return code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
-constexpr size_t moe_smem_bytes() { return std::max<size_t>(2 * Stage<8>::kBytes, static_cast<size_t>(TN) * kCl * 4) + (kTm + 3 * TN) * kLd * 2 + TN * 4; }
+static size_t moe_smem_bytes(int code, int mode) { return 2 * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
@@ -275,6 +279,8 @@ void moe_tc_free(MoeTcWork& w) {
     w = MoeTcWork{};
 }
 
+void set_moe_max_code(int code) { g_moe_max_code.store(code < 4 ? 4 : code > 8 ? 8 : code); }
+
 void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
     moe_route_kernel<<<1, 1024, 0, s>>>(idx, P, w.n_exp, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, tn_for(P, w.n_exp));
 }
@@ -299,13 +305,14 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     int dev = 0;
     cudaGetDevice(&dev);
     const int tn = tn_for(P, w.n_exp), ti = tn == 64 ? 2 : tn == 32 ? 1 : 0;
-    auto go = [&](auto kern, size_t smem) {
-        if (!(attr_done[ti].load() & (1u << dev))) { set_dyn_smem(kern, smem, 0, "moe_tc_kernel"); attr_done[ti].fetch_or(1u << dev); }
+    const int mc = g_moe_max_code.load();
+    auto go = [&](auto kern, size_t smem, size_t smem_max) {
+        if (!(attr_done[ti].load() & (1u << dev))) { set_dyn_smem(kern, smem_max, 0, "moe_tc_kernel"); attr_done[ti].fetch_or(1u << dev); }
         kern<<<dim3((rows + kTm - 1) / kTm, tiles_for(w, P)), 128, smem, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out);
     };
-    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64>, moe_smem_bytes<64>());
-    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32>, moe_smem_bytes<32>());
-    else go(moe_tc_kernel<DN, MODE, 16>, moe_smem_bytes<16>());
+    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64>, moe_smem_bytes<64>(mc, MODE), moe_smem_bytes<64>(8, MODE));
+    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32>, moe_smem_bytes<32>(mc, MODE), moe_smem_bytes<32>(8, MODE));
+    else go(moe_tc_kernel<DN, MODE, 16>, moe_smem_bytes<16>(mc, MODE), moe_smem_bytes<16>(8, MODE));
 #endif
 }
 
