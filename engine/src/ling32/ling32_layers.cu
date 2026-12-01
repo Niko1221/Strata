@@ -572,6 +572,9 @@ template <int HD, int CH>
 __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restrict__ S, const float* __restrict__ vc, const float* __restrict__ g_raw, int gs, const float* __restrict__ o_norm, float eps,
                                                                 float* __restrict__ out, int N, int H, const float* __restrict__ scr) {
     static_assert(CH % 4 == 0 && HD % 8 == 0, "float4 tiles");
+    // The two spots where a product pair meets a sum are written with explicit operations, so that the result does not depend on the compiler's contraction choice (two toolchains,
+    // AMD clang 23 and 24, fused them differently and moved the long_4k golden KL from 1e-5 to 3e-4): U = fma(bt, x, -(bt sub)), and the first term of the state update fma(k0, U0, e s).
+    // These are the choices that reproduce kda_chunk_seq_kernel bit for bit on both toolchains (nine variants were compared, fm3 of them).
     constexpr int LD = HD + 4, NW = HD / 32, HH = HD / 2;
     const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
     extern __shared__ __align__(16) float dyn[];
@@ -686,7 +689,8 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
                     for (int i = 0; i < t; ++i) sub += A_s[t * CH + i] * U[i];
                     const float bt = b_s[t];
-                    U[t] = bt * (vc_s[t * LD + v] - accd[t]) - bt * sub;
+                    const float xx = vc_s[t * LD + v] - accd[t];
+                    U[t] = __fmaf_rn(bt, xx, -__fmul_rn(bt, sub));
                 }
                 Ush[t * HD + v] = U[t];
             }
@@ -726,15 +730,21 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
             for (int j = 0; j < HH; j += 4) {
                 const int d0 = hf * HH + j;
                 const float4 eg = *reinterpret_cast<const float4*>(&eGl[d0]);
-                float a0 = eg.x * s[j], a1 = eg.y * s[j + 1], a2 = eg.z * s[j + 2], a3 = eg.w * s[j + 3];
+                float a0, a1, a2, a3;
+                {   // the first term of the sum (row 0 of the chunk; c >= 1 always): e s and k0 U0 meet
+                    const float4 k0 = *reinterpret_cast<const float4*>(&k_s[d0]);
+                    const float u0 = Uv[0];
+                    a0 = __fmaf_rn(k0.x, u0, __fmul_rn(eg.x, s[j])); a1 = __fmaf_rn(k0.y, u0, __fmul_rn(eg.y, s[j + 1]));
+                    a2 = __fmaf_rn(k0.z, u0, __fmul_rn(eg.z, s[j + 2])); a3 = __fmaf_rn(k0.w, u0, __fmul_rn(eg.w, s[j + 3]));
+                }
 #pragma unroll
-                for (int i = 0; i < CH; ++i)
+                for (int i = 1; i < CH; ++i)
                     if (i < c) {
                         const float4 kk = *reinterpret_cast<const float4*>(&k_s[i * LD + d0]);
-                        a0 += kk.x * Uv[i];
-                        a1 += kk.y * Uv[i];
-                        a2 += kk.z * Uv[i];
-                        a3 += kk.w * Uv[i];
+                        a0 = __fmaf_rn(kk.x, Uv[i], a0);
+                        a1 = __fmaf_rn(kk.y, Uv[i], a1);
+                        a2 = __fmaf_rn(kk.z, Uv[i], a2);
+                        a3 = __fmaf_rn(kk.w, Uv[i], a3);
                     }
                 s[j] = a0; s[j + 1] = a1; s[j + 2] = a2; s[j + 3] = a3;
                 asm volatile("" ::: "memory");
