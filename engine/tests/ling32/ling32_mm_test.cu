@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(dpos0, &zero, 4, cudaMemcpyHostToDevice);
         auto run = [&](const int* mp, const int* rd, std::vector<float>& q_out, std::vector<float>& cache_out) {
             cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice);
-            gpu::mla_prep(dq, dckv, W, dln, dcache, dpos0, N, H, NOPE, R, KV, theta, 1e-6f, true, false, 0, mp, rd);
+            gpu::mla_prep(dq, dckv, W, dln, dcache, dpos0, N, H, NOPE, R, KV, theta, 1e-6f, LatentFmt::F32, N, 0, 0, false, 0, mp, rd);
             cudaDeviceSynchronize();
             q_out.resize(hq.size());
             cache_out.resize(size_t(N) * W);
