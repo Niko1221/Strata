@@ -256,7 +256,7 @@ def _cached_shape_offers(last: dict, base: Path) -> dict:
         have = shape_engine.newest_version(shape, base)
         if not have or have != row.get("installed") or _version_key(str(row["version"])) <= _version_key(have):
             continue
-        out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have}
+        out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
     return out
 
 

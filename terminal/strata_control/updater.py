@@ -855,7 +855,7 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
-        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"]}
+        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"], "bytes": row.get("download_bytes") or 0}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
@@ -1900,9 +1900,12 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             ctx.say("verify", "Unpacking the engine file", component="engine")
             extract(archive, folder, fmt, total)
             try:
-                component = ec.read_manifest(folder)
+                component = ec.read_manifest_any(folder)          # the Strata engine, or the engine of a model shape (Inkling-2-Mini's strata-inkling)
             except ec.ComponentProblem as exc:
                 raise UpdateError(f"this file is not a Strata engine package: {exc}", 5) from None
+            if component.shape:                                   # 0.2.25: an engine file of a model shape is installed beside the Strata engine, which is not touched
+                from strata_control import shape_engine
+                return shape_engine.install_staged(ctx, component, folder, archive, fmt, total)
             ctx.say("verify", "Checking the package signature and every file", component="engine")
             outer = ec._verifier
             signing.install_component_verifier(ctx.trusted)

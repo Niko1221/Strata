@@ -309,6 +309,74 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     return row
 
 
+def title_of(shape: str) -> str | None:
+    """The title a person reads for the engine of `shape` when no feed is at hand (an engine file): Inkling-2-Mini's; None for the others (their geometry's name is shown)."""
+    if shape == INKLING_SHAPE:
+        from strata_control import inkling_family
+        return inkling_family.TITLE
+    return None
+
+
+def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: Path, fmt: str, total: int) -> dict:
+    """`strata components install-file` for the engine of a model shape (0.2.25; it used to answer "engine-component.json is not an engine component (id 'strata-inkling')"):
+    the unpacked package in `folder` is checked as the feed's packages are (the feed key's signature on the manifest, every file's hash, the shape named in the manifest, a fit for
+    this PC), put NEXT TO the older ones, test-started and only then kept. The Strata engine is not touched, and the file the person chose stays where it is. Same result row as
+    ``update_one`` (status installed / updated / current)."""
+    from strata_control import feed as feedmod, longpath, signing, transfer, updater
+    shape = component.shape
+    comp = component_id(shape)
+    name = shown(shape, title_of(shape))
+    ctx.say("verify", "Checking the package signature and every file", component=comp)
+    outer = ec._verifier
+    signing.install_component_verifier(ctx.trusted)
+    try:
+        ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
+        ec.verify(component, full=True)
+    except ec.ComponentProblem as exc:
+        raise updater.UpdateError(f"this file did not pass the security check, so it was not used ({exc})", 5) from None
+    finally:
+        ec.register_signature_verifier(outer)
+    pkg = feedmod.EnginePackage(
+        version=component.version, platform=component.platform, backend=component.backend, variant=component.variant or "", archs=tuple(component.archs),
+        min_driver=dict(component.min_driver or {}), min_runtime=component.min_runtime, build_id=component.build_id, url="", format=fmt, size=archive.stat().st_size,
+        sha256=transfer.sha256_file(archive), manifest_sha256=transfer.sha256_file(folder / ec.MANIFEST), installed_bytes=total, shape=shape)
+    why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
+    if why:
+        raise updater.UpdateError("this file is not an engine for this PC: " + "; ".join(why), 5)
+    have = newest_version(shape, ctx.components)
+    result = {"component": comp, "shape": shape, "title": name, "status": "installed" if not have else "updated", "changed": False, "installed_before": have, "source": "file"}
+    if have and feedmod.version_key(have) >= feedmod.version_key(pkg.version) and not ctx.force:
+        result.update(status="current", note=f"The engine for {name} {have} is already installed and is not older than this file ({pkg.version}); nothing was changed.")
+        return result
+    place = root(shape, ctx.components)
+    target = ec.engine_dir(place) / updater.folder_name(pkg)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(longpath.long_path(target), ignore_errors=True)
+    updater._move_dir(folder, target)
+    if os.name != "nt":
+        (target / exe_name(shape)).chmod(0o755)
+    ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
+    ok, why_not = _test_start(target / exe_name(shape), shape=shape)
+    if not ok:
+        shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
+        refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why_not), 6)
+        refused.refused_why = why_not
+        raise refused
+    removed = _prune(place, shape, target.name)
+    result.update(changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
+                  note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+                        else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
+    try:
+        serving = bool(ctx.serving())                      # a model that is serving keeps the old engine until it is started again
+    except Exception:                                      # noqa: BLE001 - not knowing is not a reason to fail the install
+        serving = False
+    if serving:
+        result["restart_needed"] = True
+        result["note"] += " " + WORDS["restart"]
+    return result
+
+
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
     """Bring the engine of `shape` up to the feed's: fetch the newest package that fits this PC (resumable download, archive SHA-256, the manifest hash the signed feed names,
     the package signature, every file's hash, the shape named in the manifest), put it NEXT TO the older ones, start it once (`--version`) and only then keep it. The Strata engine is

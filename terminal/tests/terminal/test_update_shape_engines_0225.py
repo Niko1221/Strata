@@ -20,7 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 from strata_cli import update_cmd  # noqa: E402
 from strata_control import engine_component as ec, engine_update, shape_engine, signing, updater  # noqa: E402
-from tests.terminal.test_shape_engine import SHAPE, Base, model_entry  # noqa: E402
+from tests.terminal import update_fixture as fx  # noqa: E402
+from tests.terminal.test_shape_engine import SHAPE, Base, model_entry, tree as tree_of  # noqa: E402
 
 
 class Case(Base):
@@ -122,6 +123,7 @@ class Notice(Case):
         updater.check(self.ctx())
         offers = ec.cached_offers(self.comp)
         self.assertEqual(offers["shapes"][SHAPE]["version"], "0.1.60")
+        self.assertGreater(offers["shapes"][SHAPE]["bytes"], 0, "the size is kept for the Save screen's Download line")
         found = engine_update.notice(self.comp)
         self.assertIsNotNone(found)
         self.assertIn("0.1.60", found["line"])
@@ -165,6 +167,75 @@ class Bar(Case):
         self.publish("0.1.59")
         with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
             self.assertIsNotNone(self.ensure())
+
+
+class InstallFile(Case):
+    """PLAN-0224 item 30 (LIVE-TEST-0171): `strata components install-file` refused the engine of a model shape ("engine-component.json is not an engine component (id 'strata-inkling')"),
+    so an Inkling engine could not be put in place from a file (the offline path)."""
+
+    def archive(self, version="0.1.59", key=None):
+        self.publish(version, sequence=3, key=key)
+        found = sorted((self.release / "shapes").glob("*.tar.gz")) + sorted((self.release / "shapes").glob("*.zip"))
+        self.assertTrue(found, list((self.release / "shapes").iterdir()))
+        return found[-1]
+
+    def test_the_file_is_installed_beside_the_strata_engine_and_started_once(self):
+        archive = self.archive()
+        shutil.rmtree(self.comp / "shapes", ignore_errors=True)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")) as started:
+            out = updater.install_engine_file(self.ctx(), archive)
+        self.assertTrue(started.called)
+        self.assertEqual((out["status"], out["changed"], out["shape"], out["installed_after"]), ("installed", True, SHAPE, "0.1.59"), out)
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp), "0.1.59")
+        self.assertEqual(self.strata_before, tree_of(self.comp / "engine"), "the Strata engine's files must not change")
+        self.assertTrue(archive.is_file(), "the file the person chose stays where it is")
+        self.assertIn("0.1.59", out["note"])
+
+    def test_a_second_install_of_the_same_file_changes_nothing(self):
+        archive = self.archive()
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            updater.install_engine_file(self.ctx(), archive)
+            again = updater.install_engine_file(self.ctx(), archive)
+        self.assertEqual((again["status"], again["changed"]), ("current", False))
+
+    def test_a_newer_file_goes_next_to_the_older_engine(self):
+        old = self.archive("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            updater.install_engine_file(self.ctx(), old)
+            new = self.archive("0.1.60")
+            out = updater.install_engine_file(self.ctx(), new)
+        self.assertEqual((out["status"], out["installed_before"], out["installed_after"]), ("updated", "0.1.59", "0.1.60"))
+        self.assertEqual(self.folders(), ["0.1.59", "0.1.60"])
+
+    def test_a_file_signed_by_another_key_is_refused_and_nothing_is_installed(self):
+        other = fx.make_key()
+        archive = self.archive(key=other)
+        shutil.rmtree(self.comp / "shapes", ignore_errors=True)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            with self.assertRaises(updater.UpdateError) as raised:
+                updater.install_engine_file(self.ctx(), archive)
+        self.assertEqual(raised.exception.exit_code, 5)
+        self.assertEqual(shape_engine.installed_shapes(self.comp), [])
+
+    def test_an_engine_that_does_not_start_is_removed(self):
+        archive = self.archive()
+        shutil.rmtree(self.comp / "shapes", ignore_errors=True)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(False, "it did not answer")):
+            with self.assertRaises(updater.UpdateError):
+                updater.install_engine_file(self.ctx(), archive)
+        self.assertEqual(shape_engine.installed_shapes(self.comp), [])
+
+    def test_the_command_says_it_in_a_line(self):
+        archive = self.archive()
+        import io
+        from contextlib import redirect_stdout
+        from strata_cli.cli import main
+        out = io.StringIO()
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch.object(updater, "detect_hardware", return_value=dict(self.hw)), \
+                mock.patch.object(updater, "serving_now", return_value=[]), redirect_stdout(out):
+            code = main(["components", "install-file", str(archive), "--components-dir", str(self.comp)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("0.1.59", out.getvalue())
 
 
 class AfterTheUpdate(Case):

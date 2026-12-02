@@ -2083,6 +2083,12 @@ class SaveScreen(Base):
                 from strata_control import drafting
                 size += f" (packed to {float(p.get('disk_gb') or (drafting.PACK_BYTES + drafting.CONVERTED_BYTES) / 1e9):.1f} GB on disk)"
             out.append(f"{p['label'].removeprefix('the ')} {size}" if short else f"{p['label']}, {size}")
+        update = plan.get("engine_update")
+        if update:                                                      # the newer engine of this model's shape, fetched at the launch's Engine step
+            egb = float(update.get("gb") or 0)
+            esize = f"{egb:.2f} GB" if 0 < egb < 1 else f"{egb:.1f} GB" if egb else ""
+            out.append((f"engine update {update['version']}" + (f" {esize}" if esize else "")) if short else
+                       (f"the engine update {update['version']}" + (f", {esize}" if esize else "")))
         return out or ["nothing: everything is on this computer"]
 
     #: S6: what to do for each thing that cannot be downloaded while the computer is offline (plain words, one short line each)
