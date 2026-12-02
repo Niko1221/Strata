@@ -37,6 +37,16 @@ def run(cmd: list[str], vcvars: str | None, cwd: Path | None = None, env: dict |
         subprocess.run(cmd, check=True, cwd=cwd, env=env)
 
 
+def vc_redist_dirs(vcvars: str) -> list[str]:
+    """The folder of the Visual C++ runtime DLLs (msvcp140, vcruntime140, vcruntime140_1) that goes with the Visual Studio of `vcvars`: <VS>/VC/Redist/MSVC/<newest>/x64/Microsoft.VC14x.CRT.
+    The engine imports them and a clean PC may not have them, so they travel in the package (package_engine.py bundles what the program imports from --search and writes the notice)."""
+    if not vcvars:
+        return []
+    vc = Path(vcvars).resolve().parents[2]                     # .../VC/Auxiliary/Build/vcvars64.bat -> .../VC
+    found = sorted((vc / "Redist" / "MSVC").glob("*/x64/Microsoft.VC*.CRT"))
+    return [str(found[-1])] if found else []
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", required=True, help="the package version (the feed's engine version), for example 0.2.25")
@@ -104,6 +114,8 @@ def main(argv=None) -> int:
         print("build_windows.py:", first[0])
         out.mkdir(parents=True, exist_ok=True)
         search = ["--search", str(Path(a.rocm) / "bin")] if a.backend == "hip" else ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
+        for d in vc_redist_dirs(a.vcvars):
+            search += ["--search", d]
         cmd = [a.python, str(PACK / "package_engine.py"), "--src", str(stage), "--backend", a.backend, "--version", a.version, "--out", str(out), *arch_args, *driver_args,
                *(["--variant", variant] if variant else []), "--platform", "windows-x86_64", "--build-id", build_id, "--shape", "ling32", "--entrypoint", "strata-ling32.exe",
                "--include", "licenses/*", *search]
