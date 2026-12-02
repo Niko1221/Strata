@@ -1398,7 +1398,11 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
             if (!slab) continue;
             if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of moe_act_kernel
                 if (tid == 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 || defined(STRATA_USE_HIP)
                     while (ld_volatile_int(&ctr[2 + p]) < u1) __nanosleep(64);
+#else
+                    while (ld_volatile_int(&ctr[2 + p]) < u1) {}   // __nanosleep is sm_70+ (Pascal: plain spin on the volatile counter)
+#endif
                     __threadfence();
                 }
                 __syncthreads();
