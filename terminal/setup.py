@@ -10925,8 +10925,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if level != "tested":
             warn(f"AMD {words}")
     elif backend == "metal":
-        vision = False                                          # the Mac engine reads no pictures yet
-        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers, no pictures yet.")
+        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers; pictures are read on the processor (a big picture is downscaled to about 1 megapixel).")
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     tag = run_tag(a, family, fam, model)
     ctx = a.context or ling32_family.DEFAULT_CONTEXT

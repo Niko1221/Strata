@@ -452,7 +452,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
                           "Windows and Linux; the engine picks its kernels by the card."))
     elif v == "apple":
         low = ling32_family.metal_ram_below_advice(ram_gb)
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet). " + ling32_family.metal_ram_advice(),
+        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers; pictures are read on the processor and a big picture is downscaled to about 1 megapixel). " + ling32_family.metal_ram_advice(),
                           (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
     elif v and v not in ("nvidia", "cuda"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))

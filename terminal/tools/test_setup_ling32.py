@@ -601,12 +601,16 @@ class Install(unittest.TestCase):
         self.assertTrue(any(s.startswith("warn AMD") and "slow fallback" in s for s in says), says)
 
     def test_a_mac_keeps_the_whole_model_in_memory_and_a_small_one_is_refused(self):
-        _, w, says, _ = self.run_install(backend="metal", ram=128, mtp_beside=True)
+        _, w, says, _ = self.run_install(backend="metal", ram=128, mtp_beside=True, vision_beside=True)
         cfg = w["cfg"]
         self.assertEqual(cfg["backend"], "metal")
         self.assertNotIn("--tc", cfg["args"])
         self.assertNotIn("--graph", cfg["args"])
-        self.assertNotIn("--vision", cfg["args"])                                     # no pictures on a Mac yet
+        self.assertIn("--vision", cfg["args"])                                        # the Metal engine reads pictures (images=1): on by default, as everywhere
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision-max-pixels") + 1], "1000000")      # on the processor: big pictures are downscaled to about 1 MP until the Metal GPU encoder lands
+        self.assertTrue(any("Memory plan for this Mac" in x for x in says))
+        _, w2, _, _ = self.run_install(backend="metal", ram=128, vision="no")
+        self.assertNotIn("--vision", w2["cfg"]["args"])                              # --vision no leaves the shard out here too
         self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers
         self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
         self.assertFalse([s for s in says if "runs best on a Mac" in s])               # 128 GB: no warning
