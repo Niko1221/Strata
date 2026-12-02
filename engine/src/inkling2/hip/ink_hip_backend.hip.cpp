@@ -12839,9 +12839,26 @@ private:
                     const bool use_wmma_tree = (c_.head_dim == 128 &&
                                                 strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_WMMA", true));
                     if (use_wmma_tree) {
+                        static const bool gqa_single_pass = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_SINGLE_PASS", true);
+                        const bool use_sp1 = gqa_single_pass && (B > 5) && (B <= 16);
                         const int m_blks = (B + 4) / 5;
                         if (is_swa) {
-                            if (is_fp8) {
+                            if (use_sp1) {
+                                if (is_fp8) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                }
+                            } else if (is_fp8) {
                                 k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
                                     q, rbias, sinks, d_tm, pos_dev,
                                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -12857,7 +12874,22 @@ private:
                             }
                             k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
                         } else {
-                            if (is_fp8) {
+                            if (use_sp1) {
+                                if (is_fp8) {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                } else {
+                                    k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                        q, rbias, sinks, d_tm, pos_dev,
+                                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                        tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                                }
+                            } else if (is_fp8) {
                                 k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
                                     q, rbias, sinks, d_tm, pos_dev,
                                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -14249,6 +14281,7 @@ private:
 
         // WS7: Prompt Lookup Drafting (n-gram suffix continuation graft, 0.0000 KLD!)
         bool pld_hit = used_root_pld;
+        bool leaf_pld_hit = false;
         if (!used_root_pld && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size()) && max_depth_allowed >= 1) {
             int32_t pld_cont[8]{};
             const int n_pld = halo_->pld[slot].match_suffix(anchor_pos, anchor_tok, std::min(6, max_depth_allowed), pld_cont);
@@ -14276,6 +14309,41 @@ private:
                     }
                 }
             }
+            // Hybrid DFlash 2 + PLD leaf-grafting: if the tail of DFlash 2's chain matches a
+            // 4-gram in recent history, graft up to 4 free continuation tokens onto the leaf!
+            static const bool halo_leaf_pld = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_LEAF_PLD", true);
+            if (halo_leaf_pld && has_df2_ && halo_df2_pol && n_sel >= 4 && n_sel < 12 && t_prob[n_sel - 1] >= 0.35f) {
+                const int leaf_n = n_sel - 1;
+                const int tail_len = std::min(5, n_sel);
+                int32_t tail_buf[5]{};
+                int cur = leaf_n;
+                bool chain_ok = true;
+                for (int ti = tail_len - 1; ti >= 0; --ti) {
+                    if (cur < 0) { chain_ok = false; break; }
+                    tail_buf[ti] = t_tok[cur];
+                    cur = t_par[cur];
+                }
+                if (chain_ok) {
+                    int32_t lcont[4]{};
+                    const int max_lg = std::min(4, std::min(12 - n_sel, max_emit - n_sel));
+                    const int n_lg = (max_lg > 0)
+                        ? halo_->pld[slot].match_leaf_ngram(anchor_pos, tail_buf, tail_len, /*min_ng=*/4, max_lg, lcont)
+                        : 0;
+                    if (n_lg > 0) {
+                        leaf_pld_hit = true;
+                        pld_hit = true;
+                        int cur_n = leaf_n;
+                        for (int k = 0; k < n_lg && n_sel < 12; ++k) {
+                            t_tok[n_sel] = lcont[k];
+                            t_par[n_sel] = cur_n;
+                            t_dep[n_sel] = t_dep[cur_n] + 1;
+                            t_cond_q[n_sel] = 1.0f;
+                            t_prob[n_sel] = t_prob[cur_n] * 0.82f;
+                            cur_n = n_sel++;
+                        }
+                    }
+                }
+            }
         }
 
         // Strix Halo Wave-8 Adaptive Per-Slot EWMA Tree Budget (#681 MoE Expert-Union Law):
@@ -14283,7 +14351,7 @@ private:
         const int max_m_cap = halo_->cfg.exact_mode
             ? 12
             : (has_df2_
-                ? (pld_hit ? 10 : 8)
+                ? (leaf_pld_hit ? 12 : (pld_hit ? 10 : 10))
                 : ((pld_hit || slot_ewma >= 3.8f) ? 10 : ((slot_ewma >= 2.3f) ? 8 : 4)));
         static const int kCandMsExact[] = {3, 4, 5, 6, 8, 10, 12};
         static const int kCandMsFast[]  = {2, 3, 4, 5, 6, 8, 10};
@@ -14296,9 +14364,9 @@ private:
             M = std::min(n_sel, std::min(12, max_emit));
             chosen_cost_ratio = 2.6;
         } else if (has_df2_ && halo_df2_pol) {
-            // Calibrated gfx1150 hardware millisecond cost model (measured B=1..10 verify+commit + DFlash 2 draft):
-            static constexpr double kHaloVerifyMs[11] = {
-                0.0, 70.0, 121.0, 133.0, 144.0, 155.0, 166.0, 180.0, 194.0, 206.0, 218.0
+            // Calibrated gfx1150 hardware millisecond cost model (measured B=1..12 verify+commit + DFlash 2 draft):
+            static constexpr double kHaloVerifyMs[13] = {
+                0.0, 70.0, 121.0, 133.0, 144.0, 155.0, 166.0, 180.0, 194.0, 206.0, 218.0, 230.0, 242.0
             };
             static const double kHaloDraftMs = [] {
                 const char* e = std::getenv("STRATA_INK_HALO_DF2_DMS");
@@ -14308,14 +14376,14 @@ private:
             const double plain_ms = kHaloVerifyMs[1] + 0.00055 * kv_span;
             double best_rate = 1.0 / (0.35 * kHaloDraftMs + plain_ms);
             M = 1;
-            const int df2_surv = std::max(halo_->cfg.pass0_survive, 8);
-            const int m_hi = std::min(n_sel, std::min(max_m_cap, 10));
+            const int df2_surv = std::max(halo_->cfg.pass0_survive, 12);
+            const int m_hi = std::min(n_sel, std::min(max_m_cap, std::min(12, max_emit)));
             for (int cm = 2; cm <= m_hi; ++cm) {
                 double exp_acc = 1.0;
                 for (int i = 1; i < cm; ++i) exp_acc += static_cast<double>(t_prob[i]);
                 const int cm_p1 = (halo_->cfg.pass0_prune && cm > df2_surv) ? df2_surv : cm;
-                const int m_blks = (cm_p1 + 3) / 4;
-                const double kv_ms = 0.00085 * static_cast<double>(m_blks) * kv_span;
+                // Single-KV-pass WMMA GQA reads KV once for all M <= 16
+                const double kv_ms = 0.00062 * kv_span;
                 const double vms = (cm_p1 == cm)
                     ? kHaloVerifyMs[cm]
                     : (0.375 * kHaloVerifyMs[cm] + 0.625 * kHaloVerifyMs[cm_p1]);
@@ -14329,7 +14397,7 @@ private:
             }
             // Graft runner-up sibling(s) from DFlash 2 when marginal EV beats marginal verify ms!
             static const bool halo_df2_tree = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_DF2_TREE", true);
-            const int tree_cap = std::min(8, max_emit);
+            const int tree_cap = std::min(10, max_emit);
             if (halo_df2_tree && M >= 2 && M < tree_cap && df2_->h_ids2 != nullptr && df2_->h_conf2 != nullptr) {
                 const int nd_chain = std::min(M - 1, max_depth_allowed);
                 int added = 0;
@@ -14476,8 +14544,9 @@ private:
         }
 
         // Upload compact step inputs (100% HIP-Graph-invariant!)
+        const int step_emit_cap = std::min(max_emit, (used_root_pld || leaf_pld_hit) ? 12 : (has_df2_ ? 10 : 8));
         HaloStepParams h_sp{};
-        h_sp.max_emit = std::min(max_emit, used_root_pld ? 12 : 8);
+        h_sp.max_emit = step_emit_cap;
         h_sp.top_k = top_k;
         h_sp.temperature = temperature;
         h_sp.top_p = top_p;
@@ -14503,7 +14572,7 @@ private:
             return 0;
         }
 
-        const int n_acc = std::max(1, std::min(h_wp.n_acc, std::min(max_emit, used_root_pld ? 12 : 8)));
+        const int n_acc = std::max(1, std::min(h_wp.n_acc, step_emit_cap));
         for (int i = 0; i < n_acc; ++i) out_emitted[i] = h_wp.emitted[i];
 
         if (halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) {
@@ -15104,9 +15173,26 @@ private:
                 const bool use_wmma_tree = (c_.head_dim == 128 &&
                                             strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_WMMA", true));
                 if (use_wmma_tree) {
+                    static const bool gqa_single_pass = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_GQA_TREE_SINGLE_PASS", true);
+                    const bool use_sp1 = gqa_single_pass && (B > 5) && (B <= 16);
                     const int m_blks = (B + 4) / 5;
                     if (is_swa) {
-                        if (is_fp8) {
+                        if (use_sp1) {
+                            if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 8><<<dim3(c_.n_kv, 1, 8), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8) {
                             k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 8><<<dim3(c_.n_kv, m_blks, 8), 128, 0, stream_>>>(
                                 q, rbias, sinks, d_tm, pos_dev,
                                 reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -15122,7 +15208,22 @@ private:
                         }
                         k3_flash_splitkv_reduce<8><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
                     } else {
-                        if (is_fp8) {
+                        if (use_sp1) {
+                            if (is_fp8) {
+                                k3_flash_gqa_tree_wmma_part_halo_all<true, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                k3_flash_gqa_tree_wmma_part_halo_all<false, 3, 5, 16><<<dim3(c_.n_kv, 1, 16), 128, 0, stream_>>>(
+                                    q, rbias, sinks, d_tm, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    tk_v, tv_v, sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8) {
                             k3_flash_gqa_tree_wmma_part_halo<true, 3, 5, 16><<<dim3(c_.n_kv, m_blks, 16), 128, 0, stream_>>>(
                                 q, rbias, sinks, d_tm, pos_dev,
                                 reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,

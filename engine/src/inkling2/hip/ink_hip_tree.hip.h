@@ -1537,6 +1537,395 @@ __global__ void __launch_bounds__(128, 2) k3_flash_gqa_tree_wmma_part_halo(
 #endif
 }
 
+// Single-KV-Pass FP16 WMMA 16x16x16 GQA Tree Attention for M <= 16:
+// Assigns each of the 4 waves to a distinct 5-token Q-tile (wave 0: 0..4, wave 1: 5..9,
+// wave 2: 10..14, wave 3: 15) while all 128 threads cooperatively load ONE shared K/V tile.
+// Reads the entire KV cache ONCE instead of ceil(M/5)=2..3 times (2x-3x less KV DRAM traffic
+// at 16K/32K for DFlash 2 and Root-PLD!) with zero cross-wave reduction.
+// Grid: (n_kv_heads, 1, KSPLITS), Block: 128 (4 waves).
+template <bool FP8_KV, int GQA = 3, int BM_Q = 5, int KSPLITS = 8>
+__global__ void __launch_bounds__(128, 2) k3_flash_gqa_tree_wmma_part_halo_all(
+    const float* __restrict__ Q,            // [M, n_q_heads, 128]
+    const float* __restrict__ rel_bias,     // nullptr or [M, n_q_heads, max_rel]
+    const float* __restrict__ sink_logit,   // nullptr or [M, n_q_heads]
+    const TreeMetaDev* __restrict__ tmeta,
+    const int32_t* __restrict__ pos,        // [M]
+    const int32_t* __restrict__ page_table, // [max_slots, max_pages_per_slot]
+    int max_pages_per_slot,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    const half_t* __restrict__ tree_k,      // [kTreeMaxM, n_kv_heads * 128]
+    const half_t* __restrict__ tree_v,      // [kTreeMaxM, n_kv_heads * 128]
+    float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1150__) || defined(__gfx1151__)) && INK_HAS_WMMA
+    static_assert(BM_Q * GQA <= 16, "BM_Q * GQA must fit in 16 WMMA rows");
+    constexpr int LDK = 136;
+    constexpr int LDV = 24;
+    constexpr int LDP = 16;
+
+    const int kvh = blockIdx.x;
+    const int sp  = blockIdx.z;
+    if (kvh >= n_kv_heads || sp >= KSPLITS) return;
+
+    __shared__ alignas(16) half_t sQ[4][16 * LDK];     // 17,408 B
+    __shared__ alignas(16) half_t sKV[128 * LDV];      //  6,144 B (K[16*136] then V^T[128*24])
+    __shared__ alignas(16) half_t sP[4][16 * LDP];     //  2,048 B
+    __shared__ int qp[4][16];                          //    256 B
+    __shared__ uint32_t mask[4][16];                   //    256 B -> 26.1 KB total
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int b0 = wave * BM_Q;
+    const int mrows = (b0 < M) ? min(BM_Q, M - b0) : 0;
+    const int valid_q = mrows * GQA;
+    const float scale = rsqrtf(128.0f);
+
+    // Each wave loads its own 16-row Q tile in parallel
+    for (int rq = 0; rq < 16; ++rq) {
+        half_t* qdst = &sQ[wave][rq * LDK + lane * 4];
+        if (rq < valid_q) {
+            const int bm = rq / GQA;
+            const int g  = rq - bm * GQA;
+            const int qh = kvh * GQA + g;
+            const int b  = b0 + bm;
+            const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(b) * n_q_heads + qh) * 128 + lane * 4);
+            qdst[0] = static_cast<half_t>(qv.x * scale);
+            qdst[1] = static_cast<half_t>(qv.y * scale);
+            qdst[2] = static_cast<half_t>(qv.z * scale);
+            qdst[3] = static_cast<half_t>(qv.w * scale);
+        } else {
+            *reinterpret_cast<uint2*>(qdst) = make_uint2(0u, 0u);
+        }
+    }
+    if (lane < 16) {
+        if (lane < valid_q) {
+            const int b = b0 + (lane / GQA);
+            qp[wave][lane] = pos[b];
+            mask[wave][lane] = tmeta->mask[b];
+        } else {
+            qp[wave][lane] = 0;
+            mask[wave][lane] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const int slot = tmeta->slot;
+    const int base_pos = tmeta->base_pos;
+    const int k_min = (swa_window > 0 && base_pos >= swa_window) ? (base_pos - swa_window + 1) : 0;
+    const int n_pref = max(0, base_pos - k_min);
+    const int chunk = (n_pref + KSPLITS - 1) / KSPLITS;
+    const int k_start = k_min + sp * chunk;
+    const int k_end = min(base_pos, k_start + chunk);
+
+    fv8 o_acc[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) o_acc[d] = fv8_zero();
+
+    float row_max[8];
+    float row_sum[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int rm = wmma_acc_m(r, lane);
+        if (sp == 0 && rm < valid_q && sink_logit != nullptr) {
+            const int bm = rm / GQA;
+            const int g  = rm - bm * GQA;
+            row_max[r] = sink_logit[static_cast<size_t>(b0 + bm) * n_q_heads + kvh * GQA + g];
+            row_sum[r] = 1.0f;
+        } else {
+            row_max[r] = -1e30f;
+            row_sum[r] = 0.0f;
+        }
+    }
+
+    const int elems = n_kv_heads * 128;
+    const int kv_off = kvh * 128;
+    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
+    half_t* sQ_w = sQ[wave];
+    half_t* sP_w = sP[wave];
+    const int col16 = wmma_acc_n(0, lane);
+
+    // 1. Committed prefix [k_start, k_end): all 128 threads load 16 K/V rows once for all 4 waves!
+    for (int kb = k_start; kb < k_end; kb += 16) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = it * 128 + tid;
+            const int kr = idx >> 4;
+            const int d0 = (idx & 15) * 8;
+            const int kp = kb + kr;
+            half_t* kdst = &sKV[kr * LDK + d0];
+            if (kp < k_end) {
+                const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
+                const int phys = pt_row[ring_p >> 6];
+                const size_t tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                const size_t base = tok_base * elems + kv_off + d0;
+                if constexpr (FP8_KV) {
+                    const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+                    const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_pool) + base);
+                    kdst[0] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw.x & 0xFFu)) * ks);
+                    kdst[1] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 8) & 0xFFu)) * ks);
+                    kdst[2] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 16) & 0xFFu)) * ks);
+                    kdst[3] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.x >> 24) & 0xFFu)) * ks);
+                    kdst[4] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(kw.y & 0xFFu)) * ks);
+                    kdst[5] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 8) & 0xFFu)) * ks);
+                    kdst[6] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 16) & 0xFFu)) * ks);
+                    kdst[7] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((kw.y >> 24) & 0xFFu)) * ks);
+                } else {
+                    *reinterpret_cast<uint4*>(kdst) = *reinterpret_cast<const uint4*>(static_cast<const half_t*>(k_pool) + base);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(kdst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (valid_q > 0) {
+            fv8 s_acc = fv8_zero();
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                wmma_h_t q_f = wmma_ld_h(&sQ_w[l16 * LDK + d * 16], hi);
+                wmma_h_t k_f = wmma_ld_h(&sKV[l16 * LDK + d * 16], hi);
+                s_acc = wmma_f16(q_f, k_f, s_acc);
+            }
+            const int kp_lane = kb + col16;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int rm = wmma_acc_m(r, lane);
+                float sv = -1e30f;
+                if (rm < valid_q && kp_lane < k_end) {
+                    const int dist = qp[wave][rm] - kp_lane;
+                    if (dist >= 0 && (swa_window <= 0 || dist < swa_window)) {
+                        float val = s_acc[r];
+                        if (rel_bias != nullptr && dist < max_rel) {
+                            const int bm = rm / GQA;
+                            const int g  = rm - bm * GQA;
+                            val += rel_bias[(static_cast<size_t>(b0 + bm) * n_q_heads + (kvh * GQA + g)) * max_rel + dist];
+                        }
+                        sv = val;
+                    }
+                }
+                float lmax = sv;
+                lmax = fmaxf(lmax, __shfl_xor(lmax, 8, 32));
+                lmax = fmaxf(lmax, __shfl_xor(lmax, 4, 32));
+                lmax = fmaxf(lmax, __shfl_xor(lmax, 2, 32));
+                lmax = fmaxf(lmax, __shfl_xor(lmax, 1, 32));
+
+                const float nm = fmaxf(row_max[r], lmax);
+                const float alpha = (row_sum[r] > 0.0f) ? __expf(row_max[r] - nm) : 0.0f;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) o_acc[d][r] *= alpha;
+                row_sum[r] *= alpha;
+                row_max[r] = nm;
+
+                const float pv = (sv > -1e20f) ? __expf(sv - nm) : 0.0f;
+                sP_w[rm * LDP + col16] = static_cast<half_t>(pv);
+                float lsum = pv;
+                lsum += __shfl_xor(lsum, 8, 32);
+                lsum += __shfl_xor(lsum, 4, 32);
+                lsum += __shfl_xor(lsum, 2, 32);
+                lsum += __shfl_xor(lsum, 1, 32);
+                row_sum[r] += lsum;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = it * 128 + tid;
+            const int kr = idx >> 4;
+            const int d0 = (idx & 15) * 8;
+            const int kp = kb + kr;
+            if (kp < k_end) {
+                const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
+                const int phys = pt_row[ring_p >> 6];
+                const size_t tok_base = static_cast<size_t>(phys) * 64u + static_cast<size_t>(ring_p & 63);
+                const size_t base = tok_base * elems + kv_off + d0;
+                if constexpr (FP8_KV) {
+                    const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+                    const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_pool) + base);
+                    sKV[(d0 + 0) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw.x & 0xFFu)) * vs);
+                    sKV[(d0 + 1) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 8) & 0xFFu)) * vs);
+                    sKV[(d0 + 2) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 16) & 0xFFu)) * vs);
+                    sKV[(d0 + 3) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.x >> 24) & 0xFFu)) * vs);
+                    sKV[(d0 + 4) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>(vw.y & 0xFFu)) * vs);
+                    sKV[(d0 + 5) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 8) & 0xFFu)) * vs);
+                    sKV[(d0 + 6) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 16) & 0xFFu)) * vs);
+                    sKV[(d0 + 7) * LDV + kr] = static_cast<half_t>(e4m3fn_to_f32(static_cast<uint8_t>((vw.y >> 24) & 0xFFu)) * vs);
+                } else {
+                    const uint4 vw = *reinterpret_cast<const uint4*>(static_cast<const half_t*>(v_pool) + base);
+                    const hv2 v01 = __builtin_bit_cast(hv2, vw.x);
+                    const hv2 v23 = __builtin_bit_cast(hv2, vw.y);
+                    const hv2 v45 = __builtin_bit_cast(hv2, vw.z);
+                    const hv2 v67 = __builtin_bit_cast(hv2, vw.w);
+                    sKV[(d0 + 0) * LDV + kr] = v01[0];
+                    sKV[(d0 + 1) * LDV + kr] = v01[1];
+                    sKV[(d0 + 2) * LDV + kr] = v23[0];
+                    sKV[(d0 + 3) * LDV + kr] = v23[1];
+                    sKV[(d0 + 4) * LDV + kr] = v45[0];
+                    sKV[(d0 + 5) * LDV + kr] = v45[1];
+                    sKV[(d0 + 6) * LDV + kr] = v67[0];
+                    sKV[(d0 + 7) * LDV + kr] = v67[1];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sKV[(d0 + j) * LDV + kr] = static_cast<half_t>(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (valid_q > 0) {
+            wmma_h_t p_f = wmma_ld_h(&sP_w[l16 * LDP], hi);
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                wmma_h_t v_f = wmma_ld_h(&sKV[(d * 16 + l16) * LDV], hi);
+                o_acc[d] = wmma_f16(p_f, v_f, o_acc[d]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Intra-tree keys [0 .. M - 1] on sp == 0 (all 4 waves share 1 cooperative load)
+    if (sp == 0) {
+        for (int tb = 0; tb < M; tb += 16) {
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = it * 128 + tid;
+                const int kr = idx >> 4;
+                const int d0 = (idx & 15) * 8;
+                const int tn = tb + kr;
+                half_t* kdst = &sKV[kr * LDK + d0];
+                if (tn < M) {
+                    *reinterpret_cast<uint4*>(kdst) = *reinterpret_cast<const uint4*>(tree_k + static_cast<size_t>(tn) * elems + kv_off + d0);
+                } else {
+                    *reinterpret_cast<uint4*>(kdst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            if (valid_q > 0) {
+                fv8 s_acc = fv8_zero();
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    wmma_h_t q_f = wmma_ld_h(&sQ_w[l16 * LDK + d * 16], hi);
+                    wmma_h_t k_f = wmma_ld_h(&sKV[l16 * LDK + d * 16], hi);
+                    s_acc = wmma_f16(q_f, k_f, s_acc);
+                }
+                const int tn_lane = tb + col16;
+                const int kp_lane = (tn_lane < M) ? pos[tn_lane] : 0;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int rm = wmma_acc_m(r, lane);
+                    const int b_q = b0 + (rm / GQA);
+                    float sv = -1e30f;
+                    if (rm < valid_q && tn_lane < M && tn_lane <= b_q && tn_lane < 32 && (mask[wave][rm] & (1u << tn_lane)) != 0u) {
+                        const int dist = qp[wave][rm] - kp_lane;
+                        if (dist >= 0 && (swa_window <= 0 || dist < swa_window)) {
+                            float val = s_acc[r];
+                            if (rel_bias != nullptr && dist < max_rel) {
+                                const int bm = rm / GQA;
+                                const int g  = rm - bm * GQA;
+                                val += rel_bias[(static_cast<size_t>(b0 + bm) * n_q_heads + (kvh * GQA + g)) * max_rel + dist];
+                            }
+                            sv = val;
+                        }
+                    }
+                    float lmax = sv;
+                    lmax = fmaxf(lmax, __shfl_xor(lmax, 8, 32));
+                    lmax = fmaxf(lmax, __shfl_xor(lmax, 4, 32));
+                    lmax = fmaxf(lmax, __shfl_xor(lmax, 2, 32));
+                    lmax = fmaxf(lmax, __shfl_xor(lmax, 1, 32));
+
+                    const float nm = fmaxf(row_max[r], lmax);
+                    const float alpha = (row_sum[r] > 0.0f) ? __expf(row_max[r] - nm) : 0.0f;
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) o_acc[d][r] *= alpha;
+                    row_sum[r] *= alpha;
+                    row_max[r] = nm;
+
+                    const float pv = (sv > -1e20f) ? __expf(sv - nm) : 0.0f;
+                    sP_w[rm * LDP + col16] = static_cast<half_t>(pv);
+                    float lsum = pv;
+                    lsum += __shfl_xor(lsum, 8, 32);
+                    lsum += __shfl_xor(lsum, 4, 32);
+                    lsum += __shfl_xor(lsum, 2, 32);
+                    lsum += __shfl_xor(lsum, 1, 32);
+                    row_sum[r] += lsum;
+                }
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = it * 128 + tid;
+                const int kr = idx >> 4;
+                const int d0 = (idx & 15) * 8;
+                const int tn = tb + kr;
+                if (tn < M) {
+                    const uint4 vw = *reinterpret_cast<const uint4*>(tree_v + static_cast<size_t>(tn) * elems + kv_off + d0);
+                    const hv2 v01 = __builtin_bit_cast(hv2, vw.x);
+                    const hv2 v23 = __builtin_bit_cast(hv2, vw.y);
+                    const hv2 v45 = __builtin_bit_cast(hv2, vw.z);
+                    const hv2 v67 = __builtin_bit_cast(hv2, vw.w);
+                    sKV[(d0 + 0) * LDV + kr] = v01[0];
+                    sKV[(d0 + 1) * LDV + kr] = v01[1];
+                    sKV[(d0 + 2) * LDV + kr] = v23[0];
+                    sKV[(d0 + 3) * LDV + kr] = v23[1];
+                    sKV[(d0 + 4) * LDV + kr] = v45[0];
+                    sKV[(d0 + 5) * LDV + kr] = v45[1];
+                    sKV[(d0 + 6) * LDV + kr] = v67[0];
+                    sKV[(d0 + 7) * LDV + kr] = v67[1];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) sKV[(d0 + j) * LDV + kr] = static_cast<half_t>(0.0f);
+                }
+            }
+            __syncthreads();
+
+            if (valid_q > 0) {
+                wmma_h_t p_f = wmma_ld_h(&sP_w[l16 * LDP], hi);
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    wmma_h_t v_f = wmma_ld_h(&sKV[(d * 16 + l16) * LDV], hi);
+                    o_acc[d] = wmma_f16(p_f, v_f, o_acc[d]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. Direct write to partials [M, n_q_heads, KSPLITS, 130] (no cross-wave reduction!)
+    if (valid_q > 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int rm = wmma_acc_m(r, lane);
+            if (rm < valid_q) {
+                const int bm = rm / GQA;
+                const int g  = rm - bm * GQA;
+                const int b  = b0 + bm;
+                const int qh = kvh * GQA + g;
+                float* dst = partials + ((static_cast<size_t>(b) * n_q_heads + qh) * KSPLITS + sp) * 130;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) dst[d * 16 + col16] = o_acc[d][r];
+                if (col16 == 0) {
+                    dst[128] = (row_sum[r] > 0.0f) ? row_max[r] : -1e30f;
+                    dst[129] = row_sum[r];
+                }
+            }
+        }
+    }
+#else
+    (void)Q; (void)rel_bias; (void)sink_logit; (void)tmeta; (void)pos; (void)page_table;
+    (void)max_pages_per_slot; (void)k_pool; (void)v_pool; (void)k_scales; (void)v_scales;
+    (void)tree_k; (void)tree_v; (void)partials; (void)M; (void)n_q_heads; (void)n_kv_heads;
+    (void)swa_window; (void)swa_ring; (void)max_rel;
+#endif
+}
+
 // =================================================================================================
 // 3. Zero-Logits-D2H Batched Unembed Greedy Argmax (M <= 16 in ONE Read of W_unemb -> 64 B D2H!)
 // =================================================================================================

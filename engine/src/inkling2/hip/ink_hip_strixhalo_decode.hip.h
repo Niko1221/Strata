@@ -2164,6 +2164,33 @@ struct PldSlotHistory {
         }
         return 0;
     }
+
+    // Hybrid DFlash 2 + PLD leaf-grafting: match a 4-gram (or 3-gram) tail of a neural draft chain
+    // against recent history [max(0, anchor_pos - 16384), anchor_pos) and return continuation tokens.
+    int match_leaf_ngram(int anchor_pos, const int32_t* tail, int tail_len, int min_ng, int max_cont, int32_t* out_cont) const noexcept {
+        if (max_cont <= 0 || tail_len < min_ng || anchor_pos < min_ng || static_cast<int>(toks.size()) < anchor_pos) return 0;
+        const int search_end = anchor_pos - 1;
+        const int search_beg = std::max(0, search_end - 16384);
+        const int32_t last_tok = tail[tail_len - 1];
+        for (int ng = std::min(5, tail_len); ng >= min_ng; --ng) {
+            for (int p = search_end - 1; p >= search_beg + ng - 1; --p) {
+                if (toks[p] != last_tok) continue;
+                bool ok = true;
+                for (int k = 1; k < ng; ++k) {
+                    if (toks[p - k] != tail[tail_len - 1 - k]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                int got = 0;
+                for (int j = 1; j <= max_cont && p + j < anchor_pos; ++j) {
+                    const int32_t t = toks[p + j];
+                    if (t < 0) break;
+                    out_cont[got++] = t;
+                }
+                if (got > 0) return got;
+            }
+        }
+        return 0;
+    }
 };
 
 // =================================================================================================
