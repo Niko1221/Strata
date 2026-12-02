@@ -70,6 +70,7 @@ DEFAULTS = {
     "slow_factor": 0.6,
     "cold_pct": [25.0, 0.0],   # slowdown (%) of the 1st, 2nd ... request of a start
     "repeat_pct": {"short": 2.0, "edit": 35.0},   # gain (%) of every repeat of the same case inside a start
+    "tune_gain_pct": {},       # {"spec_min_p=0.35": 8.0}: the gain (%) of a request whose body "strata_tune" carries that key=value (a shared start's per-request knob)
     "gain_pct": 0.0,           # the arm's true effect on the judged figure (all cases); gain_pct_<case> overrides one case
     "nominal_gen": 512,        # tokens generated when max_tokens allows
     "text_salt": "",           # another salt = another text (a lossy arm)
@@ -219,6 +220,13 @@ class Engine:
         if req_idx == 0:
             self.say_switches()
         prompt_tps, decode_tps = request_speeds(self.prof, self.state, case, req_idx, pass_idx)
+        tune = body.get("strata_tune") or {}
+        tg = sum(self.prof["tune_gain_pct"].get(f"{k}={v}", 0.0) for k, v in tune.items()) if isinstance(tune, dict) else 0.0
+        if tg:
+            if case in PROMPT_JUDGED:
+                prompt_tps *= 1 + tg / 100
+            else:
+                decode_tps *= 1 + tg / 100
         prompt, gen = prompt_tokens(text), min(max_tokens, self.prof["nominal_gen"])
         self.write_log(log_line(prompt, prompt_tps, gen, decode_tps, self.prof["accept"].get(case, 0.75)))
         if self.prof["latency_s"]:

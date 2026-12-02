@@ -214,3 +214,35 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+# ---- shared start fields (abtest "Shared start")
+def test_share_problems_accepts_a_good_spec_and_names_each_defect():
+    good = {"share_start": True, "arms": {"base": {}, "a": {"request_overrides": {"spec_min_p": 0.35}}, "b": {"request_overrides": {"aux_cpus": 1}}}}
+    assert S.share_problems(good) == []
+    assert S.share_problems({"arms": {"base": {}, "x": {"args": {"--spec": "3"}}}}) == []           # no shared fields: nothing to say
+    bad = {"share_start": "yes", "arms": {"base": {}, "a": {"request_overrides": {"spec": 3, "spec_min_p": 2, "aux_cpus": 2, "pcie_frac": "x"}},
+                                          "c": {"args": {"--spec-min-p": "0.4"}, "request_overrides": {"spec_min_p": 0.3}}}}
+    text = "\n".join(S.share_problems(bad))
+    for part in ("true or false", "request_overrides.spec is not a per-request knob", "spec_min_p=2 is outside", "aux_cpus=2 is outside", "must be a number",
+                 "sets --spec-min-p and request_overrides.spec_min_p"):
+        assert part in text, part
+    useless = {"share_start": True, "arms": {"base": {}, "a": {"args": {"--spec": "3"}}}}
+    assert any("no two arms have the same" in p for p in S.share_problems(useless))
+
+
+def test_share_table_equals_abtests():
+    import os
+    if not hasattr(os, "sysconf"):
+        os.sysconf = lambda n: 100
+        os.sysconf_names = {"SC_CLK_TCK": 2}
+    import abtest
+    assert S.SHARE_TUNE == abtest.SHARE_TUNE
+
+
+def test_main_prints_a_share_line_and_exits_1():
+    with tree() as d, Tree(d) as t:
+        (t.specs / "900-x.json").write_text(json.dumps({"base": "p.json", "share_start": True,
+                                                         "arms": {"base": {}, "a": {"request_overrides": {"nope": 1}}}}), encoding="utf-8")
+        code, out, _ = run_main(t)
+        assert code == 1 and "SHARE        900-x.json" in out and "nope" in out
