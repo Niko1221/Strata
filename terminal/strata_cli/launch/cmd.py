@@ -121,6 +121,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--mac-memory", type=_choice("a Mac memory mode", ("max", "safe", "off")), metavar="max|safe|off",
+                   help="Apple silicon 16 GB+: max aims for 12 GB of resident model memory, safe keeps about 7 GB for macOS, off keeps the engine default")
     g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)                # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "
@@ -313,6 +315,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
         s.split_engine = a.split_engine
+    if getattr(a, "mac_memory", None):
+        s.mac_memory = a.mac_memory
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:

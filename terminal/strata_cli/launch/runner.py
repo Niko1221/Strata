@@ -741,7 +741,7 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, ram_gb: float | None = None) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -835,6 +835,15 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    if s.mac_memory and s.mac_memory != "off" and ram_gb and not is_inkling and not is_hy4:
+        from strata_control import mac_memory
+        found = mac_memory.plan(float(ram_gb), str(s.model or cfg.get("model_name") or ""), "safe" if s.mac_memory == "safe" else "max")
+        if found:
+            cfg = mac_memory.apply(found, cfg)
+            cfg["ui_mac_memory"] = {"mode": found.mode, "target_resident_gb": found.target_resident_gb,
+                                    "control_reserve_mb": 300, "keep_free_gb": found.keep_free_gb,
+                                    "arena_gb": found.arena_gb, "system_floor_gb": found.system_floor_gb,
+                                    "verify_resident": True, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     return cfg
 
 
@@ -2328,7 +2337,7 @@ class Runner:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
-                            prev=previous, defaults=defaults)
+                            prev=previous, defaults=defaults, ram_gb=self.catalog.computer().ram_gb)
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
