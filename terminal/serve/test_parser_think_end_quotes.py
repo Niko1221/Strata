@@ -64,6 +64,12 @@ class ThinkEndQuotes(unittest.TestCase):
         # the quotes pair up on the line, so the tag is the thinking's own end
         self.check('he said "yes" then' + END + "\n\nanswer", 'he said "yes" then', "answer")
 
+    def test_a_tag_at_the_end_of_a_line_is_the_real_end(self):
+        # the thinking's own close written at the end of a line: a quote or an apostrophe on that line is no sign that
+        # the tag is inside a string, or every turn whose last thought line holds "what's" would lose its answer
+        for thought in ("Let me check what's there.", 'He said "hello', "It's done, isn't it."):
+            self.check(thought + END + "\n\nanswer", thought, "answer")
+
     def test_a_backtick_alone_is_no_such_sign(self):
         # a real close often follows a stray backtick, and a line of only backticks is a fence: only a quote of a
         # quoted string holds the tag

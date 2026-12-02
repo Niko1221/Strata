@@ -2175,8 +2175,8 @@ class OutputParser:
         if line.strip(" \t") and not self.fence and any(line.count(q) % 2 == 1 for q in ('"', "'")):
             if not after or "\\n".startswith(after):
                 return None                                     # the typed escape, or the character behind it, has not arrived
-            if after[0] in "\r\n" or after.startswith("\\n"):
-                return True
+            if after.startswith("\\n"):
+                return True                                     # a typed escape inside the string: the model writing about it
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
