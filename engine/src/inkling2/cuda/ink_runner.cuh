@@ -1349,10 +1349,6 @@ struct InkCudaModel {
 
         h_exp_shadow = h_exp;
         elastic_cpu_threads = cpu_threads;
-        if (elastic_sec4.active()) {   // set aside what arming will need (see elastic_arm); a failed reserve only means arming may fail later
-            const size_t rb = elastic_arm_vram_bytes();
-            if (rb > 0 && cudaMalloc(&d_elastic_reserve, rb) != cudaSuccess) { (void)cudaGetLastError(); d_elastic_reserve = nullptr; }
-        }
         elastic_heat_on();
         for (int il = 0; il < man.c.n_phys; ++il) {
             d_experts[il] = dalloc<InkExpertDev>(man.c.n_experts);
@@ -2586,6 +2582,14 @@ struct InkCudaModel {
         return 2 * InkHybridEngine::pf_stage_size(elastic_max_body) + stage + (8ull << 20);
     }
     uint8_t* d_elastic_reserve = nullptr;
+    // Called by the backend once everything else is on the card (the runner, the K/V start, the drafter): the reserve must not sit in front of the
+    // drafter's own allocations, which the plan sized against the free memory. A failed reserve only means arming may fail later (no expert leaves).
+    void elastic_reserve_vram() {
+        if (!elastic_sec4.active() || elastic_tier || d_elastic_reserve) return;
+        const size_t rb = elastic_arm_vram_bytes();
+        cudaSetDevice(primary_gpu);
+        if (rb > 0 && cudaMalloc(&d_elastic_reserve, rb) != cudaSuccess) { (void)cudaGetLastError(); d_elastic_reserve = nullptr; }
+    }
 
     // Routing heat (k_ink_heat_add): which experts to give up first is decided by how often the router picked them lately (a 32-token half-life),
     // not only by their place in the pack's order. The slot pool of a hybrid load has its own usage policy, so this is for the d_sec4 pool only.
