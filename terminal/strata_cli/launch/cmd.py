@@ -134,10 +134,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
                         "gpu / cpu choose one; off turns pictures off")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
-    g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
+    g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
                         "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on. Ling-3.2-Air: its MTP sidecar "
-                        "(a file in the download set that drafts several tokens per step; the answer is the same; MIT licence) is on by default, except on a card of 12 GB or less (it takes memory the experts need there); on forces it, off starts without it.")
+                        "(a file in the download set that drafts several tokens per step; the answer is the same; MIT licence) is auto by default: the engine decides at start whether it pays (loaded when the whole model is on the card, never in tier C, in tier B only over a fast link); not on a card of 12 GB or less; on forces it, off starts without it.")
     g.add_argument("--drafting", type=_choice("a drafting setting", (*S.DRAFTING_MODES, "dfly")), metavar="auto|mtp|dflash2|dfly|off",
                    help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
                         "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Hy4-Flash GGUF also accepts dfly with --dfly-model. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "

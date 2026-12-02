@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     if args[:1] == ["--info"]:                                  # `exe --info FILE --kv`: the facts serve reads before a start
         caps = caps_of(os.environ)
         if "--kv" in args:
-            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else ""))
+            say(f"arch=ling32 layers=42 vocab=157184 drafter=none images={caps.get('images', '0')} tiers=A,B,C" + (" mtp=1" if caps.get("mtp") == "1" else "") + (" mtp_auto=1" if caps.get("mtp_auto") == "1" else ""))
         else:
             say("arch=ling32 model=Ling-3.2-Air layers=42 kda=35 mla=7 dense=2 moe=40 hidden=2560 vocab=157184 experts=512 top_k=8 ctx_max=262144")
         return 0
@@ -102,7 +102,8 @@ def main(argv=None) -> int:
     base = os.path.basename(str(opts.get("--model") or opts.get("--native") or "mock.strata"))
     caps = caps_of(os.environ)
     # `--spec mtp` needs `--mtp FILE` (the engine refuses a missing sidecar at load, as the real one does) and the engine's `mtp=1` capability
-    if opts.get("--spec") == "mtp" and ("--mtp" not in opts or not os.path.isfile(str(opts.get("--mtp")))):
+    sidecar = opts.get("--mtp") or opts.get("--mtp-auto")                          # --mtp-auto FILE: the engine decides (here: always loads it when the mock says mtp_auto=1)
+    if opts.get("--spec") == "mtp" and (not sidecar or not os.path.isfile(str(sidecar))):
         say("ERR --spec mtp needs --mtp FILE (the sidecar)")
         return 2
     spec_word = "mtp" if opts.get("--spec") == "mtp" else "off"
@@ -111,7 +112,7 @@ def main(argv=None) -> int:
     images_info = f"images=1 vision={'cpu' if device == 'auto' else device}" if has_vision else "images=0"
     say(f"INFO engine=strata-ling32-serve-0 arch=ling32 backend=cuda model={base} layers=42 vocab=157184 chunk={chunk} session_reuse=1 tier={tier} "
         f"vram_ranks={nums['vram_ranks']} ram_ranks={nums['ram_ranks']} ssd_ranks={nums['ssd_ranks']} dyn_slots={nums['dyn_slots']} lookahead_k={nums['lookahead_k']} "
-        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={spec_word} {images_info}")
+        f"prefetch={nums['prefetch']} turbo_ssd={1 if '--turbo-ssd' in opts else 0} spec={spec_word} " + (f"h2d_gbps={caps['h2d_gbps']} " if "h2d_gbps" in caps else "") + images_info)
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []

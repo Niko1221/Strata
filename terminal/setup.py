@@ -10905,7 +10905,10 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     files = ling32_family.files_of(vision=False, mtp=False)             # the model first; the Vision shard and the MTP sidecar are fetched on their own below (their absence never stops the install)
     if local_native is not None:
         files = [local_native.name]
-    mtp_on = ling32_mtp_wanted(a, vram_gib, unified)           # the MTP sidecar: ON by default in every tier except a card of 12 GB or less (--mtp on / off win); in the download set when it is wanted
+    mtp_mode = ling32_fit.mtp_mode(ling32_mtp_choice(a), default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified)       # "auto" (the default: the engine decides at start), "on" (forced) or "off"
+    mtp_on = mtp_mode != "off"
+    mtp_plan = "auto" if mtp_mode == "auto" else mtp_on     # what the planner is told: auto counts the sidecar where the engine surely loads it (tier A, one memory pool)
+    # the MTP sidecar: auto by default in every tier except on a card of 12 GB or less (--mtp on / auto / off win); the file is in the download set whenever the mode is not off
     left = 0.0
     for n in files:
         if local_native is not None and n == local_native.name:
@@ -10927,7 +10930,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on, backend=backend)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_plan, backend=backend)
     say()
     p = adv["plan"]
     if backend == "metal":                                    # a Mac keeps the whole model in one memory pool, no tiers: no hard minimum, a clear warning below the recommendation
@@ -10967,7 +10970,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on, backend=backend)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_plan, backend=backend)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -11002,9 +11005,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         mtp_path = ling32_fetch_mtp(a, folder, own, paths[files[0]], [(data / "models" / ling32_family.FAMILY)])
     if mtp_path is not None:
         lic = ling32_family.mtp_license(mtp_path)
-        ok(f"MTP: on ({mtp_path.name}); licence {lic['spdx']}")
+        ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name}); licence {lic['spdx']}")
         say(f"  The MTP sidecar's licence: {lic['spdx']}. {lic['attribution']}")
-    elif ling32_mtp_choice(a) is None and ling32_fit.mtp_small_card(vram_gib, unified):
+    elif ling32_mtp_choice(a) in (None, "auto") and ling32_fit.mtp_small_card(vram_gib, unified):
         ok("MTP: off (a card of 12 GB or less starts without it by default; --mtp on starts with it)")
     else:
         ok("MTP: off")
@@ -11015,6 +11018,9 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         cfg["backend"] = backend                                # serve picks the MTP flags of the program from it
     if mtp_path is not None:
         cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_path)
+        cfg[ling32_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it (--mtp FILE), "auto" lets the engine decide (--mtp-auto FILE)
+    if adv.get("tier"):
+        cfg[ling32_family.PLAN_TIER_KEY] = adv["tier"]                                 # for an engine that cannot decide by itself: auto = the sidecar in tier A only
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
@@ -12421,7 +12427,7 @@ def main() -> int:
     ap.add_argument("--peer-reserve-mib", type=int, metavar="N",
                     help="Qwen3.6-35B-A3B on two GPUs (--gpus): VRAM in MiB the second-card expert tier (--peer-device) "
                          "leaves free there (the engine's default: 600)")
-    ap.add_argument("--mtp", choices=["on", "off"],
+    ap.add_argument("--mtp", choices=["on", "off", "auto"],
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
