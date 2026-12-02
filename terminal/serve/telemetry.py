@@ -175,12 +175,32 @@ class _Amd:
         except (OSError, ValueError, TypeError):
             return None
 
+    # The amdgpu driver leaves product_name empty on many consumer cards (the RX 7900 XT on the Linux box, MOD_PLAN.md
+    # section 7), so the PCI device id (and revision, which splits the Navi 31 cards) names the common ones.
+    _PCI_NAMES = {(0x744C, 0xC8): "AMD Radeon RX 7900 XTX", (0x744C, 0xCC): "AMD Radeon RX 7900 XT",
+                  (0x744C, 0xCE): "AMD Radeon RX 7900 GRE", (0x744C, None): "AMD Radeon RX 7900 series",
+                  (0x7448, None): "AMD Radeon PRO W7900", (0x747E, None): "AMD Radeon RX 7800 XT / 7700 XT",
+                  (0x7480, None): "AMD Radeon RX 7600 series", (0x7550, None): "AMD Radeon RX 9070 series",
+                  (0x73BF, None): "AMD Radeon RX 6800 / 6900 series", (0x73DF, None): "AMD Radeon RX 6700 series",
+                  (0x66AF, None): "AMD Radeon VII", (0x66A1, None): "AMD Instinct MI50 / MI60"}
+
+    def _hex(self, leaf):
+        try:
+            with open(os.path.join(self.dev, leaf), encoding="utf-8") as f:
+                return int(f.read().strip(), 16)
+        except (OSError, TypeError, ValueError):
+            return None
+
     def name(self):
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
-                return f.read().strip() or "AMD Radeon"
+                n = f.read().strip()
         except (OSError, TypeError):
-            return "AMD Radeon"
+            n = ""
+        if n:
+            return n
+        dev, rev = self._hex("device"), self._hex("revision")
+        return self._PCI_NAMES.get((dev, rev)) or self._PCI_NAMES.get((dev, None)) or "AMD Radeon"
 
     @staticmethod
     def _gen(text):
@@ -1442,6 +1462,14 @@ def monitor_reader(index=0, amd=False):
             g.attach_sensors(sensors)
     if amd and os.name == "nt" and not g.ok():
         return _AmdWin(index)
+    if not amd and not g.ok() and sys.platform.startswith("linux"):
+        # No NVML (and no Intel card) but an amdgpu card: a HIP run config often has no "backend": "hip" key (the
+        # configs/pancake presets do not), so `amd` arrives False and the Monitor and the status page showed no GPU
+        # name, VRAM or temperature on an AMD card.  The sysfs reader needs no library.  Monitor only: gpu_reader's
+        # other callers (VRAM checks, the drafter's sizing) are unchanged.
+        a = _Amd(index)
+        if a.ok():
+            return a
     return g
 
 
@@ -1739,6 +1767,20 @@ class Telemetry:
         if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
             ws = metal_working_set()
             vram_total = ws >> 20 if ws else None
+        # Every reader reports the card's own VRAM size (NVML's memory info, the amdgpu sysfs mem_info_vram_total): the
+        # status page's "VRAM total" reads this static key, and on Linux it stayed empty while the live sample reported
+        # the used figure from the very same files.  The total is the sum over the open cards, as sample() sums mem_total.
+        if vram_total is None and win_amd is None and self.gpu.ok():
+            total = 0
+            for _, reader in self.gpus:
+                if not reader.ok():
+                    continue
+                try:
+                    readings = reader.read()
+                except Exception:  # noqa: BLE001 - the size is a nicety; a start must not fail on it
+                    readings = {}
+                total += readings.get("mem_total") or 0
+            vram_total = total >> 20 if total else None
         self.static = {
             "gpu_name": gpu_name,
             "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
