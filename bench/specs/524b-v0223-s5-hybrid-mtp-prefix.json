@@ -1,0 +1,65 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Single-run screen (rule 14) of `--dflash-mtp-prefix N` (LEADS.md Part Z2 S6 rank 5, the hybrid MTP-prefixed DFlash2; the idea of dys0re/strata-dcu a6b66f290e, MIT, own implementation; the fork measured it SLOWER than both drafters, our rule is test, not judge). Under `--draft auto` a DFlash2 request runs the MTP drafter each round for its first N drafts (N = 1 and 2 here); they are the window's first N rows, they replace the mask embeddings of DFlash2's block rows 1..N, the selector fixes those picks and chooses the rest. The MTP drafter is kept current by its own draft (the upkeep prefill is skipped), so the cost of the extra drafter is in tokens per ms. The output is exact (the target verifies every token): drift_check on, rows byte-equal to base in the greedy cases. The signal is tokens per ms against base, and the per-request line `strata hybrid: ...` (MTP drafted / accepted, DFlash2 drafted / accepted, MTP ms a round) that says which drafter earns what. The spec pins drafting auto on every arm (the hybrid needs it). Not supported with batch, a layer split, pipeline windows or coupled draft sampling: it says so and stays off.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-prefix-1": [
+   "strata serve: --dflash-mtp-prefix 1:"
+  ],
+  "plus-prefix-2": [
+   "strata serve: --dflash-mtp-prefix 2:"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "drafting": "auto",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DRAFT_LOG": "1"
+   }
+  },
+  "base": {
+   "drafting": "auto",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DRAFT_LOG": "1"
+   }
+  },
+  "plus-prefix-1": {
+   "drafting": "auto",
+   "args": {
+    "--dflash-mtp-prefix": "1"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DRAFT_LOG": "1"
+   }
+  },
+  "plus-prefix-2": {
+   "drafting": "auto",
+   "args": {
+    "--dflash-mtp-prefix": "2"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DRAFT_LOG": "1"
+   }
+  },
+  "base-late": {
+   "drafting": "auto",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_DRAFT_LOG": "1"
+   }
+  }
+ }
+}

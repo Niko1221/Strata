@@ -1,0 +1,54 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches of the PC session, part A (host / server side). STRATA_PARSE_CACHE (B88, exact, LEADS.md Part W) and STRATA_PLE_ADMIT_GATHER (B99, exact; cold long prompts, prefill: true). STRATA_TURN_TIMING is log-only (no speed arm: run it once and read the [turn_timing] lines). Gate: none (exact). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads), not run. [Postponed-arm rescreen (PC session 2026-11-30, owner order): the three arms of spec 350 (muddy in T-1663). Each arm in an early and a late slot, bases between.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long32k",
+  "long64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-parse-cache": {
+   "env": {
+    "STRATA_PARSE_CACHE": "1"
+   }
+  },
+  "plus-ple-admit-gather": {
+   "env": {
+    "STRATA_PLE_ADMIT_GATHER": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-turn-timing": {
+   "env": {
+    "STRATA_TURN_TIMING": "1"
+   }
+  },
+  "base-m2": {},
+  "plus-turn-timing-r": {
+   "env": {
+    "STRATA_TURN_TIMING": "1"
+   }
+  },
+  "base-n2": {},
+  "plus-ple-admit-gather-r": {
+   "env": {
+    "STRATA_PLE_ADMIT_GATHER": "1"
+   }
+  },
+  "plus-parse-cache-r": {
+   "env": {
+    "STRATA_PARSE_CACHE": "1"
+   }
+  },
+  "base-n1": {},
+  "base-late": {}
+ }
+}

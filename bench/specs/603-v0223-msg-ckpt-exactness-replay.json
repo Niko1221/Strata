@@ -1,0 +1,44 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip-nodraft.json",
+ "note": "EXACTNESS of STRATA_MSG_CKPT_TAIL=4096 on the consolidated build without the X16 commit (port/v0223-consolidated 1d6c0aeec, build-cons2), replay of the same multi-turn plan as 600r with speculative drafting OFF (no --spec/--mtp: configs/pancake/flashnext-iq2_xs-v0223-stock-hip-nodraft.json), greedy, arms base-a, base-b (determinism check) and plus-msg-ckpt-tail; replay_turns.py rows carry reply_sha/reply text (PC session patch on c440wt, 2026-12-01). Judge: reply text of every request equal base-a vs base-b (decidable) and base-a vs plus.",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 2,
+  "arms": [
+   "base-a",
+   "base-b",
+   "plus-msg-ckpt-tail"
+  ],
+  "proof": {
+   "base-a": [
+    "conversation cache: parked \\d+ tokens"
+   ],
+   "base-b": [
+    "conversation cache: parked \\d+ tokens"
+   ],
+   "plus-msg-ckpt-tail": [
+    "conversation cache: parked \\d+ tokens",
+    "message checkpoint \\(STRATA_MSG_CKPT_TAIL\\) at \\d+"
+   ]
+  }
+ },
+ "arms": {
+  "base-a": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata"
+  },
+  "base-b": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata"
+  },
+  "plus-msg-ckpt-tail": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096"
+   }
+  }
+ }
+}

@@ -1,0 +1,50 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Switches that need long windows. --lookup-max-t is opt-in only (TEST_LEDGER.md T-1020). ECAP (lossy: quality gate before any use) with MIN_ROWS=9 needs windows of 9+ rows; its effect is plus-lookup12-ecap minus plus-lookup12, void without 'draft-only CPU experts skipped'. MMVF_EXACT78 needs MMVF_ROWS=0 (upstream's gfx1100 default is 1) and 7/8-row windows; its effect is the exact78 arm minus plus-lookup12-mmvf-rows0. Whether lookup windows form under stock's DFlash2 drafting is not verified. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it; order warm-up, base, 2 arms, base-m1, arms, base-late (drift_check): judge each arm against the two base starts around it. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-lookup12": {
+   "args": {
+    "--lookup-max-t": "12"
+   }
+  },
+  "plus-lookup12-ecap": {
+   "args": {
+    "--lookup-max-t": "12"
+   },
+   "env": {
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "9"
+   }
+  },
+  "base-m1": {},
+  "plus-lookup12-mmvf-rows0": {
+   "args": {
+    "--lookup-max-t": "12"
+   },
+   "env": {
+    "STRATA_MMVF_ROWS": "0"
+   }
+  },
+  "plus-lookup12-mmvf-rows0-exact78": {
+   "args": {
+    "--lookup-max-t": "12"
+   },
+   "env": {
+    "STRATA_MMVF_ROWS": "0",
+    "STRATA_MMVF_EXACT78": "1"
+   }
+  }
+ }
+}

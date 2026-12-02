@@ -1,0 +1,21 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "long64k",
+  "longdec32k"
+ ],
+ "reps": 18,
+ "note": "PACK RESIDENCY A/B (coordinator order 2026-12-01): about 1 in 3 engine starts loads the expert pack slowly (0.4-0.65 vs 0.9-1.0 GiB/s) and the cold 64K prefill follows (1816 vs 2650 tok/s); the pack (the 36.5 GiB gguf 00001) is only about 14 GiB page-cached. Arm base = as is (the harness preread, whatever is cached), arm plus-warm = the whole gguf read with cat (nice/ionice) right before the engine starts, residency verified by fincore (wrapper rw-B.sh; rw-A.sh only logs). Both wrappers log fincore residency and MemAvailable before the start and every 15 s while the engine lives (results/packres/*.log) and exec build-cons2/strata (consolidated 1d6c0aeec, switches unset). 6 starts per arm x 3 passes (--block 3 --reps 18), no regime canary and no outlier rule: slow starts are the thing measured. Arm C (vmtouch -l mlock) is skipped: vmtouch is not installed, and locking 36.5 GiB of page cache next to the engines 40 GiB resident set does not fit in 60 GB of RAM.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/rw/rw-A.sh"
+  },
+  "plus-warm": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/rw/rw-B.sh"
+  }
+ }
+}

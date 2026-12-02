@@ -1,0 +1,24 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": false,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "note": "OLD WINS HUNT (T-1870), bisect not a candidate: stock v0.2.16 read decode after a 31K prompt at 90.3 tok/s (T-1030, final-long) and stock v0.2.23 reads about 59 (T-1688, T-1691), same box, same case definition (abtest.py longdec32k, 256-token reply). One arm: the stock v0.2.16 binary (/mnt/pancake/benchus/build-up/strata, rebuilt 2026-11-27 per T-1027) with the SAME arguments and no env as the stock v0.2.23 base, drafting mtp as in its own preset. If old-engine-v0216 is >= +10% on longdec32k the loss is in the engine between v0.2.16 and v0.2.23 (then bisect tags v0.2.17 .. v0.2.22 with spec 962 arms), not in a switch. The v0.2.16 binary may refuse an argument of the v0.2.23 preset: then the arm fails to start and the arguments of configs/pancake/flashnext-iq2_xs-plain-upstream.json are used instead (note it in the ledger). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 880 --regime-retries 5 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the floor 880 tok/s is the cold long3k canary of T-1688; add a long case only if the box agent wants the prompt rate). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge edit and longdec32k decode against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "old-engine-v0216": {
+   "exe": "/mnt/pancake/benchus/build-up/strata",
+   "drafting": "mtp"
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  }
+ }
+}

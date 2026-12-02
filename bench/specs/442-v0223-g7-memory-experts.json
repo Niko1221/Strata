@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G7 part C (memory and expert placement; exact). X18 STRATA_DENSE_ARENA=1 (the native projection matrices in one VRAM allocation; the engine log names the VRAM it saves and the drop of the card's free memory), X10 STRATA_RESIDENT_THP=1 (the resident RAM copy as a 2 MiB aligned block asked for transparent huge pages; Linux, the log says whether the request was made or why not), X21 STRATA_FS_TAKE_BLOCK=1 (ForesightSwap::take waits for a copy in flight; it needs the foresight swap, so plus-fs-slots is the control: STRATA_FS_SLOTS=4; may be negative, the owner said port only if cheap). Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g7), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-dense-arena": {
+   "env": {
+    "STRATA_DENSE_ARENA": "1"
+   }
+  },
+  "plus-resident-thp": {
+   "env": {
+    "STRATA_RESIDENT_THP": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-fs-slots": {
+   "env": {
+    "STRATA_FS_SLOTS": "4"
+   }
+  },
+  "plus-fs-take-block": {
+   "env": {
+    "STRATA_FS_SLOTS": "4",
+    "STRATA_FS_TAKE_BLOCK": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

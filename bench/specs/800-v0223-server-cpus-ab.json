@@ -1,0 +1,50 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k"
+ ],
+ "reps": 1,
+ "note": "LEADS.md Part Z Z7 / MOD_PLAN.md 'Product health 2026-12-01' (PC session, branch port/v0223-product-audit, NOT RUN): STRATA_SERVER_CPUS (serve/aux_placement.py, default off, exact: no output depends on where the Python server runs) moves the server's own threads (HTTP, the engine reader, the status page, log followers) onto the SMT sibling of the engine's host core, so they never compete with a pinned pool worker for a CPU; the engine gets back the CPUs the server had (preexec). The box (5950X) sees foreign CPU 13-15% during measured runs (s601 note: localsearch, kcompactd0, chromium, GNOME) and the server is one more; on a box with an idle desktop the expected effect is small, so this arm may well be NO GAIN: that is a result. Arms: plus-server-cpus-auto (the host core's sibling, cpu 16 on this box), plus-server-cpus-list (the same CPU given by number, to check the auto rule picked what a person would: 16), base. Check the 'server placement:' line in the server log (proof key) and `taskset -cp <server pid>` once per start. Screen (AGENTS.md flag protocol): base = stock v0.2.23 preset, a base start every 2 arms. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-server-cpus.jsonl. Stop pancake.service first.",
+ "predict": [
+  {
+   "arm": "plus-server-cpus-auto",
+   "case": "short",
+   "metric": "pct",
+   "lo": -1.0,
+   "hi": 2.0,
+   "why": "server work is about 0.2 ms per window (PC fake-engine run, T-1800 row: 1.3% of a 30 ms window on Windows); the foreign CPU load decides"
+  }
+ ],
+ "stop": [
+  "below +0.2% on every case in the screen: not retested (flag protocol, owner 2026-11-29 triage)"
+ ],
+ "proof": {
+  "plus-server-cpus-auto": [
+   "server placement: STRATA_SERVER_CPUS=auto: auto: the SMT siblings of the host core -> CPUs"
+  ],
+  "plus-server-cpus-list": [
+   "server placement: STRATA_SERVER_CPUS=16: list -> CPUs"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-server-cpus-auto": {
+   "env": {
+    "STRATA_SERVER_CPUS": "auto"
+   }
+  },
+  "plus-server-cpus-list": {
+   "env": {
+    "STRATA_SERVER_CPUS": "16"
+   }
+  },
+  "base-m1": {},
+  "base-late": {}
+ }
+}

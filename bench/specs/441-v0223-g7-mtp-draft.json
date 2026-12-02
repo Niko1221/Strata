@@ -1,0 +1,41 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G7 part B (MTP drafter; exact: the draft only changes acceptance or timing; needs the MTP head in the model file, so every arm sets drafting = mtp and plus-mtp-drafting is the control of the first two arms). X11 STRATA_DRAFT_AHEAD=1 (draft step j+1 queued before the host waits for step j). X17 draft vocabulary: plus-mtp-draft-vocab-en is the control (our shipped English-only list, terminal/data/draft_vocab_en.bin, 40,525 ids), plus-mtp-draft-vocab-en-code is the KhaledElzarw list built from code, docs, diffs and agent tool calls (terminal/data/draft_vocab_en_code.bin, 55,034 ids). The effect of the code list is plus-mtp-draft-vocab-en-code minus plus-mtp-draft-vocab-en; read the draft acceptance in the log as well as the decode speed. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g7), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-mtp-drafting": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-draft-ahead": {
+   "drafting": "mtp",
+   "env": {
+    "STRATA_DRAFT_AHEAD": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-mtp-draft-vocab-en": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en.bin"
+   }
+  },
+  "plus-mtp-draft-vocab-en-code": {
+   "drafting": "mtp",
+   "args": {
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en_code.bin"
+   }
+  },
+  "base-late": {}
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "CPU/GPU expert balance in long contexts with flags that EXIST (no code): in longdec64k the CPU experts take 2.8 ms of a 27 ms window while the GPU-reach wait is 19.4 ms (s520 table, LEADS Part PAR), so the CPU pool is idle for most of the window. --kv-resident N keeps N KV cells per QSA layer in VRAM and streams the rest; a larger N removes the KV stream at 64K but takes VRAM, so --expert-cache auto holds fewer experts and the CPU takes more (CPU time is free there). LOSSY-LABEL: expert placement CPU against GPU changes the arithmetic order (the CPU kernels are not bitwise the GPU kernels), so the text may differ and the result is judged by tools/pancake/quality_gate.py, not by text; the KV placement itself is exact. Old evidence: --kv-resident 131072 lost on the 5700G / PCIe 3 build (T-276), --pcie-frac lost (T-268). Arms (each its own flag, protocol rule 1): plus-kvres-49152, plus-kvres-65536 (all of a 64K context resident). Every arm sets STRATA_DECODE_TIMING=1. Read per arm: window ms, GPU-reach wait, CPU experts ms and rows per layer-window, the cache size line at start. Run as in spec 900. Written by the PC session (branch port/v0223-parallel), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "predict": [
+  {"arm": "plus-kvres-65536", "case": "longdec64k", "lo": -5.0, "hi": 10.0, "why": "no KV stream at 64K, but fewer VRAM experts: CPU 2.8 ms grows, GPU-reach may shrink"},
+  {"arm": "plus-kvres-65536", "case": "short", "lo": -10.0, "hi": 0.0, "why": "a smaller expert cache raises the short-case misses"}
+ ],
+ "stop": [
+  "short below -10 percent and longdec64k below +2 percent in run 1: drop, the balance needs a per-window rule, not a static split"
+ ],
+ "arms": {
+  "warmup": {"env": {"STRATA_DECODE_TIMING": "1"}},
+  "base": {"env": {"STRATA_DECODE_TIMING": "1"}},
+  "plus-kvres-49152": {
+   "env": {"STRATA_DECODE_TIMING": "1"},
+   "args": {"--kv-resident": "49152"}
+  },
+  "plus-kvres-65536": {
+   "env": {"STRATA_DECODE_TIMING": "1"},
+   "args": {"--kv-resident": "65536"}
+  },
+  "base-late": {"env": {"STRATA_DECODE_TIMING": "1"}}
+ }
+}

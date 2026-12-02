@@ -345,6 +345,16 @@ public:
     /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
     /// prediction still running for an earlier layer makes this one skip.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
+    /// pancake STRATA_LOOKAHEAD_GPU=1 (opt-in; TEST_LEDGER.md T-189 / T-192): the predictions come from the GPU
+    /// (Verifier::set_lookahead_out writes each token's top-`k` of layer l + 1 to `table + l * stride` before layer l's
+    /// doorbell); submit copies them instead of `x` and the thread skips its router GEMVs.  Only the next layer is
+    /// published, so the depth is 1 in effect (as measured in T-192).  The table is mapped pinned memory that outlives the
+    /// windows.  Before the first submit.
+    void set_gpu_table(const int32_t* table, int64_t stride, int k) {
+        std::lock_guard<std::mutex> lk(mu_);   // (the thread runs already; its reads follow a submit, under the same lock)
+        gpu_table_ = table; gpu_stride_ = stride; gpu_k_ = k;
+        if (k_ > k) k_ = k;   // nothing past the GPU's top-k to rank
+    }
     /// STRATA_IO_PREFETCH_DEPTH: how many layers ahead of `layer` are predicted and warmed (default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
     void set_depth(int d) { depth_ = d < 1 ? 1 : d > 4 ? 4 : d; }
@@ -378,6 +388,11 @@ private:
     ForesightSwap* fs_ = nullptr;    ///< (under mu_)
     std::vector<float> x_;           ///< pending activation buffer (overwritten by submit() without dropping!)
     std::vector<float> work_x_;      ///< worker's active copy while busy_ == true
+    const int32_t* gpu_table_ = nullptr;   ///< pancake set_gpu_table (null: the thread computes the routing itself)
+    int64_t gpu_stride_ = 0;
+    int gpu_k_ = 0;
+    std::vector<int32_t> gids_;            ///< the pending window's GPU picks: [token][gpu_k_] (as x_)
+    std::vector<int32_t> work_gids_;       ///< worker's copy while busy_ == true (as work_x_)
     std::atomic<int64_t> predicted_{0}, skipped_{0};
     std::atomic<uint64_t> busy_us_{0};
     // STRATA_LOOKAHEAD_STATS
@@ -427,6 +442,22 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    /// pancake STRATA_VERIFY_ECAP=<n> (verify.cpp, opt-in, changes the output; core/verify_ecap.hpp): >= 0 when this call is one
+    /// token group of a decode window whose rows from `ecap_first` on are drafts.  Each draft row then reads at most `ecap`
+    /// missed experts that the committed row and the earlier rows do not read anyway; the others are skipped like a tail
+    /// expert (kind -2).  `ecap_first` is 1 when the group holds the window's row 0, else 0.  -1 (the default, and every
+    /// prompt, batch and pipelined window): off.  Verifier::run sets it around its own pool call only.
+    int ecap = -1;
+    int ecap_first = 1;
+    /// pancake STRATA_PCIE_OFF (verify.cpp set_pcie_off, opt-in): the window graphs have no PCIe path, so the pool never
+    /// plans a PCIe group (counts[2] stays 0): a miss the PCIe share would have taken stays a CPU miss.  False: as upstream.
+    bool no_pcie = false;
+    /// pancake STRATA_VERIFY_DEFER_CPU_BELOW (verify.cpp, core/defer_rank.hpp): the group's routing weights as the doorbell published
+    /// them (entry token * k + j).  With `partial` set and heavy > 0 the pool computes the experts of the CPU entries that are heavy
+    /// (weight >= heavy, or top-N by weight) first and calls partial(ctx) before the others.  Null / 0: one pass, as always.
+    const float* weights = nullptr;
+    float heavy = 0.0f;
+    void (*partial)(void* ctx) = nullptr;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -651,6 +682,10 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    /// pancake STRATA_VERIFY_ECAP=<n>: entries skipped because only draft rows over the cap named their expert, and the
+    /// distinct experts behind them (neither copied nor computed; not in tail_skipped / tail_experts)
+    int64_t ecap_entries = 0;
+    int64_t ecap_experts = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// 149-cold STRATA_COLD_OVERLAP: 0 off (the CPU starts once every blob of the layer is read), 1 the blobs that
     /// must be read are read in the background while the pool computes the ready experts, each landed one computed

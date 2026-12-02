@@ -1,0 +1,54 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_POOL_STATIC_ROWS=1|2|3 (new, default off; ExpertPool::set_static_rows, pool_static_rows_test = bitwise equal to the default schedule): a native layer call as ONE batch of fixed row slices, one task per thread with the host thread included, no claim counter, no barrier between the gate/up and the down rows (the thread that finishes an expert's last gate/up rows quantizes its intermediate). The IQ2_XS pack has a Q2_0 down, which STRATA_POOL_DEP (default on) skips, so the daily path today is the two-phase batch with a barrier and a serial quantization on the host between the phases: this switch removes both. Mode 1 = slices in thread order; 2 = ordered by (L3 group, cpu); 3 = as 2 and each CCD takes whole experts (e % groups). plus-pool-static is the OLD STRATA_POOL_STATIC=1 (static slices over the workers, host idle, two phases), never screened on this box. The engine log says 'STRATA_POOL_STATIC_ROWS=N on: mode N, S slices'. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per switch added on top of it, a base start every 2 arms (base, a, a, base-m1, a, a, base-late). A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Judge each arm against the mean of the two base starts around it; the owner's bandwidth question (MOD_PLAN.md section 5 item 15) wants the per-case numbers of edit, longdec32k, longdec64k and short, and the engine log's CPU-pool line of every arm. Run the measurement kit (tools/pancake/bw_kit/run_bw_kit.sh) first, on the idle box. Written by the PC session (branch port/v0223-bandwidth), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-static-rows-1": [
+   "STRATA_POOL_STATIC_ROWS=1 on: mode 1"
+  ],
+  "plus-static-rows-2": [
+   "STRATA_POOL_STATIC_ROWS=2 on: mode 2"
+  ],
+  "plus-static-rows-3": [
+   "STRATA_POOL_STATIC_ROWS=3 on: mode 3"
+  ],
+  "plus-pool-static": [
+   "expert pool: static row slices on"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-static-rows-1": {
+   "env": {
+    "STRATA_POOL_STATIC_ROWS": "1"
+   }
+  },
+  "plus-static-rows-2": {
+   "env": {
+    "STRATA_POOL_STATIC_ROWS": "2"
+   }
+  },
+  "base-m1": {},
+  "plus-static-rows-3": {
+   "env": {
+    "STRATA_POOL_STATIC_ROWS": "3"
+   }
+  },
+  "plus-pool-static": {
+   "env": {
+    "STRATA_POOL_STATIC": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

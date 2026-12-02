@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/program/grammar/guard.hpp"   // pancake --grammar on (TEST_LEDGER.md T-315)
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -126,6 +127,11 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/program/kmiss_tier.hpp"   // STRATA_ADAPT_KMISS (LEADS.md Z14, MOD_PLAN item 14)
+#include "strata/program/prompt_tail.hpp"   // STRATA_PROMPT_TAIL (LEADS.md Part Q2)
+#include "strata/program/swap_budget.hpp"   // STRATA_ADAPT_SWAPS_AUTO (MOD_PLAN item 53)
+#include "strata/program/req_timeline.hpp"   // STRATA_REQ_TIMELINE (request-path timeline, log only)
+#include "strata/program/idle_drain.hpp"   // STRATA_IDLE_ADAPT_DRAIN (the adaptive round in flight lands while idle)
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -143,6 +149,7 @@
 #include "strata/program/split_ring.hpp"
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
+#include "strata/program/cache_stats.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -505,6 +512,13 @@ bool admit_merge_first_env() {
 // checkpoints it drops (evicted, pruned, a batch slot's old one) and saves the next checkpoint into them, so a save
 // resizes nothing (no zero-fill of ~118 MB of fresh vectors) and a slot's copy reuses their pages.  Every byte is
 // overwritten by the copy, so the checkpoints are the same
+// STRATA_CACHE_STATS=1 (LEADS.md Part Y Y3, liedwardtw 74fd8f4b00; read once, off by default, log only): the conversation cache's park and restore lines
+// also say how many bytes moved and at what GB/s, so a slow cached turn can be told apart: the restore, the park or the prompt pass
+bool cache_stats_env() {
+    static const bool on = strata::program::cache_stats_parse(std::getenv("STRATA_CACHE_STATS"));
+    return on;
+}
+std::string cache_stats_text(size_t bytes, double ms) { return strata::program::cache_stats_text(cache_stats_env(), bytes, ms); }
 bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapshot.hpp)
     static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -584,6 +598,17 @@ bool slot_copy_batchsync_env() {
         return v && v[0] != '0';
     }();
     return on;
+}
+// STRATA_MSG_CKPT_TAIL=N (read once; off by default): a prompt read also checkpoints in front of its last message (the
+// <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every
+// layout (a layer split too) and as an ordinary checkpoint, not the evict-first tail kind of
+// STRATA_CACHE_MESSAGE_BOUNDARY.  An agent that appends a transient user message each turn (a reminder, its environment)
+// and drops it from the next request parts from the last request right there, before its turn checkpoint; the next
+// turn resumes from this one instead of the last periodic checkpoint.  Text and image requests alike: the checkpoint is
+// the main session's, with the pictures below it (message_boundary.hpp message_cut)
+int64_t msg_ckpt_tail_env() {
+    static const int64_t n = strata::program::msg_ckpt_tail_parse(std::getenv("STRATA_MSG_CKPT_TAIL"));
+    return n;
 }
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
@@ -681,6 +706,7 @@ bool refill_blocking() {
 }
 
 using Clock = std::chrono::steady_clock;
+namespace rtl = strata::program::req_timeline;   // STRATA_REQ_TIMELINE: rtl::on() is false (and no stamp below runs) unless it is 1
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
@@ -1083,6 +1109,10 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// pancake --grammar on|off (--serve; TEST_LEDGER.md T-315, basalt 011e13d72): a request's "grammar" key is enforced on
+    /// the sampled tokens (the vocabulary is read from the pack's tokenizer files at start).  Off (the default): the key is
+    /// ignored with a log line and nothing grammar-related runs.
+    bool grammar = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
@@ -1315,6 +1345,9 @@ void usage() {
                  "                       if that branch is revisited)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
+                 "  --grammar on|off     --serve (pancake, opt-in, default off): a request's grammar=<JSON> key (a tool\n"
+                 "                       call or a JSON reply) is held to its grammar on every decode window; reads the\n"
+                 "                       pack's tokenizer/vocab.json and token_type.json at start\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
@@ -4189,6 +4222,14 @@ int main(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
+        else if (a == "--grammar") {   // pancake T-315
+            const std::string v = next("--grammar");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "--grammar: on or off\n"); return 2; }
+            o.grammar = v == "on";
+#if defined(STRATA_GPU_METAL)
+            if (o.grammar) { std::fprintf(stderr, "--grammar on: not on Metal (no masked redraw of a window row)\n"); return 2; }
+#endif
+        }
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
@@ -5200,6 +5241,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 holds %d rows per window: --lookup-max-t %d is clamped to %d (unset STRATA_GDN_SPLIT for the wide window)\n",
                          (int) strata::kernels::kVerifyMaxT, o.lookup_max_t, fix.lookup_max_t);
             o.lookup_max_t = fix.lookup_max_t;
+        }
+    }
+    {
+        const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, strata::core::Dflash2Drafter::kRows);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d\n",
+                         strata::core::Dflash2Drafter::kRows, o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
         }
     }
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
@@ -8514,6 +8563,28 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    // pancake --grammar on (TEST_LEDGER.md T-315, basalt 011e13d72): the token texts the grammar walks, read from the pack's
+    // tokenizer files.  Off (the default): nothing is read and grammar_vocab stays empty.
+    std::optional<strata::program::grammar::PackVocab> grammar_vocab;
+    if (o.serve && o.grammar) {
+        auto slurp = [&](const char* name, std::string& s) {
+            std::ifstream f(std::filesystem::path(o.pack) / "tokenizer" / name, std::ios::binary);
+            s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            return f.good() || f.eof();
+        };
+        std::string vj, tj, gerr;
+        std::vector<int32_t> ends;
+        for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
+        strata::program::grammar::PackVocab pv;
+        if (!slurp("vocab.json", vj) || vj.empty() || !slurp("token_type.json", tj) || tj.empty() ||
+            !strata::program::grammar::vocab_from_pack(vj, tj, (size_t) n_vocab, ends, pv, gerr)) {
+            std::fprintf(stderr, "strata generate: --grammar on: the pack's tokenizer files cannot be read%s%s\n",
+                         gerr.empty() ? "" : ": ", gerr.c_str());
+            return 1;
+        }
+        grammar_vocab = std::move(pv);
+        std::fprintf(stderr, "strata generate: --grammar on: requests with a grammar are held to it on every window\n");
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -10767,7 +10838,7 @@ int main(int argc, char** argv) {
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
-        if (sp.greedy || sp.temperature <= 0.0f)
+        if (sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature))
             std::fprintf(stderr, "strata generate: sampling greedy\n");
         else
             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
@@ -12292,7 +12363,8 @@ int main(int argc, char** argv) {
         if (resident_ok) {
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
             // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            const int64_t ex_want = std::min<int64_t>(o.adapt_swaps, 192);
+            // STRATA_ADAPT_SWAPS_AUTO=1 (MOD_PLAN item 53, default off): the online budget may grow to 192 swaps a round
+            const int64_t ex_want = std::min<int64_t>(std::getenv("STRATA_ADAPT_SWAPS_AUTO") != nullptr ? 192 : o.adapt_swaps, 192);
             if (o.adapt_async && !src.reserve_exchanges(2 * ex_want, err, ex_want)) {
                 if (ex_want > 96 && src.reserve_exchanges(2 * 96, err, 96)) {
                     if (!o.adapt_swaps_given) o.adapt_swaps = 96;
@@ -12305,7 +12377,7 @@ int main(int argc, char** argv) {
             if (o.adapt_async && !src.exchange_pinned())
                 adapt_async_off("the exchange buffers could not be page-locked");
             if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
-                !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 192), err)) {
+                !src.reserve_exchanges(std::min<int64_t>(std::getenv("STRATA_ADAPT_SWAPS_AUTO") != nullptr ? 192 : o.adapt_swaps, 192), err)) {
                 if (o.adapt_swaps > 96 && src.reserve_exchanges(96, err)) {
                     if (!o.adapt_swaps_given) o.adapt_swaps = 96;
                 } else {
@@ -13349,6 +13421,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
+        // pancake STRATA_LOOKAHEAD_GPU: the router lookahead's table when it runs on the GPU (declared before `ver`, its
+        // writer, so it is freed after it)
+        struct MappedHost { void* p = nullptr; ~MappedHost() { if (p != nullptr) cudaFreeHost(p); } } la_gpu_table;
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -13623,6 +13698,31 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#if !defined(STRATA_GPU_METAL)
+        // pancake STRATA_LOOKAHEAD_GPU=1 (opt-in, exact: the same picks, prefetch input only; TEST_LEDGER.md T-189, T-192 -
+        // +10% decode on an RTX 3060 with mmap'd experts, the fork's default there; not measured on v0.2.23 or the 7900 XT):
+        // the lookahead's next-layer router runs in the verify window on the GPU and its picks reach the pool through mapped
+        // memory; the CPU thread no longer computes them (and predicts the next layer only).  One stage only (a layer split's
+        // other cards would need tables of their own).  Unset or 0: upstream's CPU thread, nothing allocated.
+        if (la_started && n_stages == 1 &&
+            [] { const char* v = std::getenv("STRATA_LOOKAHEAD_GPU"); return v != nullptr && std::atoi(v) != 0; }()) {
+            const int64_t stride = (int64_t) batch_max_t() * 10;
+            const size_t bytes = (size_t) (g.n_layers * stride) * sizeof(int32_t);
+            void* dptr = nullptr;
+            if (cudaHostAlloc(&la_gpu_table.p, bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dptr, la_gpu_table.p, 0) == cudaSuccess) {
+                std::memset(la_gpu_table.p, 0xff, bytes);   // -1: no pick yet
+                lookahead.set_gpu_table((const int32_t*) la_gpu_table.p, stride, 10);
+                ver.set_lookahead_out((int32_t*) dptr, stride);
+                std::fprintf(stderr, "strata generate: router lookahead on the GPU (STRATA_LOOKAHEAD_GPU=1): the verify window "
+                                     "routes layer l + 1 on layer l's input, the CPU thread only reads the picks\n");
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_LOOKAHEAD_GPU: the mapped table could not be allocated, the "
+                                     "lookahead stays on the CPU\n");
+            }
+        }
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -14396,6 +14496,15 @@ int main(int argc, char** argv) {
                 ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
                 ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
             } park_stage;
+            struct ParkTimeline {   // STRATA_REQ_TIMELINE: the park's time, summed over the request's parks (a skip counts too: it ran the checks)
+                double t0 = rtl::on() ? rtl::mono_ms() : -1.0;
+                ~ParkTimeline() {
+                    if (t0 < 0.0) return;
+                    rtl::Req& q = rtl::state().q;
+                    q.park_ms = (q.park_ms < 0.0 ? 0.0 : q.park_ms) + (rtl::mono_ms() - t0);
+                    ++q.parks;
+                }
+            } park_timeline;
             // --conversation-cache-min-tokens: a short conversation is not worth one of the slots.  Parking is a
             // switch-time decision, so a client's small side requests would otherwise park themselves and, once the
             // cache is full, evict the long conversation they were interleaved with (oldest first) - the reuse it
@@ -14635,10 +14744,11 @@ int main(int argc, char** argv) {
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s\n",
+                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(), park_ms,
+                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes,
+                             cache_stats_text(snapshot_bytes > reused_bytes ? snapshot_bytes - reused_bytes : 0, park_ms).c_str());
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (std::getenv("STRATA_PARK_TRACE"))
@@ -14947,6 +15057,7 @@ int main(int argc, char** argv) {
             const int64_t done = p0 + T;
             pp_reached = done;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+            rtl::mark_pp1();   // STRATA_REQ_TIMELINE
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                         ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
@@ -15201,6 +15312,37 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; fork 89da64b93 from Strata-rdna3, in every kept preset with --pcie-frac 0):
+        // the verify windows leave the PCIe share's path out (no flag-B wait, no staging copy, no empty PCIe launch per layer).
+        // Safe only while the pool can never plan a PCIe group (expert_pool_dispatch_multi: kind 1 needs m > 0, m needs
+        // pcie_num > 0 or the PCIe balance model on).  So it is taken only with an EXPLICIT --pcie-frac 0 (pcie_num 0 now),
+        // no PcieAuto (the only later writer of pcie_num but a request's own share, which is held at 0 below), no
+        // STRATA_PCIE_BALANCE, one GPU and the plain serial windows upstream's own device-hit rule asks for (fetch_off:
+        // no layer split, peer or helper GPUs, --spec-split, --adapt-async, --pipeline-windows, --batch, ADAPT_OVERLAP);
+        // and the plan sink makes the pool refuse any PCIe group (GpuPlanSink::no_pcie) whatever happens later.
+        // Refused otherwise, with the reason.  Before the first window: the graphs are captured with it.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto || pcie_auto.on ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : n_stages != 1 || !o.layer_split.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's "
+                                     "path (a request's pcie_frac is held at 0)\n");
+            } else {
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
+        }
+        if (msg_ckpt_tail_env() > 0)
+            std::fprintf(stderr, "strata serve: STRATA_MSG_CKPT_TAIL=%lld: a prompt read also checkpoints in front of a "
+                                 "last message of up to %lld tokens (a prefix of 8192 or more)%s\n",
+                         (long long) msg_ckpt_tail_env(), (long long) msg_ckpt_tail_env(),
+                         o.prompt_cache > 0 ? "" : "; off: --prompt-cache 0");
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
@@ -15482,9 +15624,25 @@ int main(int argc, char** argv) {
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             return snap;
         };
+        // MOD_PLAN item 53 (STRATA_ADAPT_SWAPS_AUTO; default off): the swaps per round chosen online
+        strata::program::SwapBudget sbud = strata::program::SwapBudget::from_env(o.adapt_swaps, 192);
+        int tail_cap = 0;   // LEADS.md Part Q2: the swap cap of the one STRATA_PROMPT_TAIL round (0 = none)
+        auto swap_cap = [&]() -> int {
+            const int c = sbud.on() ? sbud.swaps() : o.adapt_swaps;
+            return tail_cap > 0 ? std::min(c, tail_cap) : c;
+        };
+        // MOD_PLAN item 14, STRATA_ADAPT_KMISS=k,W (opt-in, placement only: outputs unchanged): admission by recent misses
+        // instead of the decayed usage gain - a missing expert enters once it missed in k of the last W rounds (W <= 8),
+        // replacing the resident expert unused for the longest.  Ported from the old line (b5f1842f0, a12ccb425).
+        strata::program::KMissTier kmiss = strata::program::KMissTier::from_env();
+        if (kmiss.on() && o.adapt_every > 0 && o.adapt_swaps > 0)
+            std::fprintf(stderr, "strata serve: STRATA_ADAPT_KMISS=%d,%d: the tier admits an expert after %d misses in %d "
+                                 "rounds and evicts the least recently routed\n", kmiss.k(), kmiss.w(), kmiss.k(), kmiss.w());
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            sbud.round(o.adapt_every);
+            if (kmiss.on()) kmiss.observe(usage_snap, host_res.data());   // the counts grown since the last round's end
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -15498,6 +15656,18 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
+                if (kmiss.on()) {
+                    kmiss.select(l, g.n_expert, u, r, [&](int32_t e) {
+                        return !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
+                               !(fetched && srcp->pinned(l, e));
+                    }, cand, vict);
+                    if (!pinned_pair.empty())   // the pinned pairs are never victims (as in the default rule)
+                        vict.erase(std::remove_if(vict.begin(), vict.end(), [&](const std::pair<float, int32_t>& v) {
+                            return pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) v.second] != 0; }), vict.end());
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i) swaps.push_back({cand[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
@@ -15512,8 +15682,13 @@ int main(int argc, char** argv) {
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
+            if (kmiss.on()) {   // the round ends: the decayed counts are the next round's baseline
+                std::vector<float> nxt = usage_snap;
+                for (float& v : nxt) v *= o.adapt_decay;
+                kmiss.end_round(nxt);
+            }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > swap_cap()) swaps.resize((size_t) swap_cap());
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -15722,7 +15897,8 @@ int main(int argc, char** argv) {
         // exchange buffers, no RAM moves (see a_arena below)
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
-        const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 192);
+        const int64_t a_top = sbud.on() ? std::max<int64_t>(o.adapt_swaps, 192) : o.adapt_swaps;   // STRATA_ADAPT_SWAPS_AUTO: room to grow
+        const int64_t a_cap = a_arena ? a_top : std::min<int64_t>(a_top, 192);
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;
@@ -15775,6 +15951,12 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
                 const int32_t* r = a_res.data() + l * g.n_expert;
+                if (kmiss.on()) {   // item 14: k-th-miss admission (kmiss_tier.hpp), the same rule as the blocking tier
+                    kmiss.select(l, g.n_expert, u, r, [&](int32_t e) { return !helper_holds(l, e); }, cand, vict);
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i) all.push_back({cand[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
@@ -15792,7 +15974,7 @@ int main(int argc, char** argv) {
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
             aswaps.clear();
             for (const C& c : all) {
-                if ((int64_t) aswaps.size() >= a_cap) break;
+                if ((int64_t) aswaps.size() >= std::min<int64_t>(a_cap, swap_cap())) break;
                 const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
                 if (slot < 0) continue;
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
@@ -15938,11 +16120,14 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
+                    sbud.round(o.adapt_every);
+                    if (kmiss.on()) kmiss.observe(drive.d.usage, host_res.data());   // (as in adapt(): before the decay)
                     a_usage = drive.d.usage;
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    if (kmiss.on()) kmiss.end_round(drive.d.usage);
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -16164,6 +16349,7 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                if (rtl::on() && (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0)) rtl::state().arrive.store(rtl::mono_ms());   // STRATA_REQ_TIMELINE
                 std::lock_guard<std::mutex> lk(st->mu);
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
@@ -16202,6 +16388,26 @@ int main(int argc, char** argv) {
                 for (int64_t i = 0; i < n; ++i)
                     if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
             };
+        }
+        // LEADS.md Part Q2 (STRATA_PROMPT_TAIL=1, opt-in; include/strata/program/prompt_tail.hpp): the experts the LAST prompt
+        // chunk routes to (ranks 0-1) seed the decode tier's usage after the prompt, then one blocking tier round lands them
+        // before the first window.  Null when off: none of this code runs, the default path is unchanged.
+        std::unique_ptr<strata::program::PromptTail> prompt_tail;
+        {
+            const auto ptc = strata::program::PromptTail::from_env();
+            if (ptc.on && !drive.d.usage.empty()) {
+                prompt_tail = std::make_unique<strata::program::PromptTail>(g.n_layers, g.n_expert, g.n_expert_used, ptc);
+                auto prev_routes = sp.on_routes;   // chained after the RAM policy's hook above
+                sp.on_routes = [&, prev_routes](int64_t l, const int32_t* ids, int64_t n) {
+                    if (prev_routes) prev_routes(l, ids, n);
+                    prompt_tail->record(l, ids, n);
+                };
+                std::fprintf(stderr, "strata serve: STRATA_PROMPT_TAIL=1: the last prompt chunk's routing (ranks 0-%d, weight %.3g "
+                                     "tokens) seeds the decode tier after a prompt of %lld tokens or more, one blocking round (cap %d)\n",
+                             ptc.ranks - 1, (double) ptc.w, (long long) ptc.min_tokens, ptc.cap);
+            } else if (ptc.on) {
+                std::fprintf(stderr, "strata serve: STRATA_PROMPT_TAIL=1 has no effect: the adaptive tier is off\n");
+            }
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
@@ -16531,7 +16737,8 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+                    grammar_vocab ? " grammar" : "");   // pancake T-315: "grammar" = --grammar on, a request's grammar=<JSON> is enforced (absent: upstream's line)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -18544,6 +18751,23 @@ int main(int argc, char** argv) {
                 pool_topup();
                 segpool_kick();
             }
+            // STRATA_IDLE_ADAPT_DRAIN=1: the adaptive round the last decode window left in flight lands now, while nothing else runs, instead of
+            // at the next request's start (the same adapt_tick(true) that request makes first: it finishes the round and starts none)
+            if (strata::program::idle_drain_now(strata::program::idle_drain_env(), (bool) ajob, batch_on() || piped,
+                                                strata::core::progress().busy.load(), [&] {
+                                                    std::lock_guard<std::mutex> lk(in_mu);
+                                                    return !in_lines.empty();
+                                                }()) &&
+                astate != AState::Idle) {   // (a tier with no round in flight has nothing to land: no line, no clock read)
+                const auto idt0 = Clock::now();
+                if (!adapt_tick(true)) {
+                    std::printf("ERR an adaptive refill failed\n");
+                    return 1;
+                }
+                std::fprintf(stderr, "strata serve: STRATA_IDLE_ADAPT_DRAIN: the adaptive tier's round in flight landed while idle in %.1f ms\n",
+                             std::chrono::duration<double, std::milli>(Clock::now() - idt0).count());
+            }
+            if (rtl::on()) rtl::state().q.idle0 = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the loop goes back to waiting for a line
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
@@ -18571,6 +18795,7 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            if (rtl::on()) rtl::state().q.line = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the serve loop took the line
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -18969,6 +19194,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            std::string req_grammar_text;   // pancake grammar=<compact ASCII JSON, each space written as the JSON escape backslash-u0020> (--grammar on, T-315)
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -19056,6 +19282,7 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_freq") req_penalty_freq = fv;
                     else if (key == "penalty_present") req_penalty_present = fv;
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                    else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);   // pancake T-315
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
@@ -19088,7 +19315,7 @@ int main(int argc, char** argv) {
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
-                s.greedy = req_temperature <= 0.0f;
+                s.greedy = strata::kernels::sampler_temperature_greedy(req_temperature);   // T-573: a NaN or tiny temperature is greedy, as in the sampler kernels
                 s.temperature = req_temperature;
                 s.top_p = req_top_p;
                 s.top_k = req_top_k;
@@ -19116,6 +19343,24 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            // pancake grammar=<compact JSON> (--grammar on, TEST_LEDGER.md T-315, basalt 011e13d72): the request's grammar,
+            // checked on every serial decode window's kept picks.  No key, or --grammar off: gguard stays null and nothing
+            // below changes.  --batch slots are refused (their windows are not checked); --pipeline-windows decodes such a
+            // request serially (pl_serial below).
+            std::unique_ptr<strata::program::grammar::Guard> gguard;
+            if (!req_grammar_text.empty() && grammar_vocab) {
+                std::string gerr;
+                if (o.batch != 0) gerr = "continuous batching is not supported";
+                else {
+                    gguard = std::make_unique<strata::program::grammar::Guard>(*grammar_vocab);
+                    if (!gguard->begin(req_grammar_text, ids.data(), ids.size(), gerr) || !gguard->on()) gguard.reset();
+                }
+                if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); continue; }
+            } else if (!req_grammar_text.empty()) {
+                std::fprintf(stderr, "strata grammar: the request has a grammar but this engine runs with --grammar off; ignored\n");
+            }
+            std::vector<float> grammar_bias;
+            int64_t grammar_resamples = 0;
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -19272,6 +19517,16 @@ int main(int argc, char** argv) {
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE: this request's marks start over (the loop's idle0 / line and the stdin thread's arrive are kept)
+                rtl::State& tls = rtl::state();
+                const double idle0 = tls.q.idle0, line_at = tls.q.line;
+                tls.q = rtl::Req{};
+                tls.q.idle0 = idle0;
+                tls.q.line = line_at;
+                tls.q.arrive = tls.arrive.load();
+                tls.q.r0 = rtl::mono_ms();
+                ++tls.seq;
+            }
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
@@ -19901,8 +20156,18 @@ int main(int argc, char** argv) {
                 stages.empty() && o.batch == 0 && !kvg.on) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
+                    double t0 = rtl::on() ? rtl::mono_ms() : -1.0;   // STRATA_REQ_TIMELINE: the exchange is the park and the restore in one
                     SwapStage() { strata::core::progress_at("request: parking the previous conversation"); }
-                    ~SwapStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+                    ~SwapStage() {
+                        strata::core::progress_at("request");
+                        strata::core::progress_beat();
+                        if (t0 >= 0.0) {
+                            rtl::Req& q = rtl::state().q;
+                            q.park_ms = (q.park_ms < 0.0 ? 0.0 : q.park_ms) + (rtl::mono_ms() - t0);
+                            ++q.parks;
+                            q.swapped = true;
+                        }
+                    }
                 } swap_stage;
                 try {
                     const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
@@ -20123,6 +20388,7 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes(), conversations.borrowed());
             }
             if (incoming) {
+                const size_t restore_bytes = cache_stats_env() ? incoming->bytes() : 0;   // STRATA_CACHE_STATS (log only)
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
                 if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
                         use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
@@ -20177,10 +20443,11 @@ int main(int argc, char** argv) {
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
-                             (long long) resume, from_live ? "live" : "checkpoint",
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes());
+                const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                if (rtl::on()) rtl::state().q.restore_ms = restore_ms;   // STRATA_REQ_TIMELINE
+                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu%s\n",
+                             (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
+                             conversations.size(), conversations.bytes(), cache_stats_text(restore_bytes, restore_ms).c_str());
             }
             if (want_cvec != cvec_cached) {
                 live_ok = false;
@@ -20308,7 +20575,9 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
+                const double df2_t0 = rtl::on() ? rtl::mono_ms() : -1.0;   // STRATA_REQ_TIMELINE: the drafter's ring rebuild
                 df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                if (df2_t0 >= 0.0) rtl::state().q.df2_ms = rtl::mono_ms() - df2_t0;
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -20354,6 +20623,7 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+            if (rtl::on()) rtl::state().q.resume = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the park, the restore and the set-up are over
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
@@ -20542,6 +20812,7 @@ int main(int argc, char** argv) {
                 pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
@@ -20616,6 +20887,7 @@ int main(int argc, char** argv) {
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!ver.wait_commit(e)) return false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
@@ -21576,7 +21848,17 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            // (pancake STRATA_PCIE_OFF: the windows have no PCIe path, so a request's own share is held at 0; the plan sink refuses
+            // a PCIe group anyway)
+            if (ver.pcie_off() && req_pcie_frac != 0.0) {
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: a request's pcie_frac=%.2f is not applied (no PCIe path in "
+                                         "the verify windows)\n", req_pcie_frac);
+                }
+            }
+            drive.d.pcie_num = ver.device_hits_active() || ver.pcie_off() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -21593,7 +21875,15 @@ int main(int argc, char** argv) {
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
+            if (prompt_tail) prompt_tail->reset();   // STRATA_PROMPT_TAIL: this request's prompt starts a new tail
             tr("prompt start", n - 1);
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE
+                rtl::Req& q = rtl::state().q;
+                q.prompt0 = rtl::mono_ms();
+                q.adapt_ms = serve_adapt_drain_ms;
+                q.floor = (long long) strata::prefill::Prefill::stream_all_min_tokens();   // (the rule's answer; it also prints its own line once)
+                q.short_read = (long long) req_short_read;
+            }
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
             // chat renders the same history - but not always the same header or the thinking of this reply - so that
@@ -21631,8 +21921,14 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
-                ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
+            // STRATA_MSG_CKPT_TAIL (LEADS.md Part X X8, Xananthium f86b18302c, MIT): on a layer split too, as an ordinary
+            // checkpoint (message_cut); unset, message_cut is the expression that was here
+            const strata::program::MessageCut msg_cut = strata::program::message_cut(
+                ids, resume, turn_at, o.turn_token, o.prompt_cache > 0, message_checkpoint, multi_gpu, msg_ckpt_tail_env());
+            const int64_t message_at = msg_cut.at;
+            if (message_at >= 0 && msg_ckpt_tail_env() > 0)   // proof line of STRATA_MSG_CKPT_TAIL (replay specs 440c); off: nothing printed
+                std::fprintf(stderr, "strata serve: message checkpoint (STRATA_MSG_CKPT_TAIL) at %lld (read from %lld, prompt %lld)\n",
+                             (long long) message_at, (long long) read_from, (long long) n);
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
@@ -21723,6 +22019,7 @@ int main(int argc, char** argv) {
                 }
                 if (sp_ok && merge_at >= 0) {   // the server's progress reaches the prompt's end, as after its last window
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                    rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                     std::printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
                                 ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
                     std::fflush(stdout);
@@ -21745,7 +22042,8 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                    !checkpoint_at(to, nullptr, msg_cut.as_tail && to == message_at && to != turn_at && to != root_at &&
+                                                    to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
@@ -21766,6 +22064,40 @@ int main(int argc, char** argv) {
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
             tr("prompt done (slots refilled)");
+            // LEADS.md Part Q2 (STRATA_PROMPT_TAIL=1): the last chunk's routing into the tier's usage, then one blocking round
+            // (its own swap cap), on this thread with nothing in flight
+            if (prompt_tail && !cancelled && n - resume >= prompt_tail->config().min_tokens) {
+                const char* skip = drive.d.usage.empty() ? "the adaptive tier is off"
+                                 : ajob ? "--adapt-async 1"
+                                 : remote_opt ? "a remote expert cache"
+                                 : !pending.empty() ? "a tier round is in flight"
+                                 : prompt_tail->layers_seen() == 0 ? "no layer's routing reached the host (layer-major or GPU-side grouping)"
+                                 : nullptr;
+                if (skip != nullptr) {
+                    static int said = 0;
+                    if (said++ < 2) std::fprintf(stderr, "strata serve: STRATA_PROMPT_TAIL=1: skipped (%s)\n", skip);
+                } else {
+                    const auto ptw0 = Clock::now();
+                    const double mass = prompt_tail->apply(drive.d.usage);
+                    const std::vector<float> ptsnap = drive.d.usage;   // no decay, no heat: the round only reads it
+                    const int64_t nsw0 = adapt_nswaps;
+                    tail_cap = prompt_tail->config().cap;
+                    const bool pt_ok = adapt(ptsnap);
+                    tail_cap = 0;
+                    const int64_t nsw = adapt_nswaps - nsw0;
+                    adapt_nswaps = nsw0;   // the decode timing line's swaps/window counts the decode rounds only
+                    if (!pt_ok) {
+                        std::printf("ERR the prompt-tail tier round after the prompt failed\n");
+                        return 1;
+                    }
+                    apply_pending(true);   // the copies land and the tables follow (the first window plans from them)
+                    if (rtl::on()) rtl::state().q.ptail_ms = std::chrono::duration<double, std::milli>(Clock::now() - ptw0).count();   // STRATA_REQ_TIMELINE
+                    std::fprintf(stderr, "strata serve: STRATA_PROMPT_TAIL: %lld-token prompt, %lld layers, %.1f usage added, %lld "
+                                         "swaps into the decode tier in %.1f ms\n", (long long) (n - resume),
+                                 (long long) prompt_tail->layers_seen(), mass, (long long) nsw,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ptw0).count());
+                }
+            }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
@@ -21779,6 +22111,7 @@ int main(int argc, char** argv) {
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
+            if (rtl::on()) rtl::state().q.pdone = rtl::mono_ms();   // STRATA_REQ_TIMELINE
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -21912,6 +22245,7 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+            if (rtl::on()) rtl::state().q.win0 = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the first decode window is about to start
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -21948,7 +22282,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : gguard != nullptr ? "a grammar (pancake --grammar on)" : nullptr;   // only the serial windows are checked
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -22560,6 +22895,7 @@ int main(int argc, char** argv) {
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
+                    if (rtl::on() && produced_n > 0 && rtl::state().q.first_t < 0.0) rtl::state().q.first_t = rtl::mono_ms();   // STRATA_REQ_TIMELINE
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -23123,6 +23459,14 @@ int main(int argc, char** argv) {
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                // pancake STRATA_VERIFY_ECAP (opt-in, changes the output): rows 1..T-1 are drafts unless this is a merged first
+                // window (its rows are prompt tokens).  No cap while the request's grammar is enforcing (TEST_LEDGER.md T-315 /
+                // T-591): a tool call or a JSON reply in progress (Guard::enforcing: on, no thinking block open, the lazy
+                // tool-call trigger fired; the guard's state is the one after the last committed token), as in the fork's T-591
+                // tool-call gate.  One window of granularity: the window that opens the call may still be capped, and the
+                // guard still masks a refused row.
+                const bool ecap_grammar_hold = gguard != nullptr && gguard->enforcing();
+                if (ver.ecap() >= 0) ver.set_ecap_window(!merged && T >= 2 && !ecap_grammar_hold);
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -23165,6 +23509,27 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (gguard != nullptr && gguard->on()) {
+                    // pancake --grammar on (T-315): the first kept pick the grammar refuses is drawn again under its mask, and the
+                    // window ends at that row - the same commit as a draft rejected at row + 1 (rows 0..row have the accepted
+                    // tokens as inputs).  A merged window's rows before T - 1 answer prompt tokens: only its last row is an output.
+                    const int g0 = merged ? T - 1 : 0;
+                    const int miss = gguard->scan(outv.data() + g0, a + 1 - g0);
+                    if (miss >= 0) {
+                        const int row = g0 + miss;
+                        gguard->mask_bias(req_bias, grammar_bias);
+                        int32_t gtok = 0;
+                        if (!ver.resample_row(row, p, grammar_bias, gtok, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        outv[(size_t) row] = gtok;
+                        a = row;
+                        if (!gguard->take(gtok))
+                            std::fprintf(stderr, "strata grammar: the masked draw at row %d of %d was token %d\n", row, T, (int) gtok);
+                        ++grammar_resamples;
+                    }
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -23193,21 +23558,40 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
+                // pancake STRATA_ADAPT_PERSIST=1 (opt-in, exact: the same work on another thread; MOD_PLAN.md section 3 item 75): one
+                // persistent worker (a JobThread, made on first use and kept for the life of the server) runs the adaptive tier beside
+                // the commit and the draft instead of a new std::thread per window; every path that joined the thread waits for the job
+                // (adapt_join).  On Linux it is pinned as the thread was (the aux CPUs) unless STRATA_ADAPT_JOB_CPU names a CPU.
+                // Unset or 0: the std::thread per window, as upstream.
+                static const bool adapt_persist = [] { const char* e = std::getenv("STRATA_ADAPT_PERSIST"); return e != nullptr && std::atoi(e) != 0; }();
+                static JobThread* adapt_worker = nullptr;   // (never freed: it lives as long as the server)
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                bool adapt_posted = false;   // (STRATA_ADAPT_PERSIST: the job went to adapt_worker)
+                auto adapt_pending = [&] { return adapt_posted || adapt_thr.joinable(); };
+                auto adapt_join = [&] {
+                    if (adapt_posted) { adapt_worker->wait(); adapt_posted = false; }
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                };
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    if (adapt_persist) {
+                        if (adapt_worker == nullptr) adapt_worker = new JobThread();
+                        adapt_worker->post([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                        adapt_posted = true;
+                    } else {
+                        adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    }
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
@@ -23217,7 +23601,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    adapt_join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -23230,10 +23614,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -23258,6 +23642,7 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                if (rtl::on() && produced_n > 0 && rtl::state().q.first_t < 0.0) rtl::state().q.first_t = rtl::mono_ms();   // STRATA_REQ_TIMELINE
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -23272,7 +23657,7 @@ int main(int argc, char** argv) {
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { adapt_join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -23286,9 +23671,9 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
-                if (adapt_thr.joinable()) {
+                if (adapt_pending()) {
                     const Clock::time_point taj0 = Clock::now();
-                    adapt_thr.join();
+                    adapt_join();
                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
@@ -23362,6 +23747,7 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            if (rtl::on()) rtl::state().q.dec_end = rtl::mono_ms();   // STRATA_REQ_TIMELINE
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
@@ -23710,6 +24096,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (gguard != nullptr)   // pancake --grammar on (T-315): stderr only, the DONE line is upstream's
+                std::fprintf(stderr, "strata grammar: %lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)\n",
+                             (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
+                             gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
@@ -23720,6 +24110,12 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE: one line per request, the engine's half (tools/pancake/req_timeline.py joins it with the server's)
+                rtl::State& tls = rtl::state();
+                tls.q.done = rtl::mono_ms();
+                std::fprintf(stderr, "%s\n", rtl::format(tls.q, tls.prev_done, tls.seq, (long long) n, (long long) resume, (long long) produced_n).c_str());
+                tls.prev_done = tls.q.done;
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -23925,6 +24321,9 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (drive.d.ecap_experts > 0)   // pancake STRATA_VERIFY_ECAP, cumulative
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_ECAP: %lld draft-only CPU experts skipped (%lld entries) "
+                                     "since the start\n", (long long) drive.d.ecap_experts, (long long) drive.d.ecap_entries);
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -24720,6 +25119,25 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; the serve loop's rule above): an explicit --pcie-frac 0 on one GPU, no PCIe
+        // balance, the plain windows upstream's device-hit rule asks for (fetch_off); pcie_num stays 0 in this loop, and the plan
+        // sink refuses any PCIe group (GpuPlanSink::no_pcie).  Before the first window.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : !o.layer_split.empty() || !stages.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's path\n");
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
+        }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
@@ -25270,6 +25688,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            if (ver.ecap() >= 0) ver.set_ecap_window(!first_window && T >= 2);   // pancake STRATA_VERIFY_ECAP (opt-in; no grammar here)
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.

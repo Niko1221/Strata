@@ -1,0 +1,32 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Where a short follow-up read should switch walks (LEADS.md Part AA.5, TEST_LEDGER.md T-1834: a pass that reads more than about 100 tokens pays a fixed 1.4 to 1.6 s). The replay is ONE growing conversation (plan 'followups', replay_turns.py): a 9,000-token first turn, then follow-ups that read about 1536, 64, 512, 3000, 128, 1024 and 256 fresh tokens in that mixed order, 2 s apart, nothing in between (every follow-up continues the live conversation), thinking off, 32 new tokens. Metric: ttft_s per READ size (replay.jsonl rows 1 to 7; `read` is what the engine really read) per arm, one run per arm; the arms run in the order base, the plus arms, base-late, so base-late against base shows the drift. WHICH KNOB: STRATA_SWITCH_POINT is NOT an arm: its rule is CUDA only ('HIP never', switch_point_rule.hpp enabled()), so it is inert on the 7900 XT. The cutover on this build is stream_all_min() (prefill.cpp): a chunk of at least that many tokens takes the STREAMED walk (every non-resident expert of every layer is copied through the ring), a shorter chunk the STAGED walk (only the routed experts are copied, the copy cannot overlap the layer's compute). Its default on gfx1100 is 1,024 (kStreamFloorDefault; the CPU share is off on HIP except a single gfx12 card, so g_stream_min_share does not apply); STRATA_PREFILL_STREAM_MIN=N replaces it. So a 1,024 or 1,536-token read streams everything and a 512-token read is staged: the arms plus-stream-min-256/512/2048/4096 move the floor so each read size lands on both walks (256: reads of 256 and more stream; 2048: reads up to 2047 are staged; 4096: all follow-ups staged). The second knob is --short-read N (default 64, a class default when not given): a piece of at most N fresh tokens is read through the verify windows (about 22 ms a window) instead of the batched path; the arms plus-short-read-128 and -256 move that cut. Both knobs change only which kernels read the same tokens, but the staged and streamed walks and the windows do not add in the same order, so the answer text can differ between arms (flag protocol rule 6: exactness is judged by the bitwise ctests, not by text); the ttft numbers are the result. Proof: STRATA_REQ_TIMELINE=1 is on in every arm (log only); the engine's timeline line prints `floor=N short_read=M walk=windows|staged|streamed` per request (walk is derived from the rule for the request's main piece), and the replay's PROOF regex checks that the floor and short_read are the ones the arm set. Run: python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-followup-floor (stop pancake.service first); join with tools/pancake/req_timeline.py. Written by the PC session, NOT RUN.",
+ "lossy": false,
+ "cases": ["short"],
+ "reps": 1,
+ "replay": {
+  "synthetic": "followups",
+  "reps": 1,
+  "arms": ["base", "plus-stream-min-256", "plus-stream-min-512", "plus-stream-min-2048", "plus-stream-min-4096", "plus-short-read-128", "plus-short-read-256", "base-late"],
+  "proof": {
+   "base": ["strata timeline: engine req=\\d+ .* floor=1024 short_read=64 walk="],
+   "plus-stream-min-256": ["strata timeline: engine req=\\d+ .* floor=256 short_read=64 walk="],
+   "plus-stream-min-512": ["strata timeline: engine req=\\d+ .* floor=512 short_read=64 walk="],
+   "plus-stream-min-2048": ["strata timeline: engine req=\\d+ .* floor=2048 short_read=64 walk="],
+   "plus-stream-min-4096": ["strata timeline: engine req=\\d+ .* floor=4096 short_read=64 walk="],
+   "plus-short-read-128": ["strata timeline: engine req=\\d+ .* floor=1024 short_read=128 walk="],
+   "plus-short-read-256": ["strata timeline: engine req=\\d+ .* floor=1024 short_read=256 walk="],
+   "base-late": ["strata timeline: engine req=\\d+ .* floor=1024 short_read=64 walk="]
+  }
+ },
+ "arms": {
+  "base": {"env": {"STRATA_REQ_TIMELINE": "1"}},
+  "plus-stream-min-256": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_STREAM_MIN": "256"}},
+  "plus-stream-min-512": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_STREAM_MIN": "512"}},
+  "plus-stream-min-2048": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_STREAM_MIN": "2048"}},
+  "plus-stream-min-4096": {"env": {"STRATA_REQ_TIMELINE": "1", "STRATA_PREFILL_STREAM_MIN": "4096"}},
+  "plus-short-read-128": {"env": {"STRATA_REQ_TIMELINE": "1"}, "args": {"--short-read": "128"}},
+  "plus-short-read-256": {"env": {"STRATA_REQ_TIMELINE": "1"}, "args": {"--short-read": "256"}},
+  "base-late": {"env": {"STRATA_REQ_TIMELINE": "1"}}
+ }
+}

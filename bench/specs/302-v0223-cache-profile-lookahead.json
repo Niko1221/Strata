@@ -1,0 +1,42 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "plus-expert-profile replaces upstream's expert-profile.bin with the pancake profile. STRATA_LOOKAHEAD_GPU acts only where the router lookahead runs (read from the code: the file tier, not the pinned-RAM tier), so its own effect is plus-mmap-lookahead-gpu minus plus-mmap and nothing else; it is void without the 'router lookahead on the GPU' line. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it; order warm-up, base, 2 arms, base-m1, arms, base-late (drift_check): judge each arm against the two base starts around it. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-hipblaslt-desc-cache": {
+   "env": {
+    "STRATA_HIPBLASLT_DESC_CACHE": "1"
+   }
+  },
+  "plus-expert-profile": {
+   "args": {
+    "--expert-profile": "<REPO>/terminal/data/expert-profile-pancake.bin"
+   }
+  },
+  "base-m1": {},
+  "plus-mmap": {
+   "args": {
+    "--mmap-experts": ""
+   }
+  },
+  "plus-mmap-lookahead-gpu": {
+   "args": {
+    "--mmap-experts": ""
+   },
+   "env": {
+    "STRATA_LOOKAHEAD_GPU": "1"
+   }
+  }
+ }
+}

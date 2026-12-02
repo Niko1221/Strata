@@ -1,0 +1,56 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long10k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-STRATA_PF_GEMM": {
+   "env": {
+    "STRATA_PF_GEMM": "1"
+   }
+  },
+  "plus-STRATA_PF_HCDOWN": {
+   "env": {
+    "STRATA_PF_HCDOWN": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-STRATA_HCD_EXACT": {
+   "env": {
+    "STRATA_HCD_EXACT": "1"
+   }
+  },
+  "plus-STRATA_GDN_CHUNKED": {
+   "env": {
+    "STRATA_GDN_CHUNKED": "1"
+   }
+  },
+  "base-m2": {},
+  "plus-STRATA_ATTN_LANECELL": {
+   "env": {
+    "STRATA_ATTN_LANECELL": "1"
+   }
+  },
+  "plus-STRATA_ATTN_MERGE_V2": {
+   "env": {
+    "STRATA_ATTN_MERGE_V2": "1"
+   }
+  },
+  "base-m3": {},
+  "plus-STRATA_PF_FUSED_NATIVE": {
+   "env": {
+    "STRATA_PF_FUSED_NATIVE": "0"
+   }
+  },
+  "base-m4": {}
+ },
+ "note": "LEADS.md Part U U3 served-path census (TEST_LEDGER.md T-1050, coded, not run): the mapped switches of tools/pancake/dispatch_expect.json one at a time against a base start, each start with STRATA_DISPATCH_REPORT written by abtest. Run: ABTEST_DISPATCH_REPORT=1 python tools/pancake/abtest.py <this spec, placeholders filled as bench-updatedRD.sh does> --tier screen --out bench/results/<day>-census-u3.jsonl; the end of the run prints per arm INERT / ACTIVE / DECLINED / NO-REPORT (tools/pancake/dispatch_report.py --rows <jsonl> --spec <spec> repeats it). The the leads-test build build must contain the lead/U3 counters. The speed numbers of this run are not a verdict (the census is the result): a flag with INERT or DECLINED is re-judged only after its path is shown to act. (v0.2.23 box line: stock base, leads-test build, ABTEST_DISPATCH_REPORT=1) [Box rewrite 2026-11-28, PC session: base = the v0.2.23 stock preset, no exe of the old line, base start after every 2 arms.]",
+ "drift_check": true
+}

@@ -1,0 +1,29 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_IQ2XS_SCTAB=1: the IQ2_XS gate/up row kernel (iq_avx2_rows.inl row_dot_iq2xs) reads each 32-value half's scale vector from the 8 KB scale_vecs.s16 table (one 32-byte load) instead of the per-block nibble unpack plus a load, pshufb and pmovsx per half: about 22 fewer vector uops per 256-value block, the same int16 lanes. Screen (AGENTS.md flag testing protocol): one run, arms warmup, base, plus, base-late; judge the plus arm against the mean of the two base starts; a slow-state start is redone. Exact: bitwise, iq_avx2_parity runs every subset of the variant bits against the one-token rows (TEST_LEDGER.md T-1906). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Proof: python tools/pancake/proof_check.py <this spec> <plus arm> <engine log>; the engine log line 'strata cpu: IQ2_XS gate/up rows' says which schedule ran. Written by the PC session (branch port/v0223-cpukern), NOT RUN. Decision rule of the owner order: confirm only if the screen is POSITIVE (>= +0.2% clean on a non-prompt case). Expected gain is small: the CPU pool is DRAM-bound at about 80% of bandwidth on the 5700G (T-016, T-238, T-590) and a bitwise-equal faster Q2_0 kernel lost in the engine (T-809, T-612); this screen decides.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-iq2xs-sctab": [
+   "strata cpu: IQ2_XS gate/up rows: scale table on"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-iq2xs-sctab": {
+   "env": {
+    "STRATA_IQ2XS_SCTAB": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

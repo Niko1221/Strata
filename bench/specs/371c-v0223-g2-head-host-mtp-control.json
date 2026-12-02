@@ -1,0 +1,40 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches G2 part B (decode-side, exact by construction or by host tests). STRATA_DECODE_ORDER_SMALL (S11: indexer key projection launched late; independent ops), STRATA_DECODE_COPY_BATCH (T7: hipMemcpyBatchAsync groups for the decode expert copies; needs a ROCm 10.2 (HIP 7.17) build, otherwise it prints that it stays off and the arm equals base; the SDK header of 10.2 has the prototype and ignores the attribute array), STRATA_MTP_HEAD_HOST (S13: the MTP head's experts in mapped host memory; needs the MTP head and drafting = mtp, so it has its own control arm). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g2; spec number provisional, renumber at merge), not run. [Postponed-arm rescreen (PC session 2026-11-30): STRATA_MTP_HEAD_HOST against an MTP-drafting control (every base start sets drafting = mtp; in spec 371 the base drafted with DFlash2, T-1675), early and late slot.]",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {
+   "drafting": "mtp"
+  },
+  "base": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-drafting-head-host": {
+   "env": {
+    "STRATA_MTP_HEAD_HOST": "1"
+   },
+   "drafting": "mtp"
+  },
+  "base-m1": {
+   "drafting": "mtp"
+  },
+  "plus-mtp-drafting-head-host-r": {
+   "env": {
+    "STRATA_MTP_HEAD_HOST": "1"
+   },
+   "drafting": "mtp"
+  },
+  "base-late": {
+   "drafting": "mtp"
+  }
+ }
+}

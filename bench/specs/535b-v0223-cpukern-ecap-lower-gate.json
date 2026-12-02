@@ -1,0 +1,75 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "535b (PC session 2026-12-01): s535 showed the ECAP gate cannot open on this build: STRATA_VERIFY_ECAP_MIN_ROWS=9 needs windows of 9 rows or more, DFlash2 takes at most 8 rows per round and --lookup-max-t 12 is clamped to 8 (engine log). So the arms plus-ecap0-from9 and the both-arm of s535 are inert in effect. Here the gate is lowered to windows of 5 and 3 rows (ECAP=0: each draft row reads no CPU expert that the earlier rows do not read: LOSSY, quality_gate.py + task_gate.py vs plain v0.2.23 before any use). ECAP row gate and prompt-lookup windows, the T-588 recipe on the v0.2.23 stock config, with flags that EXIST in this tree (no code): STRATA_VERIFY_ECAP=0 with STRATA_VERIFY_ECAP_MIN_ROWS=9 caps a draft row's CPU experts to zero in windows of 9 or more rows (verify.cpp, core/verify_ecap.hpp), which only exist when --lookup-max-t gives lookup windows above the MTP's 5 rows. T-588 (old build, 5700G, PCIe 3): cap 0 from 9-row windows edit +41.7% +-5.6, short +2.8% +-2.6; the gain needed the lookup windows (MOD_PLAN: ECAP acts only with --lookup-max-t; the owner removed --lookup-max-t from the preset in T-1020). Arms: plus-ecap0-from9 (ECAP alone: expected INERT without lookup windows, the proof line shows whether it armed), plus-lookup12 (--lookup-max-t 12 alone), plus-ecap0-from9-lookup12 (both = the T-588 recipe). LOSSY: ECAP changes the output (text differs in every ECAP arm in T-588; token forcing PASS only for the old build, T-589/T-591): if the both-arm is positive, run tools/pancake/quality_gate.py (token forcing, ECAP arm against base) and task_gate.py before it can ship. Overlap: spec 521 of the speed branch screens DFlash2 + lookup; compare the lookup-alone arm with it. Proof: engine log 'strata verify: STRATA_VERIFY_ECAP=0 (changes the output)' for the ECAP arms; the lookup arms print the lookup window sizes. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Screen: one run, judge each plus arm against the mean of the two base starts around it. Written by the PC session (branch port/v0223-cpukern), NOT RUN. [Arms base-mtp-lookup12 / plus-mtp-lookup12-ecap0-from9: --draft mtp (the harness key drafting=mtp, as spec 524) so the DFlash2 8-row clamp does not apply: lookup windows can reach 12 rows and ECAP default MIN_ROWS=9 can fire. Check the engine log for the window sizes line before judging: if windows never reach 9 rows the arm is inert in effect.]",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "short",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-ecap0-from5": [
+   "STRATA_VERIFY_ECAP=0 \\(changes the output\\)"
+  ],
+  "plus-ecap0-from3": [
+   "STRATA_VERIFY_ECAP=0 \\(changes the output\\)"
+  ],
+  "plus-mtp-lookup12-ecap0-from9": [
+   "STRATA_VERIFY_ECAP=0 \\(changes the output\\)"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-ecap0-from5": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "5"
+   }
+  },
+  "plus-ecap0-from3": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "3"
+   }
+  },
+  "base-mtp-lookup12": {
+   "drafting": "mtp",
+   "args": {
+    "--lookup-max-t": "12"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-mtp-lookup12-ecap0-from9": {
+   "drafting": "mtp",
+   "args": {
+    "--lookup-max-t": "12"
+   },
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "9"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

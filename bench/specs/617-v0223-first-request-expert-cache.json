@@ -1,0 +1,59 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "edit",
+  "short",
+  "longdec32k"
+ ],
+ "reps": 12,
+ "note": "FIRST REQUEST AFTER START (expert cache adaptation, coordinator data from the s520 STRATA_DECODE_TIMING logs): the first edit request after an engine start runs 27-38 ms of CPU-expert time per window (4.6-5.6 CPU-expert rows per layer window), the second 12 ms (3.2-3.5 rows); the first short 8.9 ms against 4.7-6.5 ms; the GPU expert cache (about 10909 of 24576 slots, hit rate 81-89% once adapted) has not adapted yet. CODE READ: `--expert-profile` already pre-loads the VRAM tier from a profile at start (engine/src/program/generate.cpp, R4.2e) and the stock preset passes terminal/data/expert-profile.bin (upstream's general 48 x 512 ranking, 196,632 bytes); the adaptive tier then swaps up to --adapt-swaps (default 96) of the most-routed missing experts per round, so the first edit pays for the gap between that profile and an agent's routing. expert-profile-coder.bin is a 48 x 256 ranking of another model and does not fit this one. Arms: plus-startup-warm (STRATA_STARTUP_WARM=1: short + 4096-token throw-away prompts before ready); plus-startup-warm-2 (level 2: adds two edit-like 1,500-token prompts with 64 new tokens so the cache adapts to code and edit routing before the first user request); plus-pancake-profile (terminal/data/expert-profile-pancake.bin, learned on the RTX 3060; spec 302 saw edit +2.9% and long64k prompt +3.2%); plus-learned-profile (a profile learned ON THIS BOX: precondition stage in MOD_PLAN.md, one engine run with --expert-profile-save profiles/learned-edit.bin --expert-profile-save-every 0 over the edit / short / longdec32k cases of this spec, QUIT on stdin writes it). All arms set STRATA_DECODE_TIMING=1 so the per-window CPU-expert time is in the engine log (the numbers of the arms are comparable with each other, not with runs without it). Judge pass 1 of every start (the first request after the start is the edit, then short, then longdec32k) in ms per window and tok/s against pass 2-3 of the same start. 4 engine starts per arm (--block 3 --reps 12). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --block 3 --out bench/results/<day>-<name>.jsonl. Owner policy: BAD or flat is skipped. Binary: leads-test/build-prefill (branch port/v0223-prefill). Written by the PC session, NOT RUN. LEARNED-PROFILE STAGE (run first, idle box): `sh ./learn-profile.v1.sh` from tools/pancake/box_chains/ (driver learn_profile_driver.py, GEN stdin protocol like force_check.py): one engine of build-prefill with the stock preset's args plus --expert-profile-save $LT/profiles/learned-edit.bin --expert-profile-save-every 0, 24 edit-like and 12 short turns, QUIT writes the file; the arm plus-learned-profile reads that exact path with --expert-profile. PROOF LINES: the driver prints 'PROFILE ...: written'; the arm's engine log must show the profile load of the learned file (INERT if the file is missing: the engine would start without it or stop); plus-startup-warm* arms must print 'STRATA_STARTUP_WARM: done in ...' (INERT otherwise).",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-startup-warm": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_STARTUP_WARM": "1"
+   }
+  },
+  "plus-startup-warm-2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_STARTUP_WARM": "2"
+   }
+  },
+  "plus-pancake-profile": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "args": {
+    "--expert-profile": "<REPO>/terminal/data/expert-profile-pancake.bin"
+   }
+  },
+  "plus-learned-profile": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   },
+   "args": {
+    "--expert-profile": "/home/dan/clone-of-d/pancake-box/leads-test/profiles/learned-edit.bin"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

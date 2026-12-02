@@ -1,0 +1,81 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Multi-turn replay of spec 440 (the six conversation-cache and park switches of G7 part A, TEST_LEDGER.md T-1701 INERT). The plan (tools/pancake/replay_turns.py plan_multiturn) reuses, parks, restores and branches one conversation, so the switches have something to act on: S, 10 turns 9K -> 20K tokens, every turn after the first ends with a transient last message that the next turn drops (STRATA_MSG_CKPT_TAIL, STRATA_CACHE_DIVERGE); a 2.5K one-shot request of a family 'titles' with its own system prompt before each turn, never reused, dead for serve's class table from its sixth sample (STRATA_CLASS_POLICY=1 refuses to park it, =2 also evicts it first: read the 'skip parking' lines and the evictions); 3K probes and short decodes between turns that park S (STRATA_PARK_BOUNCE, STRATA_PARK_NOFILL: they are exact and only move work, read the park times, 'parked N tokens in X ms', not only the totals); a twin T of S after turn 5 (a prompt that leaves a known conversation). The verdict column is the total prompt time against the first arm (one rep: deltas only); the base arms bracket the drift (a base-m1 / base-m2 / base-late far from base means the box drifted: judge nothing). STRATA_PARK_BOUNCE may be a no-op on this build if the K/V pools are not pageable host copies (the proof line then stays at 0). Run on the box (a replay, not abtest.py: abtest.py cases are independent single shots and left specs 440 and 402 INERT, TEST_LEDGER.md T-1701): python tools/pancake/replay_turns.py <this spec> --out bench/results/<day>-<name> (plan: replay.synthetic multiturn, 29 requests, about 3 min per arm plus the server start; --dry-run prints the plan and starts nothing). Each arm run prints PROOF lines: how many engine-log lines show its switch ran; a count of 0 means INERT for that arm, whatever the numbers say. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN. [440c (PC session 2026-11-30, owner order after T-1729): second run with 3 reps of STRATA_MSG_CKPT_TAIL=4096 and STRATA_CACHE_DIVERGE=1024 (judge by the reused / read token counts, the park ms and the ttft of the requests that reuse a checkpoint, not the wall clock) and STRATA_CLASS_POLICY=1 / 2 with the titles family given a system prompt of well over 64 tokens (replay_turns.py: the class table names a family by the first 64 prompt tokens, the old 25-token system prompt left the unique text in the head, so no family ever reached five samples: INERT in T-1729). The park bounce and nofill arms are left out (flat in T-1729).] [600r (PC session 2026-12-01): the cache switches of the consolidated build (port/v0223-consolidated, leads-test/build-cons), alone and together, three reps; replaces nothing of 440c (coder build).]",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 3,
+  "arms": [
+   "base",
+   "plus-msg-ckpt-tail-4096",
+   "plus-cache-diverge-1024",
+   "plus-msg-and-diverge",
+   "base-m1",
+   "base-late"
+  ],
+  "proof": {
+   "base": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens"
+   ],
+   "plus-msg-ckpt-tail-4096": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens",
+    "message checkpoint \\(STRATA_MSG_CKPT_TAIL\\) at \\d+"
+   ],
+   "plus-cache-diverge-1024": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens",
+    "divergence checkpoint at \\d+"
+   ],
+   "plus-msg-and-diverge": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens",
+    "message checkpoint \\(STRATA_MSG_CKPT_TAIL\\) at \\d+",
+    "divergence checkpoint at \\d+"
+   ],
+   "base-m1": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens"
+   ],
+   "base-late": [
+    "conversation cache: parked \\d+ tokens",
+    "conversation cache: restored \\d+ tokens"
+   ]
+  }
+ },
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "plus-msg-ckpt-tail-4096": {
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096"
+   },
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "plus-cache-diverge-1024": {
+   "env": {
+    "STRATA_CACHE_DIVERGE": "1024"
+   },
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "plus-msg-and-diverge": {
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096",
+    "STRATA_CACHE_DIVERGE": "1024"
+   },
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "base-m1": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons/strata"
+  }
+ }
+}

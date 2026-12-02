@@ -1,0 +1,30 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switches, group G3 part C. STRATA_PROMPT_TAIL (Q2): after a prompt of >= 256 tokens the experts the LAST prompt chunk routes to (ranks 0-1) are added to the adaptive tier's usage (weight 16 tokens) and one blocking tier round runs before the first window. Placement only (drift_check). Skipped (and logged) with --adapt-async 1, a remote expert cache or when the routing ids stay on the GPU (layer-major prompt): check the engine log for 'STRATA_PROMPT_TAIL: N-token prompt, L layers' (applied) against 'skipped (...)' before reading any speed number. The long cases are where the first windows after a long prompt matter. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g3), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long32k",
+  "long64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-prompt-tail": {
+   "env": {
+    "STRATA_PROMPT_TAIL": "1"
+   }
+  },
+  "plus-prompt-tail-w64": {
+   "env": {
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64"
+   }
+  }
+ }
+}

@@ -1,0 +1,28 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Y Y5 (liedwardtw 30017d88e3, a launcher switch; our own implementation, no code copied): STRATA_INK_DSPARK=1 (or a path) makes the launcher (terminal/serve/inkling_kind.py engine_args) start strata-inkling with `--draft on --dspark <mtp.safetensors>` (the model's own drafter, or the Unsloth Q8_0 GGUF beside it when the engine cannot read the original file) instead of the DFlash 2 default of 0.2.23. THIS SPEC NEEDS AN INKLING-2-MINI PRESET AS ITS BASE (the tree has none: the box agent copies a preset that runs strata-inkling, sets \"base\" to it, and puts the same model's mtp.safetensors beside the .gguf / .strata file; on the Flash-Next preset the arm does nothing and proof_check says so). The fork's own numbers (RX 7900 XTX, 32,768 context, ik2 engine, not ours): plain 46.6 tok/s, DSpark 54.7 (+17%), it pays on predictable output (7 to 8 of 8 drafts accepted) and loses on prose (2 to 3 of 8), and at a 640K context the drafter stops being resident (about 6 tok/s): run the long cases at 131072. Compare against base (DFlash 2 or none, whatever the preset gives) on prose and on a numbered list; the engine log's 'prompt ... drafts accepted a of b' lines carry the acceptance. Proof: python tools/pancake/proof_check.py <this spec> plus-ink-dspark <the launcher's stdout / server.out of the arm> (the line is printed by the launcher, not the engine); the engine's INFO line says drafting=dspark. Exact in the sense of the drafter (the target verifies every token); text may still differ run to run (AGENTS.md rule 6). Screen (AGENTS.md flag testing protocol): base = the preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-ink-dspark": [
+   "STRATA_INK_DSPARK: drafting with DSpark from"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-ink-dspark": {
+   "env": {
+    "STRATA_INK_DSPARK": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

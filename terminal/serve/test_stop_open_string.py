@@ -117,6 +117,7 @@ class StopOpenString(unittest.TestCase):
     def run_case(self, script, cap=4000):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, script, max_context=65536), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.loop_guard = False   # (BODY repeats one block 8 times: a loop to the guard, whose penalty pass this replaying mock cannot go on from)
         httpd = serve(svc, port=0)
         base = "http://127.0.0.1:%d" % httpd.server_address[1]
         try:

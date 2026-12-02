@@ -1,5 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/verify_ecap.hpp"
+#include "strata/core/defer_rank.hpp"   // pancake STRATA_VERIFY_DEFER_CPU_BELOW
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -3590,7 +3592,10 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         // (worker runs from work_x_ / work_res_) so the freshest L+1/L+2 prediction is never skipped!
         if (pending_) skipped_.fetch_add(1, std::memory_order_relaxed);  // superseded unstarted older layer
         n_tok_ = std::min<int64_t>(n_tok, 8);
-        std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
+        if (gpu_table_ != nullptr)   // pancake STRATA_LOOKAHEAD_GPU: layer + 1's picks, written by the window before this doorbell
+            gids_.assign(gpu_table_ + layer * gpu_stride_, gpu_table_ + layer * gpu_stride_ + n_tok_ * gpu_k_);
+        else
+            std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
         has_res_ = host_res != nullptr;
         if (has_res_) {   // the rows of layer + 1 .. + depth, as they are now: the table changes while this runs
@@ -3716,7 +3721,8 @@ void RouterLookahead::run() {
             busy_ = true;
             layer = layer_;
             nt = n_tok_;
-            work_x_.assign(x_.data(), x_.data() + (size_t) (nt * n_embd_));
+            if (gpu_table_ != nullptr) work_gids_ = gids_;   // pancake STRATA_LOOKAHEAD_GPU (x_ is not written then)
+            else work_x_.assign(x_.data(), x_.data() + (size_t) (nt * n_embd_));
             if (has_res_) {
                 work_res_ = res_;
                 host_res = work_res_.data();
@@ -3738,6 +3744,19 @@ void RouterLookahead::run() {
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
+        if (gpu_table_ != nullptr) {
+            // pancake STRATA_LOOKAHEAD_GPU (T-192): the GPU's picks as logits - rank j of a token scores gpu_k_ - j, every
+            // other expert -1 below them all (and skipped below: a pick of -1 is "none yet", never a guess).  Only the next
+            // layer is published: a deeper layer has nothing to rank, so the depth is 1 in effect.
+            if (dj > 0) break;
+            std::fill(logits.begin(), logits.begin() + (size_t) (nt * n_expert_), -1.0f);
+            for (int64_t t = 0; t < nt; ++t)
+                for (int j = 0; j < gpu_k_; ++j) {
+                    const size_t gi = (size_t) (t * gpu_k_ + j);
+                    const int32_t e = gi < work_gids_.size() ? work_gids_[gi] : -1;
+                    if (e >= 0 && e < n_expert_) logits[(size_t) (t * n_expert_ + e)] = (float) (gpu_k_ - j);
+                }
+        } else
 #if defined(__aarch64__) && !defined(STRATA_GPU_METAL)   // Metal (Apple silicon) keeps the plain loop below: its bf16_rows_dot_multi is a stub
         strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                   work_x_.data(), (int) nt, logits.data());
@@ -3768,8 +3787,9 @@ void RouterLookahead::run() {
             }
         }
 #endif
-        const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
-        const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
+        int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
+        if (gpu_table_ != nullptr) kmax = std::min(kmax, gpu_k_);   // pancake STRATA_LOOKAHEAD_GPU: the GPU publishes its top-gpu_k_ only
+        const int ks[3] = {std::min(k_, kmax), (int) std::min<int64_t>(k_ + 4, kmax), kmax};
         std::vector<uint64_t> sm;
         if (stats_on_) sm.assign((size_t) (3 * words_), 0);
         for (int64_t t = 0; t < nt; ++t) {
@@ -3779,6 +3799,7 @@ void RouterLookahead::run() {
                               [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
             for (int j = 0; j < kmax; ++j) {
                 const int64_t e = order[(size_t) j];
+                if (gpu_table_ != nullptr && lt[(size_t) e] < 0.0f) break;   // (no GPU pick left for this token)
                 if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;   // on the GPU
                 if (j < k_) {
                     const auto it = std::find(want.begin(), want.end(), e);
@@ -3803,6 +3824,7 @@ void RouterLookahead::run() {
                                   [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
                 for (int j = 0; j < k_; ++j) {
                     const int32_t e = order[(size_t) j];
+                    if (gpu_table_ != nullptr && lt[(size_t) e] < 0.0f) break;   // (pancake STRATA_LOOKAHEAD_GPU: no pick left)
                     if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;
                     auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
                     if (it == votes.end()) votes.emplace_back(64 - j, e);
@@ -5548,6 +5570,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    uint64_t ecap_bits[(kMaxWindowEntries + 63) / 64] = {};   // pancake STRATA_VERIFY_ECAP: the entries it skipped
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -5597,6 +5620,35 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++d.tail_experts;
             }
         }
+        // pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp; TEST_LEDGER.md T-588, T-589, T-591): the
+        // verifier sets plan->ecap only for a decode window's draft rows (never row 0, a prompt read, a merged first window, a
+        // batch or a pipelined window).  Each draft row reads at most n missed experts that the committed row and the earlier
+        // rows do not read anyway; the experts only the rows over the cap name are skipped like a tail expert above: neither
+        // copied nor computed, a zero row (kind -2, below), no renormalisation.  Not with a peer or helper GPU (their rows are
+        // claimed outside this plan), as the tail skip.  STRATA_VERIFY_DEVICE_HITS keeps working as for the tail skip: the GPU's
+        // own plan takes only resident experts (never capped) and every other row, a capped one's zeros included, comes from
+        // the host rows.
+        if (d.plan->ecap >= 0 && n_tok > d.plan->ecap_first && d.peer == nullptr && d.remote_count == 0) {
+            int q_of[kMaxWindowEntries];
+            for (int q = 0; q < nd; ++q) q_of[distinct[q]] = q;
+            bool missed[kMaxWindowEntries], ecap_read[kMaxWindowEntries], ecap_drop[kMaxWindowEntries];
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t e = ids[i];
+                missed[i] = e >= 0 && e < d.n_expert && !skip_d[q_of[first_of[i]]] &&
+                            d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0;
+            }
+            if (strata::core::verify_ecap_drop(first_of, missed, n_tok, k, d.plan->ecap_first, d.plan->ecap, ecap_read,
+                                               ecap_drop) > 0) {
+                for (int q = 0; q < nd; ++q)
+                    if (ecap_drop[distinct[q]]) {   // (every entry of the expert is dropped with its first one)
+                        skip_d[q] = true;
+                        --nmiss;
+                        ++d.ecap_experts;
+                    }
+                for (int64_t i = 0; i < n; ++i)
+                    if (ecap_drop[i]) ecap_bits[i >> 6] |= 1ull << (i & 63);
+            }
+        }
         // STRATA_ROUTE_DUMP=<file> (bench only, off by default): one text line per layer-window, "layer n_tok nd nmiss | e:rows:res ..." in routing
         // order (res 1 = resident in the GPU cache, 0 = a miss the CPU computes unless the PCIe share takes it, 2 = tail-skipped), for replaying placement
         // policies offline on the routing the engine really produced (round 0216 P3.1).
@@ -5622,6 +5674,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
+        // pancake STRATA_PCIE_OFF (opt-in): the window graph has no PCIe path, so no share is planned whatever pcie_num, the
+        // PCIe balance model or a request's pcie_frac say (the setup refuses those anyway): every such miss stays a CPU miss
+        if (P.no_pcie) m = 0;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
@@ -5666,7 +5721,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    // (pancake STRATA_PCIE_OFF: never kind 1, also when the residency changed between the two passes and
+                    // miss_rank reaches nmiss with m == 0)
+                    if (!P.no_pcie && (fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -5901,7 +5958,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
                 std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
+                if ((ecap_bits[i >> 6] >> (i & 63)) & 1u) ++d.ecap_entries;   // pancake STRATA_VERIFY_ECAP: draft-only
+                else ++d.tail_skipped;
                 continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
@@ -6008,13 +6066,56 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ms_run += run_ms_extra;    // the batches ran inside the job loop: the pool's time stays the pool's
         d.ms_jobs -= run_ms_extra;
     }
+    // pancake STRATA_VERIFY_DEFER_CPU_BELOW (verify.cpp, core/defer_rank.hpp): the experts of the heavy CPU entries run first and
+    // ps->partial tells the GPU they are done.  A row comes out as in one pass: the pool cuts every phase by output rows, so a row
+    // never depends on the other jobs.  Not split (said once, one pass, the verifier raises the partial flag with the full one and that
+    // layer waits for all its rows): more entries than the plan holds, a cold layer's batches, a peer or helper cache GPU whose rows land
+    // after the CPU's.  Off (ps->partial null): nothing here runs.
+    const GpuPlanSink* ps = d.plan;
+    const bool heavy_on = ps != nullptr && ps->partial != nullptr && ps->weights != nullptr && ps->heavy > 0.0f;
+    const char* no_split = !heavy_on ? nullptr
+                         : (n > kMaxWindowEntries || n > ps->cap) ? "more entries than the plan holds"
+                         : npend > 0 ? "a cold layer runs its CPU experts in batches as they land"
+                         : (d.peer != nullptr || d.remote_count > 0) ? "a peer or helper cache GPU adds rows after the CPU's"
+                         : (!native && njobs > strata::kernels::cpu::ExpertPool::kMaxSplitMulti)
+                             ? "more CPU experts than the S2 pool's multi-token path takes"
+                         : nullptr;
+    const bool split = heavy_on && no_split == nullptr;
+    if (no_split != nullptr) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "strata verify: STRATA_VERIFY_DEFER_CPU_BELOW: a layer's CPU rows not split (%s): it waits for all of "
+                                 "them (said once)\n", no_split);
+    }
+    int nfirst = njobs;
+    if (split && njobs > 0) {
+        bool heavy_job[kMaxWindowEntries] = {};
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] == -1 && strata::core::defer_heavy_entry(ps->weights, i, (int) k, ps->heavy, strata::core::defer_top()))
+                heavy_job[d.job_of[(size_t) ids[i]]] = true;
+        static thread_local std::vector<ExpertJobMulti> order;
+        order.clear();
+        for (int pass = 0; pass < 2; ++pass)
+            for (int j = 0; j < njobs; ++j)
+                if (heavy_job[j] == (pass == 0)) order.push_back(d.jobs_multi[(size_t) j]);
+        nfirst = 0;
+        for (int j = 0; j < njobs; ++j) nfirst += heavy_job[j] ? 1 : 0;
+        std::copy(order.begin(), order.end(), d.jobs_multi.begin());
+        // STRATA_VERIFY_DEFER_CPU_FOLD (defer_rank.hpp): at most n light jobs after some heavy ones run in the heavy pass - one pool pass, the
+        // partial flag after it; post(l) and late_add read the same rows as the split (the GPU picks them by the weight rule)
+        if (strata::core::defer_fold_light(nfirst, njobs - nfirst, strata::core::defer_fold_width())) nfirst = njobs;
+    }
     const auto c3 = std::chrono::steady_clock::now();
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
-    if (njobs > 0 && npend == 0) {
-        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
-        else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
-    }
+    auto run_jobs = [&](ExpertJobMulti* jobs, int nj) {
+        if (nj <= 0 || npend != 0) return;   // a cold layer's batches ran in the loop above
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs, nj, arithmetic);
+        else d.pool->run_split_multi(jobs, nj);
+    };
+    run_jobs(d.jobs_multi.data(), nfirst);
+    if (split) ps->partial(ps->ctx);
+    run_jobs(d.jobs_multi.data() + nfirst, njobs - nfirst);
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)

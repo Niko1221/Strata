@@ -1,0 +1,25 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Lead switch G2 part C (prompt side). STRATA_PREFILL_NO_TAIL_CHUNK (S9: a stub last chunk of 1024 tokens or fewer is folded into fewer, larger chunks, never above the buffers' chunk; prefill_plan_test over 5.8 million cases). Chunk geometry changes the rounding, so the text may differ (judge by the parity test, not by text). Run with STRATA_TRACE=1 in the log to see which cases changed ('prefill no tail chunk:' lines); a case whose chunk equals the cap or whose tail already streams is unchanged. v0.2.23's one-GPU equal cut (equal_cut) already removes most stubs, so most cases may show no difference. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g2; spec number provisional, renumber at merge), not run.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "long1k",
+  "long3k",
+  "long10k",
+  "long32k",
+  "long64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-no-tail-chunk": {
+   "env": {
+    "STRATA_PREFILL_NO_TAIL_CHUNK": "1",
+    "STRATA_TRACE": "1"
+   }
+  }
+ }
+}

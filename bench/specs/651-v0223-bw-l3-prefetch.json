@@ -1,0 +1,48 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_L3_PF=1 (upstream PR #6550, in the tree, never screened on this box: it auto-enables only on GPUs of 13 GiB or less with more than half the experts in RAM): static row slices per worker, and after each layer the workers read the next layer's likely non-resident experts (its router on this layer's input, top STRATA_L3_PF_TOP by votes, default 4) into their caches while the GPU works. This is the one lever in the tree that spends the CPU's idle time between layers on DRAM bandwidth (the CPU share is 21% short / 47% edit of a window). Same bits (placement of reads only). Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per switch added on top of it, a base start every 2 arms (base, a, a, base-m1, a, a, base-late). A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Judge each arm against the mean of the two base starts around it; the owner's bandwidth question (MOD_PLAN.md section 5 item 15) wants the per-case numbers of edit, longdec32k, longdec64k and short, and the engine log's CPU-pool line of every arm. Run the measurement kit (tools/pancake/bw_kit/run_bw_kit.sh) first, on the idle box. Written by the PC session (branch port/v0223-bandwidth), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "edit",
+  "longdec32k",
+  "longdec64k",
+  "short"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-l3-pf": [
+   "L3 prefetch on: the next layer's top 4"
+  ],
+  "plus-l3-pf-top8": [
+   "L3 prefetch on: the next layer's top 8"
+  ],
+  "plus-l3-pf-top2": [
+   "L3 prefetch on: the next layer's top 2"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-l3-pf": {
+   "env": {
+    "STRATA_L3_PF": "1"
+   }
+  },
+  "plus-l3-pf-top8": {
+   "env": {
+    "STRATA_L3_PF": "1",
+    "STRATA_L3_PF_TOP": "8"
+   }
+  },
+  "base-m1": {},
+  "plus-l3-pf-top2": {
+   "env": {
+    "STRATA_L3_PF": "1",
+    "STRATA_L3_PF_TOP": "2"
+   }
+  },
+  "base-late": {}
+ }
+}

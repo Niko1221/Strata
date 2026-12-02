@@ -1,0 +1,47 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "LEADS.md Part Z Z5 and Z6 (Xolotl docs/FIELD_PORTS_2026_11_19.md, which took them from Juud_engine; MIT; own code from the described logic). Z5 STRATA_POOL_ADAPTIVE_SPIN=1: a CPU pool worker parks after 100 us at the end of a layer's CPU work (a whole expert or a down phase) instead of 20 ms. Z6 STRATA_SKIP_UNUSED_ACTQ=1: on one GPU a decode token whose experts are all on the card (or tail-skipped) gets no CPU activation quantization. Both exact (jobs and bits unchanged); ctest pool_spin_test and actq_skip_test cover the rules. Authors' numbers: together +3.1 to +9.1 percent decode on an RTX 4090 with Flash-Next (a second set +9.6 to +15.6); ours is the 5950X and 7900 XT, so the arms run alone and the third arm together. Z5 can cost: a worker that sleeps after 100 us pays a wake-up at the next layer (read the decode of short and edit, and the CPU load). Proof: python tools/pancake/proof_check.py <this spec> <arm> <engine log>. Screen (AGENTS.md flag testing protocol): base = the stock v0.2.23 preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Stop pancake.service first. Written by the PC session (branch port/v0223-leads-coder), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": false,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-pool-adaptive-spin": [
+   "STRATA_POOL_ADAPTIVE_SPIN=1: pool workers park after"
+  ],
+  "plus-skip-unused-actq": [
+   "STRATA_SKIP_UNUSED_ACTQ=1: a token whose experts are all on the card"
+  ],
+  "plus-both": [
+   "STRATA_POOL_ADAPTIVE_SPIN=1: pool workers park after",
+   "STRATA_SKIP_UNUSED_ACTQ=1: a token whose experts are all on the card"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-pool-adaptive-spin": {
+   "env": {
+    "STRATA_POOL_ADAPTIVE_SPIN": "1"
+   }
+  },
+  "plus-skip-unused-actq": {
+   "env": {
+    "STRATA_SKIP_UNUSED_ACTQ": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-both": {
+   "env": {
+    "STRATA_POOL_ADAPTIVE_SPIN": "1",
+    "STRATA_SKIP_UNUSED_ACTQ": "1"
+   }
+  },
+  "base-late": {}
+ }
+}

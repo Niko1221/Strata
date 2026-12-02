@@ -1,0 +1,60 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "STRATA_ADAPT_KMISS=k,W (ported from the old line, b5f1842f0 + a12ccb425; MOD_PLAN item 14): the adaptive tier admits an expert once it missed in k of the last W rounds (W <= 8) and evicts the resident expert routed longest ago, instead of trading by the decayed usage gain. Placement only: outputs unchanged. Old results: T-237 kmiss28 edit +2.0% short -6.4% (blocking tier, 5700G), T-789 six arms DROP. Never run on this tree or the 5950X / PCIe 4.0 box. Arms: plus-kmiss-2-4, plus-kmiss-3-8. Needs the adaptive tier to run (--adapt-every > 0, --adapt-swaps > 0): the port preset has --adapt-swaps 32; the stock config may not, so BOTH arms and the bases carry --adapt-every 1 --adapt-swaps 32 here. Proof: engine log 'strata serve: STRATA_ADAPT_KMISS=k,W: the tier admits an expert after'. ENGINE REBUILD NEEDED (generate.cpp, kmiss_tier.hpp). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Screen: one run, judge each plus arm against the mean of the two base starts around it. Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-kmiss-2-4": [
+   "STRATA_ADAPT_KMISS=2,4: the tier admits"
+  ],
+  "plus-kmiss-3-8": [
+   "STRATA_ADAPT_KMISS=3,8: the tier admits"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  },
+  "base": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  },
+  "plus-kmiss-2-4": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   },
+   "env": {
+    "STRATA_ADAPT_KMISS": "2,4"
+   }
+  },
+  "plus-kmiss-3-8": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   },
+   "env": {
+    "STRATA_ADAPT_KMISS": "3,8"
+   }
+  },
+  "base-late": {
+   "args": {
+    "--adapt-every": "1",
+    "--adapt-swaps": "32"
+   }
+  }
+ }
+}

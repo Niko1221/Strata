@@ -1,0 +1,522 @@
+{
+ "note": "Pick specs for tools/pancake/dev_merge.py run NAME (2026-12-01). Shas are the branch heads of that day; a branch that moved needs its list refreshed (git log --reverse --no-merges <consolidated>..<branch>). 'renumber' is the ledger renumbering of ledger_merge.py --print-map for the final union and is regenerated at the real union; 'ref' is the branch the register entries are read from. Order inside a branch matters (the same files). Nothing here is a winner decision: the coordinator names the winners. Rule of the owner (2026-12-01): every coded switch stays in dev, default off, until it has a test verdict on the box; only a clean negative verdict AND the owner's review may lead to a removal PROPOSAL (never executed here). test_state says where each stands.",
+ "picks": {
+  "ok-flags": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "981a76dba"
+   ],
+   "names": [
+    "STRATA_PROMPT_TAIL",
+    "STRATA_PROMPT_TAIL_W",
+    "STRATA_ADAPT_SWAPS_AUTO"
+   ],
+   "test_state": "positive (PROMPT_TAIL+W64: edit +4.2 %); ADAPT_SWAPS_AUTO: positive at 32K, flat in the final comparison, all-on long64k watch (T-1746, T-1688)"
+  },
+  "gr-down-pf": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "f9c56e147"
+   ],
+   "names": [
+    "STRATA_GR_DOWN_PF"
+   ],
+   "test_state": "positive in 2 lead-test runs, flat in the final comparison (T-1702, T-1746); exact"
+  },
+  "msg-ckpt-tail": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "9a9f8216e"
+   ],
+   "names": [
+    "STRATA_MSG_CKPT_TAIL"
+   ],
+   "cmake_keep": [
+    "message_cut_test"
+   ],
+   "test_state": "positive (-37 % prompt time on reusing requests, T-1747); exactness check pending (T-1750, T-1751)"
+  },
+  "replay-infra": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "609d4ccc6",
+    "86418055a"
+   ],
+   "test_state": "infrastructure"
+  },
+  "draft-vocab": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "fc472c1cc"
+   ],
+   "test_state": "positive (MTP only, T-1722)"
+  },
+  "cache-stats": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "1c4cb37dd"
+   ],
+   "names": [
+    "STRATA_CACHE_STATS"
+   ],
+   "drop": [
+    "engine/include/strata/core/conversation_buffer.hpp",
+    "engine/src/core/conversation_buffer_pin_test.cpp",
+    "engine/src/core/conversation_snapshot.cpp",
+    "engine/include/strata/kernels/q36_requant.hpp",
+    "engine/tests/prefill/q36_requant_test.cpp",
+    "engine/src/qwen35/q36_engine.cu"
+   ],
+   "message": "[Engine] STRATA_CACHE_STATS (LEADS.md Y3, liedwardtw 74fd8f4b00): park and restore lines also say MB and GB/s, log only, default off (from port/v0223-leads-coder d32c03cbb; Y1 and X23 are separate commits)",
+   "test_state": "tested, works at no cost, log only (T-1734)"
+  },
+  "ctest-registrations": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "6afa80458"
+   ],
+   "test_state": "infrastructure"
+  },
+  "hipc-tools": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "1aaa1cbb9"
+   ],
+   "test_state": "infrastructure"
+  },
+  "cpukern-iq2xs": {
+   "ref": "origin/port/v0223-cpukern",
+   "commits": [
+    "97d356e4d"
+   ],
+   "names": [
+    "STRATA_IQ2XS_SCTAB",
+    "STRATA_IQ2XS_GUPAIR"
+   ],
+   "cmake_keep": [
+    "iq_avx2_parity"
+   ],
+   "test_state": "never-tested on the box (host parity bitwise, micro-bench noisy: T-1780, T-1781)"
+  },
+  "cpukern-silu-vexp": {
+   "ref": "origin/port/v0223-cpukern",
+   "commits": [
+    "1969ea7d1"
+   ],
+   "names": [
+    "STRATA_IQ_SILU_VEXP"
+   ],
+   "cmake_keep": [
+    "iq_avx2_parity"
+   ],
+   "renumber": {
+    "T-1772": "T-1869",
+    "T-1773": "T-1870"
+   },
+   "message": "after cpukern-iq2xs (same files); lossy-small, not bitwise",
+   "test_state": "never-tested on the box (bound test PASS, T-1774)"
+  },
+  "cpukern-adapt-kmiss": {
+   "ref": "origin/port/v0223-cpukern",
+   "commits": [
+    "2231282db"
+   ],
+   "names": [
+    "STRATA_ADAPT_KMISS"
+   ],
+   "cmake_keep": [
+    "kmiss_tier_test"
+   ],
+   "renumber": {
+    "T-1772": "T-1869",
+    "T-1773": "T-1870"
+   },
+   "test_state": "never-tested on the box (host logic test, T-1775)"
+  },
+  "defer-verify-cpu": {
+   "ref": "origin/port/v0223-defer",
+   "commits": [
+    "eab503826",
+    "824a91071"
+   ],
+   "names": [
+    "STRATA_VERIFY_DEFER_CPU",
+    "STRATA_VERIFY_DEFER_CHECK",
+    "STRATA_VERIFY_DEFER_CPU_BELOW",
+    "STRATA_VERIFY_DEFER_CPU_TOP",
+    "STRATA_VERIFY_DEFER_CPU_FOLD"
+   ],
+   "cmake_keep": [
+    "defer_fold_parity",
+    "defer_rank_test"
+   ],
+   "message": "[Engine] STRATA_VERIFY_DEFER_CPU (+ _CHECK, _BELOW, _TOP, _FOLD): expert deferral on v0.2.23, default off, lossy (from port/v0223-defer eab503826, 824a91071)",
+   "test_state": "testing / queued (spec 700)"
+  },
+  "speed-swap-budget-clock": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "5fd0d1d5c"
+   ],
+   "names": [
+    "STRATA_SWAP_BUDGET_CLOCK",
+    "STRATA_DF2_HEAD_LOG"
+   ],
+   "renumber": {
+    "T-1758": "T-1864"
+   },
+   "test_state": "never-tested on the box (host test, T-1756)"
+  },
+  "speed-spec-adapt": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "ef77c6d42"
+   ],
+   "names": [
+    "STRATA_SPEC_ADAPT",
+    "STRATA_SPEC_ADAPT_PERIOD",
+    "STRATA_SPEC_ADAPT_TOL"
+   ],
+   "cmake_keep": [
+    "accept_ctl_test",
+    "spec_adapt_replay"
+   ],
+   "renumber": {
+    "T-1758": "T-1864"
+   },
+   "test_state": "never-tested on the box (host tests, T-1757)"
+  },
+  "speed-df2-microcuts": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "3ad169362"
+   ],
+   "names": [
+    "STRATA_DF2_TOPK_REG",
+    "STRATA_DF2_SELQ_REUSE"
+   ],
+   "cmake_keep": [
+    "dflash2_small_bench"
+   ],
+   "test_state": "never-tested on the box (PC parity, T-1776)"
+  },
+  "speed-df2-gemm-ncols": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "1657f0352"
+   ],
+   "names": [
+    "STRATA_DF2_GEMM_NCOLS"
+   ],
+   "test_state": "never-tested on the box (PC parity, T-1761)"
+  },
+  "speed-df2-ring-f16": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "4b340a152"
+   ],
+   "names": [
+    "STRATA_DF2_RING_F16"
+   ],
+   "test_state": "never-tested on the box (PC parity, T-1762)"
+  },
+  "speed-hybrid-prefix": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "3b290805c"
+   ],
+   "message": "[Engine] --dflash-mtp-prefix N: MTP-prefixed DFlash2 under --draft auto (default off) (from port/v0223-speed 3b290805c)",
+   "test_state": "never-tested on the box"
+  },
+  "speed-spec-trace-tool": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "a864cd99e"
+   ],
+   "test_state": "tool"
+  },
+  "speed-abtest-shared-start": {
+   "ref": "origin/port/v0223-speed",
+   "commits": [
+    "69d3cba1c"
+   ],
+   "test_state": "harness"
+  },
+  "prefill-restore-warm": {
+   "ref": "origin/port/v0223-prefill",
+   "commits": [
+    "a850f93ac",
+    "4148993c3"
+   ],
+   "names": [
+    "STRATA_PREFILL_RESTORE",
+    "STRATA_HIPBLASLT_WARN_MISSING",
+    "STRATA_HIPBLASLT_WARM"
+   ],
+   "cmake_keep": [
+    "prefill_restore_test",
+    "arch_defaults_test"
+   ],
+   "renumber": {
+    "T-1760": "T-1865",
+    "T-1761": "T-1866",
+    "T-1762": "T-1867",
+    "T-1763": "T-1868"
+   },
+   "test_state": "never-tested on the box (host tests, T-1777)"
+  },
+  "prefill-box-stages": {
+   "ref": "origin/port/v0223-prefill",
+   "commits": [
+    "806470d11",
+    "279912228"
+   ],
+   "test_state": "tools"
+  },
+  "prefill-hipblaslt-heuristic": {
+   "ref": "origin/port/v0223-prefill",
+   "commits": [
+    "0d05f5975"
+   ],
+   "names": [
+    "STRATA_HIPBLASLT_HEURISTIC"
+   ],
+   "test_state": "never-tested (NOT MEASURED, T-1770)"
+  },
+  "prefill-hip-build-options": {
+   "ref": "origin/port/v0223-prefill",
+   "commits": [
+    "608fb53df"
+   ],
+   "cmake_keep": [
+    "hip_flag_options",
+    "strata_hip_flags"
+   ],
+   "test_state": "never-tested (host tests, T-1771)"
+  },
+  "prefill-aux-cu-mask": {
+   "ref": "origin/port/v0223-prefill",
+   "commits": [
+    "e49e2754e"
+   ],
+   "names": [
+    "STRATA_AUX_CU_MASK"
+   ],
+   "cmake_keep": [
+    "cu_mask_test"
+   ],
+   "test_state": "never-tested (host test, T-1772)"
+  },
+  "bandwidth-kit": {
+   "ref": "origin/port/v0223-bandwidth",
+   "commits": [
+    "be69da960",
+    "a1a5ebe44"
+   ],
+   "cmake_keep": [
+    "bw_iq_rows"
+   ],
+   "test_state": "tools"
+  },
+  "bandwidth-pool-static-rows": {
+   "ref": "origin/port/v0223-bandwidth",
+   "commits": [
+    "08cfb825d"
+   ],
+   "names": [
+    "STRATA_POOL_STATIC_ROWS"
+   ],
+   "cmake_keep": [
+    "pool_static_rows_test"
+   ],
+   "test_state": "never-tested on the box (parity, T-1782..T-1784)"
+  },
+  "pipeline-req-timeline": {
+   "ref": "origin/port/v0223-pipeline",
+   "commits": [
+    "58234446a",
+    "0380811ce",
+    "0af514c01"
+   ],
+   "names": [
+    "STRATA_REQ_TIMELINE",
+    "STRATA_IDLE_ADAPT_DRAIN"
+   ],
+   "cmake_keep": [
+    "idle_drain_test",
+    "req_timeline_test"
+   ],
+   "test_state": "log/diagnostic and a drain switch; box state per its ledger rows T-1830..T-1833"
+  },
+  "parallel-aux-cpus": {
+   "ref": "origin/port/v0223-parallel",
+   "commits": [
+    "34d566b74"
+   ],
+   "test_state": "never-tested on the box (host test; specs 900/901)"
+  },
+  "product-audit-fixes": {
+   "ref": "origin/port/v0223-product-audit",
+   "commits": [
+    "55577de44"
+   ],
+   "message": "[Other] two defect fixes (engine stdin writes under the write lock and a gone pipe is EngineDied; an engine log at its limit is set aside before a start) unconditional, plus STRATA_SERVER_CPUS (default off) (from port/v0223-product-audit 55577de44)",
+   "test_state": "two defect fixes (unconditional) + STRATA_SERVER_CPUS never-tested (spec 800)"
+  },
+  "product-audit-comm-kit": {
+   "ref": "origin/port/v0223-product-audit",
+   "commits": [
+    "3e99e87a0"
+   ],
+   "test_state": "tools"
+  },
+  "ktune-topk": {
+   "ref": "origin/port/v0223-kernel-tuning",
+   "commits": [
+    "e708a9409"
+   ],
+   "names": [
+    "STRATA_KTUNE_TOPK"
+   ],
+   "renumber": {
+    "T-1862": "T-1871"
+   },
+   "test_state": "never-tested on the box (compile-only tables, T-1862)"
+  },
+  "ktune-scores": {
+   "ref": "origin/port/v0223-kernel-tuning",
+   "commits": [
+    "36f35a228"
+   ],
+   "names": [
+    "STRATA_KTUNE_SCORES"
+   ],
+   "renumber": {
+    "T-1862": "T-1871"
+   },
+   "test_state": "never-tested on the box (compile-only tables, T-1862)"
+  },
+  "snapshot-pin": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "1c4cb37dd"
+   ],
+   "names": [
+    "STRATA_SNAPSHOT_PIN"
+   ],
+   "drop": [
+    "engine/include/strata/program/cache_stats.hpp",
+    "engine/tests/program/cache_stats_test.cpp",
+    "engine/src/program/generate.cpp",
+    "engine/include/strata/kernels/q36_requant.hpp",
+    "engine/tests/prefill/q36_requant_test.cpp",
+    "engine/src/qwen35/q36_engine.cu"
+   ],
+   "message": "[Engine] STRATA_SNAPSHOT_PIN (LEADS.md Y1, liedwardtw 8d05f651cc): page-lock the host segments of a conversation snapshot, default off (from port/v0223-leads-coder d32c03cbb)",
+   "test_state": "inert-needs-forced-arm (INERT with the park pool on, T-1733): needs an arm with the park pool off or a forced pin path",
+   "cmake_keep": [
+    "conversation_buffer_pin_test"
+   ]
+  },
+  "q36-requant-down": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "1c4cb37dd"
+   ],
+   "names": [
+    "STRATA_Q36_REQUANT_DOWN"
+   ],
+   "drop": [
+    "engine/include/strata/core/conversation_buffer.hpp",
+    "engine/src/core/conversation_buffer_pin_test.cpp",
+    "engine/src/core/conversation_snapshot.cpp",
+    "engine/include/strata/program/cache_stats.hpp",
+    "engine/tests/program/cache_stats_test.cpp",
+    "engine/src/program/generate.cpp"
+   ],
+   "message": "[Engine] STRATA_Q36_REQUANT_DOWN (LEADS.md X23, ILG2021 3f2818332f): IQ4_XS -> IQ4_NL and Q4_K -> Q5_K requant of the down tensor, default off (from port/v0223-leads-coder d32c03cbb)",
+   "test_state": "never-tested: must be tested before any decision; needs a Qwen3.6 preset as the spec 500 base (the tree has none)",
+   "cmake_keep": [
+    "q36_requant_test"
+   ]
+  },
+  "cache-diverge": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "3a2f5e11b"
+   ],
+   "names": [
+    "STRATA_CACHE_DIVERGE"
+   ],
+   "cmake_keep": [
+    "cache_diverge_test"
+   ],
+   "test_state": "flat-screened (reuse up, net time within noise, T-1747): keep until the owner reviews"
+  },
+  "ink-dspark": {
+   "ref": "origin/port/v0223-consolidated",
+   "commits": [
+    "9f7243e00"
+   ],
+   "test_state": "never-tested: must be tested before any decision; needs an Inkling preset and model"
+  },
+  "cpu-reduce-miss": {
+   "ref": "origin/port/v0223-leads-coder-x16fix",
+   "commits": [
+    "005bc30fe",
+    "d9a1f600f"
+   ],
+   "names": [
+    "STRATA_CPU_REDUCE_MISS",
+    "STRATA_CPU_REDUCE_WAIT_MS"
+   ],
+   "drop": [
+    "engine/src/kernels/gemv_variant_bench.cpp",
+    "tools/pancake/box_chains/x22-gemv-microbench.v1.sh"
+   ],
+   "cmake_keep": [
+    "native_moe_cpu_sum_test",
+    "xr_reduce_test"
+   ],
+   "message": "[Engine] STRATA_CPU_REDUCE_MISS (LEADS.md X16, bsorensen110 41a7a00ac0): host sum of the CPU rows with a bounded wait, default off, with the wall-clock bound fix d9a1f600f (the gfx1100 hang of its host test; retest queued on the box) (from port/v0223-leads-coder 005bc30fe + port/v0223-leads-coder-x16fix d9a1f600f)",
+   "test_state": "testing: the original hung its host test on gfx1100 (T-1744); the fix d9a1f600f (T-1760) is under test (box retest queued)"
+  },
+  "x22-gemv-bench": {
+   "ref": "origin/port/v0223-leads-coder-x16fix",
+   "commits": [
+    "005bc30fe"
+   ],
+   "drop": [
+    "engine/include/strata/core/verify.hpp",
+    "engine/include/strata/core/xr_reduce.hpp",
+    "engine/include/strata/kernels/native_moe.hpp",
+    "engine/src/core/verify.cpp",
+    "engine/src/core/xr_reduce_test.cpp",
+    "engine/src/kernels/cuda/native_moe.cu",
+    "engine/tests/cuda/native_moe_cpu_sum_test.cu"
+   ],
+   "message": "[Engine] X22 step 1: gemv_variant_bench (dense IQ3_S / IQ2_XS decode GEMVs per shape and variant) and its box stage, bench only (from port/v0223-leads-coder 005bc30fe)",
+   "test_state": "never-tested: must be tested before any decision; needs a box run of the bench stage x22-gemv-microbench.v1.sh",
+   "cmake_keep": [
+    "gemv_variant_bench"
+   ],
+   "cmake_drop": [
+    "native_moe_cpu_sum_test"
+   ]
+  },
+  "oldarm-restore": {
+   "ref": "origin/port/v0223-oldwins",
+   "commits": [
+    "2c6f2fc5a"
+   ],
+   "names": [
+    "STRATA_OLDARM_RESTORE"
+   ],
+   "test_state": "never-tested on the box (old-wins hunt; the screens decide)",
+   "cmake_keep": [
+    "oldarm_restore_test",
+    "arch_defaults_test"
+   ]
+  }
+ }
+}

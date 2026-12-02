@@ -1,0 +1,70 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Final comparison: plain v0.2.23's default (stock preset) against the port preset (the port arm is generated from the two preset files). Both arms use the same build; the plain-v0.2.23 binary can be set on the base arm with an 'exe' key. Lossy settings are in the port arm: quality_gate.py PASS against stock is required. Cases and reps: AGENTS.md flag testing protocol rule 8. Run: abtest.py <this spec> --tier confirm --block 3 --warmup 1 --outlier robust --reclaim-max 3 --reps 5. If tuning changes the port preset, regenerate this arm.",
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long10k",
+  "long32k",
+  "long64k",
+  "long100k"
+ ],
+ "reps": 5,
+ "arms": {
+  "base": {},
+  "port": {
+   "env": {
+    "STRATA_AGENT_COUNTERS": "1",
+    "STRATA_EXCHANGE_ROTATE": "1",
+    "STRATA_PF_GROUP_SCRATCH": "1",
+    "STRATA_PF_HC_REGION": "1",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_STAGER_RING": "64",
+    "GPU_MAX_HW_QUEUES": "6",
+    "STRATA_GDN_CHUNKED": "1",
+    "STRATA_PF_HCDOWN": "1",
+    "STRATA_FUSE_CONVAB": "1",
+    "STRATA_PREFILL_RING": "192",
+    "STRATA_QSA_ROWS": "1",
+    "STRATA_RDNA_MMVQ_WAVE": "3",
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "9",
+    "STRATA_GR_FUSED": "1",
+    "STRATA_COMBINE_CPU": "1",
+    "STRATA_WAIT_FUSE": "1",
+    "STRATA_ROUTE_PUBLISH": "1",
+    "STRATA_EXPDEC_DOWN": "1",
+    "STRATA_ADAPT_PERSIST": "1",
+    "STRATA_LOOKAHEAD_GPU": "1",
+    "STRATA_PCIE_OFF": "1",
+    "STRATA_HIPBLASLT_DESC_CACHE": "1"
+   },
+   "args": {
+    "--expert-profile": "<REPO>/terminal/data/expert-profile-pancake.bin",
+    "--mtp-draft-vocab": "<REPO>/terminal/data/draft_vocab_en.bin",
+    "--adapt-swaps": "32",
+    "--pool-affinity": "measure",
+    "--grammar": "on",
+    "--pcie-frac": "0",
+    "--conversation-cache-mib": "2048",
+    "--conversation-cache-min-tokens": "8192"
+   },
+   "drafting": "mtp",
+   "config": {
+    "env_to_user": true,
+    "effort_position": "end",
+    "reasoning_budget_grace": 512,
+    "reasoning_close_retry": true,
+    "turn_log": "<REPO>/pancake-turns.jsonl",
+    "loop_guard": true,
+    "sampling": {
+     "temperature": 0.1,
+     "top_p": 0.95,
+     "top_k": 20
+    }
+   }
+  }
+ }
+}

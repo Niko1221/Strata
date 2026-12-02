@@ -1,0 +1,37 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip-nodraft.json",
+ "note": "CANARY of STRATA_MSG_CKPT_TAIL exactness (follow-up of r603, PC session 2026-12-01): r603 showed 13-16 of 29 replies differ between ANY two engine starts (base vs base too, drafting off, greedy), so text identity is not decidable on the whole plan; but request idx 2 (first reusing turn, 10345 tokens, where the plus arm checkpoints at 10311 inside the prompt read) was identical in all 4 base runs and different in both plus runs. This replay keeps only the first 5 requests (--first 5) and runs 8 fresh engine starts per arm: base-a vs plus, judged on reply_sha of idx 2 (and idx 0, 1, 3, 4).",
+ "lossy": false,
+ "cases": [
+  "short"
+ ],
+ "reps": 1,
+ "replay": {
+  "synthetic": "multiturn",
+  "reps": 8,
+  "arms": [
+   "base-a",
+   "plus-msg-ckpt-tail"
+  ],
+  "proof": {
+   "base-a": [
+    "conversation cache: parked \\d+ tokens"
+   ],
+   "plus-msg-ckpt-tail": [
+    "conversation cache: parked \\d+ tokens",
+    "message checkpoint \\(STRATA_MSG_CKPT_TAIL\\) at \\d+"
+   ]
+  }
+ },
+ "arms": {
+  "base-a": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata"
+  },
+  "plus-msg-ckpt-tail": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_MSG_CKPT_TAIL": "4096"
+   }
+  }
+ }
+}

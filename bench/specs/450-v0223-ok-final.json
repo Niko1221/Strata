@@ -1,0 +1,21 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Final comparison of the v0.2.23 pancake line (branch port/v0223-ok): the stock v0.2.23 preset against the same preset with the flags whose box screens were OK switched on (STRATA_PROMPT_TAIL + STRATA_PROMPT_TAIL_W=64, T-1672; STRATA_ADAPT_SWAPS_AUTO, T-1666 / T-1669, MIXED / OPTIONAL, about -2 % on short). Arms: ok-tail (tail + W 64), ok-swaps, ok-all (the three together). All three are exact (placement only): drift_check. Position balanced: base, ok-tail, ok-swaps, ok-all, base-m1, ok-all, ok-swaps, ok-tail, base-late; judge from the clean final rows against the adjacent base rows (lead_triage2.py). Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-retries 5 --regime-pause 60 --out bench/results/<day>-<name>.jsonl, and the stock-v0.2.23 build for the base arm.",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": ["short", "edit", "long3k", "longdec32k", "long64k"],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "ok-tail": {"env": {"STRATA_PROMPT_TAIL": "1", "STRATA_PROMPT_TAIL_W": "64"}},
+  "ok-swaps": {"env": {"STRATA_ADAPT_SWAPS_AUTO": "1"}},
+  "ok-all": {"env": {"STRATA_PROMPT_TAIL": "1", "STRATA_PROMPT_TAIL_W": "64", "STRATA_ADAPT_SWAPS_AUTO": "1"}},
+  "base-m1": {},
+  "ok-all-r": {"env": {"STRATA_PROMPT_TAIL": "1", "STRATA_PROMPT_TAIL_W": "64", "STRATA_ADAPT_SWAPS_AUTO": "1"}},
+  "ok-swaps-r": {"env": {"STRATA_ADAPT_SWAPS_AUTO": "1"}},
+  "ok-tail-r": {"env": {"STRATA_PROMPT_TAIL": "1", "STRATA_PROMPT_TAIL_W": "64"}},
+  "base-late": {}
+ }
+}

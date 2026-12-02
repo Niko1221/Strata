@@ -1,0 +1,48 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "ECAP row gate and prompt-lookup windows, the T-588 recipe on the v0.2.23 stock config, with flags that EXIST in this tree (no code): STRATA_VERIFY_ECAP=0 with STRATA_VERIFY_ECAP_MIN_ROWS=9 caps a draft row's CPU experts to zero in windows of 9 or more rows (verify.cpp, core/verify_ecap.hpp), which only exist when --lookup-max-t gives lookup windows above the MTP's 5 rows. T-588 (old build, 5700G, PCIe 3): cap 0 from 9-row windows edit +41.7% +-5.6, short +2.8% +-2.6; the gain needed the lookup windows (MOD_PLAN: ECAP acts only with --lookup-max-t; the owner removed --lookup-max-t from the preset in T-1020). Arms: plus-ecap0-from9 (ECAP alone: expected INERT without lookup windows, the proof line shows whether it armed), plus-lookup12 (--lookup-max-t 12 alone), plus-ecap0-from9-lookup12 (both = the T-588 recipe). LOSSY: ECAP changes the output (text differs in every ECAP arm in T-588; token forcing PASS only for the old build, T-589/T-591): if the both-arm is positive, run tools/pancake/quality_gate.py (token forcing, ECAP arm against base) and task_gate.py before it can ship. Overlap: spec 521 of the speed branch screens DFlash2 + lookup; compare the lookup-alone arm with it. Proof: engine log 'strata verify: STRATA_VERIFY_ECAP=0 (changes the output)' for the ECAP arms; the lookup arms print the lookup window sizes. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --out bench/results/<day>-<name>.jsonl. Screen: one run, judge each plus arm against the mean of the two base starts around it. Written by the PC session (branch port/v0223-cpukern), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-ecap0-from9": [
+   "STRATA_VERIFY_ECAP=0 \\(changes the output\\)"
+  ],
+  "plus-ecap0-from9-lookup12": [
+   "STRATA_VERIFY_ECAP=0 \\(changes the output\\)"
+  ]
+ },
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-ecap0-from9": {
+   "env": {
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "9"
+   }
+  },
+  "plus-lookup12": {
+   "args": {
+    "--lookup-max-t": "12"
+   }
+  },
+  "base-m1": {},
+  "plus-ecap0-from9-lookup12": {
+   "env": {
+    "STRATA_VERIFY_ECAP": "0",
+    "STRATA_VERIFY_ECAP_MIN_ROWS": "9"
+   },
+   "args": {
+    "--lookup-max-t": "12"
+   }
+  },
+  "base-late": {}
+ }
+}

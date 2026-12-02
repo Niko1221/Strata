@@ -1,0 +1,22 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": false,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "edit",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "note": "EXAMPLE of the spec tools/pancake/drafter_probe.py generates (the installer's optional MTP test, T-1895); here on the stock preset so spec_lint checks the arm keys. Run by hand: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 880 --out bench/results/<day>-<name>.jsonl. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {},
+  "plus-mtp": {
+   "drafting": "mtp",
+   "args": {
+    "--lookup-max-t": "12"
+   }
+  },
+  "base-late": {}
+ }
+}

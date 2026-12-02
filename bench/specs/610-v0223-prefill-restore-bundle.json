@@ -1,0 +1,34 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "long100k"
+ ],
+ "reps": 1,
+ "note": "PREFILL REGRESSION HUNT (MOD_PLAN.md section Prefill regression hunt): the old updated preset read a cold 64K prompt at 2950-3130 tok/s and 100K at 3000-3070 on this box (T-1030); stock v0.2.23 reads 2650 and 2340-2370. STRATA_PREFILL_RESTORE=1 sets PREFILL_RING 192, PF_GROUP_SCRATCH, PF_HC_REGION, QSA_ROWS, KV_PREFETCH, KV_HOST_DMA (gate-PASS group); =2 adds PROMPT_ATTN_IMMA and PF_HCDOWN (rounding changes, gate PASS on the v0.2.16 line only). The bundle is a convenience: per-flag arms are specs 611 and 612 (AGENTS.md protocol 1). The engine log must hold the line 'STRATA_PREFILL_RESTORE=N (gfx1100): prompt switches set: ...' for the plus arms and not for base. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl (the cold-start prefill floor of specs 506b / 602: a start whose cold long64k prefill is under 2000 tok/s or whose pack loads under 0.8 GiB/s is paused and redone). SINGLE-RUN SCREEN (owner policy 2026-12-01): one start per arm, base / plus / base-late, judge the prompt rate of long64k and long100k and the decode of short and edit against the two bases around the arm; BAD or flat is skipped, only POSITIVE goes further. Binary: the box builds branch port/v0223-prefill (commands in MOD_PLAN.md, section Prefill regression hunt) into leads-test/build-prefill; every arm runs that one binary, base = no env, so the default path is the control. Stop pancake.service first. Written by the PC session, NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "plus-restore-1": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_PREFILL_RESTORE": "1"
+   }
+  },
+  "plus-restore-2": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_PREFILL_RESTORE": "2"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

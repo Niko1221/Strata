@@ -1,0 +1,65 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-port-hip.json",
+ "note": "LEADS.md Z14f: the rank guard STRATA_VERIFY_DEFER_CPU_TOP=2 (T-222 defer-top2 arm: edit +20.1 %, short -6.9 % on the old line) and STRATA_VERIFY_DEFER_CPU_FOLD (one pool pass when few light rows are left). LOSSY. STRATA_DECODE_TIMING=1 in every arm. Run as spec 700. Written by the PC session (branch port/v0223-defer), NOT RUN.",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "proof": {
+  "plus-defer-top2": [
+   "STRATA_VERIFY_DEFER_CPU_TOP=2: a CPU entry among its token's top 2"
+  ],
+  "plus-defer-top2-fold1": [
+   "STRATA_VERIFY_DEFER_CPU_FOLD=1: a layer with heavy CPU rows"
+  ],
+  "plus-defer-top2-fold2": [
+   "STRATA_VERIFY_DEFER_CPU_FOLD=2: a layer with heavy CPU rows"
+  ]
+ },
+ "arms": {
+  "warmup": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "base": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  },
+  "plus-defer-top2": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_TOP": "2"
+   }
+  },
+  "plus-defer-top2-fold1": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_TOP": "2",
+    "STRATA_VERIFY_DEFER_CPU_FOLD": "1"
+   }
+  },
+  "plus-defer-top2-fold2": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1",
+    "STRATA_VERIFY_DEFER_CPU": "1",
+    "STRATA_VERIFY_DEFER_CPU_TOP": "2",
+    "STRATA_VERIFY_DEFER_CPU_FOLD": "2"
+   }
+  },
+  "base-late": {
+   "env": {
+    "STRATA_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

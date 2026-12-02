@@ -1,0 +1,30 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "longdec32k"
+ ],
+ "reps": 1,
+ "note": "SANITY of the consolidated v0.2.23 branch after the X16 revert (port/v0223-consolidated 1d6c0aeec, build-cons2): 1 rep, plain vs cons-unset (must equal plain) vs cons-all (GR_DOWN_PF=2 + PROMPT_TAIL + _W=64 + ADAPT_SWAPS_AUTO). Coordinator order 2026-12-01; follow-up of 600.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/plain-v0223/strata"
+  },
+  "cons-unset": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata"
+  },
+  "cons-all": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-cons2/strata",
+   "env": {
+    "STRATA_GR_DOWN_PF": "2",
+    "STRATA_PROMPT_TAIL": "1",
+    "STRATA_PROMPT_TAIL_W": "64",
+    "STRATA_ADAPT_SWAPS_AUTO": "1"
+   }
+  }
+ }
+}

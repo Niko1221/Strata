@@ -1,0 +1,34 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "drift_check": true,
+ "lossy": false,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "note": "STRATA_AUX_CU_MASK (LEADS.md Part T T17; exact: only which CUs the side streams may use, no arithmetic changes). The side streams of the decode window (cs, shared-expert cs, side, side2: the wait-flag, shared-expert and mixer kernels that run beside the main stream; not the copy stream) are created with hipExtStreamCreateWithCUMask, so their kernels can only occupy the masked CUs and never take a CU the main stream's big kernels are waiting for (T-020 / T-021: wait_flag_ge 31% of kernel time and 525 ms of gaps over 1 ms in 3,638 ms). Mask = hex, bit i = CU i; the RX 7900 XT has 84 CUs. Arms: aux-4 = the top four CUs (bits 80-83: 'f' followed by 20 zeros), aux-8 = the top eight (bits 76-83: 'ff' followed by 19 zeros). Honest limit: nothing stops the main stream from using these CUs too; the mask confines the aux kernels, it does not reserve CUs. PROOF LINE in the engine log of a plus arm: 'strata verify: STRATA_AUX_CU_MASK: the side streams run on N CUs (mask words 3, first 00000000)' (absent = INERT: the verify path did not run its side streams, e.g. a prompt-only case, or hipExtStreamCreateWithCUMask refused the mask and the streams were made without it). Decode cases are the target (short, edit, longdec64k); prompt rate is read on long64k to catch a loss. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-prefill-min 2000 --regime-pause 60 --out bench/results/<day>-<name>.jsonl. SINGLE-RUN SCREEN: one start per arm, base / plus / base-late; BAD or flat is skipped. Binary: leads-test/build-prefill. NOT RUN.",
+ "arms": {
+  "base": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  },
+  "plus-aux-4": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_AUX_CU_MASK": "f00000000000000000000"
+   }
+  },
+  "plus-aux-8": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata",
+   "env": {
+    "STRATA_AUX_CU_MASK": "ff0000000000000000000"
+   }
+  },
+  "base-late": {
+   "exe": "/home/dan/clone-of-d/pancake-box/leads-test/build-prefill/strata"
+  }
+ }
+}

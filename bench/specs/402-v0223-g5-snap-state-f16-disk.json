@@ -1,0 +1,25 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "lossy": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-snap-state-f16-disk": {
+   "env": {
+    "STRATA_SNAP_STATE_F16_DISK": "1"
+   }
+  },
+  "base-m1": {}
+ },
+ "note": "LEADS.md S6 compact stored blob, disk half (TEST_LEDGER.md T-1618): STRATA_SNAP_STATE_F16_DISK=1 writes a checkpoint's GDN state into the conversation disk image as the FP16 blob (about half of the 111-118 MiB per checkpoint) and reads it back widened: LOSSY (relative error <= 2^-11 per value; the same numbers STRATA_SNAP_STATE_F16 gives). An abtest case never writes or reads a disk image unless the config enables the disk tier and a park / restore happens, so a plain screen is expected INERT: the real test is tools/pancake/replay_turns.py on a recorded agent session with the disk cache on (image size, restore time, then quality_gate.py / task_gate.py on the plus arm). This spec is the sanity screen only (no slowdown, no crash). Screen (AGENTS.md flag testing protocol): base = the v0.2.23 stock preset, one arm per flag added on top of it, a base start after every 2 arms; a start in the slow box state is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl. Written by the PC session (branch port/v0223-leads-g5), NOT RUN, NOT MEASURED. Stop pancake.service first.",
+ "temperature": 1.0,
+ "top_p": 0.95,
+ "prefill": true,
+ "drift_check": true
+}

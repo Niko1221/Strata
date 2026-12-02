@@ -492,6 +492,8 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
         return cfg
     say = say or (lambda line: print(line, flush=True))
     try:
+        from strata_control import tuned_flags as _tuned_flags   # measured per-hardware flags (data/tuned-flags.json): a no-op without a profile; settings of yours win; STRATA_TUNED_FLAGS=0 / --no-tuned-flags: off
+        cfg = _tuned_flags.apply(cfg, say=say)
         from strata_control import presets as _presets
         out, applied = _presets.overlay(cfg)
         if applied.get("applied"):
@@ -620,6 +622,14 @@ def check_request_sampling(req) -> None:
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+    guard = (req or {}).get("loop_guard")           # the loop guard for this request only (serve/loop_guard.py)
+    if guard is not None and not isinstance(guard, bool):
+        if isinstance(guard, str) and guard.strip().lower() in ("true", "false", "on", "off", "1", "0"):
+            req["loop_guard"] = guard.strip().lower() in ("true", "on", "1")
+        elif isinstance(guard, int) and guard in (0, 1):
+            req["loop_guard"] = bool(guard)
+        else:
+            raise ValueError("loop_guard: true or false")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

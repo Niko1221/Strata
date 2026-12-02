@@ -23,6 +23,9 @@ REFUSED = {"logprobs", "allowed", "logit_bias"}
 # single-card engine (src/program/generate.cpp prints "READY <ctx> stop hold holdb"); the split engine says "READY <ctx> stop" (sfnx.cpp), so it is never sent it, and
 # the server also refuses it for a split engine by name (Service._run).  Sent to a split engine anyway, parse_gen would end the request with "GEN: unknown key hold".
 OTHER_ENGINES = {"prefill", "hold", "image"}   # image: Hy4-Flash only (serve/hy4_kind.py): `image=<path>`, sent only when strata_hy4_images is set, i.e. to the strata-hy4 engine
+# pancake grammar (serve/grammar.py, --grammar on): sent only to an engine whose READY line says "grammar" (generate.cpp with --grammar on); the split engine's
+# READY line never says it (sfnx.cpp), so it is never sent it
+OTHER_ENGINES |= {"grammar"}
 
 
 def server_keys() -> set[str]:
@@ -38,6 +41,7 @@ def server_keys() -> set[str]:
     keys |= set(re.findall(r'" (\w+)=" \+', (ROOT / "serve" / "logit_bias.py").read_text(encoding="utf-8")))
     keys |= set(re.findall(r'keys \+= f" (\w+)=', text))
     keys |= set(re.findall(r'keys0 \+ f" (\w+)=', text))   # generate_batched adds the thinking budget's hold per leg (P2b)
+    keys |= set(re.findall(r'KEY_TEXT = " (\w+)="', (ROOT / "serve" / "grammar.py").read_text(encoding="utf-8")))   # pancake --grammar on
     return keys
 
 
@@ -65,8 +69,19 @@ class SplitGenKeys(unittest.TestCase):
             self.assertNotIn("hold", line)
         self.assertNotIn("hold", parser_keys())
         gen = (ROOT.parent / "engine" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
-        self.assertIn('"READY %lld stop hold holdb\\n"', gen)      # the engine that does take it says both
+        self.assertIn('"READY %lld stop hold holdb%s\\n"', gen)    # the engine that does take it says both (%s: pancake's " grammar")
         self.assertIn('"hold" in f[2:]', (ROOT / "serve" / "server.py").read_text(encoding="utf-8"))   # and the server reads the word, not the engine's name
+
+    def test_grammar_is_only_for_an_engine_that_says_grammar_and_the_split_engine_never_does(self):
+        """pancake --grammar on: the server sends `grammar=` only to an engine whose READY line says "grammar" (StrataEngine.grammar); generate.cpp says it only
+        with --grammar on, the split engine's READY line never, and its parser does not know the key."""
+        split = (ROOT.parent / "engine" / "src" / "split" / "tools" / "sfnx.cpp").read_text(encoding="utf-8")
+        for line in re.findall(r'say\("READY "[^;]*;', split):
+            self.assertNotIn("grammar", line)
+        self.assertNotIn("grammar", parser_keys())
+        gen = (ROOT.parent / "engine" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+        self.assertIn('grammar_vocab ? " grammar" : ""', gen)
+        self.assertIn('"grammar" in f[2:]', (ROOT / "serve" / "server.py").read_text(encoding="utf-8"))
 
     def test_the_keys_sent_to_a_split_engine_are_accepted_by_its_parser(self):
         parser = parser_keys()
