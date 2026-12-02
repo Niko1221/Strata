@@ -3,7 +3,7 @@
 #
 #   tools/packaging/ling32/build_linux.sh                       # NVIDIA, CUDA 13 (VARIANT=cuda13, the default)
 #   VARIANT=cuda12 tools/packaging/ling32/build_linux.sh        # NVIDIA, CUDA 12.9
-#   BACKEND=hip HIP_ARCHS="gfx1151;gfx1201" tools/packaging/ling32/build_linux.sh
+#   BACKEND=hip HIP_ARCHS="gfx1151;gfx1201" tools/packaging/ling32/build_linux.sh   (default: the full release list, below)
 #
 # Run it on a Linux box with the toolkit on PATH (nvcc, or hipcc and ROCm) and Python 3.  x86_64 and aarch64 (DGX Spark) are told apart by `uname -m`.
 # VERSION is required: it is the package version (the feed's engine version), not read from the program (`strata-ling32 --version` prints its own).
@@ -11,7 +11,7 @@
 #
 # The program's RUNPATH is $ORIGIN (the libraries beside it), never the build machine's toolkit folder: a PC with only the driver must find the bundled runtime (verify_pkg.py checks it).
 # JOBS limits the parallel compile jobs (default: all cores).  ARCHS (CUDA) defaults to "75;80;86;89;120" for cuda13 (Turing sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL, and Ampere and newer) and to "61;70;75;80;86;89;120" for cuda12 (CUDA 13 cannot compile for Pascal sm_61 or Volta sm_70).  Only sm_61 (GTX 1070 Ti), sm_70 (V100), sm_75, sm_86 and sm_120 have run the real model; the others are compiled
-# only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to "gfx1151;gfx1201", the two the model ran on; gfx1100 .. gfx1103 compile but were not run.
+# only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to the release list gfx1030 gfx1031 gfx1032 (RDNA2: the float kernels at run time), gfx1100 gfx1101 gfx1102 gfx1103 (RDNA3: one WMMA path), gfx1150 gfx1151 (Strix Point, Strix Halo) and gfx1200 gfx1201 (RDNA4); the model ran on gfx1151 and gfx1201 only, the rest are built for and not run (owner 2026-12-02: RDNA2 and RDNA3 are targets, full support).
 set -eu
 backend=${BACKEND:-cuda}
 variant=${VARIANT:-cuda13}
@@ -51,7 +51,7 @@ case "$backend" in
     ;;
   hip)
     variant=""
-    hip_archs=${HIP_ARCHS:-gfx1151;gfx1201}
+    hip_archs=${HIP_ARCHS:-gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201}
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_HIP_ARCH=$hip_archs" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF ${STRATA_CMAKE_EXTRA:-}
     libsearch=${LIBSEARCH:-${ROCM_PATH:-/opt/rocm}/lib}
     arch_args=""; for a in $(echo "$hip_archs" | tr ';,' '  '); do arch_args="$arch_args --arch $a"; done

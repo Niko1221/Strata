@@ -10,7 +10,7 @@ the program + BUILD.json + licences, check that it names itself (`--version`), p
 (jobq --lock heavy) of 5 to 15 minutes.
 
 CUDA archs default to "75;80;86;89;120" for cuda13 (Turing sm_75 with the SIMT kernels, then Ampere and newer) and to "61;70;75;80;86;89;120" for cuda12 (CUDA 13 cannot compile for Pascal sm_61 or Volta sm_70).  Run on the real model: sm_61 (GTX 1070 Ti), sm_70 (V100), sm_75, sm_86 and sm_120; the others are compiled only: say so in the release notes or pass --cuda-archs.
-HIP archs default to "gfx1151;gfx1201" (the two the model ran on).
+HIP archs default to the release list gfx1030 gfx1031 gfx1032 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1200 gfx1201 (the model ran on gfx1151 and gfx1201 only; owner 2026-12-02: RDNA2 and RDNA3 are targets).
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
     ap.add_argument("--cuda-archs", default="", help="default: 61;70;75;80;86;89;120 for cuda12 (Pascal and Volta run the SIMT kernels: real runs on a GTX 1070 Ti and a V100), 75;80;86;89;120 for cuda13 (CUDA 13 cannot compile for sm_61 / sm_70)")
     ap.add_argument("--cuda-root", default="", help="the CUDA toolkit folder of the variant (default: CUDA_PATH_V13_0 / CUDA_PATH_V12_9, else C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.0 / v12.9)")
-    ap.add_argument("--hip-archs", default="gfx1151;gfx1201")
+    ap.add_argument("--hip-archs", default="gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201", help="default: the release list (RDNA2 gfx103x run the float kernels, RDNA3 gfx110x share one WMMA path, Strix Halo gfx1151, RDNA4 gfx120x); the model ran on gfx1151 and gfx1201 only")
     ap.add_argument("--rocm", default=os.environ.get("HIP_PATH") or "", help="the ROCm SDK folder (HIP builds)")
     ap.add_argument("--vcvars", default="", help="vcvars64.bat of Visual Studio, when this is not an x64 Native Tools prompt")
     ap.add_argument("--build-dir", type=Path, default=None)
@@ -95,7 +95,13 @@ def main(argv=None) -> int:
         if not a.rocm:
             ap.error("--rocm (or HIP_PATH) names the ROCm SDK for a HIP build")
         archs = [x for x in a.hip_archs.replace(",", ";").split(";") if x]
-        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={a.rocm}"]
+        rocm = Path(a.rocm)
+        for key in ("HIP_PATH", "ROCM_PATH"):                            # the SDK named on the command line decides, not another ROCm that is first on the PATH (a Python wheel's: its folder has no HIP CMake package)
+            os.environ[key] = str(rocm)
+        os.environ["PATH"] = str(rocm / "bin") + os.pathsep + str(rocm / "lib" / "llvm" / "bin") + os.pathsep + os.environ.get("PATH", "")
+        clang = next((c for c in (rocm / "lib" / "llvm" / "bin" / "amdclang++.exe", rocm / "lib" / "llvm" / "bin" / "clang++.exe") if c.is_file()), None)
+        cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}",
+               f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}"] + ([f"-DCMAKE_HIP_COMPILER={clang.as_posix()}"] if clang else [])
         arch_args = [item for x in archs for item in ("--arch", x)]
         driver_args = []
         build_id = f"release-{a.version}-ling32-win-hip"

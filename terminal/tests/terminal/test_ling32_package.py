@@ -140,6 +140,23 @@ class Package(unittest.TestCase):
             (folder / "strata-ling32").write_bytes(elf_with(["$ORIGIN"]))
             self.assertEqual(verify_pkg.elf_check.problems(folder / "strata-ling32"), [])
 
+    def test_the_hip_release_list_covers_rdna2_and_rdna3_and_is_one_list(self):
+        import re
+        from strata_control import ling32_family as LF
+        want = {"gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201"}
+        self.assertEqual(set(LF.HIP_RELEASE_ARCHS), want)                                          # the owner's targets (2026-12-02): RDNA2 and RDNA3 with RDNA4 and the Strix chips
+        sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
+        py = (PACK / "ling32" / "build_windows.py").read_text(encoding="utf-8")
+        linux = re.search(r"hip_archs=\$\{HIP_ARCHS:-([a-z0-9;]+)\}", sh).group(1)
+        windows = re.search(r'"--hip-archs", default="([a-z0-9;]+)"', py).group(1)
+        self.assertEqual(set(linux.split(";")), want)
+        self.assertEqual(set(windows.split(";")), want)                                             # the same list in the Linux and the Windows script
+        for arch in sorted(want):                                                                    # no card of the list is called unsupported by the launcher's own rule
+            self.assertIn(LF.hip_support(arch)[0], ("tested", "compiled"), arch)
+        self.assertEqual(LF.hip_support("gfx1031")[0], "compiled")
+        self.assertEqual(LF.hip_support("gfx1100")[0], "compiled")
+        self.assertEqual(LF.hip_support("gfx906")[0], "unsupported")
+
     def test_the_cuda12_package_adds_pascal_and_volta_and_cuda13_does_not(self):
         import build_windows                                                                  # the script's own default, as the Linux script writes it
         self.assertEqual(build_windows.default_cuda_archs("cuda12"), "61;70;75;80;86;89;120")

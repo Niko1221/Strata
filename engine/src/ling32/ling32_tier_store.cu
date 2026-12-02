@@ -193,7 +193,12 @@ struct ExpertStore::Impl {
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
     int pf_ssd_cap = 0;                                   // prefetch: at most this many SSD prefetch reads unfinished (0: no limit)   STRATA_L32_PF_SSD_INFLIGHT
-    int pf_verify = 0;                                    // experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
+#if defined(STRATA_USE_HIP)
+    int pf_verify = 0;                                    // HIP: not measured yet (L32-HIP)
+#else
+    int pf_verify = 4;                                    // CUDA: 4 experts per layer (RTX 5090, MTP K = 1 / adaptive: 116.8 -> 121.4 tok/s; 8 and 12 give the same)
+#endif
+    // pf_verify: experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
     std::atomic<bool> gated{false};                     // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
     bool pf_cov = false;                                  // STRATA_L32_PF_COV=1: coverage statistics of history and of the predicted unions (also makes small batches compute predictions)
     std::vector<std::vector<int>> pred_u, hist_items;     // per MoE layer: the ranked union of the predicted lists of the last batch, the experts of the previous forward

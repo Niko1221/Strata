@@ -424,7 +424,8 @@ class Notices(unittest.TestCase):
         self.assertEqual(ling32_family.hip_support("gfx1151:sramecc-:xnack-")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1201")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1100")[0], "compiled")
-        self.assertEqual(ling32_family.hip_support("gfx1031")[0], "unsupported")
+        self.assertEqual(ling32_family.hip_support("gfx1031")[0], "compiled")
+        self.assertEqual(ling32_family.hip_support("gfx906")[0], "unsupported")                      # an Instinct MI50 / Radeon VII (gfx906): no engine code
         self.assertEqual(ling32_family.hip_support(None)[0], "unsupported")
 
     def test_the_default_context_is_128k_like_every_model(self):
