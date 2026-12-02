@@ -34,7 +34,7 @@ static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the sta
 static std::atomic<int> g_moe_max_code{8};
 static size_t moe_stage_bytes(int code) { return code == 2 ? Stage<2>::kBytes : code == 3 ? Stage<3>::kBytes : code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
-static size_t moe_smem_bytes(int code, int mode, bool one) { return (one ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
+static size_t moe_smem_bytes(int code, int mode, bool one) { return (one ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4 + volta_extra_smem(); }   // + the per-warp accumulator tiles of the sm_70 WMMA step
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
@@ -178,6 +178,9 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
             }
             __syncthreads();
             float cg[TN / 8][4];
+#if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh); the fresh-accumulator mode (MODE & 2) is not modelled there
+            volta_group_step<MODE, TN / 16>(Ws + warp * 16 * kLd, Xh, Xl, Xm, kLd, Sx + TN + warp * 16 * kVoltaCwLd, lane, cg);
+#else
 #pragma unroll
             for (int j = 0; j < TN / 8; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
 #pragma unroll
@@ -208,6 +211,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
                     }
                 }
             }
+#endif
             const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
 #pragma unroll
             for (int j = 0; j < TN / 8; ++j) {
