@@ -770,7 +770,9 @@ int cmd_run(const RunOpts& o_in) {
         if (o.mtp_auto && !o.mtp_file.empty()) {   // --mtp-auto: the sidecar only where it pays (tier A, unified memory, tier B over a fast link)
             std::string why;
             if (tiered) h2d_gbps = measure_h2d_gbps(o.device);
-            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why);
+            int min_card = kMtpAutoMinCardExperts;
+            if (const char* ev = std::getenv("STRATA_L32_MTP_AUTO_MIN_CARD")) if (ev[0]) min_card = std::atoi(ev);   // test hook: the pool-size cut by hand (0: off; ling32_mtp_auto_regress)
+            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why, tiered ? plan.dyn_slots + plan.vram_ranks * 40 : -1, min_card);   // 40 routed layers
             if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
             std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
             if (!pays) {

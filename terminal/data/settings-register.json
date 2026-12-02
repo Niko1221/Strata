@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1180,
+     "line": 1182,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,7 +32673,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1730,
+     "line": 1732,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32695,6 +32695,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MTP_AUTO_MIN_CARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 774,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: replaces the card-expert count (pool slots + card prefix) below which --mtp-auto leaves the sidecar out in tier B (default 4500; 0: off; ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32844,7 +32877,7 @@
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 807,
+     "line": 809,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33576,7 +33609,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 875,
+     "line": 877,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33708,7 +33741,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 866,
+     "line": 868,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
