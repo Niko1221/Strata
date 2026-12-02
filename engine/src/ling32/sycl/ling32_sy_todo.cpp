@@ -38,19 +38,5 @@ void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s) { l32_todo("moe_tc_dn"); }
 void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout) { l32_todo("moe_combine_norm"); }
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh) { l32_todo("moe_combine"); }
-void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, int* oi, cudaStream_t s) { l32_todo("topk_rows"); }
-void spec_accept(const SpecCfgDev* cfg, SpecDevState* st, const float* tv, const int* ti, int K, int N, int* ids, const int* q_tok, const float* q_p, const int* q_n, cudaStream_t s) { l32_todo("spec_accept"); }
-void spec_first(const SpecCfgDev* cfg, SpecDevState* st, const float* tv, const int* ti, int K, int* ids, cudaStream_t s) { l32_todo("spec_first"); }
-void kda_rollback(float* S_pool, const float* snap, float* hist_pool, const float* hist_ext, int n_kda, size_t S_sz, int C, int N, int slots, int ext_len, const SpecDevState* st, cudaStream_t s) { l32_todo("kda_rollback"); }
-void pos_advance(int* d_pos, const SpecDevState* st, cudaStream_t s) { l32_todo("pos_advance"); }
-void count_unique(const int* ridx, int P, int n_exp, int* out, cudaStream_t s) { l32_todo("count_unique"); }
-void spec_unit_probs(const float* vals, int n, float temp, float top_p, float* pn, int* cut, cudaStream_t s) { l32_todo("spec_unit_probs"); }
-void mtp_cat(const float* E, const float* X, const float* wfin, const float* wen, const float* whn, float eps, float* cat, int N, int D, cudaStream_t s) { l32_todo("mtp_cat"); }
-void mtp_nxt(const SpecDevState* st, const int* ids, int N, int* nxt, cudaStream_t s) { l32_todo("mtp_nxt"); }
-void mtp_pos(const int* d_pos, int off, int* dst, cudaStream_t s) { l32_todo("mtp_pos"); }
-void mtp_gather(const float* src, const SpecDevState* st, int row_fixed, int D, float* dst, cudaStream_t s) { l32_todo("mtp_gather"); }
-void mtp_pick(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s) { l32_todo("mtp_pick"); }
-void mtp_setk(SpecDevState* st, int K, cudaStream_t s) { l32_todo("mtp_setk"); }
-void mtp_pick_rr(const SpecCfgDev* cfg, SpecDevState* st, int slot, const float* cv, const int* ci, const uint8_t* head, int D, const float* hout, int* ids, int* q_tok, float* q_p, int* q_n, cudaStream_t s) { l32_todo("mtp_pick_rr"); }
 
 }  // namespace strata::ling32::gpu
