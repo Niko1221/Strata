@@ -7913,6 +7913,15 @@ private:
         // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
         if (elastic_.active() && max_slots_ == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (one clock read between samples)
+        if (elastic_test_evict_mib_ > 0 && B == 1 && elastic_.active()) {
+            // test hook (STRATA_INK_ELASTIC_TEST_EVICT_MIB=N): the first decode step gives N MiB of the coldest experts away, so decode runs on a layer table with cold experts
+            // while the prompt was read with every expert on the card (isolates the exact lane of decode from the prompt's path)
+            const int64_t n = static_cast<int64_t>((static_cast<uint64_t>(elastic_test_evict_mib_) << 20) / strata::core::vmm_granularity());
+            elastic_test_evict_mib_ = 0;
+            const int64_t got = shed_experts_for_chunks(n, stream_);
+            kv_collect_donated();
+            std::fprintf(stderr, "[ink-hip] test hook: %lld chunks of experts given away at the first decode step\n", static_cast<long long>(got));
+        }
         for (int b = 0; b < B; ++b) {
             const int s = batch.slot_ids[b];
             const int p = batch.pos[b];
@@ -8391,7 +8400,7 @@ private:
 
         int visit = 0;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
-            const bool lgpu = layer_all_gpu_[ip] || elastic_stageable(ip, B);   // "all experts readable by the fast path in this visit"
+            const bool lgpu = layer_all_gpu_[ip] || elastic_stageable(ip, B) || (!exact_rows_ && elastic_multipass_ok(ip, B));   // "all experts readable by the fast path in this visit" (cold ones staged)
             pmark(0);
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
@@ -10308,7 +10317,7 @@ private:
                             y_part, tk_w, moeout, B, c_.top_k, D);
                     }
                 }
-            } else if (lgpu && B >= blaslt_moe_min_b_ && blaslt_.ready() &&
+            } else if (layer_all_gpu_[ip] && B >= blaslt_moe_min_b_ && blaslt_.ready() &&
                        d_exp_w13_f16_.dev_ptr != nullptr && d_exp_w2_f16_.dev_ptr != nullptr && !use_graph) {
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
@@ -10355,7 +10364,7 @@ private:
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
             } else if (lgpu) {
-                const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                const GpuExpertDesc* d_exps0 = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
@@ -10371,6 +10380,38 @@ private:
                     k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
                 } else if (!r9700_defer_topk_hyb) {
                     k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                }
+                // A layer that lost experts (elastic pool), prompt-sized batch: the kernels below run once over the experts on the card (the table has body == nullptr for the others, which
+                // every MoE kernel skips) and then once more per group of <= elastic_slots_ cold experts the batch routes to, each group copied into the staging slots first. Every expert is
+                // computed by the same kernel from the same bytes as on the card, so the rows are the same bits; the reduce below runs once over all rows.
+                std::vector<int> ecold_used;
+                if (!layer_all_gpu_[ip] && elastic_cold_layer_[ip] && elastic_multipass_ok(ip, B)) {
+                    int32_t h_off_c[129];
+                    if (!hip_ok(hipMemcpyAsync(h_off_c, d_off, 129 * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "elastic moe off D2H", err) ||
+                        !hip_ok(hipStreamSynchronize(stream_), "elastic moe off sync", err)) {
+                        return false;
+                    }
+                    for (int e = 0; e < c_.n_experts; ++e) {
+                        if (h_off_c[e + 1] - h_off_c[e] > 0 && elastic_cold_ent_h_[ip][e].src != nullptr) ecold_used.push_back(e);
+                    }
+                }
+                const int ecold_passes = static_cast<int>((ecold_used.size() + elastic_slots_ - 1) / elastic_slots_);
+                for (int epass = 0; epass <= ecold_passes; ++epass) {
+                const GpuExpertDesc* d_exps = d_exps0;
+                if (epass > 0) {
+                    std::vector<GpuExpertDesc> step(c_.n_experts);
+                    for (auto& s_e : step) s_e = GpuExpertDesc{nullptr, 0u, 0, 0, 0};
+                    const size_t g0 = static_cast<size_t>(epass - 1) * elastic_slots_;
+                    for (int s = 0; s < elastic_slots_ && g0 + s < ecold_used.size(); ++s) {
+                        const int e = ecold_used[g0 + s];
+                        const ElasticColdEnt& ce = elastic_cold_ent_h_[ip][e];
+                        uint8_t* slot_p = d_elastic_stage_.dev_ptr + static_cast<size_t>(s) * elastic_slot_bytes_;
+                        if (!hip_ok(hipMemcpyAsync(slot_p, ce.src, ce.bytes, hipMemcpyHostToDevice, stream_), "elastic expert H2D", err)) return false;
+                        step[e] = h_layer_exps_[ip][e];
+                        step[e].body = slot_p;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(d_elastic_step_.dev_ptr, step.data(), step.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_), "elastic step table H2D", err)) return false;
+                    d_exps = reinterpret_cast<const GpuExpertDesc*>(d_elastic_step_.dev_ptr);
                 }
                 const bool use_r9700_kcoal_moe = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                   B <= 256 && D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
@@ -10792,6 +10833,7 @@ private:
                     launch_moe_w13_rdna2(d_exps, d_off, d_btk, mlpf16, d_act, B, D, c_.inter, c_.n_experts, c_.situ_beta, c_.situ_lb, stream_);
                     launch_moe_w2_rdna2(d_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
                 }
+                }   // for (epass)
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
@@ -14999,6 +15041,12 @@ private:
         const uint64_t g = strata::core::vmm_granularity();
         if (g == 0) return;
         const strata::platform::VramAdvice adv = vram_guard_.poll(elastic_shed_bytes_);
+        static const bool guard_dbg = [] { const char* e = std::getenv("STRATA_INK_GUARD_DEBUG"); return e && e[0] == '1'; }();
+        if (guard_dbg && adv.snap.source != 0) {
+            std::fprintf(stderr, "[ink-hip] guard sample: headroom %.0f MiB (driver free %.0f MiB) advice %d bytes %llu shed_total %.0f MiB\n",
+                         static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(adv.snap.driver_free) / 1048576.0, adv.kind,
+                         static_cast<unsigned long long>(adv.bytes), static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        }
         if (adv.kind == strata::platform::VramAdvice::Shed) {
             const int64_t want = static_cast<int64_t>(adv.bytes / g);
             int64_t done = 0;
@@ -15332,6 +15380,9 @@ private:
     strata::platform::VramGuard vram_guard_;
     uint64_t elastic_shed_bytes_ = 0;    // bytes of experts / chunks given back to the OS because other programs needed the memory
     bool elastic_guard_started_ = false;
+    int elastic_test_evict_mib_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_TEST_EVICT_MIB"); return e ? std::atoi(e) : 0; }();
+    bool elastic_multi_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_MULTI"); return e && e[0] == '0'; }();   // test: cold layers of prompt batches take the host-copy path
+    bool elastic_stage_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_STAGE"); return e && e[0] == '0'; }();   // test: no staging in the fast path (cold layers take the host-copy path)
 
     // The host copy of an expert that is not on the card (RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
     const uint8_t* host_body_of(int dir_idx) const {
@@ -15342,8 +15393,12 @@ private:
     }
 
     // Can this decode visit run the layer's fast path although it lost experts (the cold picks are staged inside the visit)?
+    // Prompt-sized batch (the routed rows fill the experts): the cold experts of the layer are computed in extra passes of the batched MoE kernels (see the epass loop).
+    bool elastic_multipass_ok(int il, int B) const {
+        return B >= 16 && elastic_stage_ready_ && !elastic_stage_off_ && !elastic_multi_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+    }
     bool elastic_stageable(int il, int B) const {
-        return B == 1 && elastic_stage_ready_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+        return B == 1 && elastic_stage_ready_ && !elastic_stage_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
     }
 
     // The table the MoE kernels of layer `ip` read in this visit: the layer's own, or (B == 1, experts off the card) the step table with the router's cold picks staged.
