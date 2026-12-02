@@ -55,6 +55,14 @@ struct Runtime {
     std::vector<Stream*> streams;    // every stream ever created (cudaDeviceSynchronize)
     int err_last = 0;
     Runtime() {
+        // STRATA_SY_RELAXED_LIMITS=1: allocations above the 4 GiB per-allocation limit of Alchemist (Level Zero maxMemAllocSize); must be set before the first SYCL call creates the Level Zero adapter
+        if (const char* r = std::getenv("STRATA_SY_RELAXED_LIMITS")) if (r[0] == '1') {
+#ifdef _WIN32
+            _putenv_s("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
+#else
+            setenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 1);
+#endif
+        }
         // Level Zero GPUs first (ONEAPI_DEVICE_SELECTOR=level_zero:gpu narrows the list already); other backends only when there is no Level Zero GPU
         for (int pass = 0; pass < 2 && devs.empty(); ++pass)
             for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu))
@@ -234,7 +242,8 @@ inline cudaError_t cudaFree(void* p) {
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned = 0) {
     *p = nullptr;
     auto& ds = strata::sy::dev_state();
-    cudaError_t e = strata::sy::guard([&] { *p = sycl::malloc_host(n ? n : 1, ds.ctx); }, cudaErrorMemoryAllocation);
+    // 64 KiB aligned: O_DIRECT / FILE_FLAG_NO_BUFFERING reads (DirectFile) land in these blocks and need 4 KiB aligned buffers
+    cudaError_t e = strata::sy::guard([&] { *p = sycl::aligned_alloc_host(65536, n ? n : 1, ds.ctx); }, cudaErrorMemoryAllocation);
     if (e == cudaSuccess && !*p) return strata::sy::fail(cudaErrorMemoryAllocation);
     return e;
 }
@@ -258,9 +267,58 @@ inline cudaError_t cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKi
     if (!n) return cudaSuccess;
     return strata::sy::guard([&] { strata::sy::queue_of(nullptr).memcpy(dst, src, n).wait_and_throw(); });
 }
+// A copy from ordinary (pageable) host memory: CUDA has read the source by the time cudaMemcpyAsync returns (it stages it), so callers reuse or free the buffer at once (a stack variable, a std::vector).
+// Level Zero reads a pageable source when the copy RUNS.  Small pageable sources are therefore copied at enqueue time into a pinned staging block that goes back to the pool when the copy has finished;
+// big ones (a copy from an unpinned warm tier) are waited for (the stream is in order, so the wait also drains the work before it).  A pageable destination is waited for as well (CUDA does the same).
+// Sources / destinations that are USM (malloc_host, malloc_device) are never touched by this.
+namespace strata::sy {
+constexpr size_t kStageBlock = 256 * 1024;
+struct StagePool {
+    struct Slot { void* p = nullptr; sycl::event ev; bool busy = false; };
+    std::mutex mu;
+    std::vector<Slot> slots;
+    bool reclaim(Slot& s) {
+        if (!s.busy) return true;
+        try { if (s.ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete) { s.busy = false; return true; } } catch (...) { s.busy = false; return true; }
+        return false;
+    }
+    // a free block (waits for the oldest copy when 64 are in flight)
+    Slot* acquire() {
+        for (auto& s : slots) if (s.p && reclaim(s)) return &s;
+        if (slots.size() < 64) {
+            auto& ds = dev_state();
+            slots.emplace_back();
+            slots.back().p = sycl::aligned_alloc_host(4096, kStageBlock, ds.ctx);
+            if (!slots.back().p) { slots.pop_back(); return nullptr; }
+            return &slots.back();
+        }
+        slots.front().ev.wait();
+        slots.front().busy = false;
+        return &slots.front();
+    }
+};
+inline StagePool& stage_pool() { static StagePool* p = new StagePool; return *p; }
+inline bool is_usm(const void* p) { return sycl::get_pointer_type(p, dev_state().ctx) != sycl::usm::alloc::unknown; }
+}  // namespace strata::sy
 inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind = cudaMemcpyDefault, cudaStream_t s = nullptr) {
     if (!n) return cudaSuccess;
-    return strata::sy::guard([&] { strata::sy::queue_of(s).memcpy(dst, src, n); });
+    return strata::sy::guard([&] {
+        sycl::queue& q = strata::sy::queue_of(s);
+        const bool src_page = !strata::sy::is_usm(src), dst_page = !strata::sy::is_usm(dst);
+        if (src_page && !dst_page && n <= strata::sy::kStageBlock) {
+            auto& sp = strata::sy::stage_pool();
+            std::lock_guard<std::mutex> g(sp.mu);
+            auto* slot = sp.acquire();
+            if (slot) {
+                std::memcpy(slot->p, src, n);
+                slot->ev = q.memcpy(dst, slot->p, n);
+                slot->busy = true;
+                return;
+            }
+        }
+        sycl::event ev = q.memcpy(dst, src, n);
+        if (src_page || dst_page) ev.wait_and_throw();
+    });
 }
 inline cudaError_t cudaMemset(void* p, int v, size_t n) {
     if (!n) return cudaSuccess;

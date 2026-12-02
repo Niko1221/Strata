@@ -46,6 +46,41 @@ constexpr uint64_t kPiece = 32ull << 20;   // start-up read size
 }
 }  // namespace
 
+#if defined(STRATA_USE_SYCL)
+// Intel GPUs (Level Zero): one allocation is limited (4 GiB on Alchemist, for malloc_device AND malloc_host: measured on the A750) and the big blocks of this store (the hot prefix on the card, the warm prefix
+// in pinned RAM) are many GiB.  Under SYCL they are LISTS of allocations cut at slab ends; ChunkPtr keeps the `base + offset` spelling of the shared code: `host + rel` is the address of byte rel of the
+// logical block.  A slab never straddles two chunks (the cuts are slab ends); a long range (a piece read, the MTP block) is split by the caller (read pieces per chunk, ChunkPtr::write).
+struct ChunkSet {
+    std::vector<uint64_t> start, size;
+    std::vector<uint8_t*> base;
+    uint64_t total = 0;
+    size_t find(uint64_t rel) const {   // the chunk that holds byte rel (the last one for rel == total)
+        size_t i = 0;
+        while (i + 1 < base.size() && rel >= start[i] + size[i]) ++i;
+        return i;
+    }
+};
+struct ChunkPtr {
+    const ChunkSet* cs = nullptr;
+    explicit ChunkPtr(const ChunkSet* c = nullptr) : cs(c) {}
+    explicit operator bool() const { return cs && !cs->base.empty(); }
+    template <class T>
+    uint8_t* operator+(T rel_) const {
+        const uint64_t rel = static_cast<uint64_t>(rel_);
+        const size_t i = cs->find(rel);
+        return cs->base[i] + (rel - cs->start[i]);
+    }
+    void write(uint64_t rel, const uint8_t* src, uint64_t n) const {   // memcpy into the logical block, split at the chunk borders
+        while (n) {
+            const size_t i = cs->find(rel);
+            const uint64_t room = cs->start[i] + cs->size[i] - rel, k = std::min(room, n);
+            std::memcpy(cs->base[i] + (rel - cs->start[i]), src, static_cast<size_t>(k));
+            rel += k; src += k; n -= k;
+        }
+    }
+};
+#endif
+
 struct ExpertStore::Impl {
     const Ling32File& f;
     const GpuModel& m;
@@ -60,21 +95,38 @@ struct ExpertStore::Impl {
     bool mtp_in = false;
 
     // memory
+#if defined(STRATA_USE_SYCL)
+    ChunkSet vram_cs, host_cs;       // the hot prefix on the card / the warm prefix in pinned RAM, each as a list of allocations (see ChunkPtr)
+    ChunkPtr vram{&vram_cs};
+    ChunkPtr host{&host_cs};         // warm prefix, pinned (or one ordinary-pages block when the system refused the pinned allocations)
+    bool host_fallback = false;      // `host` is the single ordinary-pages block of host_region
+#else
     uint8_t* vram = nullptr;
     uint8_t* host = nullptr;         // warm prefix, pinned
+#endif
     bool host_registered = false;    // Windows HIP: VirtualAlloc + cudaHostRegister instead of cudaHostAlloc
     bool host_pageable = false;      // cudaHostAlloc was refused: `host` is ordinary pages, its front host_pinned_bytes registered with cudaHostRegister (see host_region)
     uint64_t host_pinned_bytes = 0;
     bool ring_pageable = false;      // the same for the SSD ring
     uint64_t ring_pinned_bytes = 0;
     size_t host_bytes = 0;
+#if defined(STRATA_USE_SYCL)
+    ChunkSet dyn_cs, dynbig_cs;      // whole slots per allocation (the per-allocation limit)
+    ChunkPtr dynb{&dyn_cs};
+    ChunkPtr dynb_big{&dynbig_cs};   // the big size class (max_slab slots), after the small ones in the dyn[] index space
+#else
     uint8_t* dynb = nullptr;
     uint8_t* dynb_big = nullptr;     // the big size class (max_slab slots), after the small ones in the dyn[] index space
+#endif
     int n_small = 0;                 // dyn[0, n_small): slots of slot_small bytes; dyn[n_small, size): slots of slot_bytes (n_small == dyn.size(): one size)
     uint64_t slot_small = 0;
     uint8_t* ringb = nullptr;        // pinned
     uint8_t* ringb_dev = nullptr;    // the device-visible address of the ring (equal to ringb where the host pointer is valid on the device; the in-place reads of kind 3 use it)
+#if defined(STRATA_USE_SYCL)
+    ChunkPtr host_dev{&host_cs};     // pinned (malloc_host) memory has the same address on the device
+#else
     uint8_t* host_dev = nullptr;     // the same for the warm prefix (a registered VirtualAlloc range on Windows: the device address may differ from the host one)
+#endif
     const uint8_t** d_tab = nullptr; // device table [n_gi]
     std::vector<const uint8_t**> h_tab;   // pinned, one [E] window per pass
     int* h_ridx = nullptr;           // pinned
@@ -267,18 +319,43 @@ struct ExpertStore::Impl {
         if (!df.open(f.path(), err)) return false;
         if (!cu(cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking), "stream", err)) return false;
         // memory
+#if defined(STRATA_USE_SYCL)
+        if (vp) {
+            std::vector<uint64_t> vcuts;   // slab ends inside the hot prefix
+            for (size_t g = 0; g < static_cast<size_t>(n_gi); ++g) if (ed[g].off + ed[g].body_bytes <= vp) vcuts.push_back(ed[g].off + ed[g].body_bytes);
+            std::sort(vcuts.begin(), vcuts.end());
+            vcuts.erase(std::unique(vcuts.begin(), vcuts.end()), vcuts.end());
+            if (!alloc_chunks(vram_cs, vp, vcuts, false, "the hot prefix on the card", err)) return false;
+        }
+#else
         if (vp && !cu(cudaMalloc(reinterpret_cast<void**>(&vram), vp), "cudaMalloc (hot prefix)", err)) return false;
+#endif
         gpu_alloc += vp;
         if (plan.dyn_slots > 0) {
             const int nbig = plan.dyn_big > 0 && plan.dyn_big < plan.dyn_slots && plan.slot_small > 0 ? plan.dyn_big : 0;
             n_small = plan.dyn_slots - nbig;
             slot_small = nbig ? plan.slot_small : slot_bytes;
+#if defined(STRATA_USE_SYCL)
+            {
+                std::vector<uint64_t> sc;
+                for (int k = 1; k <= n_small; ++k) sc.push_back(static_cast<uint64_t>(k) * slot_small);
+                if (!alloc_chunks(dyn_cs, static_cast<uint64_t>(n_small) * slot_small, sc, false, "the dynamic slots", err)) return false;
+                gpu_alloc += static_cast<uint64_t>(n_small) * slot_small;
+                if (nbig) {
+                    sc.clear();
+                    for (int k = 1; k <= nbig; ++k) sc.push_back(static_cast<uint64_t>(k) * slot_bytes);
+                    if (!alloc_chunks(dynbig_cs, static_cast<uint64_t>(nbig) * slot_bytes, sc, false, "the big dynamic slots", err)) return false;
+                    gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
+                }
+            }
+#else
             if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb), static_cast<size_t>(n_small) * slot_small), "cudaMalloc (dynamic slots)", err)) return false;
             gpu_alloc += static_cast<uint64_t>(n_small) * slot_small;
             if (nbig) {
                 if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb_big), static_cast<size_t>(nbig) * slot_bytes), "cudaMalloc (big dynamic slots)", err)) return false;
                 gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
             }
+#endif
             dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
             for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
         }
@@ -336,6 +413,25 @@ struct ExpertStore::Impl {
             }
             if (!so.quiet) std::printf("tier store: warm prefix allocated and registered in %.2f s\n", now_s() - tw0);
         }
+#elif defined(STRATA_USE_SYCL)
+        if (rp) {
+            const std::vector<uint64_t> cuts = warm_cuts();
+            const bool force_fail = [] { const char* e = std::getenv("STRATA_L32_PIN_FAIL"); return e && e[0] == '1'; }();   // test hook, as in host_region
+            std::string perr;
+            if (force_fail || !alloc_chunks(host_cs, rp, cuts, true, "the warm prefix in RAM", perr)) {
+                // the system gives no (or not enough) pinned memory: one block of ordinary pages; copies from it are staged by the driver (slower, correct), nothing is read in place
+                for (uint8_t* b : host_cs.base) cudaFreeHost(b);
+                host_cs = ChunkSet{};
+                std::printf("tier store: pinned chunks for the warm prefix refused (%s); ordinary pages instead\n", force_fail ? "STRATA_L32_PIN_FAIL" : perr.c_str());
+                uint8_t* p = host_region(rp, "the warm prefix in RAM", &cuts, 0, host_pinned_bytes, host_pageable, err);
+                if (!p) return false;
+                host_cs.base.push_back(p);
+                host_cs.start.push_back(0);
+                host_cs.size.push_back(rp);
+                host_cs.total = rp;
+                host_fallback = true;
+            }
+        }
 #else
         if (rp) {
             const std::vector<uint64_t> cuts = warm_cuts();
@@ -368,7 +464,11 @@ struct ExpertStore::Impl {
         if (vp && !fill_vram(err)) return false;
         if (!so.quiet) std::printf("tier store: hot prefix filled; reading the warm prefix (%.2f GiB)\n", rp_file / 1073741824.0);
         if (rp_file && !fill_host(err)) return false;
+#if defined(STRATA_USE_SYCL)
+        if (mtp_in) host.write(rp_file, m.mtp.h_sec4, mtp_host_bytes);
+#else
         if (mtp_in) std::memcpy(host + rp_file, m.mtp.h_sec4, static_cast<size_t>(mtp_host_bytes));
+#endif
         adapt_on = so.zero_copy && so.adaptive_default && rp > 0;   // default: on where the RAM tier is read in place (the Windows iGPU); STRATA_L32_ADAPT=0 / 1 overrides
         if (const char* e = std::getenv("STRATA_L32_ADAPT")) adapt_on = e[0] == '1' && rp > 0;
         if (const char* e = std::getenv("STRATA_L32_AD_DECAY")) ad_decay = std::max(0.5, std::min(0.9999, std::atof(e)));
@@ -471,6 +571,70 @@ struct ExpertStore::Impl {
         size_t finished = 0;
     };
 
+#if defined(STRATA_USE_SYCL)
+    // `bytes` as a list of allocations (device memory, or pinned host memory), each cut at one of `cuts` (sorted slab ends; host chunks also at a multiple of 4096, the O_DIRECT / NO_BUFFERING alignment of the
+    // reads that fill them).  The first chunk size is the device's per-allocation limit (minus a margin) or STRATA_SY_CHUNK_MIB; a refused allocation halves the target down to 64 MiB.  On failure every chunk
+    // allocated so far is freed and `cs` is empty.
+    bool alloc_chunks(ChunkSet& cs, uint64_t bytes, const std::vector<uint64_t>& cuts, bool pinned_host, const char* what, std::string& err) {
+        constexpr uint64_t MiB = 1ull << 20, kMin = 64 * MiB;
+        uint64_t target = bytes;
+        if (const char* e = std::getenv("STRATA_SY_CHUNK_MIB")) target = std::max<uint64_t>(kMin, static_cast<uint64_t>(std::atoll(e)) * MiB);
+        else {
+            const uint64_t mx = strata::sy::dev_state().dev.get_info<sycl::info::device::max_mem_alloc_size>();
+            if (mx > 256 * MiB) target = std::min(target, mx - 128 * MiB);
+        }
+        cs = ChunkSet{};
+        uint64_t pos = 0;
+        std::string why;
+        while (pos < bytes) {
+            const uint64_t want = std::min(target, bytes - pos);
+            uint64_t end = pos + want;
+            if (end < bytes) {   // the largest allowed cut at or below pos + want
+                auto it = std::upper_bound(cuts.begin(), cuts.end(), end);
+                end = 0;
+                while (it != cuts.begin()) {
+                    --it;
+                    if (*it <= pos) break;
+                    if (!pinned_host || *it % 4096 == 0) { end = *it; break; }
+                }
+                if (end <= pos) { why = "no slab boundary inside a chunk of " + std::to_string(want / MiB) + " MiB"; break; }
+            }
+            void* p = nullptr;
+            const cudaError_t e = pinned_host ? cudaHostAlloc(&p, static_cast<size_t>(end - pos), cudaHostAllocPortable) : cudaMalloc(&p, static_cast<size_t>(end - pos));
+            if (e != cudaSuccess || !p) {
+                (void)cudaGetLastError();
+                if (target <= kMin) { why = std::string(cudaGetErrorString(e)) + " at chunk " + std::to_string(cs.base.size()) + " (" + std::to_string((end - pos) / MiB) + " MiB)"; break; }
+                target = std::max(kMin, target / 2);
+                continue;
+            }
+            cs.base.push_back(static_cast<uint8_t*>(p));
+            cs.start.push_back(pos);
+            cs.size.push_back(end - pos);
+            pos = end;
+        }
+        if (pos < bytes) {
+            for (uint8_t* b : cs.base) { if (pinned_host) cudaFreeHost(b); else cudaFree(b); }
+            cs = ChunkSet{};
+            err = std::string("tier store: ") + what + " (" + std::to_string(bytes / MiB) + " MiB): " + why;
+            return false;
+        }
+        cs.total = bytes;
+        if (!so.quiet && cs.base.size() > 1) std::printf("tier store: %s: %zu allocations (%.2f GiB, largest %.2f GiB; per-allocation limit)\n", what, cs.base.size(), bytes / 1073741824.0, *std::max_element(cs.size.begin(), cs.size.end()) / 1073741824.0);
+        return true;
+    }
+    // H2D copy of [off, off + len) of the hot prefix, split at the chunk borders
+    cudaError_t copy_to_vram(uint64_t off, const uint8_t* src, uint64_t len, cudaStream_t s) {
+        while (len) {
+            const size_t i = vram_cs.find(off);
+            const uint64_t k = std::min(len, vram_cs.start[i] + vram_cs.size[i] - off);
+            const cudaError_t e = cudaMemcpyAsync(vram_cs.base[i] + (off - vram_cs.start[i]), src, static_cast<size_t>(k), cudaMemcpyHostToDevice, s);
+            if (e != cudaSuccess) return e;
+            off += k; src += k; len -= k;
+        }
+        return cudaSuccess;
+    }
+#endif
+
     bool fill_vram(std::string& err) {
         const uint64_t P = (vp + kPiece - 1) / kPiece;
         const int nbuf = 4;
@@ -491,7 +655,11 @@ struct ExpertStore::Impl {
                 const uint64_t len = std::min<uint64_t>(kPiece, vp - p * kPiece);
                 if (!cs[i].ok || cs[i].bytes != len) { err = "tier store: a read of the hot prefix failed"; return false; }
                 const int b = static_cast<int>(p % nbuf);
+#if defined(STRATA_USE_SYCL)
+                if (!cu(copy_to_vram(p * kPiece, buf[b], len, ls), "H2D (hot prefix)", err)) return false;
+#else
                 if (!cu(cudaMemcpyAsync(vram + p * kPiece, buf[b], len, cudaMemcpyHostToDevice, ls), "H2D (hot prefix)", err)) return false;
+#endif
                 cudaEventRecord(ev[b], ls);
                 done[p] = 1;
                 ++finished;
@@ -515,6 +683,39 @@ struct ExpertStore::Impl {
         return ok;
     }
 
+#if defined(STRATA_USE_SYCL)
+    bool fill_host(std::string& err) {   // the same pump over reads that never cross a chunk border (every chunk starts on a 4096 multiple)
+        struct Pc { uint64_t rel, len; };
+        std::vector<Pc> pcs;
+        for (size_t c = 0; c < host_cs.base.size(); ++c) {
+            const uint64_t c0 = host_cs.start[c], c1 = std::min(c0 + host_cs.size[c], rp_file);
+            for (uint64_t r = c0; r < c1; r += kPiece) pcs.push_back({r, std::min<uint64_t>(kPiece, c1 - r)});
+        }
+        const uint64_t P = pcs.size();
+        std::vector<char> done(P, 0);
+        uint64_t finished = 0, next = 0;
+        const uint64_t qd = 32;
+        platform::Completion cs[32];
+        double last_progress = now_s();
+        while (finished < P) {
+            while (next < P && next - finished < qd) {
+                if (!df.submit(sec4_off + vp + pcs[next].rel, host + pcs[next].rel, static_cast<uint32_t>(pcs[next].len), next, err)) return false;
+                ++next;
+            }
+            const int n = df.wait(cs, 32, 1000);
+            for (int i = 0; i < n; ++i) {
+                if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
+                const uint64_t p = cs[i].tag;
+                if (!cs[i].ok || cs[i].bytes != pcs[p].len) { err = "tier store: a read of the warm prefix failed"; return false; }
+                ++finished;
+                last_progress = now_s();
+                if (!so.quiet && finished % 128 == 0) std::printf("tier store: warm prefix read %.1f of %.1f GiB\n", finished * double(kPiece) / 1073741824.0, rp / 1073741824.0);
+            }
+            if (now_s() - last_progress > 300) { err = "tier store: the warm-prefix read stalled"; return false; }
+        }
+        return true;
+    }
+#else
     bool fill_host(std::string& err) {
         const uint64_t P = (rp_file + kPiece - 1) / kPiece;
         std::vector<char> done(P, 0);
@@ -541,6 +742,7 @@ struct ExpertStore::Impl {
         }
         return true;
     }
+#endif
 
     // a few slabs of the card / RAM tiers against the file
     bool verify(std::string& err) {
@@ -662,15 +864,26 @@ struct ExpertStore::Impl {
         if (cpu_stub) cudaFree(cpu_stub);
         for (float* p : {h_ah, xT_ah, h_gu, h_actp, xT_act, h_ye}) if (p) cudaFreeHost(p);
         if (cpu_stream) cudaStreamDestroy(cpu_stream);
+#if defined(STRATA_USE_SYCL)
+        for (uint8_t* b : vram_cs.base) cudaFree(b);
+#else
         if (vram) cudaFree(vram);
+#endif
+#if defined(STRATA_USE_SYCL)
+        for (uint8_t* b : dyn_cs.base) cudaFree(b);
+        for (uint8_t* b : dynbig_cs.base) cudaFree(b);
+#else
         if (dynb) cudaFree(dynb);
         if (dynb_big) cudaFree(dynb_big);
+#endif
         if (d_tab) cudaFree(d_tab);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (host) {
             cudaHostUnregister(host);
             VirtualFree(host, 0, MEM_RELEASE);
         }
+#elif defined(STRATA_USE_SYCL)
+        for (uint8_t* b : host_cs.base) { if (host_fallback) free_host_region(b, host_pageable, host_pinned_bytes); else cudaFreeHost(b); }
 #else
         free_host_region(host, host_pageable, host_pinned_bytes);
 #endif
