@@ -60,6 +60,10 @@ bool mtp_grouped_on() {   // the MTP layer's 2 / 3-bit experts on the grouped te
     static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();   // AMD too: the wmma2 expert tiles decode the 2 / 3-bit codes
     return v;
 }
+bool mtp_tc_check() {   // STRATA_L32_MTP_TC_CHECK=1: compare the MTP layer's grouped experts with the per-pair kernels (measurement only)
+    static const bool v = std::getenv("STRATA_L32_MTP_TC_CHECK") != nullptr;
+    return v;
+}
 int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
     static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
     return v;
@@ -769,6 +773,43 @@ struct Ling32Engine::StageCtx {
             mark(L_MOE_GU);
         }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
+        // STRATA_L32_MTP_TC_CHECK=1 (measurement only): the grouped tensor-core result of the MTP layer against the per-pair kernels on the same inputs; prints max |diff| / rms of the first calls
+        auto tc_report = [&](const char* what, const float* got, const float* ref, size_t n) {
+            static int calls = 0;
+            if (calls >= 12) return;
+            ++calls;
+            std::vector<float> a(n), b(n);
+            cudaMemcpy(a.data(), got, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), ref, n * 4, cudaMemcpyDeviceToHost);
+            double e = 0, r = 0;
+            size_t bad = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (a[i] != a[i] || b[i] != b[i]) { ++bad; continue; }
+                e = std::fmax(e, std::fabs(double(a[i]) - b[i]));
+                r += double(b[i]) * b[i];
+            }
+            std::fprintf(stderr, "ling32 MTP tc check: %s N=%d n=%zu max|diff|=%.4g rms(ref)=%.4g rel=%.3g nan=%zu\n", what, N, n, e, std::sqrt(r / double(n) + 1e-30), e / std::sqrt(r / double(n) + 1e-30), bad);
+        };
+        auto tc_check_gu = [&](const uint8_t* s4, const ExpertDesc* ed, int bs, const uint8_t* const* sl, const Act& act, int P, int Nn, const float* got) {
+            static float* ref = nullptr;
+            static size_t cap = 0;
+            const size_t need = size_t(P) * 2 * c.I_moe;
+            if (need > cap) { if (ref) cudaFree(ref); cudaMalloc(reinterpret_cast<void**>(&ref), need * 4); cap = need; }
+            cudaStreamSynchronize(st);
+            gpu::moe_gu(s4, ed, bs, ridx, Nn, c.top_k, c.n_exp, D, c.I_moe, act.p, act.q8, ref, st, sl);
+            cudaStreamSynchronize(st);
+            tc_report("gate/up", got, ref, need);
+        };
+        auto tc_check_dn = [&](const uint8_t* s4, const ExpertDesc* ed, int bs, const uint8_t* const* sl, const void* act, int Nn, const float* got) {
+            static float* ref = nullptr;
+            static size_t cap = 0;
+            const size_t need = size_t(Nn) * c.top_k * D;
+            if (need > cap) { if (ref) cudaFree(ref); cudaMalloc(reinterpret_cast<void**>(&ref), need * 4); cap = need; }
+            cudaStreamSynchronize(st);
+            gpu::moe_dn(s4, ed, bs, ridx, Nn, c.top_k, c.n_exp, D, c.I_moe, act, false, ref, st, sl);
+            cudaStreamSynchronize(st);
+            tc_report("down", got, ref, need);
+        };
         const int passes = fused_exp ? 0 : ((E.provider_ && (!mt || mtp_pool)) ? E.provider_->passes() : 1);
         for (int pj = 0; pj < passes; ++pj) {
             if (pj) slabs = E.provider_->next_pass(pj, st);
@@ -776,6 +817,7 @@ struct Ling32Engine::StageCtx {
                 const int P = N * c.top_k;
                 gpu::moe_tc_route(tcw, ridx, P, st);
                 gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st, low_experts);
+                if (low_experts && pj == 0 && mtp_tc_check()) tc_check_gu(sec4p, edesc, base, slabs, ah, P, N, gu);
             } else {
                 gpu::moe_gu(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
             }
@@ -783,8 +825,10 @@ struct Ling32Engine::StageCtx {
             if (cpux && pj == 0) E.provider_->cpu_after_gu(st);
             gpu::moe_act(sec4p, edesc, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
             if (cpux && pj == 0) E.provider_->cpu_after_act(st);
-            if (grouped) gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st, low_experts);
-            else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
+            if (grouped) {
+                gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st, low_experts);
+                if (low_experts && pj == 0 && mtp_tc_check()) tc_check_dn(sec4p, edesc, base, slabs, actp, N, ye);
+            } else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
         if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
