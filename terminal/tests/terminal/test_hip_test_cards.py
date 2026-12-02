@@ -101,5 +101,37 @@ class StartLeavesOutCardsWithoutCode(unittest.TestCase):
         self.assertEqual(pick_hip_devices(two), (None, None))
 
 
+# #7627: the Instinct MI50 32 GiB (gfx906) beside an RX 5700 XT (gfx1010, the display card), as its probe printed it. A
+# gfx906 build used to print the CUDA-style summary (`compute capability`), which neither reader parses; the fix makes it
+# print the arch line and the `cannot run:` line the wave32 backend prints.
+COMPAT_PROBE = ("device 0: AMD Radeon RX 5700 XT\n  compute capability 10.1, 8.0 GiB\n"
+                "device 1: AMD Radeon Graphics\n  compute capability 9.0, 32.0 GiB\n")
+FIXED_PROBE = ("device 0: AMD Radeon RX 5700 XT\n  arch gfx1010, 8.0 GiB, wave32\n"
+               "  cannot run: GPU 0 (AMD Radeon RX 5700 XT, gfx1010) is not an architecture this Strata engine was compiled for "
+               "(gfx906); compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=gfx1010, docs/AMD_HIP.md) "
+               "or choose another GPU with HIP_VISIBLE_DEVICES\n"
+               "device 1: AMD Radeon Graphics\n  arch gfx906, 32.0 GiB, wave64\n")
+
+
+class Gfx906ProbeOutput(unittest.TestCase):
+    """#7627: what the server's parser and selector do with the probe's output before and after the fix."""
+
+    def test_the_cuda_style_summary_leaves_the_automatic_choice_unset(self):
+        devices = parse_hip_devices(COMPAT_PROBE)
+        self.assertEqual([(d["arch"], d["vram_gb"]) for d in devices], [("", 0.0), ("", 0.0)])
+        self.assertEqual(pick_hip_devices(devices), (None, None))       # no card selected: the fit has none to follow
+
+    def test_the_arch_line_selects_the_card_the_engine_has_code_for(self):
+        devices = parse_hip_devices(FIXED_PROBE)
+        self.assertEqual([(d["arch"], d["vram_gb"]) for d in devices], [("gfx1010", 8.0), ("gfx906", 32.0)])
+        self.assertIn("not an architecture this Strata engine was compiled for", devices[0]["cannot_run"])
+        self.assertIsNone(devices[1]["cannot_run"])
+        self.assertEqual(pick_hip_devices(devices), ([1], None))        # HIP_VISIBLE_DEVICES=1: the MI50
+
+    def test_one_card_with_code_keeps_the_runtime_order(self):
+        one = parse_hip_devices("device 0: AMD Radeon Graphics\n  arch gfx906, 32.0 GiB, wave64\n")
+        self.assertEqual(pick_hip_devices(one), (None, None))           # already device 0: nothing to hide
+
+
 if __name__ == "__main__":
     unittest.main()
