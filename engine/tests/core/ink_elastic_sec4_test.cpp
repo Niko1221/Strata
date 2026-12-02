@@ -282,6 +282,16 @@ void test_elastic_pool_shrink_rescue_and_regrow() {
 }
 
 // A pool with no expert table (the hybrid engine's slot pool): the caller moves the end of the mapped prefix itself.
+// Several slots: the pool is not used (one allocation, the old placement); the decision is one function the loader and this test share.
+void test_pool_is_for_one_slot_only() {
+    CHECK(strata::ink::InkElasticSec4Pool::slots_allowed(1));
+    CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(2));
+    CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(16));
+    CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(64));
+    std::printf("[PASS] InkElasticSec4Pool: several slots keep the old placement
+");
+}
+
 void test_tail_moves_for_a_caller_managed_pool() {
     set_env("STRATA_INK_ELASTIC_MIN_EXP_MIB", "256");   // 128 chunks kept
     strata::ink::InkElasticSec4Pool pool;
@@ -354,6 +364,7 @@ void test_k8v4_and_k8v8_tc_attn_non_saturation() {
 
 int main() {
     test_elastic_pool_shrink_rescue_and_regrow();
+    test_pool_is_for_one_slot_only();
     test_tail_moves_for_a_caller_managed_pool();
     test_k8v4_and_k8v8_tc_attn_non_saturation();
     if (g_failures) {

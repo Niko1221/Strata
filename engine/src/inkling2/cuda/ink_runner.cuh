@@ -954,7 +954,10 @@ struct InkCudaModel {
             // chunk are served by the hybrid engine from a host copy, see elastic_arm). STRATA_INK_ELASTIC_EXPERTS=0 keeps one cudaMalloc.
             bool used_elastic_vmm = false;
             const char* kv_vmm_env_ld = std::getenv("STRATA_INK_KV_VMM");
-            if (InkElasticSec4Pool::env_enabled() && !(kv_vmm_env_ld && kv_vmm_env_ld[0] == '0') && strata::core::vmm_available()) {
+            const int plan_slots_el = sm120_plan_slots_ref().load();
+            if (InkElasticSec4Pool::env_enabled() && plan_slots_el > 1 && strata::core::vmm_available())
+                std::fprintf(stderr, "[InkElastic] off: %d parallel slots (a slot's K/V cannot grow alone inside one address range); the experts are placed as before\n", plan_slots_el);
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(plan_slots_el) && !(kv_vmm_env_ld && kv_vmm_env_ld[0] == '0') && strata::core::vmm_available()) {
                 const auto& vorder = rd.vram_load_order();
                 std::vector<uint16_t> order;
                 if ((int)vorder.size() == n_total) {
@@ -1171,7 +1174,7 @@ struct InkCudaModel {
             if (tier_mode) {
                 // the slot pool in the elastic pool's virtual memory: the global K/V can then take chunks from it (hybrid.tier_shrink)
                 const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
-                if (InkElasticSec4Pool::env_enabled() && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
+                if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
                 if (hybrid.tier_alloc()) {
                     elastic_tier = hybrid.tier_vmm != nullptr;
                     const int E = man.c.n_experts;
