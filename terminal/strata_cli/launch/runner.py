@@ -329,7 +329,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
-            for flag in ("--vision", "--vision-device"):
+            for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                 while flag in args:
                     at = args.index(flag)
                     del args[at:at + (2 if at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
@@ -873,7 +873,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if isinstance(cfg.get("args"), list):                # pictures: off takes the Vision shard out of this start; gpu / cpu name the encoder's device (only with a shard to read)
             cargs = [str(a) for a in cfg["args"]]
             if s.vision in ("off", "no"):
-                for flag in ("--vision", "--vision-device"):
+                for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                     while flag in cargs:
                         at = cargs.index(flag)
                         del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]

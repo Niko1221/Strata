@@ -172,6 +172,7 @@ class EngineArgs(unittest.TestCase):
             self.assertNotIn("--vision-max-pixels", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
             os.environ["LING32_MOCK_CAPS"] = ""                                                    # an engine that reads no pictures: the picture flags go, the cap never comes
             self.assertNotIn("--vision-max-pixels", args_for("metal"))
+            self.assertNotIn("--vision-max-pixels", args_for("metal", ["--vision-max-pixels", "1000000"]))      # a config that already holds the cap loses it with the shard
 
     def test_the_capability_is_mtp_1_in_the_info_line(self):
         self.assertTrue(ling32_kind.has_mtp({"mtp": "1"}))

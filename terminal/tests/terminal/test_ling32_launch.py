@@ -174,9 +174,10 @@ class Pictures(unittest.TestCase):
         self.assertEqual(value(out["args"], "--ctx"), "65536")
         self.assertNotIn("--max-context", out["args"])                             # the engine would refuse it
         self.assertIn("--vision", out["args"])
-        off = R.apply_choices({**VBASE, "args": VBASE["args"] + ["--vision-device", "gpu"]}, S.LaunchSettings(family="ling-3.2-air", vision="off"))
+        off = R.apply_choices({**VBASE, "args": VBASE["args"] + ["--vision-device", "gpu", "--vision-max-pixels", "1000000"]}, S.LaunchSettings(family="ling-3.2-air", vision="off"))
         self.assertNotIn("--vision", off["args"])
         self.assertNotIn("--vision-device", off["args"])
+        self.assertNotIn("--vision-max-pixels", off["args"])                      # the CPU encoder's pixel cap goes with the pictures (an engine without pictures does not know the flag)
         self.assertNotIn("C:/m/Ling-3.2-Air-Vision.strata", off["args"])
         self.assertEqual(value(R.apply_choices(VBASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"], "--vision-device"), "cpu")
         self.assertNotIn("--vision-device", R.apply_choices(BASE, S.LaunchSettings(family="ling-3.2-air", vision="cpu"))["args"])    # no shard, no device word
