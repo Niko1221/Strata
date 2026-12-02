@@ -29,6 +29,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 
 import binary_deps  # noqa: E402
 import lib_notices  # noqa: E402
+import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
 GGML_MARKERS = (b"ggml_", b"GGML_ASSERT", b"ggml-cpu", b"llama_model_load")
@@ -50,50 +51,6 @@ def ggml_in(path: Path, chunk: int = 1 << 24) -> list[str]:
                     found.add(m.decode())
             tail = data[-keep:]
     return sorted(found)
-
-
-def runpath_problems(exe: Path) -> list[str]:
-    """For an ELF program: its RUNPATH / RPATH entries must be $ORIGIN based.  An absolute path (the toolkit of the build machine) hides a missing bundled library on the build box
-    and breaks a PC that has only the driver.  Read from the dynamic section by hand (no readelf needed); anything that is not an ELF file is not looked at."""
-    import struct
-    try:
-        data = exe.read_bytes()
-    except OSError:
-        return []
-    if data[:4] != b"\x7fELF" or len(data) < 64:
-        return []
-    is64 = data[4] == 2
-    little = data[5] == 1
-    e = "<" if little else ">"
-    try:
-        if is64:
-            shoff, = struct.unpack_from(e + "Q", data, 0x28)
-            shentsize, shnum = struct.unpack_from(e + "HH", data, 0x3A)
-        else:
-            shoff, = struct.unpack_from(e + "I", data, 0x20)
-            shentsize, shnum = struct.unpack_from(e + "HH", data, 0x2E)
-        sections = []
-        for i in range(shnum):
-            o = shoff + i * shentsize
-            if is64:
-                name, typ, flags, addr, off, size, link, info, align, entsize = struct.unpack_from(e + "IIQQQQIIQQ", data, o)
-            else:
-                name, typ, flags, addr, off, size, link, info, align, entsize = struct.unpack_from(e + "IIIIIIIIII", data, o)
-            sections.append((typ, off, size, link, entsize))
-        found = []
-        for typ, off, size, link, entsize in sections:
-            if typ != 6:                                                                    # SHT_DYNAMIC
-                continue
-            stroff = sections[link][1]
-            step = 16 if is64 else 8
-            for p in range(off, off + size, step):
-                tag, val = struct.unpack_from(e + ("qQ" if is64 else "iI"), data, p)
-                if tag in (15, 29):                                                         # DT_RPATH, DT_RUNPATH
-                    end = data.index(b"\0", stroff + val)
-                    found += data[stroff + val:end].decode("utf-8", "replace").split(":")
-    except (struct.error, ValueError, IndexError):
-        return []
-    return [f"RUNPATH names {p!r}: it must be $ORIGIN only (build with CMAKE_BUILD_WITH_INSTALL_RPATH and CMAKE_INSTALL_RPATH=$ORIGIN)" for p in found if p and not p.startswith("$ORIGIN")]
 
 
 def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None) -> list[str]:
@@ -124,7 +81,10 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
     notice = folder / "licenses" / "NOTICE-ling32.txt"
     if not notice.is_file() or "MIT" not in notice.read_text(encoding="utf-8", errors="replace"):
         problems.append("licenses/NOTICE-ling32.txt is missing or does not name the MIT sidecar")
-    problems += runpath_problems(exe)                                                       # a Linux program must look for its libraries beside itself, not in the build machine's toolkit
+    if component.platform.startswith("linux"):                                              # every ELF of a Linux package looks for its libraries beside itself ($ORIGIN)
+        for p in sorted(folder.rglob("*")):
+            if p.is_file():
+                problems += elf_check.problems(p)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
     if run and exe.is_file():
         env = dict(os.environ)
