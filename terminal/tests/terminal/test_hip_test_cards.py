@@ -132,6 +132,14 @@ class Gfx906ProbeOutput(unittest.TestCase):
         one = parse_hip_devices("device 0: AMD Radeon Graphics\n  arch gfx906, 32.0 GiB, wave64\n")
         self.assertEqual(pick_hip_devices(one), (None, None))           # already device 0: nothing to hide
 
+    def test_the_compute_card_first_hides_the_display_card(self):
+        # the same box with the KFD order the other way round: the MI50 is HIP device 0
+        devices = parse_hip_devices("device 0: AMD Radeon Graphics\n  arch gfx906, 32.0 GiB, wave64\n"
+                                    "device 1: AMD Radeon RX 5700 XT\n  arch gfx1010, 8.0 GiB, wave32\n"
+                                    "  cannot run: GPU 1 (AMD Radeon RX 5700 XT, gfx1010) is not an architecture this Strata engine "
+                                    "was compiled for (gfx906); ...\n")
+        self.assertEqual(pick_hip_devices(devices), ([0], None))       # HIP_VISIBLE_DEVICES=0: the display card is hidden
+
 
 if __name__ == "__main__":
     unittest.main()
