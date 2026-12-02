@@ -211,7 +211,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             files.append({"path": rel, "sha256": sha256(destination), "bytes": destination.stat().st_size})
         files += _bundle_missing_libraries(staging, target, [f["path"] for f in files], search or [], allow_libs or [])
         files += _vc_runtime_notice(staging, target, files)
-        files += lib_notices.ensure(staging, files, entrypoint)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
+        files += lib_notices.ensure(staging, files, entrypoint, backend)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
         if target.startswith("linux"):                                  # every ELF looks for its libraries beside itself (), never in a folder of the build machine
             bad = _build_machine_runpaths(staging, files)
             if bad:
