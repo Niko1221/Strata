@@ -38,7 +38,7 @@ static size_t moe_smem_bytes(int code, int mode) { return 2 * moe_stage_bytes(co
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
-    return 16;
+    return g_w2_etn >= 2 ? 32 : 16;
 #else
     const int avg = P / std::max(1, n_exp);
     return avg >= 24 ? 32 : 16;   // 64 is built but no faster than 32 once two 32-wide blocks share an SM
@@ -293,11 +293,18 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
         size_t dl, dm;
         const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
-#define L32_W2_LAUNCH(C) moe_w2_kernel<DN, MODE, C><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
-        L32_W2_LAUNCH(4);
-        L32_W2_LAUNCH(5);
-        L32_W2_LAUNCH(6);
-        L32_W2_LAUNCH(8);
+#define L32_W2_LAUNCH(C, E) moe_w2_kernel<DN, MODE, C, E><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
+        if (g_w2_etn >= 2) {   // tiles of 32 pairs: an expert slab is decoded once per 32 pairs instead of once per 16
+            L32_W2_LAUNCH(4, 2);
+            L32_W2_LAUNCH(5, 2);
+            L32_W2_LAUNCH(6, 2);
+            L32_W2_LAUNCH(8, 2);
+        } else {
+            L32_W2_LAUNCH(4, 1);
+            L32_W2_LAUNCH(5, 1);
+            L32_W2_LAUNCH(6, 1);
+            L32_W2_LAUNCH(8, 1);
+        }
 #undef L32_W2_LAUNCH
         return;
     }

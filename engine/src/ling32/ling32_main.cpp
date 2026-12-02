@@ -1193,6 +1193,8 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
+                else if (part == "nt2" || part == "nt4") gpu::g_w2_nt = part[2] - '0';   // AMD trunk GEMM: 32 / 64 tokens per block
+                else if (part == "etn1" || part == "etn2") gpu::g_w2_etn = part[3] - '0';   // AMD experts: tiles of 16 / 32 pairs
                 else if (part == "hx" || part == "nohx") e2.mla_hipx = part == "hx";   // expanded-form WMMA MLA on / off
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
                 else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off
