@@ -401,7 +401,7 @@ class Install(unittest.TestCase):
                 (root / ling32_family.MTP_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             written = {}
             says = []
-            gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
+            gpu = {"index": 0, "name": kw.pop("gpu_name", "RTX Test"), "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
             if gfx:
                 gpu["arch"] = gfx
             a = ns(gguf_dir=str(mine), context=kw.pop("context", 65536), model="SQ-96", rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
@@ -437,6 +437,67 @@ class Install(unittest.TestCase):
             self.assertNotIn(flag, cfg["args"])                                   # nothing the person did not ask for
         self.assertEqual(w["path"].name, "strata-ling-3.2-air-sq-96.json")
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+
+    def test_an_intel_arc_install_uses_the_sycl_engine_words_and_no_cuda_flags(self):
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            rc, w, says, mine = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, vision_beside=True, mtp_beside=True)
+        cfg = w["cfg"]
+        self.assertEqual((rc, cfg["backend"]), (0, "sycl"))
+        for flag in ("--graph", "--tc", "--tc-moe", "--mla-kernel"):
+            self.assertNotIn(flag, cfg["args"])                                   # the SYCL engine ignores them: they stay out of the arguments
+        self.assertEqual(cfg["args"][cfg["args"].index("--ctx") + 1], "65536")
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision-device") + 1], "cpu")      # no GPU picture encoder on Intel yet
+        self.assertNotIn(ling32_family.MTP_CONFIG_KEY, cfg)                       # MTP is not verified on Intel: off unless asked
+        self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
+        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+
+    def test_the_cpu_picture_encoder_gets_the_one_megapixel_cap_and_the_gpu_encoder_does_not(self):
+        def cap(**kw):
+            _, w, says, _ = self.run_install(vision_beside=True, **kw)
+            args = w["cfg"]["args"]
+            return (args[args.index("--vision-max-pixels") + 1] if "--vision-max-pixels" in args else None), says
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            self.assertEqual(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0], "1000000")      # Intel: no GPU encoder yet
+        self.assertEqual(cap(vram_gb=12.0)[0], "1000000")                                                      # a card under 24 GiB: the engine picks the CPU encoder
+        self.assertEqual(cap(vram_gb=32.0, vision="cpu")[0], "1000000")                                         # any --vision-device cpu
+        self.assertIsNone(cap(vram_gb=32.0)[0])                                                                # CUDA with the GPU encoder: uncapped
+        self.assertIsNone(cap(vram_gb=12.0, vision="gpu")[0])                                                  # the person asked for the GPU encoder
+        self.assertIsNone(cap(backend="hip", gfx="gfx1201", vram_gb=32.0)[0])                                  # HIP GPU encoder: uncapped
+        value, says = cap(vram_gb=12.0)
+        self.assertTrue(any("downscaled to about 1 megapixel" in s for s in says))                             # said once, in plain words
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "metal"), ["--vision", "v", "--vision-max-pixels", "1000000"])             # Metal: setup keeps pictures off until its engine reads them; serve caps them from then on
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v", "--vision-max-pixels", "5"], "metal"), ["--vision", "v", "--vision-max-pixels", "5"])
+        self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "metal"), ["--ctx", "1"])                  # no pictures, no cap
+
+    def test_an_intel_arc_install_with_mtp_on_asks_for_it_and_an_untested_card_gets_one_line(self):
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc A750", vram_gb=8.0, mtp_beside=True, mtp="on")
+        cfg = w["cfg"]
+        self.assertEqual(cfg[ling32_family.MTP_MODE_KEY], "on")
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
+        self.assertEqual(len([s for s in says if s.startswith("warn Intel Arc A750")]), 1)
+
+    def test_an_intel_arc_install_without_the_engine_says_so_and_still_writes_the_config(self):
+        rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("no Intel engine yet" in s for s in says))
+
+    def test_the_intel_cards_of_this_pc(self):
+        adapters = [{"vendor": "8086", "device": 0xE223, "name": "Intel(R) Arc(TM) Pro B70 Graphics", "vram_gb": 32.0},
+                    {"vendor": "8086", "device": 0x7D55, "name": "Intel(R) Arc(TM) Graphics", "vram_gb": 0.12},          # the integrated one: no memory of its own
+                    {"vendor": "8086", "device": 0x9A49, "name": "Intel(R) Iris(R) Xe Graphics", "vram_gb": 8.0},
+                    {"vendor": "10de", "device": 0x2684, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0}]
+        from strata_control import engine_component as ec
+        with mock.patch.object(ec, "windows_display_adapters", return_value=adapters):
+            cards = setup.ling32_intel_cards("win32")
+        self.assertEqual([(c["name"], c["vram_gb"], c["index"]) for c in cards], [("Intel(R) Arc(TM) Pro B70 Graphics", 32.0, 0)])
+        with mock.patch.object(ec, "windows_display_adapters", side_effect=OSError("no registry")):
+            self.assertEqual(setup.ling32_intel_cards("win32"), [])                # a probe that fails lists nothing
+        self.assertEqual(setup.ling32_intel_cards("darwin"), [])
+        self.assertEqual(ling32_family.sycl_support("Intel(R) Arc(TM) Pro B70 Graphics")[0], "tested")
+        self.assertEqual(ling32_family.sycl_support("Intel Arc A750")[0], "built")
+        self.assertEqual(ling32_family.sycl_support("Intel Arc B580 Graphics")[0], "built")
+        self.assertEqual(ling32_family.sycl_support("Something")[0], "unverified")
 
     def test_the_persons_choices_reach_the_config(self):
         rc, w, says, _ = self.run_install(tier="C", vram_budget_gib=10.0, ram_budget_gib=16.0, turbo_ssd=True, cpu_coexec=4, thinking="on")
@@ -540,12 +601,16 @@ class Install(unittest.TestCase):
         self.assertTrue(any(s.startswith("warn AMD") and "slow fallback" in s for s in says), says)
 
     def test_a_mac_keeps_the_whole_model_in_memory_and_a_small_one_is_refused(self):
-        _, w, says, _ = self.run_install(backend="metal", ram=128, mtp_beside=True)
+        _, w, says, _ = self.run_install(backend="metal", ram=128, mtp_beside=True, vision_beside=True)
         cfg = w["cfg"]
         self.assertEqual(cfg["backend"], "metal")
         self.assertNotIn("--tc", cfg["args"])
         self.assertNotIn("--graph", cfg["args"])
-        self.assertNotIn("--vision", cfg["args"])                                     # no pictures on a Mac yet
+        self.assertIn("--vision", cfg["args"])                                        # the Metal engine reads pictures (images=1): on by default, as everywhere
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision-max-pixels") + 1], "1000000")      # on the processor: big pictures are downscaled to about 1 MP until the Metal GPU encoder lands
+        self.assertTrue(any("Memory plan for this Mac" in x for x in says))
+        _, w2, _, _ = self.run_install(backend="metal", ram=128, vision="no")
+        self.assertNotIn("--vision", w2["cfg"]["args"])                              # --vision no leaves the shard out here too
         self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers
         self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
         self.assertFalse([s for s in says if "runs best on a Mac" in s])               # 128 GB: no warning

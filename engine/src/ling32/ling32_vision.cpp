@@ -29,6 +29,9 @@
 #include <intrin.h>
 #endif
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace strata::ling32 {
 
@@ -409,10 +412,38 @@ L32V_AVX2 inline void micro_avx2(const float* A, int64_t lda, const float* panel
 }
 #endif
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+// Apple Silicon / ARM64: the same product with NEON fused multiply-adds, one fused step per element per k like the AVX2 kernel (so the sums are the same numbers)
+template <int MR>
+inline void micro_neon(const float* A, int64_t lda, const float* panel, int kc, float* acc) {
+    float32x4_t c[MR][4];
+    for (int r = 0; r < MR; ++r)
+        for (int i = 0; i < 4; ++i) c[r][i] = vld1q_f32(acc + r * kNR + 4 * i);
+    for (int k = 0; k < kc; ++k) {
+        const float* pk = panel + static_cast<size_t>(k) * kNR;
+        const float32x4_t b0 = vld1q_f32(pk), b1 = vld1q_f32(pk + 4), b2 = vld1q_f32(pk + 8), b3 = vld1q_f32(pk + 12);
+        for (int r = 0; r < MR; ++r) {
+            const float32x4_t a = vdupq_n_f32(A[static_cast<size_t>(r) * lda + k]);
+            c[r][0] = vfmaq_f32(c[r][0], a, b0);
+            c[r][1] = vfmaq_f32(c[r][1], a, b1);
+            c[r][2] = vfmaq_f32(c[r][2], a, b2);
+            c[r][3] = vfmaq_f32(c[r][3], a, b3);
+        }
+    }
+    for (int r = 0; r < MR; ++r)
+        for (int i = 0; i < 4; ++i) vst1q_f32(acc + r * kNR + 4 * i, c[r][i]);
+}
+#endif
+
 template <int MR>
 inline void micro(bool avx, const float* A, int64_t lda, const float* panel, int kc, float* acc) {
 #ifdef L32V_X86
     if (avx) { micro_avx2<MR>(A, lda, panel, kc, acc); return; }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    (void)avx;
+    micro_neon<MR>(A, lda, panel, kc, acc);
+    return;
 #endif
     (void)avx;
     micro_scalar<MR>(A, lda, panel, kc, acc);

@@ -4661,7 +4661,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1439,
+     "line": 1442,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4694,7 +4694,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1437,
+     "line": 1440,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21041,7 +21041,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 6211,
+     "line": 6214,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22460,7 +22460,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1201,
+     "line": 1204,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22546,11 +22546,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:64"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "52954a6a09",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool (0.2.25): d_sec4 in virtual memory, the global K/V grows on the card and takes 2 MiB chunks from the coldest experts instead of spilling to host RAM. On by default where virtual memory exists; 0 = one cudaMalloc as before.",
@@ -22565,7 +22565,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 2594,
+     "line": 2597,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22579,11 +22579,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "993666eef9",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "24a663ca74",
+   "last_date": "2026-12-02",
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool: choose the experts to give up by the router's own counts of the last tokens (32-token half-life) instead of the pack's order. Measured no gain, so off; 1 = on.",
@@ -22598,7 +22598,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_elastic_sec4.hpp",
-     "line": 151,
+     "line": 154,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22614,11 +22614,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:65"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "52954a6a09",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic expert pool: the floor of experts that stay on the card (256..32768 MiB, default 1536).",
@@ -22653,7 +22653,7 @@
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "580852d82f",
+   "last_commit": "24a663ca74",
    "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
@@ -22692,8 +22692,8 @@
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "7d1ae1e5d6",
-   "last_date": "2026-11-23",
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid exact mode (0221 INKPLACE): the cold experts' copies run inside the decode CUDA graph; =0 keeps the eager copy path (A/B).",
@@ -22995,7 +22995,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3277,
+     "line": 3280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -23034,7 +23034,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3280,
+     "line": 3283,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23693,13 +23693,13 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1173,
+     "line": 1176,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3457,
+     "line": 3460,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23718,8 +23718,8 @@
    "first_commit": "d5026839ff",
    "first_date": "2026-12-01",
    "since": "v0.2.24",
-   "last_commit": "d5026839ff",
-   "last_date": "2026-12-01",
+   "last_commit": "993666eef9",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "Rollback (0.2.24, #6770): =0 takes the global K/V back to the earlier growth (new buffer, copy, free the old one: a card needs one old visit buffer extra, and it stopped 1.2 to 1.8 GB short of the planned context). Default on: with one slot on one CUDA card the K/V is an address range for max_ctx and physical memory is mapped as the context grows, no copy.",
@@ -23734,7 +23734,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 7284,
+     "line": 7287,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28942,11 +28942,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2ea6cff44f",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2ea6cff44f",
+   "last_date": "2026-12-02",
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0.2.25): run the tensor-core split-K attention also for K8V8 / K8V4 K/V (the old kernel otherwise).",
@@ -28975,11 +28975,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2ea6cff44f",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2ea6cff44f",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0.2.25): below this K/V capacity (allocated global positions) the old attention kernel keeps the global visits (default 0 = no gate).",
@@ -29540,11 +29540,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:63"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling, elastic expert pool (0.2.25): live VRAM pressure guard (platform/vram_guard): sheds experts when other programs take memory, takes them back when it is given back. 0 = off.",
@@ -29573,11 +29573,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "VRAM guard: headroom above which shed experts may come back (128..8192 MiB, default 512).",
@@ -29608,11 +29608,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:65"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "VRAM guard: headroom below which experts are shed (64..4096 MiB, default 192).",
@@ -32848,7 +32848,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1177,
+     "line": 1182,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32881,7 +32881,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 581,
+     "line": 586,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32914,7 +32914,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 637,
+     "line": 638,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33178,7 +33178,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1727,
+     "line": 1732,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33200,6 +33200,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MTP_AUTO_MIN_CARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 774,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: replaces the card-expert count (pool slots + card prefix) below which --mtp-auto leaves the sidecar out in tier B (default 4500; 0: off; ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33343,13 +33376,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 342,
+     "line": 343,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 806,
+     "line": 809,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34074,6 +34107,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_TC_FORCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 877,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement only: keeps the tensor-core kernel flags on a card below sm_70 (L32-SMALL, Turing and Volta tensor-core prefill)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_TC_STAGES",
    "backends": [
     "cuda-hip"
@@ -34180,7 +34246,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 865,
+     "line": 868,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37877,7 +37943,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12341,
+     "line": 12390,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -67270,6 +67336,18 @@
    "where": {
     "terminal/setup.py": "\"--vision-device\"",
     "terminal/strata_control/ling32_family.py": "VISION_DEVICES"
+   }
+  },
+  {
+   "name": "--vision-max-pixels N",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "1000000 on a backend that reads pictures on the processor (Metal, SYCL, any --vision-device cpu, a card under 24 GiB); off on the GPU encoder (CUDA, HIP)",
+   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for Metal, SYCL and --vision-device cpu; a value the person gives wins. The Mac drops the cap when its GPU encoder lands",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "VISION_PIXELS_FLAG",
+    "terminal/serve/ling32_kind.py": "with_pixel_cap"
    }
   },
   {

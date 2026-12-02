@@ -329,7 +329,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
-            for flag in ("--vision", "--vision-device"):
+            for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                 while flag in args:
                     at = args.index(flag)
                     del args[at:at + (2 if at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
@@ -873,7 +873,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if isinstance(cfg.get("args"), list):                # pictures: off takes the Vision shard out of this start; gpu / cpu name the encoder's device (only with a shard to read)
             cargs = [str(a) for a in cfg["args"]]
             if s.vision in ("off", "no"):
-                for flag in ("--vision", "--vision-device"):
+                for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
                     while flag in cargs:
                         at = cargs.index(flag)
                         del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
@@ -1481,7 +1481,7 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and not WINDOWS and sys.platform != "darwin":
+        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":

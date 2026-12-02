@@ -184,6 +184,12 @@ int main(int argc, char** argv) {
         CHECK(mtp_auto_pays(TierMode::B, true, 0.0));                                  // unified memory (Mac, Spark, Strix): pays
         CHECK(mtp_auto_pays(TierMode::B, false, 46.0, &why));                          // RTX 5090, PCIe 5.0 x16: +11 % decode
         CHECK(mtp_auto_pays(TierMode::B, false, 32.0));                                // the threshold itself
+        CHECK(mtp_auto_pays(TierMode::B, false, 46.0, &why, 5466));                    // RTX 5090: 5466 slots
+        CHECK(!mtp_auto_pays(TierMode::B, false, 39.0, &why, 2413) && !why.empty());   // RTX 5070 Ti 16 GB on PCIe 5.0: 2413 slots, -0.7 %
+        CHECK(!mtp_auto_pays(TierMode::B, false, 46.0, &why, 1485));                   // 12 GB emulation: -2.4 %
+        CHECK(mtp_auto_pays(TierMode::B, false, 46.0, &why, kMtpAutoMinCardExperts));  // the cut itself
+        CHECK(mtp_auto_pays(TierMode::B, true, 0.0, &why, 100));                       // unified memory ignores the pool size
+        CHECK(mtp_auto_pays(TierMode::A, false, 0.0, &why, 100));                      // tier A: everything is resident
         CHECK(!mtp_auto_pays(TierMode::B, false, 24.4, &why) && !why.empty());         // RTX 3090 / 4090, PCIe 4.0 x16: 1.00 tokens per verify
         CHECK(!mtp_auto_pays(TierMode::B, false, 12.0));                               // PCIe 3.0 x16 / 4.0 x8 (5060 Ti, 5080 16 GB): -3 %
         CHECK(!mtp_auto_pays(TierMode::B, false, 0.0, &why) && !why.empty());          // link not measured: not loaded (--mtp forces it)

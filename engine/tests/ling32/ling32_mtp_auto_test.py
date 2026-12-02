@@ -20,12 +20,15 @@ import subprocess
 import sys
 
 
-def run(exe, wide, jobs, out, extra, link=None):
+def run(exe, wide, jobs, out, extra, link=None, min_card=None):
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ)
     env.pop("STRATA_L32_H2D_GBPS", None)
+    env.pop("STRATA_L32_MTP_AUTO_MIN_CARD", None)
     if link is not None:
         env["STRATA_L32_H2D_GBPS"] = str(link)
+    if min_card is not None:
+        env["STRATA_L32_MTP_AUTO_MIN_CARD"] = str(min_card)
     cmd = [exe, "--model", wide, "--genjobs", jobs, "--out", out, "--ctx", "400", "--no-selfcheck", "--chunk", "64", "--stop", "999999"] + extra
     p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env)
     txt = p.stdout + p.stderr
@@ -49,13 +52,15 @@ def main():
         # name, extra args, link, expected 'MTP sidecar (--mtp-auto): ' text, whether speculation runs
         ("plain tier B", tier_b, None, None, False),
         ("auto, tier B, link 24.4", tier_b + ["--mtp-auto", mtp] + spec, 24.4, "not loaded", False),
-        ("auto, tier B, link 46", tier_b + ["--mtp-auto", mtp] + spec, 46.0, "loaded", True),
+        ("auto, tier B, link 46, pool cut off", tier_b + ["--mtp-auto", mtp] + spec, 46.0, "loaded", True, 0),
+        ("auto, tier B, link 46, small pool", tier_b + ["--mtp-auto", mtp] + spec, 46.0, "not loaded", False, 1000000),   # the fixture's pool is tiny in bytes but holds many fixture experts: the cut is moved above them
         ("forced, tier B, link 24.4", tier_b + ["--mtp", mtp] + spec, 24.4, None, True),
         ("auto, tier A", ["--mtp-auto", mtp] + spec, None, "loaded", True),
     ]
     ref = None
-    for i, (name, extra, link, want, spec_on) in enumerate(legs):
-        got, txt, err = run(exe, wide, jobs, os.path.join(work, "leg%d" % i), extra, link)
+    for i, leg in enumerate(legs):
+        name, extra, link, want, spec_on = leg[:5]
+        got, txt, err = run(exe, wide, jobs, os.path.join(work, "leg%d" % i), extra, link, leg[5] if len(leg) > 5 else None)
         if got is None:
             print("FAIL: %s: %s" % (name, err))
             return 1

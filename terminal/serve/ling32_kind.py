@@ -150,10 +150,12 @@ def _vision_args(args: list, exe, cfg, announce: bool) -> list:
         return args
     info = probe(exe, args, cfg) if exe else None
     if (info or {}).get("images") == "1":
-        return args
+        from strata_control import ling32_family
+        backend = (cfg or {}).get("backend") or ("metal" if sys.platform == "darwin" else "")
+        return ling32_family.with_pixel_cap(args, backend)            # a CPU-encoder backend downscales a big picture to about 1 MP (its cost grows with the patches squared)
     out, i = [], 0
     while i < len(args):
-        if args[i] in ("--vision", "--vision-device"):
+        if args[i] in ("--vision", "--vision-device", "--vision-max-pixels"):
             i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
             continue
         out.append(args[i])

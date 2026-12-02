@@ -58,7 +58,29 @@ case "$backend" in
     driver_args=""
     build_id="release-${ver}-ling32-hip"
     ;;
-  *) echo "build_linux.sh: BACKEND must be cuda or hip" >&2; exit 2 ;;
+  sycl)
+    # Intel Arc (Level Zero): oneAPI DPC++ icx / icpx.  The release targets are the JIT image (spir64: any Intel GPU), Battlemage (bmg_g31: Arc Pro B70) and Alchemist (acm_g10: A750 / A770)
+    # ahead of time; the flags the engine needs (-ffp-model=precise, fp32 div / sqrt as IEEE) are inside engine/src/ling32/CMakeLists.txt.  LING32_SYCL_EXTRA_FLAGS stays empty in a release.
+    variant=""
+    command -v patchelf >/dev/null || { echo "build_linux.sh: patchelf is not on PATH" >&2; exit 2; }
+    oneapi=${ONEAPI:-/opt/intel/oneapi}
+    set +u                                                       # setvars.sh is not written for `set -u`
+    # shellcheck disable=SC1091
+    . "$oneapi/setvars.sh" >/dev/null 2>&1 || { echo "build_linux.sh: $oneapi/setvars.sh not found or failed" >&2; exit 2; }
+    set -u
+    command -v icpx >/dev/null || { echo "build_linux.sh: icpx is not on PATH after setvars.sh" >&2; exit 2; }
+    iccver=$(icpx --version | sed -n 's/.*Compiler \([0-9][0-9.]*\).*/\1/p' | head -1)
+    sycl_targets=${SYCL_TARGETS:-spir64,intel_gpu_bmg_g31,intel_gpu_acm_g10}
+    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DLING32_SYCL=ON -DLING32_VENDORED_ZSTD=ON \
+      "-DLING32_SYCL_TARGETS=$sycl_targets" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON ${STRATA_CMAKE_EXTRA:-}
+    libsearch=${LIBSEARCH:-$oneapi/compiler/latest/lib}
+    # libsycl and the compiler runtime come through ldd; the Unified Runtime adapters are dlopen'd, so they are named (the Level Zero loader and the compute runtime stay the PC's)
+    collect_extra="--also libur_adapter_level_zero*.so* --bundle-system libz.so.1"
+    arch_args="--arch intel-arc"; for t in $(echo "$sycl_targets" | tr ',' ' '); do [ "$t" = spir64 ] || arch_args="$arch_args --arch ${t#intel_gpu_}"; done
+    driver_args=""
+    build_id="release-${ver}-ling32-sycl-oneapi${iccver}"
+    ;;
+  *) echo "build_linux.sh: BACKEND must be cuda, hip or sycl" >&2; exit 2 ;;
 esac
 out=${OUT:-$repo/out-ling32-${variant:-$backend}}
 
@@ -75,7 +97,15 @@ cp "$repo/LICENSE" "$stage/licenses/LICENSE-strata.txt" 2>/dev/null || true
 cp "$repo/tools/packaging/ling32/NOTICE-ling32.txt" "$stage/licenses/NOTICE-ling32.txt"
 search_args=""; for d in $libsearch; do search_args="$search_args --search $d"; done          # LIBSEARCH (space separated) names more folders than the toolkit default
 # shellcheck disable=SC2086
-"$py" "$repo/tools/packaging/collect_libs.py" --binary "$exe" $search_args --out "$stage"
+set -f                                                              # the --also patterns are for collect_libs.py, not for this shell
+"$py" "$repo/tools/packaging/collect_libs.py" --binary "$exe" $search_args ${collect_extra:-} --out "$stage"
+set +f
+if [ "$backend" = sycl ]; then
+  # Intel's libraries ship without a RUNPATH: every ELF file of the package gets $ORIGIN (the package finds its own libraries with no environment)
+  for f in "$stage/strata-ling32" "$stage"/*.so "$stage"/*.so.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
+  done
+fi
 # (the licence texts of the bundled libraries are added by package_engine.py: tools/packaging/lib_notices.py; verify_pkg.py checks them)
 # the program must name itself before anything is packaged (the engine installer probes this): "strata-ling32 <version>"
 first=$(env LD_LIBRARY_PATH="$stage" "$stage/strata-ling32" --version 2>/dev/null | head -n 1)
