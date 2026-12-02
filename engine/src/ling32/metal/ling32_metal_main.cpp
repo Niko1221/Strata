@@ -41,6 +41,14 @@ void dequant_sk_row(const uint8_t*, SkCode, float*, size_t) noexcept { std::fpri
 using namespace strata::ling32;
 
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// A Mac with little memory: there is no hard minimum, the advice is 128 GB (the same recommendation as METAL_MIN_RAM_GIB in terminal/strata_control/ling32_family.py).  While the model
+// and the engine buffers are made, a failure of the Metal runtime (it ends the process with exit code 4 and a one-line technical message) is followed by this note in plain words.
+static std::atomic<bool> g_loading{false};
+static double g_ws_gib = 0;
+static void loading_failed_note() {
+    if (!g_loading.load()) return;
+    std::fprintf(stderr, "ling32-metal: this Mac could not hold the model in memory (its GPU allows about %.0f GiB at once). Ling runs best on a Mac with 128 GB or more; with less memory it may not load or be very slow. Close other programs, or use a Mac with more memory.\n", g_ws_gib);
+}
 static std::string fmt(const char* f, ...) {
     char b[4096];
     va_list ap;
@@ -301,7 +309,7 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
-    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights; 3 and 4 measured: no gain, 4 at chunk 4096 slightly slower)
+    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
     mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
@@ -358,7 +366,6 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
-        if (std::getenv("L32_MOE_PROBE")) s += "#define MOE_PROBE 1\n";   // experiment: grouped experts without the weight decode (matrix-unit speed alone; the results are wrong)
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
         return s;
     }
@@ -556,11 +563,11 @@ struct Engine {
             const int hi4 = use_mmah ? mla_thr : INF;
             if (H % 4 == 0) t.add("mla_attn_part4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc), I(0), I(hi4)}, N, H / 4, S, 256);
             else t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc)}, N, H, S, 256);
-            t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4)}, N * H, 1, 1, 256);
+            t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4), I(mla_kc)}, N * H, 1, 1, 256);
             if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
                 const int S2 = (max_ctx + mla_kch - 1) / mla_kch;
                 t.add("mla_attn_mmah", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S2), I(mla_kch), I(mla_thr), I(INF)}, N, H / 8, S2, 128);
-                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF)}, N * H, 1, 1, 256);
+                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kch)}, N * H, 1, 1, 256);
             }
         } else {
             if (mla_mpp && H == 32 && qhb.handle) {   // matrix unit: one threadgroup per token, 32 heads x 64 keys per product, halves hi / lo
@@ -982,8 +989,8 @@ static std::string kernels_dir(const std::string& req) {
 static std::string kernels_dir(const std::string& req) { return req; }
 #endif
 
-#ifndef L32_VERSION
-#define L32_VERSION "0.2.25"
+#ifndef LING32_VERSION
+#error "LING32_VERSION is a build define: the shared engine version (tools/packaging/ling32/engine_version.py; build_mac.sh passes it)"
 #endif
 #ifndef L32_BUILD_ID
 #define L32_BUILD_ID __DATE__ " " __TIME__
@@ -1034,7 +1041,7 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
 
 int main(int argc, char** argv) {
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
-    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", L32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
+    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", LING32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2], argc >= 4 && !std::strcmp(argv[3], "--kv"));
     Opts o;
     for (int i = 1; i < argc; ++i) {
@@ -1163,6 +1170,28 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (std::getenv("BENCH_DEC")) {   // the packed-bit weight decode against the reference decode, on random payloads: every half bit pattern must be equal
+            mtl::Buffer pb = cx.alloc(512), ob = cx.alloc(32 * 8 * 2), nb = cx.alloc(32 * 8 * 2);
+            uint32_t s = 12345;
+            int bad_total = 0;
+            for (int code : {4, 5, 6, 8}) {
+                mtl::Pipeline p = cx.pipeline(lib, fmt("dec_check_%d", code));
+                int bad = 0;
+                for (int trial = 0; trial < 200; ++trial) {
+                    for (size_t i = 0; i < pb.bytes; ++i) { s = s * 1664525u + 1013904223u; pb.as<uint8_t>()[i] = uint8_t(s >> 24); }
+                    mtl::Dispatch d;
+                    d.p = &p;
+                    d.args = {mtl::Arg::B(pb), mtl::Arg::B(ob), mtl::Arg::B(nb)};
+                    d.grid[0] = 1; d.tg[0] = 32;
+                    std::vector<mtl::Dispatch> ds(1, d);
+                    cx.run_graph(ds);
+                    for (int i = 0; i < 32 * 8; ++i) bad += ob.as<uint16_t>()[i] != nb.as<uint16_t>()[i];
+                }
+                std::printf("dec_check code %d: %d mismatching halves of %d\n", code, bad, 200 * 32 * 8);
+                bad_total += bad;
+            }
+            std::printf("dec_check: %s\n", bad_total == 0 ? "PASS (bit-identical)" : "FAIL");
+        }
         if (std::getenv("BENCH_MM")) {   // the dense matrix-unit GEMM: speed with and without the weight decoder (probe), tiles of 64 and 128 tokens
             const int rows = 20480, K = 2560, Nt = 2048;
             mtl::Buffer W = cx.alloc(size_t(rows) * (K / 256) * 262), xh = cx.alloc(size_t(Nt + 128) * K * 2), xl = cx.alloc(size_t(Nt + 128) * K * 2), Cb = cx.alloc(size_t(Nt + 128) * rows * 4);
@@ -1208,14 +1237,21 @@ int main(int argc, char** argv) {
         return 0;
     }
     Model m;
-    if (!load_model(cx, f, m, o.prefault, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    g_ws_gib = cx.recommended_working_set() / 1073741824.0;
+    std::error_code fsz_ec;
+    const double fsz_gib = double(std::filesystem::file_size(o.model, fsz_ec)) / 1073741824.0;   // the model file is what the buffers hold (about 81 GiB); the engine buffers come on top
+    if (!fsz_ec && fsz_gib > g_ws_gib)
+        std::fprintf(stderr, "ling32-metal: warning: the model needs about %.0f GiB and this Mac's GPU allows about %.0f GiB at once; it may not load or be very slow (Ling runs best on a Mac with 128 GB or more)\n", fsz_gib, g_ws_gib);
+    g_loading = true;
+    std::atexit(loading_failed_note);
+    if (!load_model(cx, f, m, o.prefault, err)) { g_loading = false; std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
     E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
-    if (!E.init(o.kernels, o.ctx, o.chunk, err)) { std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    if (!E.init(o.kernels, o.ctx, o.chunk, err)) { g_loading = false; std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (o.spec_mtp) {
-        if (!mtp_init(E, o.mtp, o.spec_k, err)) { std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        if (!mtp_init(E, o.mtp, o.spec_k, err)) { g_loading = false; std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
     if (o.warm) {
@@ -1227,6 +1263,7 @@ int main(int argc, char** argv) {
         E.reset();
         std::fprintf(stderr, "ling32-metal: first command buffer (wiring) %.1f s\n", now_s() - tw);
     }
+    g_loading = false;       // the model and the engine buffers are made
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
         l32m_serve::g_out = fdopen(dup(1), "w");
         dup2(2, 1);
