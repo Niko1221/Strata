@@ -6,9 +6,13 @@ import json
 import struct
 import threading
 from pathlib import Path
+import unittest
 from unittest import mock
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and parametrize)")
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
