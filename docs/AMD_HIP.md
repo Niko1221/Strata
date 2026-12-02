@@ -884,11 +884,18 @@ DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 
 27.8 / 32.1 / 23.3 / 21.5 tok/s (with per-slot online confidence calibration `cal_gamma` active by default)
 while keeping 64/64 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD
 (0.003908, 94.82% top-1). Enabling opt-in Zero-Draft Root-PLD (`STRATA_INK_HALO_ROOT_PLD=1`, 5-gram exact
-match skipping the 13 ms draft pass with exponential miss backoff) reaches 29.9 / 46.4 / 41.9 / 30.9 tok/s
-at 1K / 4K / 16K / 32K on repeating `--bench` prompts (64/64 greedy parity on `details-4096.ids`), and stays
+match skipping the 13 ms draft pass with exponential miss backoff and lifted speculative commit capacity up
+to `M <= 12`) reaches 51.0 tok/s at 4K (up from 46.4 tok/s at `M <= 8`; 64/64 greedy parity on
+`details-4096.ids`; earlier `M <= 8` measured 29.9 / 46.4 / 41.9 / 30.9 tok/s at 1K / 4K / 16K / 32K, while
+`M <= 12` at 16K measured 38.1 tok/s because `M > 10` adds a third 5-token WMMA GQA block), and stays
 off by default so non-repeating outputs (such as `Inkling-2-Mini-SQ-10.strata`, which measured 438 / 12.4 / 12.8
 tok/s at 4K — slower than 11 GB `IQ3_S.gguf` despite being 9.8 GB because `S_K` uses FP16 `fdot2` dequant)
-never pay false-positive Root-PLD misses.
+never pay false-positive Root-PLD misses. Opt-in `STRATA_INK_HALO_Q4_TRUNK=1` quantizes the decode dense
+trunk (`qkvrg` + `wo`) to symmetric `Q4_G32` with SWAR `int4 -> int8` `sdot4_i32` kernels (1,288 -> 682 MB
+trunk VRAM), lifting 4K plain `B=1` decode from 14.9 to 16.3 tok/s (+9.4%, 16/16 greedy parity on
+`details-4096.ids`; DFlash 2 31.9 tok/s). Pre-dequantizing GGUF `IQ3_S` MoE experts to `Q8_32` for prefill
+was tested and dropped (408.1 vs ~498 tok/s at 4K): expanding 3.44-bit `IQ3_S` weights 2.5x increases
+68 GB/s LPDDR5X traffic more than it saves in dequantization ALU.
 
 On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
 reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
