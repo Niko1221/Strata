@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (429)
+## Switches you can turn on (432)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -242,6 +242,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KV_HOST_REGISTER` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_KV_PREFETCH` | number | NVIDIA and AMD, Intel Arc | [KV_PREFETCH.md](KV_PREFETCH.md), [README.md](bench-results/README.md), [README.md](bench-results/2026-10-06-community-rtx4090-opt-ins/README.md) |
 | `STRATA_KV_ROT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md) |
+| `STRATA_L32_MTP_ONLINE` | on / off | NVIDIA and AMD | - |
+| `STRATA_L32_SEGMENTED` | on / off | NVIDIA and AMD | - |
+| `STRATA_L32_TIER_GROUPED` | on / off | NVIDIA and AMD | - |
 | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_L3_PF_TOP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
@@ -446,7 +449,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (140)
+## Switches that go back to earlier behaviour (148)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -516,11 +519,19 @@ version made it the default.
 | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+| `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_MTP_FLOOR` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_MTP_PLAIN` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_MTP_POOL` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_PRELOAD` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_L32_SPAN_HINT` | number | NVIDIA and AMD | - | - |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
+| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
 | `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
