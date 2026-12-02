@@ -1144,7 +1144,7 @@ static int cmd_info(const std::string& file, bool kv) {
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const Cfg& c = f.cfg();
     if (kv) {
-        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 tiers=A\n", c.n_layers, c.V);
+        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 vision=gpu tiers=A\n", c.n_layers, c.V);   // vision=gpu: pictures are encoded on the Metal GPU (the CPU encoder only as the fallback of a picture)
         return 0;
     }
     int mla = 0;
