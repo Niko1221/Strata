@@ -57,12 +57,8 @@ bool la_inline() {
     return v;
 }
 bool mtp_grouped_on() {   // the MTP layer's 2 / 3-bit experts on the grouped tensor-core tiles in prefill chunks (the drafter only: the verify stays exact); STRATA_L32_MTP_GROUPED=0 restores the per-pair kernels
-#if defined(STRATA_USE_HIP)
-    return false;   // the AMD grouped kernel (ling32_wmma2.inc) has no 2 / 3-bit decode: the layer stays on the per-pair kernels there
-#else
-    static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();
+    static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();   // AMD too: the wmma2 expert tiles decode the 2 / 3-bit codes
     return v;
-#endif
 }
 int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
     static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
@@ -695,6 +691,7 @@ struct Ling32Engine::StageCtx {
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
         const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && (!E.provider_ || o.tier_grouped) && !(il >= c.n_layers && m.mtp.min_code < 4 && !mtp_grouped_on());   // the grouped kernels skip a null table entry, so the tiers' passes work with them (o.tier_grouped); not the 2 / 3-bit codes
+        const bool low_experts = il >= c.n_layers && m.mtp.min_code < 4;   // the MTP layer with 2 / 3-bit experts (AMD: launches the two extra expert decoders)
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
@@ -763,7 +760,7 @@ struct Ling32Engine::StageCtx {
             if (grouped) {
                 const int P = N * c.top_k;
                 gpu::moe_tc_route(tcw, ridx, P, st);
-                gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
+                gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st, low_experts);
             } else {
                 gpu::moe_gu(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
             }
@@ -771,7 +768,7 @@ struct Ling32Engine::StageCtx {
             if (cpux && pj == 0) E.provider_->cpu_after_gu(st);
             gpu::moe_act(sec4p, edesc, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
             if (cpux && pj == 0) E.provider_->cpu_after_act(st);
-            if (grouped) gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
+            if (grouped) gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st, low_experts);
             else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
         if (cpux) E.provider_->cpu_before_combine(st);
