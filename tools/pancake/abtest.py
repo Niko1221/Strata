@@ -429,7 +429,7 @@ def make_config(base, arm, path):
         if v is None:
             c.pop(k, None)
         else:
-            c[k] = v
+            c[k] = render_preset(v) if isinstance(v, str) else v   # (a "turn_log" of an arm carries <REPO> like the preset's)
     if arm.get("exe"):   # another build of the engine (e.g. build-hip-native/strata)
         exe = arm["exe"] if os.path.isabs(arm["exe"]) else str(ROOT / arm["exe"])
         c["exe"] = exe
