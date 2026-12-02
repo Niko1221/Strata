@@ -578,9 +578,7 @@ class Install(unittest.TestCase):
 
     def test_the_amd_cards_of_the_hip_release_list_are_admitted_by_setup(self):
         for arch in ling32_family.HIP_RELEASE_ARCHS:                                               # RDNA2 / RDNA3 are targets: setup must not call them unsupported
-            if arch == "gfx1150":
-                continue                                                                           # Strix Point is behind the existing STRATA_EXPERIMENTAL_GFX1150 opt-in
-            self.assertIn(arch, setup.AMD_ARCHS, arch)
+            self.assertIn(arch, setup.AMD_ARCHS, arch)                                             # (gfx1103 / gfx1150: "first-class by default", STRATA_EXPERIMENTAL_GFX1150=0 switches it off, unset = on)
             self.assertIsNone(setup.amd_problem({"arch": arch}), arch)
         self.assertIn("gfx906", setup.AMD_ARCHS)
 
