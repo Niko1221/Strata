@@ -38,7 +38,6 @@ void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
 void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s) { l32_todo("moe_tc_dn"); }
 void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout) { l32_todo("moe_combine_norm"); }
 void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh) { l32_todo("moe_combine"); }
-void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s) { l32_todo("argmax_rows"); }
 void topk_rows(const float* x, int rows, int V, long stride, int K, float* ov, int* oi, cudaStream_t s) { l32_todo("topk_rows"); }
 void spec_accept(const SpecCfgDev* cfg, SpecDevState* st, const float* tv, const int* ti, int K, int N, int* ids, const int* q_tok, const float* q_p, const int* q_n, cudaStream_t s) { l32_todo("spec_accept"); }
 void spec_first(const SpecCfgDev* cfg, SpecDevState* st, const float* tv, const int* ti, int K, int* ids, cudaStream_t s) { l32_todo("spec_first"); }

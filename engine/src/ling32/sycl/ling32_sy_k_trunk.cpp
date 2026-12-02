@@ -172,7 +172,7 @@ void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStr
         for (int i = b.tid(); i < D; i += b.bdim()) {
             const uint8_t* blk = row + (i >> 8) * 262;
             const float Dh = sy::h2f(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-            const float eff = Dh * (static_cast<float>(blk[2 + ((i & 255) >> 6)]) / 255.0f);
+            const float eff = Dh * sy::kDiv255.v[blk[2 + ((i & 255) >> 6)]];
             x[static_cast<size_t>(b.bid()) * D + i] = static_cast<float>(static_cast<int8_t>(blk[6 + (i & 255)])) * eff;
         }
     });

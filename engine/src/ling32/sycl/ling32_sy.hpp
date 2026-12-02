@@ -73,6 +73,14 @@ template <int CODE> struct Sk {
     static constexpr float kHalf = CODE == 2 ? 1.5f : CODE == 3 ? 3.5f : CODE == 4 ? 7.5f : CODE == 5 ? 15.5f : CODE == 6 ? 31.5f : 0.0f;
 };
 
+// u / 255.0f for u = 0..255 evaluated by the host compiler at compile time (exactly rounded): the device compiler does not guarantee a correctly rounded divide, and the S_K group scales
+// are bit-exact against the CPU decode (sk_codecs.cpp: D * (u / 255.0f))
+struct Div255Table {
+    float v[256];
+    constexpr Div255Table() : v() { for (int i = 0; i < 256; ++i) v[i] = static_cast<float>(i) / 255.0f; }
+};
+inline constexpr Div255Table kDiv255{};
+
 // int8x4 dot product with accumulate (CUDA __dp4a)
 inline int dp4a(int a, int b, int c) {
     const int8_t a0 = static_cast<int8_t>(a), a1 = static_cast<int8_t>(a >> 8), a2 = static_cast<int8_t>(a >> 16), a3 = static_cast<int8_t>(a >> 24);
@@ -173,7 +181,7 @@ inline void row_dot(const uint8_t* rowp, int nsb, const void* act, int K, int N,
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* blk = rowp + static_cast<size_t>(sb) * Sk<CODE>::kBytes;
         const float D = h2f(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-        const float eff = D * (static_cast<float>(blk[2 + g]) / 255.0f);
+        const float eff = D * kDiv255.v[blk[2 + g]];
         uint32_t w[2];
         load_w8<CODE>(blk + 6, idx0, w);
         for (int t = 0; t < NT; ++t) {

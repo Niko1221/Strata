@@ -55,10 +55,10 @@ struct Runtime {
     std::vector<Stream*> streams;    // every stream ever created (cudaDeviceSynchronize)
     int err_last = 0;
     Runtime() {
-        for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
-            // only Level Zero GPUs (ONEAPI_DEVICE_SELECTOR=level_zero:gpu narrows the list already)
-            devs.push_back(new DevState(d));
-        }
+        // Level Zero GPUs first (ONEAPI_DEVICE_SELECTOR=level_zero:gpu narrows the list already); other backends only when there is no Level Zero GPU
+        for (int pass = 0; pass < 2 && devs.empty(); ++pass)
+            for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu))
+                if (pass == 1 || d.get_backend() == sycl::backend::ext_oneapi_level_zero) devs.push_back(new DevState(d));
         for (size_t i = 0; i < devs.size(); ++i) {
             auto* s = new Stream{sycl::queue(devs[i]->ctx, devs[i]->dev, sycl::property_list{sycl::property::queue::in_order()}), static_cast<int>(i)};
             devs[i]->def = s;
@@ -169,7 +169,10 @@ inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int d) {
         p->multiProcessorCount = static_cast<int>(ds.dev.get_info<sycl::info::device::max_compute_units>());
         p->maxThreadsPerBlock = static_cast<int>(ds.dev.get_info<sycl::info::device::max_work_group_size>());
         p->warpSize = 32;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         p->integrated = ds.dev.get_info<sycl::info::device::host_unified_memory>() ? 1 : 0;
+#pragma clang diagnostic pop
         p->unifiedAddressing = 1;       // USM: a pinned (malloc_host) pointer is valid on the device
         p->pageableMemoryAccess = 0;
         p->canMapHostMemory = 1;
