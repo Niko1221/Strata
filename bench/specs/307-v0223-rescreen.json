@@ -1,0 +1,82 @@
+{
+ "base": "configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json",
+ "note": "Rescreen of specs 300-304: arms with a case at +2% or more, arms whose start was in the slow box state, and the two --pcie-frac 0 arms and MTP drafting (all three are in the port preset and need a second screen before removal). plus-arena-thp forces the transparent-huge-page request that the ported THP threshold skips when free 2 MiB blocks are short. Screen (AGENTS.md flag testing protocol): base = the stock preset, one arm per flag added on top of it, a base start every 2 arms. A start in the slow box state (pack load < 0.8 GiB/s or cold 64K prompt below the limit) is discarded and redone. Run: ABTEST_PREREAD=2 python tools/pancake/abtest.py <this spec> --tier screen --regime-all --regime-pause 60 --out bench/results/<day>-<name>.jsonl",
+ "drift_check": true,
+ "lossy": true,
+ "prefill": true,
+ "cases": [
+  "short",
+  "edit",
+  "long3k",
+  "long64k",
+  "longdec64k"
+ ],
+ "reps": 1,
+ "arms": {
+  "warmup": {},
+  "base": {},
+  "plus-route-publish": {
+   "env": {
+    "STRATA_ROUTE_PUBLISH": "1"
+   }
+  },
+  "plus-combine-cpu": {
+   "env": {
+    "STRATA_COMBINE_CPU": "1"
+   }
+  },
+  "base-m1": {},
+  "plus-combine-cpu-wait-fuse": {
+   "env": {
+    "STRATA_COMBINE_CPU": "1",
+    "STRATA_WAIT_FUSE": "1"
+   }
+  },
+  "plus-rdna-mmvq-wave3": {
+   "env": {
+    "STRATA_RDNA_MMVQ_WAVE": "3"
+   }
+  },
+  "base-m2": {},
+  "plus-hipblaslt-desc-cache": {
+   "env": {
+    "STRATA_HIPBLASLT_DESC_CACHE": "1"
+   }
+  },
+  "plus-expert-profile": {
+   "args": {
+    "--expert-profile": "<REPO>/terminal/data/expert-profile-pancake.bin"
+   }
+  },
+  "base-m3": {},
+  "plus-cpu-share": {
+   "env": {
+    "STRATA_PREFILL_CPU_SHARE": "0.6",
+    "STRATA_PREFILL_CPU_SHARE_MAX": "4096"
+   }
+  },
+  "plus-pcie-frac0": {
+   "args": {
+    "--pcie-frac": "0"
+   }
+  },
+  "base-m4": {},
+  "plus-pcie-frac0-pcie-off": {
+   "args": {
+    "--pcie-frac": "0"
+   },
+   "env": {
+    "STRATA_PCIE_OFF": "1"
+   }
+  },
+  "plus-mtp-drafting": {
+   "drafting": "mtp"
+  },
+  "base-m5": {},
+  "plus-arena-thp": {
+   "env": {
+    "STRATA_ARENA_THP": "1"
+   }
+  }
+ }
+}
