@@ -357,6 +357,10 @@ struct Engine {
     mtl::Buffer S_pool, hist_pool, S_ck, hist_ck;
     size_t S_sz = 0, hist_sz = 0;
     int pos_ = 0, ckpt_pos_ = 0;
+    // pictures (forward_mm): the rope table of a call with M-RoPE positions / a rope delta (rows pos_ .. pos_ + N - 1, same layout as `rope`), the picture rows and their flags.  mm_mode (set for the
+    // duration of one call, part of the tape key): bit 0 = the MLA layers read mm_rope, bit 1 = the picture rows replace the embeddings.  0 = the plain engine, nothing here is touched.
+    mtl::Buffer mm_rope, mm_emb, mm_flag;
+    int mm_mode = 0, rope_delta_ = 0;
     bool capture_layers = false, capture_all = false;
     mtl::Buffer cap;
     std::map<std::pair<int, int>, std::vector<mtl::Dispatch>> tapes;
@@ -462,7 +466,7 @@ struct Engine {
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
                                           "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_q_halves_e", "mla_proj_kv", "mla_attn_exp", "bf16_to_f16s", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma", "embed_override"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
@@ -479,6 +483,7 @@ struct Engine {
         std::memset(S_pool.ptr, 0, S_pool.bytes);
         std::memset(hist_pool.ptr, 0, hist_pool.bytes);
         pos_ = 0;
+        rope_delta_ = 0;
     }
     void checkpoint() {
         std::memcpy(S_ck.ptr, S_pool.ptr, S_pool.bytes);
@@ -591,9 +596,10 @@ struct Engine {
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
         NB(t, N);
         gemv_f32(t, M.g_proj, H, D, R(h), N, R(gate));
-        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope)), B(posr.b ? posr : R(pos)), I(W), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2))}, N, 1, 1, 256);
+        const mtl::Buffer& rope_tab = (mm_mode & 1) ? mm_rope : rope;   // pictures: the table of this call (M-RoPE positions / rope delta), same layout and kernels
+        t.add("mla_prep_cache", {B(R(ckv)), B(ar(M.kva_ln)), B(R(cacheb)), B(R(rope_tab)), B(posr.b ? posr : R(pos)), I(W), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2))}, N, 1, 1, 256);
         NB(t, N);
-        t.add("mla_prep_q", {B(R(q)), B(R(rope)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
+        t.add("mla_prep_q", {B(R(q)), B(R(rope_tab)), B(posr.b ? posr : R(pos))}, N, H, 1, 32);
         NB(t, N);
         t.add("mla_qabs", {B(R(q)), B(ar(M.wk_b)), B(R(qabs)), B(posref), I(absmin), I(N)}, N * H, c.kv_lora / 128, 1, 128);
         if (N <= 16 && mla_kc > 0) {   // decode / verify: split-K over the keys (32 heads alone would leave the GPU idle)
@@ -700,6 +706,7 @@ struct Engine {
     }
     void build_body(Tape& t, std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         t.add("embed_s8k", {B(ar(m.embed.off)), B(R(ids)), B(R(x))}, N, 1, 1, 256);
+        if (mm_mode & 2) t.add("embed_override", {B(R(mm_emb)), B(R(mm_flag)), B(R(x))}, N, 1, 1, 256);   // pictures: the rows with a flag take the picture embedding
         // capture_all (dump mode): cap = [embed N*D][x_out of every layer N*D][route_idx of every layer N*8][route_w N*8], all 4-byte words
         auto cap_copy = [&](Ref src, size_t word_off, int words) { t.add("copy_u32", {B(src), B(R(cap, word_off * 4)), I(words)}, (words + 255) / 256, 1, 1, 256); };
         const size_t ND = size_t(N) * D, cap_route = size_t(c.n_layers + 1) * ND;
@@ -727,6 +734,42 @@ struct Engine {
     }
     // runs ids[0..N) at the next positions; logits of the last n_logits tokens are left in `logits` (rows of V floats)
     bool forward(const int* tok, int N, int n_logits, std::string& err) {
+        if (rope_delta_ != 0) return forward_mm(tok, N, n_logits, l32m_vis::MmChunk{}, err);   // the text that follows a prompt with pictures: rotated at pos + delta
+        return forward_impl(tok, N, n_logits, 0, err);
+    }
+    // Pictures: mm.embeds / mm.is_embed (rows of this call that take a picture embedding instead of the embedding of their id) and mm.mpos (the (T, H, W) rope positions of every token of the
+    // call); without mpos the tokens rotate at pos + rope_delta_.  A call with neither and no rope delta is the plain forward.
+    bool forward_mm(const int* tok, int N, int n_logits, const l32m_vis::MmChunk& mm, std::string& err) {
+        if (N < 1 || N > Nmax) { err = "forward: bad N"; return false; }
+        if (pos_ + N > max_ctx) { err = "context full"; return false; }
+        int mode = 0;
+        if (mm.embeds) {
+            if (!mm.is_embed) { err = "forward_mm: embeds without is_embed"; return false; }
+            if (!mm_emb.handle) { mm_emb = cx.alloc((size_t(Nmax) + 128) * D * 4); mm_flag = cx.alloc(size_t(Nmax) + 128); }
+            std::memcpy(mm_emb.ptr, mm.embeds, size_t(N) * D * 4);
+            std::memcpy(mm_flag.ptr, mm.is_embed, size_t(N));
+            mode |= 2;
+        }
+        if (mm.mpos || rope_delta_ != 0) {
+            if (!mm_rope.handle) mm_rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
+            const int half = c.rope / 2;
+            float* r = mm_rope.as<float>();
+            const double TWO_PI = 6.283185307179586;
+            std::vector<double> inv(half);
+            for (int j = 0; j < half; ++j) inv[j] = std::pow(c.rope_theta, -2.0 * j / double(c.rope));   // the table of init() (angles in double, like the CUDA kernel's)
+            for (int t = 0; t < N; ++t)
+                for (int j = 0; j < half; ++j) {
+                    const int p = mm.mpos ? mm.mpos[size_t(t) * 3 + strata::ling32::vision_mrope_axis(j)] : pos_ + t + rope_delta_;
+                    const double ang = std::fmod(double(p) * inv[j], TWO_PI);
+                    r[(size_t(pos_ + t) * half + j) * 2] = float(std::cos(ang));
+                    r[(size_t(pos_ + t) * half + j) * 2 + 1] = float(std::sin(ang));
+                }
+            mode |= 1;
+        }
+        return forward_impl(tok, N, n_logits, mode, err);
+    }
+    void set_rope_delta(int d) { rope_delta_ = d; }
+    bool forward_impl(const int* tok, int N, int n_logits, int mode, std::string& err) {
         if (N < 1 || N > Nmax) { err = "forward: bad N"; return false; }
         if (pos_ + N > max_ctx) { err = "context full"; return false; }
         std::memcpy(ids.ptr, tok, size_t(N) * 4);
@@ -736,12 +779,14 @@ struct Engine {
             if (want != trace_row) { trace_row = want; tapes.clear(); }
             if (trace_row >= 0 && !trace.handle) trace = cx.alloc(size_t(c.n_layers) * trace_stride() * 4);
         }
-        auto key = std::make_pair(N, n_logits);
+        auto key = std::make_pair(N, mode ? n_logits + (mode << 20) : n_logits);   // picture calls have tapes of their own; the plain key is unchanged
         auto it = tapes.find(key);
         if (it == tapes.end()) {
             if (tapes.size() > 12) tapes.clear();
             it = tapes.emplace(key, std::vector<mtl::Dispatch>{}).first;
+            mm_mode = mode;
             build(it->second, N, n_logits);
+            mm_mode = 0;
         }
         last_gpu_s = cx.run_graph(it->second);
         pos_ += N;
@@ -900,6 +945,8 @@ struct Opts {
     bool mla_ht4 = false;
     int logits_rows = 0;
     int bench_prompt = 0;
+    VisionRunOpts vis;       // --vision FILE --image F [--image G ...] --vision-device auto|cpu|gpu --vision-threads N --vision-max-pixels N --newline-id N (the prompt's <|image_pad|> placeholders)
+    std::string mm_runs;     // --mm-runs FILE: a batch of picture / text prompts in one process (run_mm_batch)
 };
 
 static bool prefill_rows(Engine& E, const Opts& o, const std::vector<int>& prompt, const std::function<void(const float*, int)>& sink, std::string& err) {
@@ -1059,14 +1106,87 @@ static std::string kernels_dir(const std::string& req) { return req; }
 #define L32_BUILD_ID __DATE__ " " __TIME__
 #endif
 
-// --info FILE [--kv]: Section 0 only (no GPU, no model load).  --kv: one line key=value for the launcher, the keys of the CUDA / HIP engine (images=0: no vision, tiers=A: Mode A only)
+// --mm-runs FILE [--vision V]: a batch of picture / text prompts in ONE process (the model is loaded once), the format of the CUDA program's --mm-runs (phaseA-tests/ling32/vision/e2e_batch.tmpl):
+//   one line per run:  tag;ids_file;backend;image[,image...];gen      backend: cpu | gpu (both the CPU encoder here) | none (text only); ids_file: comma separated token ids (one <|image_pad|> per
+//   picture, or the full runs); greedy decoding, stops on the end tokens.  Prints  RUN ... / GEN tag: ids / MARGIN tag: top-1 minus top-2 logit of every step / LOGITS tag: hash of the
+//   last prompt row's logits (bit patterns: equal hashes = bit-identical logits, the text-only check with and without --vision)
+static int run_mm_batch(Engine& E, const Opts& o, l32m_vis::VisionRun* vr, std::string& err) {
+    std::ifstream bf(o.mm_runs);
+    if (!bf) { err = "cannot open " + o.mm_runs; return 1; }
+    const int V = E.c.V, D = E.D;
+    std::string line;
+    while (std::getline(bf, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> f;
+        std::stringstream ls(line);
+        for (std::string t; std::getline(ls, t, ';');) f.push_back(t);
+        if (f.size() < 5) { err = "bad batch line: " + line; return 1; }
+        const std::string tag = f[0];
+        VisionRunOpts vo = o.vis;
+        vo.images.clear();
+        for (std::stringstream is(f[3]); is.good();) { std::string t; std::getline(is, t, ','); if (!t.empty()) vo.images.push_back(t); }
+        const int gen = std::atoi(f[4].c_str());
+        std::vector<int> ids;
+        {
+            std::ifstream idf(f[1]);
+            std::string t;
+            while (std::getline(idf, t, ',')) ids.push_back(std::atoi(t.c_str()));
+        }
+        if (ids.empty()) { err = "no ids in " + f[1]; return 1; }
+        E.reset();
+        const double t0 = now_s();
+        l32m_vis::MmPrompt mp;
+        double t_vis = 0;
+        if (f[2] == "none") {
+            mp.ids = ids;
+            for (size_t t = 0; t < ids.size(); t += size_t(o.chunk)) {
+                const int n = int(std::min<size_t>(size_t(o.chunk), ids.size() - t));
+                if (!E.forward(ids.data() + t, n, t + size_t(n) >= ids.size() ? 1 : 0, err)) return 1;
+            }
+        } else {
+            if (!vr) { err = "pictures need --vision FILE"; return 1; }
+            if (!l32m_vis::build_mm_prompt(*vr, vo, ids, D, mp, err, false)) return 1;
+            t_vis = now_s() - t0;
+            std::printf("RUN %s: %zu pictures, encoder cpu, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), mp.ids.size(), t_vis);
+            if (!l32m_vis::prefill_mm(E, o.chunk, mp, err)) return 1;
+        }
+        const double t_pre = now_s() - t0;
+        uint64_t hsh = 1469598103934665603ull;
+        for (int v = 0; v < V; ++v) { uint32_t u; std::memcpy(&u, E.logits_row(0) + v, 4); hsh = (hsh ^ u) * 1099511628211ull; }
+        std::vector<int> out;
+        std::vector<float> margin;
+        const double td = now_s();
+        for (int i = 0; i < gen; ++i) {
+            const float* lg = E.logits_row(0);
+            const int next = argmax_row(lg, V);
+            float second = -INFINITY;
+            for (int v = 0; v < V; ++v) if (v != next && lg[v] > second) second = lg[v];
+            margin.push_back(lg[next] - second);
+            out.push_back(next);
+            if (next == E.c.eos_id || next == E.c.pad_id) break;
+            if (!E.forward(&next, 1, 1, err)) return 1;
+        }
+        const double t_gen = now_s() - td;
+        std::printf("RUN %s: prompt %zu tokens, ready+prefill %.2f s, generated %zu tokens in %.2f s (%.1f tok/s)\nGEN %s:", tag.c_str(), mp.ids.size(), t_pre, out.size(), t_gen, out.size() / std::max(1e-9, t_gen), tag.c_str());
+        for (int t : out) std::printf(" %d", t);
+        std::printf("\nMARGIN %s:", tag.c_str());
+        for (float m : margin) std::printf(" %.4f", m);
+        std::printf("\nLOGITS %s: %016llx\n", tag.c_str(), static_cast<unsigned long long>(hsh));
+        std::fflush(stdout);
+        E.set_rope_delta(0);
+    }
+    return 0;
+}
+
+// --info FILE [--kv]: Section 0 only (no GPU, no model load).  --kv: one line key=value for the launcher, the keys of the CUDA / HIP engine (images=1: reads pictures with --vision FILE, tiers=A: Mode A only)
 static int cmd_info(const std::string& file, bool kv) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     const Cfg& c = f.cfg();
     if (kv) {
-        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=0 tiers=A\n", c.n_layers, c.V);
+        std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 tiers=A\n", c.n_layers, c.V);
         return 0;
     }
     int mla = 0;
@@ -1102,7 +1222,50 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
     return 0;
 }
 
+// --vision-encode VISION.strata IMAGE [IMAGE ...] [--vision-threads N] [--vision-max-pixels N] [--out FILE]: picture -> embeddings on the CPU, no language model loaded, no GPU (the form of
+// the CUDA program's --vision-encode: its --out file compares byte for byte with this one's)
+static int cmd_vision_encode(int argc, char** argv) {
+    VisionRunOpts vo;
+    vo.file = argv[2];
+    std::string out;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--vision-device") vo.backend = nx();
+        else if (a == "--vision-threads") vo.threads = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") vo.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--out") out = nx();
+        else vo.images.push_back(a);
+    }
+    std::string err;
+    l32m_vis::VisionRun vr(vo);
+    const double t_load = now_s();
+    if (!vr.init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+    std::printf("encoder: cpu (weights read in %.2f s)\n", now_s() - t_load);
+    std::ofstream of;
+    if (!out.empty()) of.open(out, std::ios::binary);
+    VisionCfg c = vr.cfg();
+    if (vo.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, vo.max_pixels);
+    for (const std::string& img : vo.images) {
+        PreparedImage im;
+        const double tp = now_s();
+        if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        const double t_prep = now_s() - tp;
+        std::vector<float> e;
+        double ms = 0;
+        if (!vr.encode(im, e, err, &ms)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        double ss = 0;
+        size_t bad = 0;
+        for (float v : e) { ss += double(v) * v; bad += !std::isfinite(v); }
+        std::printf("%s: %dx%d -> grid %dx%d, %d embeddings x %d, rms %.5f, non-finite %zu, prepare %.0f ms, encode %.0f ms\n", img.c_str(), im.w, im.h, im.gh, im.gw, im.tokens(), c.out_dim,
+                    std::sqrt(ss / std::max<size_t>(1, e.size())), bad, t_prep * 1000.0, ms);
+        if (of) of.write(reinterpret_cast<const char*>(e.data()), std::streamsize(e.size() * 4));
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && !std::strcmp(argv[1], "--vision-encode")) return cmd_vision_encode(argc, argv);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", LING32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2], argc >= 4 && !std::strcmp(argv[3], "--kv"));
@@ -1169,6 +1332,14 @@ int main(int argc, char** argv) {
         else if (a == "--trace-pos") o.trace_pos = std::atoi(nx().c_str());
         else if (a == "--bench-gemv") o.bench_gemv = true;
         else if (a == "--bench-prompt") o.bench_prompt = std::atoi(nx().c_str());
+        else if (a == "--vision") o.vis.file = nx();
+        else if (a == "--image") o.vis.images.push_back(nx());
+        else if (a == "--vision-device") o.vis.backend = nx();   // auto | cpu | gpu: this engine has the CPU encoder only
+        else if (a == "--vision-idle") (void)nx();   // the CUDA engine's GPU encoder unloads after this many idle seconds: nothing to unload here
+        else if (a == "--vision-threads") o.vis.threads = std::atoi(nx().c_str());
+        else if (a == "--newline-id") o.vis.newline_id = std::atoi(nx().c_str());
+        else if (a == "--vision-max-pixels") o.vis.max_pixels = std::atoll(nx().c_str());
+        else if (a == "--mm-runs") o.mm_runs = nx();
         else { std::fprintf(stderr, "ERR unknown option %s\n", a.c_str()); return 2; }
     }
     if (!o.cmp_a.empty()) {   // two --dump directories: per layer the largest residual difference and the routing agreement (no GPU, no model)
@@ -1306,6 +1477,13 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    std::unique_ptr<l32m_vis::VisionRun> vrun;   // pictures: the CPU encoder, its weights (829 MiB) read before the model so that a bad file fails fast
+    if (!o.vis.file.empty() || !o.vis.images.empty()) {
+        vrun.reset(new l32m_vis::VisionRun(o.vis));
+        const double tv = now_s();
+        if (!vrun->init(err)) { std::fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "ling32-metal: picture encoder: cpu, weights read in %.2f s\n", now_s() - tv);
+    }
     Model m;
     g_ws_gib = cx.recommended_working_set() / 1073741824.0;
     std::error_code fsz_ec;
@@ -1346,6 +1524,8 @@ int main(int argc, char** argv) {
         sc.eos[0] = E.c.eos_id;
         sc.eos[1] = E.c.pad_id;
         sc.model_base = std::filesystem::path(o.model).filename().string();
+        sc.vision = vrun.get();
+        sc.vopts = o.vis;
         if (E.mtp) {
             sc.spec_run = [&E, &o](const std::vector<int>& ids, int limit, float temp, float top_p, int top_k, uint64_t seed, int resume, const std::function<bool(int)>& emit,
                                    l32m_serve::ServeSpecResult& res, std::string& err) -> bool {
@@ -1381,6 +1561,7 @@ int main(int argc, char** argv) {
         }
         return l32m_serve::serve(E, sc);
     }
+    if (!o.mm_runs.empty()) { const int rc = run_mm_batch(E, o, vrun.get(), err); if (rc) std::fprintf(stderr, "mm-runs: %s\n", err.c_str()); return rc; }
     if (!o.jobs.empty()) return run_jobs(E, o, f);
     if (!o.ids.empty() || o.bench_prompt > 0) {
         std::vector<int> prompt;
