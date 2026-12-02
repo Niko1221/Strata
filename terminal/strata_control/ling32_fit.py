@@ -566,7 +566,8 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
-    if backend not in ("cuda", "hip", "metal", "sycl"):
+    from strata_control import ling32_family
+    if backend not in ("cuda", "hip", "metal") and not (backend == "sycl" and ling32_family.sycl_available()):                 # the Intel switch: an Intel engine that is not shipped yet is told
         warns.append("Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon in this version; this backend has no engine yet")
     if not unified and not vram_gib:
         warns.append("no graphics card was found: the experts would all come through the SSD ring and the trunk would not fit")
