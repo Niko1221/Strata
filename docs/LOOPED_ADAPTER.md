@@ -9,7 +9,7 @@ When `--loop-adapter` is omitted, Strata runs the stock 48-layer forward path.
 - `--loop-adapter FILE`: path to the Looped adapter `.safetensors` checkpoint (reads optional sibling `.json` metadata for `core_start`, `core_end`, `coda_lora_layers`, `lora_alpha`, `t_max`, `mode`).
 - `--loop-passes N`: number of recurrent passes `T` over the core layers `[core_start, core_end)` (default `2` when `--loop-adapter` is set; supports `2..8`).
 - `--loop-cd-omega F`: optional ratio-preserving LoopCD-Hidden weight applied after the final recurrent pass (default `0.0`).
-- `--loop-cd-thinking`: opt-in `<think>...</think>` gating for LoopCD-Hidden (matches `vllm_looped_qwen38`'s `compute_thinking_token_mask` with `default_thinking=False, include_end_token=False`). When omitted, `--loop-cd-omega` applies unconditionally to every token (legacy behavior). When enabled, LoopCD-Hidden is applied starting on `<think>` through the token before `</think>`, and leaves `</think>` and all non-thinking tokens bit-identical to `omega = 0.0`.
+- `--loop-cd-thinking`: opt-in `<think>...</think>` gating for LoopCD-Hidden (`default_thinking=false, include_end_token=false` semantics). When omitted, `--loop-cd-omega` applies unconditionally to every token (legacy behavior). When enabled, LoopCD-Hidden is applied starting on `<think>` through the token before `</think>`, and leaves `</think>` and all non-thinking tokens bit-identical to `omega = 0.0`.
 - `--loop-cd-think-ids START END`: token IDs for `<think>` and `</think>` used by `--loop-cd-thinking` (default `248068 248069` for `Qwen3.8-Flash-Next`; `serve/server.py` also auto-resolves them from the loaded tokenizer when not explicitly set).
 
 ## Per-Request Serving Controls (`--serve` / `serve/server.py`)
@@ -18,7 +18,7 @@ When serving mixed traffic with `--loop-adapter FILE --loop-passes N` (`N >= 2`)
 
 - `"loop_passes"`: `1` (exact stock 48-layer single-pass bypass: zero extra core passes, zero workspace/mixer/LoRA/LoopCD hooks) or `N` (the engine's loaded `--loop-passes`). Invalid values return HTTP `400`.
   - Why `{1, N}`: pass gates and LoRAs pre-fold `rem_idx = N - 1 - p` at adapter load time so weights are never duplicated in VRAM; `1` bypasses the adapter completely and `N` runs the loaded recurrent depth.
-  - **Lazy `T=1` CUDA graph bank:** the engine captures the `T=1` bypass decode/commit CUDA graphs lazily on the first `loop_passes=1` request (zero extra startup VRAM when unused; ~100 MiB for all 6 verify window widths when first used). Works on single-GPU, non-cyclic multi-GPU, and cyclic multi-GPU `--layer-split`.
+  - **Lazy `T=1` CUDA graph bank:** the engine captures the `T=1` bypass decode/commit CUDA graphs lazily on the first `loop_passes=1` request (`0 MiB` extra startup VRAM when unused; `+66 MiB` measured on RTX 3090 across all 6 verify window widths when first used). Works on single-GPU, non-cyclic multi-GPU, and cyclic multi-GPU `--layer-split`.
 - `"loop_cd_omega"`: finite float overriding `--loop-cd-omega` for that request (`0.0` disables LoopCD-Hidden; ignored when `loop_passes=1`).
 - `"loop_cd_thinking"`: boolean overriding `--loop-cd-thinking` for that request. Because `Verifier` reads a per-token device omega vector staged from pinned host memory before each graph launch, switching `loop_cd_omega`, `loop_cd_thinking`, or entering/exiting `<think>` spans requires **zero extra CUDA graph captures**.
 - **Automatic direct-mode bypass (`--loop-direct-t1` / `"loop_direct_t1": true`):** optional server flag/config key on `serve/server.py`. When enabled on a server started with `--loop-passes N >= 2`, requests with thinking disabled (`chat_template_kwargs: {"enable_thinking": false}`, `reasoning_effort: "none"`, Responses `reasoning: {"effort": "none"}`, or Anthropic `thinking: {"type": "disabled"}`) automatically run at stock `loop_passes=1` unless the request explicitly sends `"loop_passes"`.
@@ -114,4 +114,4 @@ On RAM-offloaded MoE, one large chunk per visit beats smaller chunks with more o
 ## Credits
 
 - Recurrent core architecture inspired by [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).
-- Engine based on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT).
+- Looped Qwen3.8-Flash-Next checkpoint and initial CUDA engine integration by [`alesha-pro`](https://github.com/alesha-pro/Strata) ([`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)).
