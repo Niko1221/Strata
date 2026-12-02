@@ -753,7 +753,7 @@ class Strata:
         rec = inkling_fit.recommend(vram_gib, ram_gib, unified, None, vision, igpu=igpu, arch=arch)
         placed = inkling_fit.place(build, vram_gib, ram_gib, rec["unified"], None, vision)
         return {"placement": placed, "mode": inkling_fit.mode(placed), "recommended": rec["build"] == build,
-                "unified": rec["unified"], "context": inkling_fit.DEFAULT_CONTEXT, "kv_gb": inkling_fit.kv_cache_gb(),
+                "unified": rec["unified"], "context": inkling_fit.default_context(build, vram_gib, ram_gib, rec["unified"])["context"], "kv_gb": inkling_fit.kv_cache_gb(),
                 "parallel_choices": list(inkling_fit.PARALLEL_CHOICES)}
 
     def ling32_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
@@ -1738,11 +1738,12 @@ class Strata:
             dl_gb = round(sum((inkling_family.size_of(n) or 0) for n in inkling_family.files_of(b, vision=True, drafter=True)) / 1e9, 1)
             why = (f"{ram:.0f} GB of RAM + {vram:.0f} GB of VRAM: Inkling-2-Mini {b} ({inkling_fit.BUILDS[b]['footprint_gb']:.1f} GB) "
                    f"runs cleanly on 4+ GB GPUs with routed experts in RAM")
+            ctx_ink = inkling_fit.default_context(b, vram, ram, False)["context"]      # 128K, or the largest size that fits (a named context is refused when it does not)
             cmd = (("START-HERE.bat --setup" if WIN else "./setup.sh --setup") +
-                   f" --yes --family {inkling_family.FAMILY} --model {b} --context {inkling_family.DEFAULT_CONTEXT}" +
+                   f" --yes --family {inkling_family.FAMILY} --model {b} --context {ctx_ink}" +
                    (f" --backend {backend}" if backend in ("hip", "sycl") else ""))
             return {"family": inkling_family.FAMILY, "model": b, "title": f"{inkling_family.TITLE} {b}",
-                    "context": inkling_family.DEFAULT_CONTEXT, "backend": backend,
+                    "context": ctx_ink, "backend": backend,
                     "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb")},
                     "download_gb": dl_gb, "why": why, "notes": notes, "setup_command": cmd}
         else:
@@ -2903,16 +2904,16 @@ class Tools:
                 from strata_control import hy4_family
                 context = context or hy4_family.DEFAULT_CONTEXT
             elif md.get("inkling"):
-                from strata_control import inkling_family
-                context = context or inkling_family.DEFAULT_CONTEXT
+                from strata_control import inkling_family, inkling_fit
+                context = context or inkling_fit.default_context(model, None, float(hw.get("ram_gb") or 0.0), True, backend="metal")["context"]   # 128K, or the largest size that fits the unified memory
             else:
                 context = context or (s.mac().recommend_context(hw.get("ram_gb") or 0) if s.mac() else 32768)
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
             if md.get("inkling"):
-                from strata_control import inkling_family
-                context = inkling_family.DEFAULT_CONTEXT
+                from strata_control import inkling_fit
+                context = inkling_fit.default_context(model, max(0.0, float(vram) - 0.75), float(hw.get("ram_gb") or 0.0), False, desktop=True)["context"]   # 128K, or the largest size that fits the card
             elif md.get("ling32"):
                 from strata_control import ling32_family
                 context = ling32_family.DEFAULT_CONTEXT

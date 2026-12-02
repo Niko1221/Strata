@@ -525,7 +525,17 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     if broken:
         notices.append(S.Notice("warn", broken, ""))
     if s.family and s.model:
-        if s.context is None:
+        if s.family == "inkling-2-mini" and s.model:
+            if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
+                dc = catalog.inkling_context(str(s.model), hw)
+                s.context = dc["context"]
+                if dc["note"]:
+                    notices.append(S.Notice("warn", dc["note"], ""))
+            else:                       # a context named or saved (a preset) is never changed; refused only when it cannot load (nothing that ran in 0.2.24 is refused), else said
+                chk = catalog.inkling_context(str(s.model), hw, int(s.context))
+                if chk["message"]:
+                    notices.append(S.Notice("error" if chk["refuse"] else "warn", chk["message"], ""))
+        elif s.context is None:
             s.context = catalog.max_context(s.family, s.model, hw)
         from strata_control import gpu_fit as _gf
         _q4 = _gf.strix_q4_stall_note(s.model, comp.gpus)       # REMOVE with the Strix stall fix (gpu_fit.STRIX_Q4_NOTE)

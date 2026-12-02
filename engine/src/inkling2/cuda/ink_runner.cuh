@@ -24,6 +24,7 @@
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/core/ink_cold_lane.hpp"
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
 #include "strata/core/vmm.hpp"
@@ -6786,9 +6787,10 @@ struct InkCudaRunner {
     }
 
     // Launch probe for the cold-expert lane (STRATA_INK_EXACT unset): the same short run of decode steps is timed with the CPU lane and with
-    // the card's own copy-in lane (exact), on the placement the loaders made (the tier is paused and learns nothing), and the faster one is kept:
-    // the CPU lane unless the card's copy is clearly (10%) faster, because a CPU lane is the default of this engine and the probe is noisy.
-    // Runs once after the runner exists, before any request; a slot is reset when a request takes it, so the probe leaves no state behind.
+    // the card's own copy-in lane (exact), on the placement the loaders made (the tier is paused and learns nothing). The probe is run three times, alternating the lanes, and the median of
+    // each lane is compared (strata/core/ink_cold_lane.hpp): the exact (copy-in) lane unless the CPU lane is clearly (10%) faster, a tie going to the exact lane. The old rule (one probe per
+    // lane, the CPU lane unless the copy-in lane was 10% faster) kept the CPU lane on a quiet RTX 5070 at a ratio of 0.95 and decoded 11 to 64% slower than the copy-in lane;
+    // STRATA_INK_LANE_PROBE_OLD=1 brings it back. Runs once after the runner exists, before any request; a slot is reset when a request takes it, so the probe leaves no state behind.
     void pick_cold_lane() {
         auto& h = m.hybrid;
         if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) return;   // forced lane, or nothing is cold
@@ -6816,10 +6818,17 @@ struct InkCudaRunner {
             return ms[ms.size() / 2];
         };
         h.probing = true;
-        const double t_cpu = run_lane(false);
-        const double t_card = run_lane(true);
+        const char* old_env = std::getenv("STRATA_INK_LANE_PROBE_OLD");
+        const bool old_rule = old_env && old_env[0] == '1';
+        std::vector<double> v_cpu, v_card;
+        for (int rep = 0; rep < (old_rule ? 1 : 3); ++rep) {
+            v_cpu.push_back(run_lane(false));
+            v_card.push_back(run_lane(true));
+        }
         h.probing = false;
-        const bool exact = t_card < 0.9 * t_cpu;
+        const double t_cpu = strata::core::ink_probe_median(v_cpu);
+        const double t_card = strata::core::ink_probe_median(v_card);
+        const bool exact = strata::core::ink_cold_lane_exact(t_cpu, t_card, old_rule);
         h.set_lane(exact);
         if (ink_rtx5060ti_cfg(m.primary_gpu).compact_hybrid && !exact && t_cpu > 0.0 && t_card > 0.0 && h.dec_share_user < 0.0) {
             // COMPACT_HYBRID row: the split of the batched cold experts comes from this box's own two lane times (see auto_pcie_share)
@@ -6836,8 +6845,8 @@ struct InkCudaRunner {
         std::fill(h.h_use_batch.begin(), h.h_use_batch.end(), 0.0f);   // the eager copy lane counted its routing here
         if (h.d_trace_n) { INK_CK(cudaMemsetAsync(h.d_trace_n, 0, 4, st)); h.trace_flushed = 0; }
         INK_CK(cudaStreamSynchronize(st));
-        std::fprintf(stderr, "[InkHybrid] cold experts: launch probe (%d decode steps each): CPU lane %.1f ms/token, copy into the card %.1f ms/token -> %s%s\n",
-                     kTimed, t_cpu, t_card, exact ? "copied into the card and computed by its kernels (identical answers wherever an expert lives)"
+        std::fprintf(stderr, "[InkHybrid] cold experts: launch probe (%d decode steps each, median of %d): CPU lane %.1f ms/token, copy into the card %.1f ms/token -> %s%s\n",
+                     kTimed, (int)v_cpu.size(), t_cpu, t_card, exact ? "copied into the card and computed by its kernels (identical answers wherever an expert lives)"
                                                   : "computed on the CPU where they are (the answer can differ from an all-resident run in rounding)",
                      " (STRATA_INK_EXACT=1 or 0 forces a lane)");
     }

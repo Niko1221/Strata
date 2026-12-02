@@ -11738,8 +11738,13 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     want_ctx = a.context or inkling_family.DEFAULT_CONTEXT
     plan_extra = inkling_plan_extra(gpu) if not unified else {}
     plan_extra["backend"] = "hip" if hip else ("sycl" if getattr(a, "backend", None) == "sycl" else ("metal" if sys.platform == "darwin" else "cuda"))
-    lines = inkling_menu_lines(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, extra=plan_extra)
     rec = inkling_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, **plan_extra)
+    if not a.context:       # no context named: 128K, or the largest size of the bucket list that fits this machine's memory (owner, 2026-12-02)
+        dc = inkling_fit.default_context(rec["build"], vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+        if dc["stepped"]:
+            want_ctx = dc["context"]
+            rec = inkling_fit.recommend(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, **plan_extra)
+    lines = inkling_menu_lines(vram_gib, ram_gib, unified, want_ctx, vision, igpu=igpu, arch=arch, extra=plan_extra)
     say()
     order = [b for b, _ in lines]
     for i, (b, text) in enumerate(lines, 1):
@@ -11748,13 +11753,31 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok(f"size: {model}")
     tag = run_tag(a, family, fam, model)
     ctx = a.context or inkling_family.DEFAULT_CONTEXT
+    ctx_default = inkling_family.DEFAULT_CONTEXT
+    if not a.context:       # the chosen size, not the recommended one, decides how far the default has to step down
+        dcm = inkling_fit.default_context(model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+        ctx = ctx_default = dcm["context"]
+        if dcm["note"]:
+            warn(dcm["note"])
+    else:                   # a context the person named is never changed: refused with the number that would fit
+        chk = inkling_fit.context_check(model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+        if chk["refuse"]:
+            fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
+        elif chk["message"]:
+            warn(chk["message"])
     if not a.context:
         ctxs = inkling_family.CONTEXTS
         say()
-        say("  Context length = how much text the model can see at once (32K by default; up to 1M supported).")
+        say("  Context length = how much text the model can see at once (128K by default; up to 1M supported).")
         for i, c in enumerate(ctxs, 1):
-            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == inkling_family.DEFAULT_CONTEXT else ""))
-        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(inkling_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == ctx_default else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(ctx_default) + 1), a.yes)) - 1]
+        if ctx > ctx_default:   # picked in the menu: named by the person, so never changed; refused only when it cannot load, else said
+            chk = inkling_fit.context_check(model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+            if chk["refuse"]:
+                fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
+            elif chk["message"]:
+                warn(chk["message"])
     par = max(1, min(inkling_family.MAX_PARALLEL, int(getattr(a, "parallel", None) or 1)))     # --parallel N: the slots the planner makes room for (0221 APPTUI: it planned for one)
     with custom_build(inkling_fit, model, a) as fit_build:   # a custom build: the closest published build moved to the real file size
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, vision, parallel=par, **plan_extra, **inkling_plan_kv(a, plan_extra.get("backend")))

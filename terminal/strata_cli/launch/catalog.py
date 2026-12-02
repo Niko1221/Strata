@@ -718,9 +718,38 @@ class Catalog:
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
         if family == "inkling-2-mini":
-            from strata_control import inkling_family
-            return inkling_family.DEFAULT_CONTEXT
+            return self.inkling_context(str(model or ""), hw)["context"]       # 128K, or the largest size that fits this computer (inkling_fit.default_context)
         return default_context.pick(self.contexts_for(family, model))
+
+    def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None) -> dict:
+        """Inkling-2-Mini's start context on this computer (owner, 2026-12-02): with `ctx` None the default, 128K or the largest size of the bucket list that fits this machine's memory
+        ({"context", "stepped", "note"}: the note is the one plain line saying why it stepped down); with `ctx` named by the person, the check that refuses it with the number that would fit
+        ({"fits", "fits_at", "message"}). The same planner as setup's (strata_control/inkling_fit.py); a failed look keeps 128K and accepts the named size."""
+        from strata_control import inkling_family, inkling_fit
+        top = inkling_family.DEFAULT_CONTEXT
+        try:
+            hw = hw or self.hardware()
+            comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
+            gpus = comp.usable_gpus
+            g0 = gpus[0] if gpus else {}
+            unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified"))
+            ram = float(comp.ram_gb or 0.0)
+            vendor = str(comp.engine_vendor or "")
+            backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)
+            arch = str(g0.get("arch") or "")
+            kw = dict(backend=backend, sm=int(arch) if arch.isdigit() else None)
+            if unified:
+                vram = None
+            else:
+                vram = max(0.0, float(comp.main_vram_gb or 0.0) - 0.75)         # the driver and the desktop keep about 0.75 GiB (as the slot plan)
+                kw["desktop"] = True
+            if ctx is None:
+                return inkling_fit.default_context(model, vram, ram, unified, **kw)
+            return inkling_fit.context_check(model, int(ctx), vram, ram, unified, **kw)
+        except Exception:                                    # noqa: BLE001 - a plan that cannot be made keeps the old behaviour
+            if ctx is None:
+                return {"context": top, "default": top, "stepped": False, "note": None}
+            return {"fits": True, "fits_at": int(ctx), "refuse": False, "message": None}
 
     # ---- pictures
     def engine_backend(self) -> str | None:
