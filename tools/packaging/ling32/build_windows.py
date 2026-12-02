@@ -123,6 +123,9 @@ def main(argv=None) -> int:
         os.environ["HIPFLAGS"] = f"--rocm-path={rocm.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}"
         cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}",
                f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}"] + ([f"-DCMAKE_HIP_COMPILER={clang.as_posix()}"] if clang else [])
+        cc = rocm / "lib" / "llvm" / "bin" / "clang.exe"
+        if clang and cc.is_file():                                       # CMake refuses to mix the HIP clang with the MSVC cl vcvars puts first for C / C++ ("mixes Clang and MSVC"): one compiler family for all three
+            cfg += [f"-DCMAKE_C_COMPILER={cc.as_posix()}", f"-DCMAKE_CXX_COMPILER={(rocm / 'lib' / 'llvm' / 'bin' / 'clang++.exe').as_posix()}"]
         arch_args = [item for x in archs for item in ("--arch", x)]
         driver_args = []
         build_id = f"release-{a.version}-ling32-win-hip"
