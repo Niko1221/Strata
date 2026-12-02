@@ -458,12 +458,12 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
     });
 }
 
-void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s) {
+void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s, bool /*low_codes: AMD launch choice, no meaning here*/) {
     if (moe_xmx_try(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s)) return;
     launch_moe_tc<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s);
 }
 
-void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s) {
+void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s, bool /*low_codes*/) {
     if (moe_xmx_try(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s)) return;
     launch_moe_tc<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s);
 }
