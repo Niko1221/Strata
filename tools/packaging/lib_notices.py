@@ -45,9 +45,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
 ]
 LIB_PATTERNS = ("*.so", "*.so.*", "*.dll", "*.dylib")
 #: A program that links the NVIDIA CUDA runtime or cuBLAS STATICALLY (the default of CUDA 13: no cudart DLL / .so is bundled) carries NVIDIA code all the same and needs the NVIDIA
-#: notice like a package with the DLL.  Detected two ways: the package is a CUDA one (backend "cuda"), or the engine's own programs hold a CUDA marker string (the runtime's name, the driver
-#: library's name) - the HIP and Metal programs hold none of them (checked on the 0.2.24 packages).
-CUDA_MARKERS = (b"cudart", b"nvcuda.dll", b"libcuda.so")
+#: notice like a package with the DLL.  Detected two ways: the package is a CUDA one (backend "cuda"), or the engine's own programs hold the CUDA runtime's name ("cudart") - the HIP, SYCL and Metal programs hold none (checked on the 0.2.24 packages: engine and Inkling).
+CUDA_MARKERS = (b"cudart",)        # not the driver library names: the SYCL engine holds the string libcuda.so (device library probing) and bundles no NVIDIA code
 CUDA_NOTICE = "nvidia-cuda-runtime.txt"
 SKIP_SUFFIXES = (".json", ".txt", ".md", ".py", ".sh", ".h", ".hpp", ".co", ".hsaco", ".bc")
 

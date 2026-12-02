@@ -118,7 +118,7 @@ class Packaging(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             self.assertIn("licenses/nvidia-cuda-runtime.txt", self.package_as(td, "hip", b"engine-" * 40 + b"cudart64_13.dll"))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            self.assertIn("licenses/nvidia-cuda-runtime.txt", self.package_as(td, "hip", b"engine-" * 40 + b"nvcuda.dll"))
+            self.assertNotIn("licenses/nvidia-cuda-runtime.txt", self.package_as(td, "hip", b"engine-" * 40 + b"libcuda.so nvcuda.dll"))       # the driver library names alone are not NVIDIA code in the package
 
     def test_a_hip_package_without_cuda_has_no_nvidia_notice(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
