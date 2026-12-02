@@ -751,6 +751,29 @@ watchdog (decode < 40 tok/s, or private > 45 GiB, or commit > 88 %, acting only 
 then optionally a 1-token prewarm) recycles automatically instead of letting turns run 10-19 minutes; it refuses to act
 while a turn is running, which was checked with a forced threshold.
 
+**The Coder buys 2.4x the speed for one reasoning point (2026-12-02).** The same five objective tasks (three code
+tasks run against their tests, two factual) went to both packs on a fresh engine: **Coder IQ1_M 4 of 5 in 15.0 s,
+IQ3_XXS 5 of 5 in 35.6 s**. The one difference was bat-and-ball, where the Coder answered `$0.10` and IQ3_XXS `$0.05` -
+a real arithmetic error, not wording, and both spent about the same number of tokens (81 against 92), so it is neither
+a shorter answer nor a format miss. Every other task passed on both. IQ3_XXS read 2,047 tokens in 7.2 s (**284 tok/s**,
+against the Coder's 717-1,216) and decoded at 40-59 tok/s with an 83-93 % expert-cache hit; it loaded in **100 s**.
+What keeps it a second-opinion profile rather than the default is commit: its **40.9 GiB** locked host expert arena put
+Windows at **85.5 of 86.2 GiB**, 0.7 GiB of headroom, and grew the page file from 14.8 GB allocated to 24 GB, while the
+Coder loads at **51.8 of 79.1 GiB**. On the harder ten-task Python set the Coder passes 34 of 36 checks at 2.3x the
+speed, failing only where the budget went to thinking, so its weak spot is careful arithmetic and not code: ask for a
+self-check on money and quantity answers, and route a hard pass to IQ3_XXS deliberately with the guard stopped. Five
+tasks is a small sample; one point of separation is a signal to watch, not a verdict.
+
+**`STRATA_VERIFY_NO_HOST=1` stops the engine with a host expert arena.** The pack would not start at all: `strata.exe`
+exited at once with no message and Windows logged `0xc0000005` in `ze_loader.dll` 1.32. With a host arena that is not
+imported for device copies the engine crashes in the Level Zero loader, and where it does reach the arena it refuses
+with `REFUSED: STRATA_VERIFY_NO_HOST=1 with a host expert arena (no --stream-experts) that is not imported for device
+copies`. What serves is `STRATA_VERIFY_NO_HOST=0` with `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
+`UR_LOADER_USE_LEVEL_ZERO_V2=0` and `STRATA_ARENA_COPY_REGISTER=0`, the settings the experts-streaming arena path was
+measured with; the Coder's config carries the two V2 pins and never hit this. A crash with no output at all, at the
+start of load, is this signature: check the log for a single `engine started` line and the event log for
+`ze_loader.dll`.
+
 
 
 
