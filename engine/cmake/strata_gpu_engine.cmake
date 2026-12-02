@@ -762,6 +762,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_dpp_shfl_parity PRIVATE strata_hip_runtime)
     add_test(NAME hip_dpp_shfl_parity COMMAND hip_dpp_shfl_parity)
     set_tests_properties(hip_dpp_shfl_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # upstream's RDNA decode GEMVs (rdna_mmvq.cu: Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S, the two-matrix launches, the Q8_0 WMMA
+    # verify GEMV) against a float64 host reference (bounded), and native_mmvq's generic kernels against the same reference
+    add_executable(rdna_mmvq_parity src/kernels/rdna_mmvq_parity.cpp)
+    target_include_directories(rdna_mmvq_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(rdna_mmvq_parity PRIVATE strata_kernels strata_quant ${_strata_gpu_runtime_target})
+    add_test(NAME rdna_mmvq_parity COMMAND rdna_mmvq_parity)
+    add_test(NAME rdna_mmvq_parity_native COMMAND rdna_mmvq_parity --native)
+    set_tests_properties(rdna_mmvq_parity PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=1")
+    set_tests_properties(rdna_mmvq_parity_native PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=0")
+    set_tests_properties(rdna_mmvq_parity rdna_mmvq_parity_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # upstream's RDNA hyper-connection read (rdna_gr.cu) against the default multi read (bounded): BF16 rows, the int8 rows with
+    # fp32 scales (STRATA_HC_REQ8 layout; the RDNA read's int8 activations make it lossy: 3e-2), and that with STRATA_GR_FUSED=1
+    add_executable(rdna_gr_parity src/kernels/rdna_gr_parity.cpp)
+    target_include_directories(rdna_gr_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(rdna_gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME rdna_gr_parity COMMAND rdna_gr_parity)
+    add_test(NAME rdna_gr_parity_q8 COMMAND rdna_gr_parity --q8 --tol 3e-2)
+    add_test(NAME rdna_gr_parity_q8_fused COMMAND rdna_gr_parity --q8 --tol 3e-2)
+    set_tests_properties(rdna_gr_parity rdna_gr_parity_q8 PROPERTIES ENVIRONMENT "STRATA_GR_RDNA=0")
+    set_tests_properties(rdna_gr_parity_q8_fused PROPERTIES ENVIRONMENT "STRATA_GR_RDNA=0;STRATA_GR_FUSED=1")
+    set_tests_properties(rdna_gr_parity rdna_gr_parity_q8 rdna_gr_parity_q8_fused PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
