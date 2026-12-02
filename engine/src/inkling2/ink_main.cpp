@@ -1308,6 +1308,14 @@ int main(int argc, char** argv) {
     }
 #endif
 
+#ifndef INKLING_ENABLE_CUDA
+    // #7150: the layer split (a pipeline of layer ranges over 2..4 cards) is read by the CUDA backend only. The other engines took the flag and ran as if it were not there
+    // (SYCL --gpus 2 prints backend=sycl-ep2 and the same numbers for --layer-split 18,6 and 12,12). Say so once, then go on exactly as before.
+    if (!cfg.bopts.layer_split.empty())
+        fprintf(stderr, "[inkling] --layer-split %s is ignored: only the CUDA engine splits the layers over several cards (with --gpus N the SYCL and HIP engines share the experts, --ep-split)\n",
+                cfg.bopts.layer_split.c_str());
+#endif
+
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);

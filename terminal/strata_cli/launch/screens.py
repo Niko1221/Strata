@@ -1340,7 +1340,9 @@ class DraftingScreen(Base):
 
     def explain(self) -> Text:
         if self.ctx.settings.family == "inkling-2-mini":
-            return Text("DFlash 2 is the one drafter of every Inkling-2-Mini build: a 1 GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
+            from strata_control import inkling_fit
+            size = f"{inkling_fit.DFLASH2_GB:.2f}".rstrip("0").rstrip(".")                # the file's real size (0.55 GB), not a rounded 1: LIVE-TEST-0171
+            return Text(f"DFlash 2 is the one drafter of every Inkling-2-Mini build: a {size} GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
         return Text("")
 
     def commit(self) -> None:
@@ -2081,6 +2083,12 @@ class SaveScreen(Base):
                 from strata_control import drafting
                 size += f" (packed to {float(p.get('disk_gb') or (drafting.PACK_BYTES + drafting.CONVERTED_BYTES) / 1e9):.1f} GB on disk)"
             out.append(f"{p['label'].removeprefix('the ')} {size}" if short else f"{p['label']}, {size}")
+        update = plan.get("engine_update")
+        if update:                                                      # the newer engine of this model's shape, fetched at the launch's Engine step
+            egb = float(update.get("gb") or 0)
+            esize = f"{egb:.2f} GB" if 0 < egb < 1 else f"{egb:.1f} GB" if egb else ""
+            out.append((f"engine update {update['version']}" + (f" {esize}" if esize else "")) if short else
+                       (f"the engine update {update['version']}" + (f", {esize}" if esize else "")))
         return out or ["nothing: everything is on this computer"]
 
     #: S6: what to do for each thing that cannot be downloaded while the computer is offline (plain words, one short line each)

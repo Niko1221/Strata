@@ -38,7 +38,8 @@ inline const std::vector<std::vector<int>>& iq3xxs_grid() {
     static std::vector<std::vector<int>> g;
     if (g.empty()) {
         const char* dir = std::getenv("STRATA_FORMAT_TABLES");
-        std::ifstream f(std::string(dir ? dir : "terminal/tools/format_tables") + "/iq3xxs_grid.txt");
+        const std::string path = std::string(dir ? dir : "terminal/tools/format_tables") + "/iq3xxs_grid.txt";
+        std::ifstream f(path);
         std::string ln;
         while (std::getline(f, ln)) {
             if (ln.empty() || ln[0] == '#') continue;
@@ -47,6 +48,12 @@ inline const std::vector<std::vector<int>>& iq3xxs_grid() {
             int v;
             while (ss >> v) r.push_back(v);
             g.push_back(r);
+        }
+        // a missing or short table used to come back empty and the probes then indexed it out of range (a segfault after seconds of work on a tree that holds only engine/, where
+        // terminal/tools/format_tables is not): say what is missing and stop
+        if (g.size() != 256) {
+            std::fprintf(stderr, "probe_blocks: %s has %zu rows, 256 expected; set STRATA_FORMAT_TABLES to terminal/tools/format_tables of the full source tree\n", path.c_str(), g.size());
+            std::exit(2);
         }
     }
     return g;

@@ -1270,6 +1270,7 @@ class Runner:
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
         said: list[str] = []
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
+                                  progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
         if exe is None:
             self.no_engine(said[-1] if said else shape_engine.WORDS["fetch_failed"].format(model=name, why="nothing was fetched"))
@@ -3176,7 +3177,23 @@ class Runner:
             text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
         if intel:
             text += " For the Intel card Strata builds the model's pack from your files itself, once; it takes a few minutes and downloads nothing."
-        return {"gb": gb, "parts": parts, "engine_missing": not engine and not here, "engine_usable": engine, "own_files": st.own_files, "text": text}
+        return {"gb": gb, "parts": parts, "engine_missing": not engine and not here, "engine_usable": engine, "own_files": st.own_files, "text": text,
+                "engine_update": self.engine_update_offer()}
+
+    def engine_update_offer(self) -> dict | None:
+        """A newer engine for this model's shape that the last check found (a local file, no network), with its size: the launch fetches it at its Engine step, so the Save screen lists
+        it beside the model (LIVE-TEST-0171: it listed the 20 GB model and not the 466 MB engine). None when there is none, or the model has no engine of its own."""
+        try:
+            shape = self.model_shape()
+            if not shape:
+                return None
+            from strata_control import engine_component as ec
+            row = (ec.cached_offers(Path(self.components_dir) if self.components_dir else None).get("shapes") or {}).get(shape)
+            if not row:
+                return None
+            return {"version": row["version"], "gb": round(float(row.get("bytes") or 0) / 1e9, 2), "installed": row.get("installed")}
+        except Exception:                                    # noqa: BLE001 - a line of information, never a reason to stop the plan
+            return None
 
     def picture_reader_gb(self) -> float:
         """The size of the picture reader this model fetches: Inkling-2-Mini's Vision.strata is 0.64 GB (the shown 0.9 GB is the Qwen projector's)."""
