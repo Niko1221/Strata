@@ -181,8 +181,9 @@ void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, i
     });
 }
 
+// (L32-SY-MLA: this is now mla_attn_orig; mla_attn itself is the dispatcher in ling32_sy_k_mla_fd.cpp)
 // absorbed attention over the latent cache (online softmax, 256 keys per step).  grid (N, H), block 256; smem (kv_lora + rope + 256) floats
-void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32_b, cudaStream_t s) {
+void mla_attn_orig(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32_b, cudaStream_t s) {
     constexpr int kAttBlk = 256;
     const int cache_f32 = cache_f32_b ? 1 : 0;
     const size_t smem = (static_cast<size_t>(kv_lora) + rope + kAttBlk + 40) * sizeof(float);
