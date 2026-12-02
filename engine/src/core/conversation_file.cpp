@@ -1174,10 +1174,41 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
 }
 } // namespace
 
-std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
+namespace {
+// STRATA_SESSION_CKPT_EVERY=N: keep a checkpoint at least every N tokens as well as the deepest one, so a later restore
+// can resume closer to its common prefix instead of only at the deepest point (the tail a request has to read again
+// is at most N instead of the whole suffix).  0 or unset keeps the deepest alone - the behaviour before the knob, byte
+// for byte.  The list stays small (8): each checkpoint carries the whole running state (~100 MB at 277K tokens), and
+// the save's RAM admission below counts every copy it keeps.
+std::vector<const ConversationCheckpoint*> session_checkpoints_spaced(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (!deepest) return {};
-    return {*deepest};
+    if (deepest == nullptr) return {};
+    const char* ev = std::getenv("STRATA_SESSION_CKPT_EVERY");
+    const int64_t every = ev != nullptr && *ev != '\0' ? std::strtol(ev, nullptr, 10) : 0;
+    if (every <= 0) return {deepest};
+    constexpr size_t kMax = 8;
+    bool any_pinned = false;
+    for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
+    std::vector<const ConversationCheckpoint*> keep{deepest};
+    for (const auto& c : chain) {
+        if ((any_pinned && !c.pinned) || &c == deepest) continue;
+        bool far = true;
+        for (const auto* q : keep)
+            if (std::llabs((int64_t) q->ids.size() - (int64_t) c.ids.size()) < every) { far = false; break; }
+        if (far) keep.push_back(&c);
+        if (keep.size() >= kMax) break;
+    }
+    std::sort(keep.begin(), keep.end(), [](const ConversationCheckpoint* a, const ConversationCheckpoint* b) {
+        return a->ids.size() < b->ids.size();
+    });
+    return keep;
+}
+} // namespace
+
+std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
+    std::vector<ConversationCheckpoint> out;
+    for (const ConversationCheckpoint* c : session_checkpoints_spaced(chain)) out.push_back(*c);
+    return out;
 }
 
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
@@ -1207,8 +1238,13 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
-    if (deepest) out.push_back(*deepest);
+    const std::vector<const ConversationCheckpoint*> keep = session_checkpoints_spaced(chain);
+    // the peak counts every checkpoint kept, not just the deepest: they are copies in the image, and a stale estimate
+    // here is how a save over-commits the host's RAM
+    uint64_t need = session_save_peak_bytes(deepest, live);
+    for (size_t i = 1; i < keep.size(); ++i) need = sat_add(need, sat_mul(2, keep[i]->bytes()));
+    if (admit && !admit(need, why)) return false;
+    for (const ConversationCheckpoint* c : keep) out.push_back(*c);
     return true;
 }
 
