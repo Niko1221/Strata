@@ -1730,8 +1730,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     }
     // 0.2.25 item 1: the engine is stopping (QUIT or the client closed): every slot's conversation that is not running goes to the conversation cache, so the first turn after the restart reads
     // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
+    // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).
     if (disk_on) {
-        for (int s = 0; s < P; ++s) {
+        const uint64_t w0 = conv_disk.written_bytes();
+        for (int s = 0; s < P && conv_disk.written_bytes() - w0 < conv_disk.cap(); ++s) {
             if (!reqs[s].active) park_current(reqs[s]);
         }
     }

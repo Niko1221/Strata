@@ -91,6 +91,7 @@ public:
         std::snprintf(name, sizeof name, "conv-%016llx.inc", static_cast<unsigned long long>(key));
         const fs::path final_path = fs::path(dir_) / name;
         const fs::path tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
+        make_room(need, final_path, tokens, pics);      // before the write: a file near the cap (a 128K conversation is about 2.4 GB) never needs the folder to hold the old files and the new one at once
         FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
         if (!f) { err = "cannot write " + tmp_path.string(); return false; }
         bool ok = write_header(f, tokens, pics, payload, payload_bytes);
@@ -105,6 +106,7 @@ public:
         e.path = final_path; e.tokens = tokens; e.pics = pics;
         e.bytes = static_cast<uint64_t>(fs::file_size(final_path, ec));
         e.stamp = ++clock_;
+        written_ += e.bytes;
         entries_.push_back(std::move(e));
         evict_to(cap_);
         return true;
@@ -209,6 +211,31 @@ private:
         return true;
     }
 
+    /// Frees room for a file of "need" bytes: the file of the same key is replaced (not counted), then files this conversation supersedes (their tokens are a strict prefix of it,
+    /// same pictures: the chat's earlier turns), then the least recently used.
+    void make_room(uint64_t need, const std::filesystem::path& final_path, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+        std::error_code ec;
+        auto total_without = [&]() { uint64_t t = 0; for (const auto& e : entries_) if (e.path != final_path) t += e.bytes; return t; };
+        while (total_without() + need > cap_) {
+            size_t victim = entries_.size();
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                const Entry& e = entries_[i];
+                if (e.path == final_path || e.tokens.size() >= tokens.size()) continue;
+                if (!std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin())) continue;
+                const int n = static_cast<int>(e.tokens.size());
+                if (pics_match(e.pics, n, pics) && pics_match(pics, n, e.pics)) { victim = i; break; }
+            }
+            if (victim == entries_.size()) {
+                for (size_t i = 0; i < entries_.size(); ++i)
+                    if (entries_[i].path != final_path && (victim == entries_.size() || entries_[i].stamp < entries_[victim].stamp)) victim = i;
+            }
+            if (victim == entries_.size()) break;
+            std::filesystem::remove(entries_[victim].path, ec);
+            entries_.erase(entries_.begin() + static_cast<long>(victim));
+            ++evicted_;
+        }
+    }
+
     void evict_to(uint64_t cap) {
         std::error_code ec;
         while (!entries_.empty() && total_bytes() > cap) {
@@ -222,10 +249,12 @@ private:
 
 public:
     size_t evicted() const { return evicted_; }
+    /// Bytes written by save() since the object was made (the serve loop's shutdown pass stops after one cap's worth).
+    uint64_t written_bytes() const { return written_; }
 
 private:
     std::string dir_, identity_;
-    uint64_t cap_ = 0, id_hash_ = 0, clock_ = 0;
+    uint64_t cap_ = 0, id_hash_ = 0, clock_ = 0, written_ = 0;
     size_t dropped_ = 0, evicted_ = 0;
     std::vector<Entry> entries_;
 };
