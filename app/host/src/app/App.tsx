@@ -6,7 +6,9 @@ import { hasReading } from '../lib/monitor-hardware';
 import { Component, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSurfaceFocus } from '../lib/focus';
 import { closeSettings, useLocation } from '../lib/router';
-import { bootOnce, bootstrap, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../lib/update-check';
+import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
 import { ShortcutsDialog } from './Shortcuts';
@@ -18,6 +20,8 @@ import { Brand } from '../components/Brand';
 import { ChatScreen } from '../screens/Chat';
 import { SubagentRow } from '../components/SubagentRow';
 import { api } from '../lib/client';
+import { appVersionLabel, formatWindowTitle } from '../lib/app-version';
+import { shownEngineVersion } from '../lib/engine-version';
 import { recordOf, useHelperRecords } from '../lib/helper-records';
 import type { SessionAgent } from '../lib/types';
 import { lazyScreen, useLoadedModule } from '../lib/lazy-screen';
@@ -35,6 +39,38 @@ function AppShell() {
     const rail = useStore((s) => s.rail);
     const ready = useStore((s) => s.ready);
     const setup = useStore((s) => s.setup);
+    const nativeVerKey = useNative(n => `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${n?.installed?.engine?.version ?? ''}`);
+    const [nativeAvail, nativeVer, nativeInstalledEngineVer] = nativeVerKey.split('|');
+    const engineVersion = shownEngineVersion(
+        nativeAvail === '1' || nativeVer || nativeInstalledEngineVer
+            ? { available: nativeAvail === '1', installed: { engine: { version: nativeInstalledEngineVer || null } } }
+            : null,
+        useStore((s) => s.engine?.engine.version),
+    );
+    const appVersion = appVersionLabel(setup?.app.version, nativeVer || null);
+    const windowTitle = formatWindowTitle(appVersion, engineVersion);
+    useEffect(() => {
+        document.title = windowTitle;
+        void api.post('/api/shell/title', { title: windowTitle }).catch(() => undefined);
+    }, [windowTitle]);
+    const autoUpdateCheck = useStore((s) => s.autoUpdateCheck);
+    const lastAutoUpdateCheckAt = useStore((s) => s.lastAutoUpdateCheckAt);
+    const connection = useStore((s) => s.connection);
+    const installedVersions = useInstalledVersions();
+    const didAutoUpdateCheck = useRef(false);
+    useEffect(() => {
+        if (!autoUpdateCheck || connection !== 'live' || didAutoUpdateCheck.current)
+            return;
+        if (Date.now() - lastAutoUpdateCheckAt < 24 * 60 * 60 * 1000)
+            return;
+        didAutoUpdateCheck.current = true;
+        const controller = new AbortController();
+        void fetchUpdateCheck(controller.signal).then((result) => {
+            publishUpdateCheck(result, installedVersions);
+            markAutoUpdateChecked(Date.now());
+        }).catch(() => undefined);
+        return () => controller.abort();
+    }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt, installedVersions]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
     const firstRunOpen = useStore((s) => s.setupOpen);
@@ -95,22 +131,34 @@ function AppShell() {
 function ConnectionBar() {
     const connection = useStore((s) => s.connection);
     const [retrying, setRetrying] = useState(false);
-    if (connection === 'live')
+    const [failedRetries, setFailedRetries] = useState(0);
+    const [connectingElapsed, setConnectingElapsed] = useState(false);
+    useEffect(() => { if (connection === 'live') setFailedRetries(0); }, [connection]);
+    useEffect(() => {
+        if (connection !== 'connecting') {
+            setConnectingElapsed(false);
+            return;
+        }
+        const timer = setTimeout(() => setConnectingElapsed(true), 1800);
+        return () => clearTimeout(timer);
+    }, [connection]);
+    if (connection === 'live' || (connection === 'connecting' && !connectingElapsed))
         return null;
     const offline = connection === 'offline';
     return (<div className="connbar" data-state={connection} role="status">
       <span className="connbar__dot"/>
       <span className="connbar__text">
         {tr(offline ? (<>
-            <strong>{tr("Live app updates are interrupted.")}</strong>{tr(" Your conversation and drafts are kept while it reconnects.")}</>) : (<>{tr("Connecting to the app and live updates…")}</>))}
+            <strong>{tr("Live app updates are interrupted.")}</strong>{tr(" Your conversation and drafts are kept while it reconnects.")}</>) : (<>{tr("Connecting to the local engine\u2026")}</>))}
       </span>
       {tr(offline ? (<Btn variant="secondary" size="sm" icon="refresh" disabled={retrying} onClick={() => {
                 setRetrying(true);
-                void bootstrap().finally(() => setRetrying(false));
+                void bootstrap().finally(() => { setRetrying(false); setFailedRetries(n => failedRetriesAfter(n, getState().connection)); });
             }}>
           {tr(retrying ? 'Retrying…' : 'Retry')}
         </Btn>) : null)}
-      {tr(offline ? <details className="connection-details"><summary>{tr("Connection details")}</summary><p className="xs">{tr("App host: ")}{tr(window.location.origin)}{tr(". Retained readings may be stale. This connection carries app data and live updates.")}</p></details> : null)}
+      {tr(offline && hostSeemsStopped(failedRetries) ? <p className="connbar__stopped" role="alert">{tr("Strata’s background part has stopped. Close Strata and open it again.")}</p> : null)}
+      {tr(offline ? <details className="connection-details"><summary>{tr("Connection details")}</summary><p className="xs">{tr("App host: ")}{tr(window.location.origin)}{tr(". Retained readings may be stale. Start the configured engine host, then retry.")}</p></details> : null)}
     </div>);
 }
 /**

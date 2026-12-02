@@ -7,11 +7,11 @@ name: Metal build
 on:
   pull_request:
     paths:
-      - 'src/**'
-      - 'include/**'
-      - 'metal/**'
-      - 'third_party/**'
-      - 'CMakeLists.txt'
+      - 'engine/src/**'
+      - 'engine/include/**'
+      - 'engine/metal/**'
+      - 'engine/third_party/**'
+      - 'engine/CMakeLists.txt'
       - '.github/workflows/metal-build.yml'
   workflow_dispatch:
 
@@ -40,7 +40,7 @@ jobs:
           unzip -q metal-cpp.zip -d _mcpp
       - name: Configure
         run: |
-          cmake -S metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_NATIVE=OFF \
             -DCMAKE_C_FLAGS=-mcpu=apple-m1 -DCMAKE_CXX_FLAGS=-mcpu=apple-m1 -DCMAKE_OBJCXX_FLAGS=-mcpu=apple-m1 \
             -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp"

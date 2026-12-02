@@ -4,8 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from terminal.strata_control.backend_contracts import BackendCapabilities
-from terminal.strata_control.bundle_identity import VerifiedBundle, compute_file_sha256
+from strata_control.backend_contracts import BackendCapabilities
+from strata_control.bundle_identity import VerifiedBundle, compute_file_sha256
 
 
 @dataclass(frozen=True)

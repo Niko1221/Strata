@@ -45,8 +45,13 @@ export function plainUpdateError(error, subject = 'engine', retry = undefined) {
     message = 'An update is already running.';
     next = `Wait a moment, then press ${button} in Settings.`;
   } else if (code === 'engine_serving' || exit === 7 || /is serving/i.test(raw)) {
-    message = 'A model is running, so nothing was changed.';
-    next = `Unload the model in Models, then press ${button} in Settings.`;
+    if (retry) {
+      message = 'A model is running, so nothing was changed.';
+      next = `Unload the model in Models, then press ${button} in Settings.`;
+    } else {
+      message = 'A model is running.';
+      next = 'Unload it in Models first, then try again.';
+    }
   } else if (/test start|did not start correctly|did not answer a one-token|did not become ready/i.test(raw)) {
     message = `The new ${subject} didn't start correctly, so nothing was changed. ${keep}`;
   } else if (looksOffline(error) || looksOffline(raw)) {

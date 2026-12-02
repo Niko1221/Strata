@@ -342,6 +342,7 @@
      "all",
      "--mtp-hnorm",
      "stream",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -367,6 +368,7 @@
       }
      ]
     },
+    "effort_position": "end",
     "aliases": [
      "iq3_s"
     ],
@@ -393,6 +395,7 @@
      "--kv",
      "int8",
      "--mmap-experts",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -493,6 +496,7 @@
      "all",
      "--mtp-hnorm",
      "stream",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -519,6 +523,7 @@
       }
      ]
     },
+    "effort_position": "end",
     "aliases": [
      "iq3_s"
     ],
@@ -545,6 +550,7 @@
      "--kv",
      "int8",
      "--mmap-experts",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",

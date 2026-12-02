@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {host} from './helpers/reference-host.mjs';
 const options={preloads:['./tests/fixtures/state-persistence-fault.mjs']};
-async function put(h,body){const r=await fetch(h.base+'/api/agent/tools',{method:'PUT',headers:{origin:h.base,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
+async function put(h,body){const r=await fetch(h.base+'/api/agent/tools',{method:'PUT',headers:{...h.headers,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
 for(const mode of ['statePublish','partialWrite'])test(`Tools ${mode} failure retains the complete committed file and key state across restart`,async t=>{
  const home=await mkdtemp(join(tmpdir(),'strata-publish-state-'));let h=await host(home,options);
  t.after(async()=>{await h.stop();await rm(home,{recursive:true,force:true});});

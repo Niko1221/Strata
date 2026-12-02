@@ -1,7 +1,8 @@
 """The engines installed on this computer: list them, switch to any of them, delete one. Local only: nothing here downloads.
 
-One truth for the app (Settings > Engine) and the Terminal (`strata components engines | use | remove | rollback`). Updates keep every older
-engine (strata_control/updater.py), so a person can go back to an older engine to test something and return to the newest later.
+One truth for the app (Settings > Engine) and the Terminal (`strata components engines | use | remove | rollback`). Updates keep the active
+engine and one previous version (`strata_control/updater.py`) and automatically prune older ones, so a person can switch back to the previous
+engine in Settings > Engine and return to the newest later.
 
 Two families, two mechanisms, one list:
 

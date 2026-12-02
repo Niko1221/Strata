@@ -8,8 +8,8 @@ import shutil
 import sys
 from typing import Any
 
-from terminal.strata_control.bundle_identity import VerifiedBundle
-from terminal.strata_control.backend_contracts import BackendCapabilities
+from strata_control.bundle_identity import VerifiedBundle
+from strata_control.backend_contracts import BackendCapabilities
 
 
 @dataclass(frozen=True)

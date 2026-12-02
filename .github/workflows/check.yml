@@ -11,51 +11,51 @@ on:
       - .github/workflows/check.yml
       - tools/check
       - requirements*.txt
-      - CMakeLists.txt
-      - CMakePresets.json
-      - cmake/**
-      - src/**
-      - include/**
-      - bench/micro/**
-      - third_party/**
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/bench/micro/**
+      - engine/third_party/**
       - tests/**
-      - serve/**
-      - strata.py
-      - setup.py
-      - strata_cli/**
-      - strata_control/**
-      - tools/**
-      - packaging/**
-      - docker/**
-      - apps/host/**
-      - apps/desktop/**
-      - metal/**
-      - sycl/**
+      - terminal/serve/**
+      - terminal/strata.py
+      - terminal/setup.py
+      - terminal/strata_cli/**
+      - terminal/strata_control/**
+      - terminal/tools/**
+      - tools/packaging/**
+      - tools/docker/**
+      - app/host/**
+      - app/desktop/**
+      - engine/metal/**
+      - engine/sycl/**
   pull_request:
     paths:
       - .github/workflows/check.yml
       - tools/check
       - requirements*.txt
-      - CMakeLists.txt
-      - CMakePresets.json
-      - cmake/**
-      - src/**
-      - include/**
-      - bench/micro/**
-      - third_party/**
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/bench/micro/**
+      - engine/third_party/**
       - tests/**
-      - serve/**
-      - strata.py
-      - setup.py
-      - strata_cli/**
-      - strata_control/**
-      - tools/**
-      - packaging/**
-      - docker/**
-      - apps/host/**
-      - apps/desktop/**
-      - metal/**
-      - sycl/**
+      - terminal/serve/**
+      - terminal/strata.py
+      - terminal/setup.py
+      - terminal/strata_cli/**
+      - terminal/strata_control/**
+      - terminal/tools/**
+      - tools/packaging/**
+      - tools/docker/**
+      - app/host/**
+      - app/desktop/**
+      - engine/metal/**
+      - engine/sycl/**
   workflow_dispatch:
 
 permissions:
@@ -79,9 +79,9 @@ jobs:
         with:
           node-version: '24.22.3'
           cache: npm
-          cache-dependency-path: apps/host/package-lock.json
+          cache-dependency-path: app/host/package-lock.json
       - name: Host packages
-        working-directory: apps/host
+        working-directory: app/host
         run: npm ci --no-audit --no-fund
       - name: Extract the immutable qualified Harness component
         shell: pwsh
@@ -99,7 +99,7 @@ jobs:
           "STRATA_HARNESS_DIR=$harness" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           'STRATA_NO_ACQUIRE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Real Harness regressions (no model weights or service keys)
-        working-directory: apps/host
+        working-directory: app/host
         run: node --test --test-concurrency=2 tests/agent-context.test.mjs tests/agent-tools.test.mjs tests/agent-turn-guard.test.mjs tests/harness-environment.test.mjs tests/workflow-safety-harness.test.mjs
 
   linux:
@@ -124,14 +124,14 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: terminal/requirements*.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
           cache: npm
-          cache-dependency-path: apps/host/package-lock.json
+          cache-dependency-path: app/host/package-lock.json
       - name: Python packages
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
         run: python tools/check --strict --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
       - name: Logs
@@ -166,14 +166,14 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: terminal/requirements*.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
           cache: npm
-          cache-dependency-path: apps/host/package-lock.json
+          cache-dependency-path: app/host/package-lock.json
       - name: Python packages
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-build.txt
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       # Diagnostic, not a check: what a Windows PowerShell 5.1 child returns when its parent runs under PowerShell 7 (a user who starts
       # the app or `strata` from a PowerShell 7 window). The tests drop PowerShell 7's PSModulePath entries; the product does not yet.
       - name: PowerShell 7 parent (diagnostic)
@@ -187,10 +187,10 @@ jobs:
           "--- powershell.exe Get-CimInstance | Select-Object (as hardware.mjs)"
           powershell.exe -NoProfile -NonInteractive -Command "Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID | ConvertTo-Json -Compress"
           "exit $LASTEXITCODE"
-          "--- the host's hardware probe (apps/host/server/hardware.mjs detect)"
-          node -e "import('./apps/host/server/hardware.mjs').then(m => m.detect({ force: true })).then(h => console.log(JSON.stringify({ cpu: h.cpu, gpus: h.gpus })), e => console.log('ERROR', e && e.stack))"
+          "--- the host's hardware probe (app/host/server/hardware.mjs detect)"
+          node -e "import('./app/host/server/hardware.mjs').then(m => m.detect({ force: true })).then(h => console.log(JSON.stringify({ cpu: h.cpu, gpus: h.gpus })), e => console.log('ERROR', e && e.stack))"
           "--- setup.py cpu_info (powershell Get-CimInstance Win32_Processor)"
-          python -c "import setup; print(repr(setup.cpu_info()))"
+          python -c "import sys; sys.path.insert(0, 'terminal'); import setup; print(repr(setup.cpu_info()))"
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat); bash is Git for Windows' (the tester-README tests need it)
       - name: Dedicated H drive for Windows process-guard fixtures
         if: ${{ matrix.only == 'py-tools' }}
@@ -240,14 +240,14 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: terminal/requirements*.txt
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
           cache: npm
-          cache-dependency-path: apps/host/package-lock.json
+          cache-dependency-path: app/host/package-lock.json
       - name: Python packages
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check
         run: python tools/check --strict --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
       - name: Logs

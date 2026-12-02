@@ -40,8 +40,8 @@ test('#6469 desktop packaged mode enables --prompt-cache-spread by default for F
 
   const gyroPath = join(installDir, 'strata-gyro_s.json');
   const hy4Path = join(installDir, 'strata-hy4.json');
-  writeFileSync(gyroPath, JSON.stringify({ exe: 'component:strata-engine', tokenizer: 't', args: ['--kv', 'int8', '--prompt-cache', '6'] }));
-  writeFileSync(hy4Path, JSON.stringify({ exe: 'component:strata-hy4', arch: 'hy4flash', tokenizer: 't', args: ['--kv', 'int8'] }));
+  writeFileSync(gyroPath, JSON.stringify({ exe: 'component:strata-engine', arch: 'qwen4exp', tokenizer: 't', args: ['--kv', 'int8', '--prompt-cache', '6'] }));
+  writeFileSync(hy4Path, JSON.stringify({ exe: 'component:strata-hy4', arch: 'hy4flash', tokenizer: 't', args: [] }));
 
   const launchedConfigs = [];
   const spawnFakeMcp = () => {

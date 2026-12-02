@@ -383,13 +383,21 @@ class InstalledFiles(unittest.TestCase):
 
 class NoDsparkFetch(unittest.TestCase):
     def test_the_dspark_downloads_are_gone_from_setup(self):
-        for name in ("inkling_fetch_drafter", "inkling_find_local_dspark", "inkling_engine_reads_mtp"):
+        for name in ("inkling_fetch_drafter", "inkling_engine_reads_mtp"):
             self.assertFalse(hasattr(setup, name), name)
         src = Path(setup.__file__).read_text(encoding="utf-8")
         body = src[src.index("def install_inkling2("):src.index("def preview_family(")]
         for word in ("MTP_FILE", "DSPARK_GGUF_FILE", "dspark_path", "--dspark", "inkling_fetch_drafter"):
             self.assertNotIn(word, body, word)
         self.assertIn("inkling_fetch_dflash2(", body)
+
+    def test_existing_local_dspark_is_discovered_without_fetching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            drafter = folder / "dspark-local.gguf"
+            drafter.write_bytes(b"existing local model")
+            with mock.patch.object(setup, "download", side_effect=AssertionError("network fetch")):
+                self.assertEqual(setup.inkling_find_local_dspark(folder), drafter)
 
     def test_nothing_offered_lists_a_dspark_file(self):
         for b in OFFERED:

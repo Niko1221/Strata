@@ -50,7 +50,7 @@ def arguments(cfg: dict) -> list[str]:
     options use scalar settings; hand edits and user_args keep their authority.
     Mutate the effective fields only after all validation, for normal writers.
     """
-    from terminal.strata_control import user_args
+    from strata_control import user_args
     unsupported = ("cache_type_k", "cache_type_v", "q36_memory", "q36_run", "spin8_mode", "spin8_native_config",
                    "spin8_native_sha256", "layer_split", "replicas", "split_fallback", "slot_save_path", "gpu_layers",
                    "refusal_direction_removal", "ds_experts")
@@ -91,8 +91,8 @@ def arguments(cfg: dict) -> list[str]:
     return [part for pair in values.items() for part in pair]
 
 def register(path: str, *, directory: Path | None = None, context: int | None = None, kv: str | None = None, language: str | None = None) -> dict:
-    from terminal.strata_control import models
-    from terminal.strata_cli.launch.runner import write_private
+    from strata_control import models
+    from strata_cli.launch.runner import write_private
     plan = models.plan_import(path)
     if plan.get("issues") or (plan.get("candidate_selection") or {}).get("family") != ARCH:
         raise ValueError("not a plausible dense native model: " + "; ".join(plan.get("issues") or ["unsupported family"]))

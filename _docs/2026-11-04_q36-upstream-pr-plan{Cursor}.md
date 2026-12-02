@@ -13,7 +13,7 @@
 
 Yes: offer small, reviewable pull requests against Niko1221/Strata rather than a single megadiff from the Hakua fork.
 
-Reasons consistent with [CONTRIBUTING.md](../CONTRIBUTING.md):
+Reasons consistent with [CONTRIBUTING.md](../.github/CONTRIBUTING.md):
 
 1. One problem per pull request; area-prefixed titles (`[Engine]`, `[Docs]`, …).
 2. Issues #5021–#5023 already state the problems; a focused patch that answers an open issue is easier to review than an unsolicited fork dump.

@@ -76,7 +76,7 @@ def find(dest: Path) -> Path | None:
 
 def cards_words(archs) -> str:
     """The cards a package holds code for, in the words of the box they came in ("RX 9070 and R9700 (gfx1200/1201)")."""
-    from terminal.strata_control import engine_component as ec
+    from strata_control import engine_component as ec
     archs = sorted(str(a) for a in archs or () if str(a).startswith("gfx"))
     names = {"gfx1200": "RX 9060", "gfx1201": "RX 9070 and R9700"}
     named = [names[a] for a in archs if a in names]
@@ -93,7 +93,7 @@ def card_unknown_line(archs) -> str:
 
 def card_mismatch_line(archs, here) -> str:
     """The one plain line when an AMD package has no code for the card(s) this PC has."""
-    from terminal.strata_control import engine_component as ec
+    from strata_control import engine_component as ec
     have = " and ".join(sorted({ec.hip_family(a) for a in here}))
     return (f"This DeepSeek engine runs on {cards_words(archs)}; this computer has an AMD {have} card ({', '.join(sorted(set(here)))}), "
             "which this release holds no DeepSeek engine code for, so DeepSeek cannot start on it yet.")
@@ -104,7 +104,7 @@ def package_archs(exe: str | os.PathLike) -> tuple[str, ...]:
     program (a package made by hand). Empty when the package names none (a build of the person's own)."""
     folder = Path(exe).parent
     try:
-        from terminal.strata_control import engine_component as ec
+        from strata_control import engine_component as ec
         if (folder / ec.MANIFEST).is_file():
             found = tuple(a for a in ec.read_manifest(folder).hip_archs if str(a).startswith("gfx"))
             if found:
@@ -122,7 +122,7 @@ def package_archs(exe: str | os.PathLike) -> tuple[str, ...]:
 def card_problem(archs, here) -> str | None:
     """The plain line when `archs` (the package's) is known, `here` (this PC's cards) is known and no card of this PC is among the package's
     code; None when it fits, or when either side is unknown (an empty list is never a refusal: the caller says the card is unknown)."""
-    from terminal.strata_control import feed as feedmod
+    from strata_control import feed as feedmod
     if not archs or not here or feedmod.gfx_covers(archs, list(here)):
         return None
     return card_mismatch_line(archs, here)
@@ -139,7 +139,7 @@ def lib_dirs(exe: str | os.PathLike) -> list[str]:
     BUILD.json names.  A Windows HIP package keeps the ROCm DLLs (hipBLAS / rocBLAS and their imports) in ``rocm/bin``, which is also
     where rocBLAS's kernel folders and ``../.kpack`` are laid out from (strata_control/engine_component.py package_lib_dirs).  A CUDA
     package keeps everything beside the program, so this is its folder alone."""
-    from terminal.strata_control import engine_component as ec
+    from strata_control import engine_component as ec
     try:
         return ec.package_lib_dirs(Path(exe).parent)
     except OSError:
@@ -166,7 +166,7 @@ def pending(dest: Path) -> list[Path]:
 
 def _remove_older(dest: Path, keep: str) -> None:
     """Remove the other package folders in `dest`, except any a running engine uses: removing those would take the files from under a loaded model."""
-    from terminal.strata_control import dsv41_paths
+    from strata_control import dsv41_paths
     for old in Path(dest).iterdir():
         if old.is_dir() and old.name != keep and not dsv41_paths.in_use(old):
             shutil.rmtree(old, ignore_errors=True)
@@ -176,8 +176,8 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
     """Install a DeepSeek engine package the person downloaded from the release page (a .tar.gz / .zip, or the unpacked folder) into `dest`.
     Checked before anything is installed: it is a DeepSeek engine package for this system, its manifest is signed by a key Strata trusts, and every
     file matches the hash in the manifest.  Returns the new strata-dsv41, or None with a plain line through `emit`."""
-    from terminal.strata_control import engine_component as ec, signing, updater
-    from terminal.strata_control.targets import host_platform
+    from strata_control import engine_component as ec, signing, updater
+    from strata_control.targets import host_platform
 
     src, dest = Path(package).expanduser(), Path(dest)
     if not src.exists():
@@ -212,7 +212,7 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
             emit(f"{src.name} is for {component.platform}, and this computer is {host_platform()}. Download the one for your system.")
             return None
         if component.backend == "hip":                          # a package for other cards than this PC's can only fail at its first kernel
-            from terminal.strata_control import updater as _updater
+            from strata_control import updater as _updater
             here = _updater.detect_hardware().get("gfx") or []
             problem = card_problem(tuple(a for a in component.archs if str(a).startswith("gfx")), here)
             if problem:
@@ -250,7 +250,7 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
 def install(dest: Path, source: str, *, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None) -> Path | None:
     """Fetch the DeepSeek engine package for this PC from the signed feed at `source` (a URL or a folder) into `dest`.
     Returns the new strata-dsv41, or None with a plain line through `emit` when there is none (not in the feed, nothing for this PC)."""
-    from terminal.strata_control import feed as feedmod, signing, updater
+    from strata_control import feed as feedmod, signing, updater
 
     dest = Path(dest)
     work = dest.parent / (DIR + ".work")
@@ -300,7 +300,7 @@ def source_reachable(source: str, timeout: float = 10.0) -> bool:
     import urllib.error
     import urllib.parse
     import urllib.request
-    from terminal.strata_control import transfer
+    from strata_control import transfer
     kind = transfer.kind_of(source)
     if kind in ("path", "file"):
         try:
@@ -341,7 +341,7 @@ def upgrade(dest: Path, source: str, *, installed: Path | None = None, hardware:
     packages are kept).  Returns the new strata-dsv41, or None: nothing newer, the feed cannot be read (silent: a launch never waits on the
     network), or the newer one could not be installed (one plain line, the installed engine keeps running).  Versions compare numerically
     (0.1.49 < 0.1.49.1). Older packages stay installed until the person deletes them (Settings > Engine).  The caller does not call this for a --dsv41-package or a STRATA_DSV41_EXE."""
-    from terminal.strata_control import feed as feedmod, signing, transfer, updater
+    from strata_control import feed as feedmod, signing, transfer, updater
 
     dest = Path(dest)
     current = installed or find(dest)

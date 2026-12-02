@@ -1,3 +1,4 @@
+import { useImeKeys } from '../lib/ime-keys';
 import { useEffect, useRef, useState } from 'react';
 import { setSettingsSection } from '../lib/store';
 import { api } from '../lib/client';
@@ -9,6 +10,7 @@ import { Btn, Dialog, ErrorNotice } from './ui';
 interface Availability {available:boolean;destination:string;reason:string|null}
 /** Opening the dialog reads capability only; the query starts empty and never comes from chat. */
 export function WebSearchDialog({open,sessionId,onClose,onUse}:{open:boolean;sessionId:string|null;onClose:()=>void;onUse:(result:WebSearchResult)=>void}) {
+    const ime = useImeKeys();
   const [query,setQuery]=useState(''),[capability,setCapability]=useState<Availability|null>(null);
   const [result,setResult]=useState<WebSearchResult|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   const controller=useRef<AbortController|null>(null),generation=useRef(0);
@@ -35,7 +37,7 @@ export function WebSearchDialog({open,sessionId,onClose,onUse}:{open:boolean;ses
     {result?.sources.length?<Btn variant="primary" onClick={()=>{if(Date.now()>=result.expiresAt){setError('Search references expired or belong to another chat. Search again.');return;}onUse(result);close();}}>{tr('Use results in question')}</Btn>:null}
   </>}><div className="form-stack">
     <p className="small muted">{tr('Only the query you enter is sent to the selected search provider. Your conversation and private memory are not used to make the query.')}</p>
-    <label className="input-field"><span>{tr('Search query')}</span><input className="st-input" value={query} maxLength={400} disabled={busy} onChange={e=>{setQuery(e.target.value);setResult(null);}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void search();}}}/></label>
+    <label className="input-field"><span>{tr('Search query')}</span><input className="st-input" value={query} maxLength={400} disabled={busy} onChange={e=>{setQuery(e.target.value);setResult(null);}} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if(e.key==='Enter'){e.preventDefault();void search();}}}/></label>
     <p className="xs muted">{tr('Destination')}: {capability?.destination??'DuckDuckGo / Bing'}</p>
     {capability&&!capability.available?<><p role="status">{tr(capability.reason??'Web search is disabled. Enable it in Settings → Tools.')}</p><Btn onClick={()=>{close();setSettingsSection('Tools');navigate('settings');}}>{tr('Open tool settings')}</Btn></>:null}
     {error?<ErrorNotice message={tr(error)}/>:null}

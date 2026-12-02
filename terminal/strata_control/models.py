@@ -25,7 +25,7 @@ from typing import Any
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight
+from strata_control import gguf_preflight, hy4_flash
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -40,6 +40,7 @@ SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
 STRATA_MAGIC = b"STRATA\x00\x01"
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
 SUPPORTED_ARCHITECTURES = INKLING_ARCHS | frozenset({
+    "hy_v4_flash",
     "qwen4exp", "qwen35", "qwen2", "qwen", "deepseek2", "deepseek", "dsv41", "deepseek41", "qwen35moe"
 })
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
@@ -168,7 +169,7 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = str(cfg.get("max_context")) if cfg.get("arch") == "qwen38_dense" else _arg(cfg["args"], "--max-context")
+    context = str(cfg.get("max_context")) if cfg.get("arch") == "qwen38_dense" else _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--max-context")
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
@@ -646,6 +647,21 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
     return {"config": str(cfg) if cfg else None, **{k: (str(v) if v else None) for k, v in beside.items()}}
 
 
+#: the one sentence for a Hy4-Flash GGUF on a computer where the Hy4 GGUF engine does not exist (it is in the NVIDIA CUDA engines only)
+HY4_GGUF_NEEDS_NVIDIA = "Hy4-Flash GGUF needs an NVIDIA GPU in this release"
+
+
+def hy4_gguf_runs_here() -> bool:
+    """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
+    family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
+    computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
+    from strata_control import engine_component as ec
+    try:
+        return ec.detect_backend()[0] == "cuda"
+    except Exception:                                    # noqa: BLE001 - a probe that fails means "not known to be NVIDIA"
+        return False
+
+
 ISSUE_WORDS = {
     "not_on_this_mac": "Unsloth's UD-IQ1_M set doesn't run on a Mac yet; the UD-IQ1_S, 2.00 and 2.25 sets do",
     "not_on_this_spark": "Unsloth's 1-bit DeepSeek sets were not tested on a DGX Spark yet; the 2.00 and 2.25 sets were",
@@ -655,6 +671,8 @@ ISSUE_WORDS = {
     "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
+    "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
+    "hy4_flash_gguf_needs_cuda13": hy4_flash.NO_GGUF_CUDA12,
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -817,6 +835,8 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
                     continue
+                if low.startswith(("dspark", "imatrix")):
+                    continue                          # companion data, never a primary model
                 if DRAFT_LAYER.fullmatch(low):
                     continue                          # Strata's own draft layer (mtp-q2_0.gguf) is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
@@ -1128,6 +1148,8 @@ def plan_import(raw_path: str) -> dict:
                                  if c.name.lower().startswith("mmproj") and c.name.lower().endswith(".gguf")][:8]
         except OSError:
             pass
+        if path.name.lower().startswith(("dspark", "imatrix")):
+            raise ProfileError("this is a model companion file; choose the primary model GGUF", 5)
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
@@ -1258,7 +1280,31 @@ def plan_import(raw_path: str) -> dict:
         else:
             label = "Qwen3.8-27B" if (candidate or {}).get("geometry") != "q38-9b" else "Qwen3.5/3.8 dense 9B"
             messages.append(f"Plausible {label} native model. Native tensor admission and answer quality remain unverified. Original weights stay in place; MTP is off.")
-    if candidate is None and metadata is not None and not issues:
+    if metadata is not None and metadata["architecture"] == "hy_v4_flash":
+        candidate = None
+        if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
+            candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": ["Q4_K", "Q6_K", "Q8_0", "BF16"]}
+        # An ADDITIONAL build, not a relaxation: which expert quantizations are accepted is a claim about
+        # which engine implements them, and the IQ2 experts are implemented by the Metal engine only. Naming
+        # IQ2_XXS positively keeps this from widening the Q4_K-family case, which a bare subset test would.
+        elif (sys.platform == "darwin" and observed_experts
+              and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts):
+            candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
+        if candidate is not None and not hy4_gguf_runs_here():
+            # The Hy4 GGUF engine is in the NVIDIA builds only: no candidate the installer would refuse, one plain reason instead.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_nvidia")
+            messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+        elif candidate is not None and hy4_flash.cuda12_without_gguf():
+            # An NVIDIA computer whose installed engine is the cuda12 package: that engine is built without the Hy4 GGUF engine, the CUDA 13 one has it.
+            candidate = None
+            issues.append("hy4_flash_gguf_needs_cuda13")
+            messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
+        elif candidate is not None:
+            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
+            candidate["launch_only"] = True
+            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
+    if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
     if candidate is None and not dense:
         candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
@@ -1322,7 +1368,7 @@ def plan_import(raw_path: str) -> dict:
         )
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None:
         expected = set(candidate["expected_expert_types"])

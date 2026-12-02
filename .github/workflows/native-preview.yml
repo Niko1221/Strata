@@ -3,39 +3,39 @@ name: Native preview CPU checks
 on:
   push:
     paths:
-      - 'spin8/**'
-      - 'tqcodec/**'
-      - 'src/core/spin8*'
-      - 'src/core/native_cache*'
-      - 'src/core/layer.cpp'
-      - 'tests/core/**'
-      - 'src/program/generate.cpp'
-      - 'include/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - 'data/spin8/**'
-      - 'packaging/native_preview.py'
-      - 'packaging/binary_deps.py'
-      - 'tests/terminal/test_native_preview.py'
+      - 'engine/q38/src/spin8/**'
+      - 'engine/q38/src/tqcodec/**'
+      - 'engine/src/core/spin8*'
+      - 'engine/src/core/native_cache*'
+      - 'engine/src/core/layer.cpp'
+      - 'engine/tests/core/**'
+      - 'engine/src/program/generate.cpp'
+      - 'engine/include/**'
+      - 'engine/cmake/**'
+      - 'engine/CMakeLists.txt'
+      - 'terminal/data/spin8/**'
+      - 'tools/packaging/native_preview.py'
+      - 'tools/packaging/binary_deps.py'
+      - 'terminal/tests/test_native_preview.py'
       - 'docs/research/triality-poc/**'
       - 'tools/*spin8*'
       - '.github/workflows/native-preview.yml'
   pull_request:
     paths:
-      - 'spin8/**'
-      - 'tqcodec/**'
-      - 'src/core/spin8*'
-      - 'src/core/native_cache*'
-      - 'src/core/layer.cpp'
-      - 'tests/core/**'
-      - 'src/program/generate.cpp'
-      - 'include/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - 'data/spin8/**'
-      - 'packaging/native_preview.py'
-      - 'packaging/binary_deps.py'
-      - 'tests/terminal/test_native_preview.py'
+      - 'engine/q38/src/spin8/**'
+      - 'engine/q38/src/tqcodec/**'
+      - 'engine/src/core/spin8*'
+      - 'engine/src/core/native_cache*'
+      - 'engine/src/core/layer.cpp'
+      - 'engine/tests/core/**'
+      - 'engine/src/program/generate.cpp'
+      - 'engine/include/**'
+      - 'engine/cmake/**'
+      - 'engine/CMakeLists.txt'
+      - 'terminal/data/spin8/**'
+      - 'tools/packaging/native_preview.py'
+      - 'tools/packaging/binary_deps.py'
+      - 'terminal/tests/test_native_preview.py'
       - 'docs/research/triality-poc/**'
       - 'tools/*spin8*'
       - '.github/workflows/native-preview.yml'
@@ -61,7 +61,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Packaging boundary tests (no runtime downloads)
-        run: python -B -m unittest discover -s tests/terminal -p test_native_preview.py
+        run: python -B -m unittest discover -s terminal/tests -p test_native_preview.py
       - name: PoC numerical aggregation reproduction
         run: python -B docs/research/triality-poc/reproduce.py
       - name: Prepare Linux glibc math compatibility header
@@ -82,7 +82,7 @@ jobs:
           if [ "${RUNNER_OS}" = "Linux" ]; then
             EXTRA_FLAGS+=("-DCMAKE_CXX_FLAGS=-include ${RUNNER_TEMP}/glibc_math_compat.h")
           fi
-          cmake -S spin8 -B build-preview-spin8 -DSPIN8_ENABLE_CUDA=OFF -DSPIN8_BUILD_TESTS=ON "${EXTRA_FLAGS[@]}"
+          cmake -S engine/q38/src/spin8 -B build-preview-spin8 -DSPIN8_ENABLE_CUDA=OFF -DSPIN8_BUILD_TESTS=ON "${EXTRA_FLAGS[@]}"
       - name: Build CPU Spin8
         run: cmake --build build-preview-spin8 --config Release --parallel 2
       - name: Test CPU Spin8
@@ -94,7 +94,7 @@ jobs:
           if [ "${RUNNER_OS}" = "Linux" ]; then
             EXTRA_FLAGS+=("-DCMAKE_CXX_FLAGS=-include ${RUNNER_TEMP}/glibc_math_compat.h")
           fi
-          cmake -S tqcodec -B build-preview-tqcodec -DBUILD_TESTING=ON -DTQCODEC_DIALECTS=ON -DTQCODEC_DIALECTS_CUDA=OFF -DTQCODEC_SPIN8_TESTS=ON "${EXTRA_FLAGS[@]}"
+          cmake -S engine/q38/src/tqcodec -B build-preview-tqcodec -DBUILD_TESTING=ON -DTQCODEC_DIALECTS=ON -DTQCODEC_DIALECTS_CUDA=OFF -DTQCODEC_SPIN8_TESTS=ON "${EXTRA_FLAGS[@]}"
       - name: Build CPU codecs
         run: cmake --build build-preview-tqcodec --config Release --parallel 2
       - name: Test CPU codecs

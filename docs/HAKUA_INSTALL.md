@@ -1,8 +1,8 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.8.15
+## Hakua 0.9.0
 
-Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.8.15/Strata-0.8.15-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.8.15/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.8.15/Strata-0.8.15-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
+Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.9.0/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
 
 ### Connect to Inkling2-OS
 
@@ -10,15 +10,15 @@ Register the idle loopback bridge in Inkling2-OS 1.5.2. In Strata, create a cust
 
 ### Inkling 2 Mini CHiPS
 
-Download the [Hakua 0.8.12 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.8.12/strata-inkling-0.8.12-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64. It contains CUDA code for the RTX 3080 and RTX 5060 Ti. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.8.12-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. Approximately 546 MiB of space is needed for the extracted component. The archive has SHA-256 integrity checks and is unsigned.
+Download the [Hakua 0.9.0 Inkling CUDA companion](https://github.com/zapabob/Strata/releases/download/v0.9.0/strata-inkling-0.9.0-windows-x86_64-cuda-cuda13.tar.gz) for Windows x64. It contains CUDA code for the RTX 3080 and RTX 5060 Ti. The archive holds the manifest and executables at its root. After verifying the archive hash, extract it into a new versioned folder under the Inkling shape's engine directory. The default is %LOCALAPPDATA%\Strata\components\shapes\inkling2\engine\0.9.0-windows-x86_64-cuda-cuda13. If you have set STRATA_COMPONENTS_DIR, use that directory in place of %LOCALAPPDATA%\Strata\components. The manifest should sit directly in the versioned folder alongside strata-inkling.exe. The archive has SHA-256 integrity checks and is unsigned.
 
 Open **Models → Use local model files (.strata or .gguf)…** and enter the full path to `Inkling-2-Mini-SQv2-20-CHiPS.strata`. Choose **Check files**, then **Prepare and load**. To change its context later, select the saved custom model under **Models**, choose the new context and load it again. Strata reuses the original source. If the saved profile has no source path, use **Other local models** to select the complete file again. Restart Strata after adding the engine if it was already open. See the [release record](HAKUA_RELEASE.md) for measured settings.
 
-The standard 0.8.5 CUDA engine remains available for its existing profiles in the offline bundle and the [previous release](https://github.com/zapabob/Strata/releases/tag/v0.8.7). Keep prior components and the prior installer for rollback. The dedicated Inkling component is selected by its higher package version.
+The standard 0.8.5 CUDA engine remains available for its existing profiles in the offline bundle and the [previous release](https://github.com/zapabob/Strata/releases/tag/v0.8.7). Keep prior components and the prior installer for rollback. Use the dedicated Inkling component for compatible Inkling models.
 
 ### Inkling GSQ-RCO-IQ3_S GGUF
 
-Download the 11,425,259,648-byte model and the Windows launcher. Put them in the same folder and run this command there in PowerShell. The first run downloads and verifies the pinned llama.cpp b12774 server and its CUDA 13.5 runtime. Later runs use the saved files. [Publisher’s weights and optional image projector](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF/tree/be8423d72122bedc1af056afa01f4b04e5a0911d) · [Download the launcher](https://github.com/zapabob/Strata/releases/download/v0.8.12/start-inkling-gguf.ps1) · [Upstream CUDA build](https://github.com/ggml-org/llama.cpp/releases/tag/b12774)
+Download the 11,425,259,648-byte model and the Windows launcher. Put them in the same folder and run this command there in PowerShell. The first run downloads and verifies the pinned llama.cpp b12774 server and its CUDA 13.5 runtime. Later runs use the saved files. [Publisher’s weights and optional image projector](https://huggingface.co/fqoir/Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored-GGUF/tree/be8423d72122bedc1af056afa01f4b04e5a0911d) · [Download the launcher](https://github.com/zapabob/Strata/releases/download/v0.9.0/start-inkling-gguf.ps1) · [Upstream CUDA build](https://github.com/ggml-org/llama.cpp/releases/tag/b12774)
 
 ```powershell
 .\start-inkling-gguf.ps1 -ModelPath ".\Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored.gguf" -Gpu '0' -Context 32768
@@ -26,9 +26,9 @@ Download the 11,425,259,648-byte model and the Windows launcher. Put them in the
 
 Use the GPU numbers shown by `nvidia-smi`. For two cards, pass `-Gpu '0,1'` with your main card first. To read pictures, add `-ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf"`. Keep the launcher running while chatting. Ctrl+C stops it. If Windows marks the downloaded script as blocked, verify it against the release checksums, then open its file properties and select **Unblock**.
 
-In **Settings → Models**, add a **Custom model API** connection. Choose **OpenAI Chat Completions**, set the address to `http://127.0.0.1:18512/v1` and fetch the model list. Select `fqoir-inkling-2-mini-gsq-rco-iq3-s`, apply the connection and choose it at the top of your chat. The native Inkling importer can identify this GGUF, but its answers failed the arithmetic and copying checks in this release. [Measurements](HAKUA_RELEASE.md)
+In **Settings → Models**, add a **Custom model API** connection. Choose **OpenAI Chat Completions**, set the address to `http://127.0.0.1:18512/v1` and fetch the model list. Select `fqoir-inkling-2-mini-gsq-rco-iq3-s`, apply the connection and choose it at the top of your chat. The native Inkling importer can identify this GGUF, but the arithmetic and copying checks recorded for 0.8.12 failed on that path. [Measurements](HAKUA_RELEASE.md)
 
-For a 1M window on the tested RTX 5060 Ti 16 GB and RTX 3080 10 GB pair, use the two-card command below. This configuration uses Q4 attention caches and keeps some experts in system RAM. Start with a plain chat. Enabling the agent adds instructions to the input, which took about six tokens per second to process on this PC. The 32K one-card command is faster for short chats.
+For the historical 1M configuration on the RTX 5060 Ti 16 GB and RTX 3080 10 GB pair, use the two-card command below. This configuration uses Q4 attention caches and keeps some experts in system RAM. Start with a plain chat. Enabling the agent adds instructions to the input, which took about six tokens per second to process on this PC. The 32K one-card command is faster for short chats.
 
 ```powershell
 .\start-inkling-gguf.ps1 -ModelPath ".\Inkling-2-Mini-GSQ-RCO-IQ3_S-OpenUncensored.gguf" -ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf" -Gpu '0,1' -Context 1048576
@@ -40,9 +40,9 @@ In the desktop **Models** list, choose `Unbound-v3.1-IQ3_S`, `Unbound-v3.1-IQ3_X
 
 From a source checkout, a foreground Inkling launch can reserve one physical card for a game or split the model across up to four NVIDIA cards. `--gpu-roles 0=off,1=main` exposes card 1 only; `--gpu-roles 0=main,1=helper` divides the layers between both. Add `--plan --output json` to inspect the selected device UUIDs before starting. [Details and examples](MULTI_GPU.md)
 
-## 0.6.0 candidate and local dense GGUF
+## Historical 0.6.0 candidate and local dense GGUF
 
-The reviewed source candidate adds the Windows CUDA 13 / Blackwell Qwen3.8-27B-family native trial. Installation and public delivery of 0.6.0 remain pending their receipts; the installed and published stable release remains 0.5.9. After a component covering `strata-q38.exe` is delivered, choose Use a local GGUF, select the original checkpoint, check it, then Prepare and load. A previous component without this helper reports a missing-engine error. Do not copy a development executable into the installed application.
+The reviewed source candidate adds the Windows CUDA 13 / Blackwell Qwen3.8-27B-family native trial. The completed 0.6.0 delivery is recorded in the [0.6.0 release record](../_docs/2026-11-17_stable-060-release_Antigravity.md). After a component covering `strata-q38.exe` is delivered, choose Use a local GGUF, select the original checkpoint, check it, then Prepare and load. A previous component without this helper reports a missing-engine error. Do not copy a development executable into the installed application.
 
 The combined native path supports PrismML 0.4.1 PQ2_0 weights and Spin8 or F16-K/Turbo-V cache choices. It preserves the original model file. The installer, native component and tar.7z do not contain complete model weights. Auto KV preserves the requested context and fails if no supported placement fits the reserves. Start with the measured short-context scope; explicit 98,304/131,072 capacity is not evidence that full input is practical. Read [native choices and measured limits](QWEN38_DENSE_NATIVE.md). Existing Hermes memory, workflow learning, tool/key/approval choices and separately installed runtime selections remain preserved.
 

@@ -252,12 +252,12 @@ class Q36MemoryContract(unittest.TestCase):
             )
 
     def test_actual_host_builder_crosses_python_admission_with_exact_mode(self) -> None:
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         output = subprocess.run(
             [
                 os.environ.get("STRATA_TEST_NODE_EXE", "node"),
                 str(
-                    root / "apps/host/tests/helpers/native-family-consumer-fixture.mjs"
+                    root / "app/host/tests/helpers/native-family-consumer-fixture.mjs"
                 ),
                 "--memory",
             ],

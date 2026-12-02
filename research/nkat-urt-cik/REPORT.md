@@ -80,4 +80,4 @@ $env:OMP_NUM_THREADS = '1'
 uv run --no-project --isolated --python 3.12 --with numpy==2.5.5 python research/nkat-urt-cik/experiments/run.py --output H:/Strata/evidence/cik-reproduction
 ```
 
-The saved [CPU results](evidence/results.json), [budget CSV](evidence/knowledge_budget.csv), [Lean kernel log](evidence/lean.log) and [real-model comparison](evidence/q38-kv-pair.json) accompany this report. [CLAIM_LEDGER.md](CLAIM_LEDGER.md) records the mathematical, Lean and experimental status of each claim.
+The saved [CPU results](evidence/results.json), [budget CSV](evidence/knowledge_budget.csv), [Lean proof source](lean/CIK.lean) and [real-model comparison](evidence/q38-kv-pair.json) accompany this report. [CLAIM_LEDGER.md](CLAIM_LEDGER.md) records the mathematical, Lean and experimental status of each claim.

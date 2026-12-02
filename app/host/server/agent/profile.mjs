@@ -18,6 +18,8 @@
  * the profile file, a prompt, or a log.
  */
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { standardPreset } from './preset.mjs';
 import { validMcpName } from '../mcp-names.mjs';
@@ -60,14 +62,19 @@ export const GATE_PLUGIN = fileURLToPath(new URL('./plugins/strata-gate.mjs', im
 /** The app's web search (DuckDuckGo, or the person's own Exa / Perplexity key), registered with the Harness's web seam. */
 /** Compaction that measures the real prompt and summarises in pieces that fit the window (plugins/strata-context.mjs). */
 export const CONTEXT_PLUGIN = fileURLToPath(new URL('./plugins/strata-context.mjs', import.meta.url));
+const WORKING_MEMORY_PLUGIN = fileURLToPath(new URL('./plugins/strata-working-memory.mjs', import.meta.url));
+const EDIT_RECOVERY_PLUGIN = fileURLToPath(new URL('./plugins/strata-edit-recovery.mjs', import.meta.url));
 export const MODELS_PLUGIN = fileURLToPath(new URL('./plugins/strata-models.mjs', import.meta.url));
 export const BTW_PLUGIN = fileURLToPath(new URL('./plugins/strata-btw.mjs', import.meta.url));
 export const WORKFLOWS_PLUGIN = fileURLToPath(new URL('./plugins/strata-workflows.mjs', import.meta.url));
+const QUESTIONS_PLUGIN = fileURLToPath(new URL('./plugins/strata-questions.mjs', import.meta.url));
 export const SEARCH_PLUGIN = fileURLToPath(new URL('./plugins/strata-search.mjs', import.meta.url));
 /** The app's own tool server for the tools a person writes (instructions, commands). */
 export const CUSTOM_TOOLS_SCRIPT = fileURLToPath(new URL('./custom-tools-mcp.mjs', import.meta.url));
 /** Run as administrator (#5968): the app's one-tool server that asks Windows for the rights, one command at a time. */
 export const ADMIN_TOOL_SCRIPT = fileURLToPath(new URL('./admin-tool-mcp.mjs', import.meta.url));
+export const VISUAL_BROWSER_SCRIPT = fileURLToPath(new URL('./visual-browser-mcp.mjs', import.meta.url));
+export const MEMORY_MCP_SCRIPT = fileURLToPath(new URL('./strata-memory-mcp.mjs', import.meta.url));
 
 /** The search service as the person knows it, for the question that comes before the first web search in a chat. */
 const SEARCH_NAMES = Object.freeze({ builtin: 'DuckDuckGo, or Bing when DuckDuckGo is busy', rustxng: 'RustXNG (Full profile; enabled external providers receive the query)', exa: 'Exa', perplexity: 'Perplexity', deepseek: 'DeepSeek' });
@@ -311,7 +318,23 @@ function storeCompat(baseURL) {
 }
 const THINKING_COMPAT = { supportsStore: false, thinkingFormat: 'chat-template', chatTemplateKwargs: { enable_thinking: { $var: 'thinking.enabled' }, reasoning_effort: { $var: 'thinking.effort', omitWhenOff: true } } };
 
-export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null }) {
+function hasEnabledSkills(skillsDir) {
+  if (!skillsDir || !existsSync(skillsDir)) return true;
+  try {
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const skillMd = join(skillsDir, entry.name, 'SKILL.md');
+      if (!existsSync(skillMd)) continue;
+      const head = readFileSync(skillMd, 'utf8').slice(0, 600);
+      if (!/^disable-model-invocation:\s*true\b/mi.test(head)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null }) {
   const providers = {};
   const env = {};
   const routes = [];
@@ -320,6 +343,12 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   let slots = 0;
   /** Per-model compaction timing (see compactionHeadroom). */
   const compaction = [];
+  /** Where pressure compaction starts for each route and model, in tokens (read by plugins/strata-compaction.mjs, which leaves a range alone when a summary could not bring the conversation under it). */
+  const compactionLimits = {};
+  const addCompaction = (provider, model, window, out) => {
+    compaction.push({ provider, model, headroomTokens: compactionHeadroom(window, out), thresholdRatio: thresholdRatio() });
+    (compactionLimits[provider] ??= {})[model] = compactionThreshold(window, out);
+  };
   /** Routes the person's Response settings can reach: a copy of the provider whose address is this host's forwarding endpoint (see llm-shape.mjs). */
   const shapeTargets = {};
   function addShaped(route, def, realBase) {
@@ -329,7 +358,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       const key = `${route}~s${budget}`;
       providers[key] = { ...def, displayName: `${def.displayName} (with your response settings)`, baseURL: `${proxyBase}/${key}/v1`, ...(budget ? { headers: { ...(def.headers ?? {}), 'x-strata-budget': String(budget) } } : {}) };
       shapeTargets[key] = realBase;
-      for (const m of def.models) { const w = m.contextWindow, out = m.maxTokens; compaction.push({ provider: key, model: m.id, headroomTokens: compactionHeadroom(w, out), thresholdRatio: thresholdRatio() }); }
+      for (const m of def.models) addCompaction(key, m.id, m.contextWindow, m.maxTokens);
       keys[budget] = key;
     }
     return keys;
@@ -364,7 +393,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         reasoningEfforts: isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : LOCAL_EFFORTS,
       }],
     };
-    compaction.push({ provider: route, model: inst.modelId, headroomTokens: compactionHeadroom(context, localOutputBudget(context)), thresholdRatio: thresholdRatio() });
+    addCompaction(route, inst.modelId, context, localOutputBudget(context));
     slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
     const shaped = addShaped(route, providers[route], inst.baseUrl);
     routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, ...(shaped ? { shaped } : {}) });
@@ -412,7 +441,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // The resident guard is required even on the unshaped route used by helper models.
     if (inklingOs) shapeTargets[route] = { baseUrl: baseURL, kind: 'inkling-os' };
     const shaped = ownServer && !inklingOs ? addShaped(route, providers[route], baseURL) : null;
-    for (const m of conn.models) { const ctx = m.contextMax ?? ASSUMED_API_CONTEXT; compaction.push({ provider: route, model: m.id, headroomTokens: compactionHeadroom(ctx, reply(m)), thresholdRatio: thresholdRatio() }); }
+    for (const m of conn.models) addCompaction(route, m.id, m.contextMax ?? ASSUMED_API_CONTEXT, reply(m));
     for (const m of conn.models) routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: m.contextMax ?? ASSUMED_API_CONTEXT, ...(inklingOs ? { inklingOs: true, vision: false } : {}), ...(shaped ? { shaped } : {}) });
   });
 
@@ -439,7 +468,43 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     ? [{ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: [tools.browserCli, '--browser', 'chromium', '--isolated', '--caps', 'vision', '--snapshot-boxes', '--image-responses', browserImages ? 'allow' : 'omit', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath] } }] : [];
   // Run as administrator (#5968): only when the person turned it on, on Windows. Manual asks first; Windows asks for every call.
   const adminRows = tools.runAsAdminEnabled ? [{ id: 'mcp-strata-admin', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-admin', transport: 'stdio', command: process.execPath, args: [ADMIN_TOOL_SCRIPT] } }] : [];
-  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...adminRows];
+  const visualBrowserRows = visualBrowser?.api && visualBrowser?.token ? (() => {
+    env.STRATA_VISUAL_BROWSER_API = String(visualBrowser.api);
+    env.STRATA_VISUAL_BROWSER_TOKEN = String(visualBrowser.token);
+    return [{
+      id: 'mcp-strata-visual-browser',
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: {
+        serverName: 'strata-visual-browser',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [VISUAL_BROWSER_SCRIPT],
+        env: {
+          STRATA_VISUAL_BROWSER_API: '@@JS:process.env.STRATA_VISUAL_BROWSER_API@@',
+          STRATA_VISUAL_BROWSER_TOKEN: '@@JS:process.env.STRATA_VISUAL_BROWSER_TOKEN@@',
+        },
+      },
+    }];
+  })() : [];
+  const memoryRows = cognitiveMemory?.api && cognitiveMemory?.token ? (() => {
+    env.STRATA_MEMORY_API = String(cognitiveMemory.api);
+    env.STRATA_MEMORY_TOKEN = String(cognitiveMemory.token);
+    return [{
+      id: 'mcp-strata-memory',
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: {
+        serverName: 'strata-memory',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [MEMORY_MCP_SCRIPT],
+        env: {
+          STRATA_MEMORY_API: '@@JS:process.env.STRATA_MEMORY_API@@',
+          STRATA_MEMORY_TOKEN: '@@JS:process.env.STRATA_MEMORY_TOKEN@@',
+        },
+      },
+    }];
+  })() : [];
+  const ownRows = [...own('instructions', tools.hasInstructionTools), ...own('commands', tools.hasCommandTools), ...browserRows, ...visualBrowserRows, ...memoryRows, ...adminRows];
   // Web search: DuckDuckGo with no key unless the person chose a keyed service AND saved its key (then that one; never a half-set-up one).
   const searchOn = !tools.off.has('search');
   const keyed = ['exa', 'perplexity', 'deepseek'].includes(tools.search.provider) && tools.search.key ? tools.search.provider : null;
@@ -461,7 +526,12 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // Its web question names the search service the person chose (a keyed one only when its key is saved), and the person's switch skips the question.
     ...(gate ? [{ insert: [{ id: 'strata-gate', name: GATE_PLUGIN, config: { web: { provider: SEARCH_NAMES[rustxng ? 'rustxng' : keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [] } }] }] : []),
     // Compaction decides from what the model server measured, and its summary requests always fit the window (plugins/strata-context.mjs).
-    { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: tools.skillsOnDemand || tools.off.has('skills') ? { retireSkillCatalogues: true } : {} }] },
+    { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: { ...(tools.skillsOnDemand || tools.off.has('skills') ? { retireSkillCatalogues: true } : {}), ...(contextOptimizer?.enabled ? { contextOptimizer } : {}) } }] },
+    ...(workingMemory ? [{ insert: [
+      { id: 'strata-working-memory', name: WORKING_MEMORY_PLUGIN, config: {} },
+      { id: 'strata-edit-recovery', name: EDIT_RECOVERY_PLUGIN, config: {} },
+    ] }] : []),
+    ...(!tools.off.has('questions') ? [{ insert: [{ id: 'strata-questions', name: QUESTIONS_PLUGIN, config: {} }] }] : []),
     { insert: [{ id: 'strata-btw', name: BTW_PLUGIN, config: {} }] },
     { insert: [{ id: 'strata-workflows', name: WORKFLOWS_PLUGIN, config: {} }] },
     // Helper agents on a model the person names: every model the app can reach is allowed, and the plugin makes the choice forgiving (plugins/strata-models.mjs).
@@ -473,7 +543,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // Changing cwd also reloads workspace instructions, so Files off must remove it.
     ...(tools.off.has('files') ? [{ id: 'tool-working-directory', disabled: true }] : []),
     // The reminder tools would be a second scheduler beside the app's Tasks. The tool groups the person switched off in Settings -> Tools are left out.
-    { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: tools.off, search: searchOn, proactiveSearch: routes.some(r => r.kind === 'local'), browser: browserRows.length > 0, skillsDir, skillsOnDemand: tools.skillsOnDemand, compaction, modelNames: subagentRoutes.length > 0 }) },
+    { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: tools.off, search: searchOn, proactiveSearch: routes.some(r => r.kind === 'local'), browser: browserRows.length > 0, skillsDir, skillsOnDemand: tools.skillsOnDemand, compaction, compactionLimits, skillTool: process.env.STRATA_AGENT_ALL_TOOLS === '1' || hasEnabledSkills(skillsDir), modelNames: subagentRoutes.length > 0 }) },
     ...(routes.some(route => route.inklingOs) ? [{ insert: [{
       id: 'preset-inkling-compact', name: '@deepseek-ai/dsh-agent-preset', config: {
         id: INKLING_COMPACT_PRESET, order: 998,
@@ -503,7 +573,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv])).digest('hex').slice(0, 16);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, workingMemory, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
 }
 

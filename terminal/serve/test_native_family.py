@@ -119,8 +119,8 @@ class HostPythonFamilyConsumerTests(unittest.TestCase):
             raise RuntimeError(
                 "Node is required for the actual Host builder integration fixture"
             )
-        root = Path(__file__).resolve().parents[1]
-        bridge = root / "apps/host/tests/helpers/native-family-consumer-fixture.mjs"
+        root = Path(__file__).resolve().parents[2]
+        bridge = root / "app/host/tests/helpers/native-family-consumer-fixture.mjs"
         output = subprocess.run(
             [node, str(bridge)],
             cwd=root,

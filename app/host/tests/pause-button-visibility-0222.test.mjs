@@ -39,6 +39,17 @@ test('a newer engine alone is not one: it does not end the app, so the agents ha
   assert.equal(strataUpdateWaiting(check('current'), { engine: { updateAvailable: { engine: '0.1.68', app: null } } }), false);
 });
 
+test('the sidebar update card renders the button only while an update waits or the agents are paused, keeping the chat header clean', () => {
+  const card = src('../src/components/SidebarUpdateCard.tsx');
+  const sidebar = src('../src/app/Sidebar.tsx');
+  const bar = src('../src/components/ChatToolbar.tsx');
+  assert.match(sidebar, /<SidebarUpdateCard collapsed=\{collapsed\}\/>/);
+  assert.doesNotMatch(bar, /'Pause for update'/, 'moved out of top-right chat header into sidebar');
+  assert.match(card, /const updateWaiting = useStrataUpdateWaiting\(\);/);
+  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !starting\) return null;/);
+  assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
+});
+
 test('the hook reads only kept state: no network, no host call of its own', () => {
   const check_ = src('../src/lib/update-check.ts');
   const hook = check_.slice(check_.indexOf('export function useStrataUpdateWaiting'), check_.indexOf('/** The last known check result'));

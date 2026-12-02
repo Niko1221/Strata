@@ -163,7 +163,7 @@ real Q/K/V and H128 execution from an identity shortcut. Boundary tests exercise
 bad ABI, reserved fields, dtypes/codecs, masks, NaN/Inf, overflow, copied inputs
 and exact/partial aliases. A separate `.c` executable compiles and calls the API.
 Fresh command results are in
-[`_docs/2026-11-06_spin8-attention-v2_OpenCode.md`](../../_docs/2026-11-06_spin8-attention-v2_OpenCode.md).
+[`_docs/2026-11-06_spin8-attention-v2_OpenCode.md`](../../../../../_docs/2026-11-06_spin8-attention-v2_OpenCode.md).
 
 This implementation allocates FP64 scratch and is intended for bounded CPU
 workloads. It does not provide quantization, learned transforms, multi-view

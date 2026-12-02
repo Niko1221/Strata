@@ -211,8 +211,123 @@ def fetch_python(target: str, cache: Path) -> Path:
     return archive
 
 
-def ignore(_directory: str, names: list[str]) -> set[str]:
-    return {n for n in names if n in ("__pycache__", ".DS_Store") or n.endswith(".pyc")}
+def ignore(directory: str, names: list[str]) -> set[str]:
+    out = {n for n in names if n in ("__pycache__", ".DS_Store") or n.endswith(".pyc")}
+    if "serve" in Path(directory).parts:
+        out.update(
+            n for n in names
+            if (n.startswith("test_") and n.endswith((".py", ".js")))
+            or n in ("fixtures", "mcp_fake_server.py")
+            or n.endswith("_golden.json")
+        )
+    return out
+
+
+def drop_pip(root: Path, target: str) -> dict:
+    """#5303: pip leaves the bundle once the lock is installed. Only the build runs it (install_locked); at user time the bundle never
+    does (setup.run refuses `python -m ...` in the app's install mode, pip_install returns before pip there, and the start / serve side
+    may not import pip at all: tests/terminal/test_no_acquisition.py). What it carried was dead weight a scanner flags: its own old
+    copies of certifi, urllib3, msgpack and setuptools under pip/_vendor, and ensurepip's spare pip wheel with older ones still.
+    Removed: site-packages/pip and its dist-info, pip launchers left in the interpreter's bin / Scripts, and ensurepip/_bundled/*.whl
+    (the ensurepip module stays; `python -m venv` from the bundle then needs --without-pip, which nothing in Strata does).
+    -> {"version": the removed pip's version or None, "paths": the removed paths relative to root}."""
+    windows = target.startswith("windows")
+    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
+    site = lib / "site-packages"
+    gone: list[str] = []
+    version = None
+
+    def remove(path: Path) -> None:
+        gone.append(path.relative_to(root).as_posix())
+        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+
+    for info in sorted(site.glob("pip-*.dist-info")):
+        version = info.name[len("pip-"):-len(".dist-info")]
+        remove(info)
+    if (site / "pip").is_dir():
+        remove(site / "pip")
+    bundled = lib / "ensurepip" / "_bundled"
+    if bundled.is_dir():
+        for wheel in sorted(bundled.glob("*.whl")):
+            remove(wheel)
+    bindir = root / "python" / ("Scripts" if windows else "bin")
+    if bindir.is_dir():
+        for f in sorted(bindir.iterdir()):
+            if re.fullmatch(r"pip(3(\.\d+)*)?(\.exe)?", f.name, re.IGNORECASE):
+                remove(f)
+    return {"version": version, "paths": gone}
+
+
+SITECUSTOMIZE = '''"""Strata Terminal bundle: CPython 3.12's WMI helper must never run in a Strata process.
+
+On Windows `platform.system()` / `uname()` ask WMI through `_wmi.exec_query`. When WMI refuses the account (a standard user over an ssh logon,
+0x80041003) the query takes seconds, `exec_query` gives up after 100 ms and returns, and its worker thread later reads a struct on the caller's
+gone stack: an access violation that ends the whole process (0xC0000005). Without `_wmi`, `platform` answers from the registry, `ver` and the
+environment, as it did before Python 3.12. See strata_control/sysinfo.py.
+"""
+import sys
+if sys.platform == "win32":
+    sys.modules["_wmi"] = None
+'''
+
+
+def add_sitecustomize(root: Path, target: str) -> str:
+    """Write the bundle's sitecustomize.py (above) into its site-packages; returns its path relative to root. Never overwrites another one."""
+    windows = target.startswith("windows")
+    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
+    path = lib / "site-packages" / "sitecustomize.py"
+    if path.exists() and path.read_text(encoding="utf-8") != SITECUSTOMIZE:
+        raise SystemExit(f"{path} already exists and is not Strata's: refusing to replace it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SITECUSTOMIZE, encoding="utf-8", newline="\n")
+    return path.relative_to(root).as_posix()
+
+
+def prune_python_stdlib(root: Path, target: str) -> list[str]:
+    """Remove dead non-runtime C headers, static archives, Tcl/Tk, IDLE, turtledemo and ensurepip from the staged standalone Python."""
+    windows = target.startswith("windows")
+    py_root = root / "python"
+    py_xy = PYTHON_VERSION.rsplit(".", 1)[0]
+    lib = py_root / ("Lib" if windows else f"lib/python{py_xy}")
+    gone: list[str] = []
+
+    def remove(path: Path) -> None:
+        if not path.exists() and not path.is_symlink():
+            return
+        gone.append(path.relative_to(root).as_posix())
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    if (py_root / "include").exists() or (py_root / "include").is_symlink():
+        remove(py_root / "include")
+    if (py_root / "tcl").exists() or (py_root / "tcl").is_symlink():
+        remove(py_root / "tcl")
+    for mod in ("idlelib", "turtledemo", "tkinter", "ensurepip"):
+        remove(lib / mod)
+    if windows:
+        dlls = py_root / "DLLs"
+        if dlls.is_dir():
+            for pat in ("tcl*.dll", "tk*.dll", "_tkinter*.pyd"):
+                for f in sorted(dlls.glob(pat)):
+                    remove(f)
+    else:
+        unix_lib = py_root / "lib"
+        if unix_lib.is_dir():
+            for pat in (f"libpython{py_xy}.a", "libtcl*", "libtk*", "tcl8*", "tk8*", "itcl*", "thread*"):
+                for f in sorted(unix_lib.glob(pat)):
+                    if pat == "thread*" and not f.is_dir():
+                        continue
+                    remove(f)
+            for cfg_dir in sorted(lib.glob(f"config-{py_xy}*")):
+                for a_file in sorted(cfg_dir.glob("libpython*.a")):
+                    remove(a_file)
+            dynload = lib / "lib-dynload"
+            if dynload.is_dir():
+                for f in sorted(dynload.glob("_tkinter*")):
+                    remove(f)
+    return gone
 
 
 def lock_for(target: str) -> Path:
@@ -494,6 +609,13 @@ def main() -> int:
             print("installing the locked runtime wheels into the bundled interpreter (build time only)")
             installed = install_locked(py, lock, root, Path(args.wheelhouse).resolve() if args.wheelhouse else None)
             removed = drop_build_path_launchers(root, staging, target)
+            pip_removed = drop_pip(root, target)            # #5303: the build's tool, not the bundle's
+            print(f"  removed pip {pip_removed['version']} and its spare wheel ({len(pip_removed['paths'])} paths)")
+            print(f"  wrote {add_sitecustomize(root, target)} (no _wmi in a Strata process)")
+        stdlib_pruned = prune_python_stdlib(root, target)
+        if stdlib_pruned:
+            print(f"  pruned non-runtime stdlib bloat ({len(stdlib_pruned)} paths)")
+        if not args.skip_deps:
             # nothing the bundle writes while it is built may stay: compiled files are rebuilt on first use
             for cache_dir in list(root.rglob("__pycache__")):
                 shutil.rmtree(cache_dir, ignore_errors=True)

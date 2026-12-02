@@ -14,7 +14,7 @@ def _env(exe: Path) -> dict:
     """The environment of the engine's own package folders first on the library path (as dsv41_engine.start_env)."""
     env = dict(os.environ)
     try:
-        from terminal.strata_control import engine_component as ec
+        from strata_control import engine_component as ec
         dirs = [d for d in ec.package_lib_dirs(exe.parent) if Path(d).is_dir()]
     except Exception:                                    # noqa: BLE001 - the program's own folder is the fallback
         dirs = [str(exe.parent)]

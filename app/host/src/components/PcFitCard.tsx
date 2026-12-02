@@ -10,10 +10,11 @@ export interface PcLive { vramTotalGb?: number; freeVramGb: number | null; freeR
 export interface PcLoaded { id: string; label: string; fit: Fit }
 
 function FreeMeter({ label, total, free }: { label: string; total: number; free: number }) {
-  const used = total > 0 ? Math.max(0, Math.min(100, ((total - free) / total) * 100)) : 0;
-  return <div className="pc-meter" data-low={free / (total || 1) < 0.1 || undefined}>
+  const freePct = total > 0 ? Math.max(0, Math.min(100, (free / total) * 100)) : 0;
+  const usedGb = Math.max(0, Math.round((total - free) * 10) / 10);
+  return <div className="pc-meter" data-low={free / (total || 1) < 0.1 || undefined} title={tr("{0} used · {1} free", [gb(usedGb), gb(free)])}>
     <div className="pc-meter__top"><span>{tr(label)}</span><b>{tr("{0} free", [gb(free)])}</b><span className="muted">{tr("of {0}", [gb(total)])}</span></div>
-    <div className="pc-meter__track" role="img" aria-label={tr("{0}: {1} free of {2}", [tr(label), gb(free), gb(total)])}><i style={{ transform: `scaleX(${used / 100})` }}/></div>
+    <div className="pc-meter__track" role="img" aria-label={tr("{0}: {1} free of {2}", [tr(label), gb(free), gb(total)])}><i style={{ transform: `scaleX(${freePct / 100})` }}/></div>
   </div>;
 }
 

@@ -623,7 +623,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -663,6 +663,17 @@ def request_asks_sampling(*layers) -> bool:
                 if layer.get(k) is not None:
                     return True
     return False
+
+
+GREEDY_FOR_DRAFTS = frozenset({"qwen35moe"})
+
+
+
+def mtp_greedy_default(arch, has_mtp, *layers) -> bool:
+    """True when a request that names no sampling should run greedy instead of with the model card's sampling: the engine has an MTP
+    drafter, its family drafts only greedy requests (GREEDY_FOR_DRAFTS), and no layer (request, Chat settings, config block) names any."""
+    return bool(has_mtp) and arch in GREEDY_FOR_DRAFTS and not request_asks_sampling(*layers)
+
 
 
 def model_card_sampling(arch, thinking, greedy=False) -> dict:

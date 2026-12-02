@@ -94,7 +94,7 @@ def chosen(root, kind: str | None = None) -> Path | None:
 
 def lib_dirs(exe) -> list[str]:
     """The folders that must be on the library path when this engine starts (its own folder; a Windows HIP package also rocm/bin)."""
-    from terminal.strata_control import engine_component as ec
+    from strata_control import engine_component as ec
     try:
         return ec.package_lib_dirs(Path(exe).parent)
     except OSError:
@@ -160,14 +160,14 @@ def repoint(config, exe) -> bool:
     if all(cfg.get(k) == v for k, v in wanted.items()):
         return False
     cfg.update(wanted)
-    from terminal.strata_control import profiles
+    from strata_control import profiles
     profiles._atomic(config, json.dumps(cfg, indent=2).encode("utf-8"))
     return True
 
 
 def saved_configs() -> list[Path]:
     """The run config of every saved profile (app-1, app-2, launch-...): the files a start reads."""
-    from terminal.strata_control import profiles
+    from strata_control import profiles
     out = []
     try:
         for p in profiles.list_profiles():

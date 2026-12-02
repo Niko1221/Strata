@@ -35,9 +35,22 @@ class Switch:
     group: str = "Speed"          # the app's group of Expert settings the row is shown in
     words: tuple[tuple[str, str], ...] = ()   # ("on", ...), ("off", ...): the app's two option names instead of On / Off (the default one says "(recommended)")
     terminal_default: str = ""    # the Terminal's Default cell for the row, when "on" / "off" would not say it
+    # A switch with a value to choose instead of on / off (STRATA_ROUTE_TAIL_SKIP): (value, the app's word) for each choice besides the default, which is
+    # no entry at all (words' "on" word names it).  The app shows them as one dropdown, the Terminal's sentence lists them (env_words).
+    choices: tuple[tuple[str, str], ...] = ()
+    choice_note: str = ""         # shown under the dropdown while a choice whose word is its own value (a number) is picked
+    choice_sets: str = ""         # the Terminal sentence's "set ..." part in words, when the one built from the choices would not read well
 
 
 SWITCHES: tuple[Switch, ...] = (
+    Switch("deepseek_speedups", "DeepSeek speed-ups",
+           "Reads long prompts faster and loads the parts of the model it needs faster. "
+           "Turn off if DeepSeek stops working or its answers look wrong; it then runs as in version 0.2.6.",
+           # DS4_DEFAULTS=026: the engine's master switch back to the 0.2.6 defaults; the six are what older engines (and the test builds) read
+           (("DS4_DEFAULTS", "026"), ("DS4_FAST_ATTN", "0"), ("DS4_ATTN_SLAB", "0"), ("DS4_COPY_PIN", "0"), ("DS4_COPY_HUGETLB", "0"),
+            ("DS4_STORE_SPARE", "0"), ("DS4_STORE_PUT", "0")), "deepseek",
+           legacy=(("DS4_FAST_ATTN", "0"), ("DS4_ATTN_SLAB", "0"), ("DS4_COPY_PIN", "0"), ("DS4_COPY_HUGETLB", "0"),
+                   ("DS4_STORE_SPARE", "0"), ("DS4_STORE_PUT", "0"))),
     Switch("faster_long_prompts", "Faster long prompts",
            "Reads very long prompts faster by approximating part of the work. Off by default: answers about long documents can miss or mix up details.",
            (("STRATA_KVA", "1"),), "qwen-gpu", default="off"),
@@ -48,23 +61,6 @@ SWITCHES: tuple[Switch, ...] = (
            "Shares the work between the graphics card and the processor in a way that makes answers faster on these cards. "
            "Turn off to go back to the previous setting, which is slower.",
            (("STRATA_PCIE_FRAC_DEFAULT", "old"),), "qwen-radeon-9000"),
-    Switch("deepseek_speedups", "DeepSeek speed-ups",
-           "Reads long prompts faster and loads the parts of the model it needs faster. "
-           "Turn off if DeepSeek stops working or its answers look wrong; it then runs as in version 0.2.6.",
-           # DS4_DEFAULTS=026: the engine's master switch back to the 0.2.6 defaults; the six are what older engines (and the test builds) read
-           (("DS4_DEFAULTS", "026"), ("DS4_FAST_ATTN", "0"), ("DS4_ATTN_SLAB", "0"), ("DS4_COPY_PIN", "0"), ("DS4_COPY_HUGETLB", "0"),
-            ("DS4_STORE_SPARE", "0"), ("DS4_STORE_PUT", "0")), "deepseek",
-           legacy=(("DS4_FAST_ATTN", "0"), ("DS4_ATTN_SLAB", "0"), ("DS4_COPY_PIN", "0"), ("DS4_COPY_HUGETLB", "0"),
-                   ("DS4_STORE_SPARE", "0"), ("DS4_STORE_PUT", "0"))),
-    # The picture reader (owner 11-11: "Our tower, the other selectable"): Strata's own by default (strata-vision's `auto`: ours where it was measured no slower
-    # and correct, llama.cpp's by itself where it was measured slower or does not start); STRATA_VISION_TOWER=mtmd picks llama.cpp's mtmd reader.  The server
-    # hands the run config's env to the reader, and an older strata-vision ignores the name.  Label, options and help line approved by the owner 11-11 morning
-    # (par/OWNER-WORDING-1111.md); the Terminal row's frame (env_words) is still [DRAFT].
-    Switch("picture_reader", "Picture reader",
-           "Which program turns pictures into something the model can read. Strata's own is faster on most computers and reads very large pictures correctly; "
-           "on a few graphics cards where it is still slower, Strata uses llama.cpp's by itself. Choose llama.cpp's if pictures look misread.",
-           (("STRATA_VISION_TOWER", "mtmd"),), "qwen-pictures", group="Image reading",
-           words=(("on", "Strata's own (recommended)"), ("off", "llama.cpp's")), terminal_default="auto"),
     # 0.2.16 (owner): the route tail skip as a choice.  0.2.17 (owner, 11-19): OFF by default.  The engine of 0.2.17 (0.1.62) still has its own rule for an
     # unset STRATA_ROUTE_TAIL_SKIP (rank 7 on CUDA and gfx1200/gfx1201 where it helps; src/core/expert_source.cpp tail_skip_rank()), so every engine start
     # sets it: child_env() in serve/server.py gives the engine "0" when neither the run config nor the person's own environment names the setting
@@ -88,6 +84,14 @@ SWITCHES: tuple[Switch, ...] = (
            choices=(("turbo", "Turbo"), ("turbo-max", "Turbo max")),
            choice_note="Turbo skips about 3 percent of the expert reads; turbo-max about 16 percent, which is faster and changes answers more.",
            choice_sets="set turbo (about 3 percent of the reads skipped) or turbo-max (about 16 percent, faster, answers differ more)"),
+    # Inkling-2-Mini opt-in fast kernel set of the graphics card (owner 2026-11-30, "dont make it default, add a parameter like turbo"): the Terminal flag --fast-kernels writes
+    # STRATA_INK_FAST_KERNELS=1.  On a Radeon AI PRO R9700 the engine then runs its whole fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path);
+    # answers differ slightly.  Without it an R9700 runs what 0.2.23 ran.  Off by default and never the default; Terminal only.  The engine prints one line on any other card.
+    Switch("inkling_fast_kernels", "Inkling: this card's fast kernel set",
+           "Faster answers on Inkling-2-Mini on a Radeon AI PRO R9700: the card's extra fast kernels run. Answers differ slightly from the default. Off by default.",
+           (("STRATA_INK_FAST_KERNELS", "1"),), "inkling-fast", default="off", terminal_only=True),
+    # (0.2.16: the "Picture reader" row, STRATA_VISION_TOWER=mtmd for llama.cpp's reader, is gone with llama.cpp's reader itself: Strata's own reader is the
+    # only one.  A run config that still carries the entry starts as before; strata-vision no longer reads the name.)
     # Troubleshooting only, in the Terminal's Advanced table and nowhere else: every Qwen 0.2.7 default back to its 0.2.6 behaviour.
     Switch("qwen_defaults_026", "Qwen: 0.2.6 behaviour",
            "Starts every Qwen speed setting new in 0.2.7 the way 0.2.6 did, for troubleshooting. Use it if something that worked before no longer does.",
@@ -97,6 +101,7 @@ SWITCHES: tuple[Switch, ...] = (
 BY_ID = {s.id: s for s in SWITCHES}
 
 _GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
+_R9700 = re.compile(r"\bR97\d{2}\b", re.IGNORECASE)
 _RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
 
 
@@ -114,11 +119,6 @@ def _small_nvidia(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
     return False
 
 
-def is_deepseek(cfg: Mapping[str, Any] | None) -> bool:
-    cfg = cfg or {}
-    return cfg.get("arch") == "deepseek41" or bool(re.search(r"strata-dsv41", str(cfg.get("exe") or ""), re.IGNORECASE))
-
-
 def _radeon_9000(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
     for g in gpus or []:
         if g.get("vendor") not in (None, "", "amd"):
@@ -129,6 +129,12 @@ def _radeon_9000(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
     return False
 
 
+def is_deepseek(cfg: Mapping[str, Any] | None) -> bool:
+    cfg = cfg or {}
+    return cfg.get("arch") == "deepseek41" or bool(re.search(r"strata-dsv41", str(cfg.get("exe") or ""), re.IGNORECASE))
+
+
+
 def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> bool:
     """Does the switch make sense for this model on this PC? ``backend`` is the engine's (cuda, hip, sycl, metal, cpu); the run config's own wins.
     "Faster long prompts" is for Qwen3.8-Flash-Next models only (a config without an "arch")."""
@@ -137,11 +143,11 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
         return is_deepseek(cfg)
     if is_deepseek(cfg):
         return False
+    from strata_control import retired
+    if retired.config_reason(cfg):                   # a DeepSeek config (strata_control/retired.py): this Strata does not run it
+        return False
     if sw.only == "qwen-any":
         return True
-    if sw.only == "qwen-pictures":
-        # a Qwen run config that reads pictures (its "vision" section starts strata-vision)
-        return bool((cfg or {}).get("vision"))
     backend = (cfg or {}).get("backend") or backend
     if sw.only == "qwen-gpu":
         # KVA was measured on the Qwen3.8-Flash-Next shape (48 layers, 512 experts); the engine declines any other.  Setup writes "arch" only for the
@@ -155,6 +161,10 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
     if sw.only == "inkling-tail":
         # the Inkling engine has the skip on CUDA and HIP (its direct MoE path)
         return str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend in ("cuda", "hip")
+    if sw.only == "inkling-fast":
+        # the Inkling engine has a fast kernel set on the HIP backend for the AI PRO R9700 only (gfx1201, 32 GB); any other card prints one line and changes nothing
+        return (str((cfg or {}).get("arch") or "").lower() == "inkling2_loop" and backend == "hip"
+                and any(_R9700.search(str(g.get("name") or "")) for g in (gpus or [])))
     if sw.only == "tail-skip":
         # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only
         return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))
@@ -201,6 +211,23 @@ def set_switch(env: Mapping[str, Any] | None, switch: Switch | str, on: bool) ->
     return out
 
 
+#: The engine settings whose default Strata sets at every engine start, because the engine's own rule for an unset value is not the default Strata
+#: ships (0.2.17, owner 11-19: the route tail skip is Off by default; engine 0.1.62 has it on by default).  name -> the value an unset setting gets.
+ENGINE_START_DEFAULTS: dict[str, str] = {"STRATA_ROUTE_TAIL_SKIP": "0"}
+
+
+def engine_env_defaults(env: dict[str, Any]) -> dict[str, Any]:
+    """The environment of an engine start with Strata's defaults for the settings it does not name (in place; returns ``env``).
+
+    The order every start follows: the person's own environment, then the run config's "env" over it, then this for whatever is still unset.  A value
+    that is there, even an empty one or ``0``, is the person's choice and is never changed.  ``STRATA_ROUTE_TAIL_SKIP=7`` (the switch's On) turns the
+    tail skip on; without it the engine starts with ``STRATA_ROUTE_TAIL_SKIP=0``, so a config made before 0.2.17 that holds no entry starts Off."""
+    for name, value in ENGINE_START_DEFAULTS.items():
+        if name not in env:
+            env[name] = value
+    return env
+
+
 def env_names() -> dict[str, Switch]:
     """Every environment name a switch writes -> its switch."""
     return {name: sw for sw in SWITCHES for name, _ in sw.env}
@@ -211,6 +238,16 @@ def env_words(name: str) -> str:
     sw = env_names()[name]
     value = dict(sw.env)[name]
     together = f"; all {len(sw.env)} speed-up rows go together" if len(sw.env) > 1 else ""
+    if sw.choices:
+        # "(automatic by default; set 0 for off, or 1 to 9 for that number)": the choices named by a word, then the ones that are their own number
+        default_word = dict(sw.words).get(sw.default, sw.default).replace(" (recommended)", "").replace(" (default)", "").lower()
+        named = [f"{v} for {w.lower()}" for v, w in sw.choices if w != v]
+        numbers = [v for v, w in sw.choices if w == v]
+        if numbers:
+            named.append(f"{numbers[0]} to {numbers[-1]} for that number" if len(numbers) > 1 else f"{numbers[0]} for that number")
+        sets = sw.choice_sets or ("set " + ", ".join(named[:-1]) + (", or " if len(named) > 1 else "") + named[-1])
+        note = f" {sw.choice_note}" if sw.choice_note else ""
+        return f"{sw.label} ({default_word} by default; {sets}). {sw.effect}{note}"
     if sw.words:
         names = {state: word.replace(" (recommended)", "") for state, word in sw.words}
         other = "off" if sw.default == "on" else "on"

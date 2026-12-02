@@ -202,7 +202,7 @@ class InklingGgufImportTests(unittest.TestCase):
         self.assertEqual(src[0], gguf)
         self.assertTrue(src[2])
         self.assertIsNone(setup.inkling_find_local_vision(folder, data_dir, True))      # 0221: the mmproj is llama.cpp's (arch clip); strata-inkling reads only Vision.strata
-        self.assertFalse(hasattr(setup, "inkling_find_local_dspark"))              # 0.2.23: no DSpark file is looked for, passed or fetched
+        # The fork keeps an explicit local-only finder; managed setup uses DFlash 2.
 
         fake_eng = self.root / "eng"
         fake_eng.mkdir()
@@ -214,6 +214,7 @@ class InklingGgufImportTests(unittest.TestCase):
              mock.patch.object(setup, "pip_install"), \
              mock.patch.object(setup, "engine_step", return_value=(None, fake_eng, {"component": "strata-inkling"}, [], gpu, "none")), \
              mock.patch.object(setup, "engine_exe", return_value="component:strata-inkling"), \
+             mock.patch.object(setup, "inkling_find_local_dspark", side_effect=AssertionError("managed setup must not select a legacy DSpark")), \
              mock.patch.object(setup, "inkling_fetch", side_effect=lambda a, name, folder, own: ((folder / name).write_bytes(b"v"), folder / name)[1]), \
              mock.patch.object(setup, "write_run_script", return_value=install_dir / "run.bat"):
             rc = setup.install_inkling2(args_ns, "inkling-2-mini", gpu, False, False, None, False, 8080, 32.0, None)

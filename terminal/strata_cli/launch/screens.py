@@ -8,6 +8,7 @@ of key hints. Esc goes back, Enter goes on, q leaves (and says what is kept). Ch
 from __future__ import annotations
 
 import os
+import textwrap
 from pathlib import Path
 
 from rich.text import Text
@@ -84,7 +85,8 @@ def drafting_choice_available(ctx) -> bool:
     from strata_control import drafting
     if getattr(getattr(ctx, "settings", None), "family", None) not in drafting.SUPPORTED_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:
         return False
-    backend, archs = drafting.detect_hardware()
+    catalog = getattr(ctx, "catalog", None)
+    backend, archs = drafting.hardware_for(catalog.installed_backend() if catalog is not None else None)
     return drafting.hardware_support(backend, archs).can_run
 
 
@@ -287,6 +289,11 @@ class Base(Screen):
         f.disabled = True
         self.set_focus(None)
 
+    def flow(self) -> list[str]:
+        """The steps this screen counts with (the Model step counts for the model under the cursor: S1)."""
+        return flow_for(self.ctx)
+
+
 
 # ------------------------------------------------------------------------------------------------ start
 
@@ -392,6 +399,23 @@ class StartScreen(Base):
     def action_back(self) -> None:
         self.app.exit(None)
 
+    def preset_columns(self) -> tuple[list[tuple[str, int]], bool]:
+        """The preset row's columns for this window (0217 item 11: at 80 columns "tuned 10-16" and "last used 11-12" ran past the edge and ended in "not tu"): the name takes
+        what is left, and "last used" is shown only where it fits whole."""
+        room = self.width() - 2                          # (the two cells of the cursor)
+        fixed = [14, 7, 13, 13]                          # model, context, requests, tuned
+        used = 17
+        if room - sum(fixed) - used >= 24:
+            return [("", min(34, room - sum(fixed) - used)), *[("", w) for w in fixed], ("", 0)], True
+        return [("", max(16, min(34, room - sum(fixed)))), *[("", w) for w in fixed]], False
+
+
+    def on_resize(self, _e) -> None:
+        if getattr(self, "presets", None) is not None and self.is_mounted:
+            self.reload(keep=self.query_one(Menu).index)
+        self.paint()
+
+
 
 # ------------------------------------------------------------------------------------------------ confirm pop-up
 
@@ -477,6 +501,9 @@ class ModelScreen(Base):
                 s.family, s.model = rec.family, rec.model
         items: list[Item] = []
         sel = 0
+        m = self.query_one(Menu)
+        cols = self.widths()
+        room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])
         for i, r in enumerate(self.rows):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
             tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
@@ -714,6 +741,14 @@ class ModelScreen(Base):
             self.say("")
             return
         super().action_back()
+
+    def flow(self) -> list[str]:
+        """S1: "Step 1 of 10" counts the steps of the model under the cursor, so the number is the one every later step shows (the Drafting step
+        exists only for some families); it changes while the cursor moves, never after the model is chosen."""
+        m = self.menu()
+        cur = m.current if m is not None else None
+        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
+
 
 
 # ------------------------------------------------------------------------------------------------ 2 cards (only with 2+ cards)
@@ -1171,6 +1206,24 @@ class ContextScreen(Base):
             return
         super().action_next()
 
+    def hints_text(self) -> str:
+        text = self.hints
+        if self.ctx.settings.family in ("hy4-flash", "inkling-2-mini"):
+            text = text.replace("   m memory format", "")
+        return text.replace("↑↓", self.g.updown)
+
+
+    def _kv_gb(self, tokens: int) -> float:
+        s, cat = self.ctx.settings, self.ctx.catalog
+        if s.family == "hy4-flash":
+            from strata_control import hy4_fit
+            return tokens * hy4_fit.KV_GB_PER_TOKEN
+        if s.family == "inkling-2-mini":
+            from strata_control import inkling_fit
+            return tokens * inkling_fit.KV_GB_PER_TOKEN
+        return cat.kv_gb(tokens, self.kv())
+
+
 
 # ------------------------------------------------------------------------------------------------ 5 pictures
 
@@ -1191,21 +1244,37 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         return bool(s.family) and bool(self.ctx.catalog.strata.multi_family(s.family))
 
+    def is_hy4(self) -> bool:
+        return self.ctx.settings.family == "hy4-flash" and not S.is_hy4_gguf(self.ctx.settings)
+
+    def is_inkling(self) -> bool:
+        return self.ctx.settings.family == "inkling-2-mini"
+
+    def is_native_strata(self) -> bool:
+        return self.is_hy4() or self.is_inkling()
+
     def reader(self) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches it)."""
-        return "present" if self.own_tower() else self.ctx.catalog.reader_state()
+        if S.is_hy4_gguf(self.ctx.settings):
+            from strata_control import hy4_flash
+            exe = hy4_flash.find_engine(self.ctx.settings, self.ctx.catalog.src)
+            return "present" if exe and "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
+        if self.is_native_strata() or self.own_tower():
+            return "present"
+        return self.ctx.catalog.reader_state()
 
     def on_mount(self) -> None:
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
+        self.not_on_card = False
         items = [Item(["No pictures"], key="off")]
         if self.supported:
             items.append(Item(["Yes, read pictures" + ("  (this engine has no picture reader)" if self.reader() == "missing" else "")], key="on"))
         else:
             items.append(Item([Cell("Yes, read pictures: not available for this model yet", MUTE)], key="on", enabled=False))
-        sel = 1 if s.vision != "off" and self.supported and self.reader() != "missing" else 0       # pictures are on unless someone said off
+        sel = 1 if (s.vision is not None or not S.is_hy4_gguf(s)) and s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
         self.query_one(Menu).set_items(items, sel)
         self.paint()
 
@@ -1213,6 +1282,10 @@ class PicturesScreen(Base):
         if self.own_tower() and self.supported:
             return Text("Pictures are on by default. DeepSeek reads them with a picture tower of its own inside the engine: a 1 GB file that comes with "
                         "the model's files and about 0.3 GB of graphics memory. Say No if you only chat in text.", style=MUTE)
+
+        if S.is_hy4_gguf(self.ctx.settings):
+            return Text("hy4-flash reads pictures with an optional CUDA encoder. Put the hy4-flash mmproj GGUF beside the language model. "
+                        "Turning pictures on sets aside 2 GiB of GPU memory.", style=MUTE)
         if not self.supported:
             return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)
         if self.is_hy4():
@@ -1707,6 +1780,25 @@ class AdvancedScreen(Base):
             return
         super().action_move(step)
 
+    def fit_box(self) -> None:
+        """The command box is as tall as its text (the title, the command, "Same as", a note) while the list keeps at least three rows; it was a third of the body, so "Same as"
+        lost its end at 80x24 (0217 item 11)."""
+        import textwrap
+        m = self.query_one(Menu)
+        body_h = self.query_one("#body").size.height or max(6, (self.size.height or 30) - 8)
+        wrap_w = max(20, self.width() - 8)                     # (the box has a scroll bar and the words wrap a little earlier than a plain count says: one spare line below)
+        texts = ["  " + self.ctx.command_text(), "  Same as: " + self.ctx.flags_line(), *(["  " + self.ctx.engine_note] if self.ctx.engine_note else [])]
+        need = 2 + sum(len(textwrap.wrap(text, wrap_w)) or 1 for text in texts)
+        room = body_h - 7 if body_h >= 14 else body_h // 3                  # (a small body keeps the old third: the list needs its rows)
+        box_h = max(3, min(need, room))
+        self.query_one("#cmdbox").styles.height = box_h
+        m.window = max(3, body_h - box_h - 4)                # the heading, the column titles, the "n of m" line and the box's rule
+
+
+    def narrow(self) -> bool:
+        return self.width() < 100
+
+
 
 # ------------------------------------------------------------------------------------------------ 9 access
 
@@ -1851,6 +1943,57 @@ class AccessScreen(Base):
             self.close_field("portfield")
             return
         super().action_back()
+
+    def on_resize(self, _e) -> None:
+        try:
+            self.build()                                     # the columns follow the window's width
+        except Exception:                                    # noqa: BLE001 - a screen that is closing
+            return
+        self.paint()
+
+
+    def check_port_busy(self, announce: bool = True) -> None:
+        """S12: the port in the settings (8080 unless the person or a preset chose another) is held by another program: say so here and offer the next free
+        one (u), as the failure screen does, instead of letting the start fail at the end. A server of this very launch is not "another program" (the
+        start asks what to do with that one itself)."""
+        s = self.ctx.settings
+        self.free_port = None
+        host = "127.0.0.1"                                   # (a "one address only" launch is checked by the start itself: a screen never connects to a network address)
+        try:
+            port = int(s.port)
+            if not S.port_in_use(port, host):
+                return
+            from strata_cli.launch.runner import Runner
+            if any(int(r.get("port", -1)) == port for r in Runner(s, catalog=self.ctx.catalog).serving_launches()):
+                return
+            self.free_port = S.next_free_port(port, host)
+        except Exception:                                    # noqa: BLE001 - a hint, never a reason to stop the screen
+            return
+        if announce and self.free_port:
+            self.say(f"Port {s.port} is already in use by another program. Press u to use port {self.free_port} (the next free one), or p to choose another.", True)
+
+
+    def action_use_free_port(self) -> None:
+        if self.input_open() or not self.free_port:
+            return
+        self.ctx.settings.port = self.free_port
+        self.free_port = None
+        self.build()
+        self.say(f"Port {self.ctx.settings.port}.")
+        self.paint()
+
+
+    def hints_text(self) -> str:
+        text = super().hints_text()
+        return text.replace("p port", f"p port   u use port {self.free_port}") if self.free_port else text
+
+
+    def action_go_next(self) -> None:
+        if self.input_open():
+            return
+        self.commit()
+        self.app.advance()           # type: ignore[attr-defined]
+
 
 
 # ------------------------------------------------------------------------------------------------ 10 save + launch
@@ -2119,6 +2262,26 @@ class SaveScreen(Base):
     def action_quit_app(self) -> None:
         pass
 
+    def full_rows(self, lines: list[tuple[str, str]], warnings: list[str]) -> list[tuple[str, str]]:
+        """The rows of the full summary as (text, style), each one line of the window: a value that is longer than its room continues under itself, in the value's column
+        (0217: the offline drafter row ended in "(340" and went on at the screen's edge)."""
+        col = max(10, *(len(k) for k, _v in lines)) + 2        # 0217 item 8: the label column is as wide as the longest label ("Strata data" touched its path in a 10-wide one)
+        room = max(30, self.width() - col - 4)
+        out: list[tuple[str, str]] = []
+        for k, v in lines:
+            if k in ("Your files", "Strata data"):              # one row: a long folder wrapped and pushed the last choice off an 80x24 screen
+                path, sep, note = v.partition(" (")
+                v = middle_shorten(path, max(16, self.width() - col - 4 - (len(note) + 2 if sep else 0)), "…" if self.g.unicode else "...") + (sep + note if sep else "")
+            parts = textwrap.wrap(v, room, break_long_words=True) or [""]
+            out.append((f"  {k:<{col}}{parts[0]}", ""))
+            out += [(" " * (col + 2) + p, "") for p in parts[1:]]
+        for n in warnings:
+            parts = textwrap.wrap(n, max(30, self.width() - 6)) or [""]
+            out.append((f"  ! {parts[0]}", WARN))
+            out += [(f"    {p}", WARN) for p in parts[1:]]
+        return out
+
+
 
 # ------------------------------------------------------------------------------------------------ progress
 
@@ -2242,3 +2405,10 @@ class RunScreen(Base):
 
     def action_next(self) -> None:
         pass
+
+    def action_use_port(self) -> None:
+        """u: start again on the next free port (the choice is kept in this launch's settings, and in the preset when it is saved)."""
+        if self.failed and self.free_port:
+            self.ctx.settings.port = self.free_port
+            self.free_port = None
+            self.app.run_launch()          # type: ignore[attr-defined]

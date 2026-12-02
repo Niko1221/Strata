@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 from typing import Any
 
-from terminal.strata_control.gguf_dialects import resolve_dialect_type, DialectType
+from strata_control.gguf_dialects import resolve_dialect_type, DialectType
 
 
 @dataclass(frozen=True)

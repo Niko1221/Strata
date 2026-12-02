@@ -195,7 +195,7 @@ before allocations, with aggregate explicit device allocations below 256 MiB.
 Insufficient resources print `BLOCKED` and return CTest skip code 77.
 
 Exact build commands, observed results, warnings and remaining checks are in
-[`../../_docs/2026-11-06_spin8-attention-v2-cuda_OpenCode.md`](../../_docs/2026-11-06_spin8-attention-v2-cuda_OpenCode.md).
+[`../../_docs/2026-11-06_spin8-attention-v2-cuda_OpenCode.md`](../../../../../_docs/2026-11-06_spin8-attention-v2-cuda_OpenCode.md).
 Only bounded local fixtures have been exercised. Long contexts, throughput,
 model loading, real-model quality, other architectures, multi-device execution,
 allocation/runtime-failure injection and production integration are not qualified.

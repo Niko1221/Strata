@@ -1,5 +1,9 @@
 # Hakua Windows release qualification
 
+## 0.9.0 Windows integration
+
+Hakua 0.9.0 incorporates the official 0.2.24 release and its subsequent minimal-runtime test correction. The desktop and Terminal product version is 0.9.0, the Control source version is 0.7.0 and the CUDA engine source version is 0.9.0. Build and installation checks are recorded in the [integration record](../_docs/2026-12-02_upstream-024_Codex.md). Measurements below refer to the specific versions and configurations named in each section.
+
 ## 0.8.15 Windows candidate
 
 0.8.15 adds four changes on top of 0.8.14:

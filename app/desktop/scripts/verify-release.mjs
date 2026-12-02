@@ -4,6 +4,8 @@ import {spawnSync} from 'node:child_process';
 import {resolve,join,relative} from 'node:path';
 import {files,sha256,verifyHost,verifyTree,verifyEngine,verifyNativeBuild,verifyControlData} from '../../host/scripts/release-integrity.mjs';
 import {HARNESS_BUDGET_PATCH} from './harness-budget.mjs';
+import {HARNESS_SEARCH_PATCH} from './harness-search-partial.mjs';
+import {HARNESS_MCP_SESSION_PATCH} from './harness-mcp-session.mjs';
 import {missingHarnessImports} from './harness-prune.mjs';
 import {LOCAL_BACKENDS,findLocalBackend,verifyLocalBackend} from '../../host/server/local-backends.mjs';
 import {RUSTXNG_VERSION,RUSTXNG_SHA256} from '../../host/server/rustxng-runtime.mjs';
@@ -70,6 +72,10 @@ const harness=join(resources,'harness'),harnessBundle=json(join(harness,'BUNDLE.
 if(harnessBundle.commit!=='571902028a75c64c1d767f4ae5fd099485f0ddf0')throw new Error('Stage the reviewed Harness source revision');
 const patch=harnessBundle.patches?.find(item=>item.id===HARNESS_BUDGET_PATCH.id);
 if(!patch || patch.beforeSha256!==HARNESS_BUDGET_PATCH.beforeSha256 || patch.afterSha256!==sha256(join(harness,HARNESS_BUDGET_PATCH.file)))throw new Error('Stale Harness output-budget patch');
+for(const specification of [HARNESS_SEARCH_PATCH,HARNESS_MCP_SESSION_PATCH]) {
+ const recorded=harnessBundle.patches?.find(item=>item.id===specification.id);
+ if(!recorded || Object.entries(specification).some(([key,value])=>recorded[key]!==value) || recorded.afterSha256!==sha256(join(harness,specification.file)))throw new Error('Stale Harness patch: '+specification.id);
+}
 if(missingHarnessImports(harness).length)throw new Error('Missing Harness runtime dependencies');
 if(process.platform==='win32') {
  const search=join(harness,'rustxng'),searchSource=json(join(search,'SOURCE.json'));

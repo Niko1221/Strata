@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createChatStore, realIo, validChatId, storeFailure } from '../server/chat-store.mjs';
+import { createChatStore, drainChatStore, realIo, validChatId, storeFailure } from '../server/chat-store.mjs';
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'strata-chats-'));
 const chat = (id, n, len, extra = {}) => ({
@@ -236,5 +236,58 @@ test('import: only chats the host does not have are taken, the ones it has are l
     assert.deepEqual(result.skipped, ['s_have']);
     assert.equal(result.failed.length, 2);
     assert.equal((await readChat(store, 's_have')).session.title, 'on the host');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('#7435: durable:false checkpoints skip fsync and index.json rewrites until flush or drainChatStore', async () => {
+  const dir = scratch();
+  try {
+    const writes = [];
+    const io = {
+      ...realIo,
+      async writeFile(path, data, opts = {}) {
+        writes.push({ path, sync: opts.sync !== false });
+        return realIo.writeFile(path, data, opts);
+      },
+    };
+    const store = createChatStore({ dir, io });
+    // First save creates the entry and writes index durably.
+    await store.save('s_cp', text(chat('s_cp', 2, 20)));
+    writes.length = 0;
+
+    // 10 streaming checkpoints skip sync and skip rewriting index.json.
+    for (let i = 3; i <= 12; i++) {
+      await store.save('s_cp', text(chat('s_cp', i, 20)), { durable: false });
+    }
+    const indexWritesDuringCheckpoints = writes.filter(w => /index\.json\.tmp-/.test(w.path));
+    const syncedCheckpoints = writes.filter(w => w.sync);
+    assert.equal(indexWritesDuringCheckpoints.length, 0, 'checkpoints do not rewrite index.json');
+    assert.equal(syncedCheckpoints.length, 0, 'checkpoints do not call fsync');
+
+    // Draining at shutdown flushes deferred index.json durably.
+    await drainChatStore(store);
+    const indexWritesAfterDrain = writes.filter(w => /index\.json\.tmp-/.test(w.path));
+    assert.equal(indexWritesAfterDrain.length, 1, 'drainChatStore flushes deferred index.json once');
+    assert.equal(indexWritesAfterDrain[0].sync, true);
+    const idx = JSON.parse(readFileSync(join(dir, 'chats', 'index.json'), 'utf8'));
+    assert.equal(idx.chats.find(c => c.id === 's_cp')?.rev, 11);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test('a newer-format file written after startup is preserved against saves and deletes', async () => {
+  const dir = scratch();
+  try {
+    const store = createChatStore({ dir });
+    const current = chat('s_future', 2, 10);
+    await store.save(current.id, text(current));
+    const path = join(dir, 'chats', `${current.id}.json`);
+    const future = JSON.stringify({ v: 2, rev: 8, session: current, futureData: { preserved: true } });
+    writeFileSync(path, future);
+    await assert.rejects(store.save(current.id, text(current)), e => e.status === 409 && e.code === 'newer-format');
+    await assert.rejects(store.remove(current.id), e => e.status === 409 && e.code === 'newer-format');
+    assert.equal(readFileSync(path, 'utf8'), future);
+    assert.deepEqual(store.list().newer, [current.id]);
+    assert.deepEqual(store.list().damaged, []);
+    assert.deepEqual(store.list().chats, []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

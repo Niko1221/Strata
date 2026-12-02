@@ -20,28 +20,28 @@ struct MslLib {
     std::string prelude;
 };
 
-inline const char* kNoGgmlCommon = "#define NO_GGML_COMMON 1\n";
+inline const char* kNoQuantHeader = "#define NO_GGML_COMMON 1\n";
 
 // the decode window
 inline MslLib lib_core(bool f16, const std::string& kq) {
     return {{"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"},
             geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) + kq};
 }
-inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoGgmlCommon}; }
-inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoGgmlCommon}; }
-inline MslLib lib_sample() { return {{"sample.metal"}, kNoGgmlCommon}; }
-inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoGgmlCommon}; }
+inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
+inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader}; }
+inline MslLib lib_sample() { return {{"sample.metal"}, kNoQuantHeader}; }
+inline MslLib lib_ple(const std::string& engine_dir) { return {{engine_dir + "/ple.metal"}, kNoQuantHeader}; }
 // the MTP draft layer
-inline MslLib lib_mtp(const std::string& engine_dir) { return {{engine_dir + "/mtp.metal"}, kNoGgmlCommon}; }
+inline MslLib lib_mtp(const std::string& engine_dir) { return {{engine_dir + "/mtp.metal"}, kNoQuantHeader}; }
 inline MslLib lib_mtp_chain(const std::string& engine_dir) { return {{"quant.metal", "units.metal", engine_dir + "/mtp_chain.metal"}, ""}; }
 // DFlash2
-inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir + "/dflash2.metal"}, kNoGgmlCommon}; }
+inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir + "/dflash2.metal"}, kNoQuantHeader}; }
 // the prompt on the matrix units: PromptGemm (window.cpp) and the prompt chain (prompt_chain.inc) share the lists
 inline MslLib lib_prompt(const std::string& kq) {
     return {{"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal", "gemv.metal", "prompt.metal"}, geo::prelude() + kq};
 }
-inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoGgmlCommon}; }
-inline MslLib lib_prompt_qsa() { return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoGgmlCommon}; }
-inline MslLib lib_coop_probe() { return {{"mm_bench.metal"}, kNoGgmlCommon}; }
+inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
+inline MslLib lib_prompt_qsa() { return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader}; }
+inline MslLib lib_coop_probe() { return {{"mm_bench.metal"}, kNoQuantHeader}; }
 
 }  // namespace strata_metal

@@ -6,8 +6,9 @@ import { tr } from '../lib/i18n';
  * the ones the other Settings panels use. The host owns the truth (GET/PUT /api/agent/tools); a change applies from the next message.
  */
 import { useEffect, useState } from 'react';
+import { useImeKeys } from '../lib/ime-keys';
 import { api } from '../lib/client';
-import { pushToast } from '../lib/store';
+import { archivedChatRetentionEnabled, setArchivedChatRetentionEnabled, pushToast } from '../lib/store';
 import { Btn, Dialog, ErrorNotice, Field, Icon, Select } from './ui';
 
 export interface ToolGroup {
@@ -35,10 +36,14 @@ export interface CustomTool {
 export interface ToolsState {
   groups: ToolGroup[];
   skillsOnDemand?: boolean;
-  search: { provider: 'builtin' | 'rustxng' | 'exa' | 'perplexity' | 'deepseek'; keySet: boolean };
+  search: { provider: 'rustxng' | 'builtin' | 'exa' | 'perplexity' | 'deepseek'; keySet: boolean };
   /** Skip the once-per-chat question before the first web search or page in Manual mode. Off unless the person turned it on. */
   webWithoutAsking: boolean;
   browser: { enabled: boolean; found: boolean; name: string | null; missing?: 'component' };
+  /** #5968: Run as administrator, Windows only (`available`). Off unless the person turned it on. */
+  runAsAdmin?: { enabled: boolean; available: boolean };
+  /** #5737: the folders the assistant may not touch, as the person entered them (the server cleans them). */
+  blockedFolders?: string[];
   custom: CustomTool[];
 }
 
@@ -74,6 +79,9 @@ interface Draft {
 const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '' });
 
 export function SettingsTools({ preview }: { preview?: ToolsState }) {
+  const [retainForWeek, setRetainForWeek] = useState(archivedChatRetentionEnabled);
+  const [memoryEnabled, setMemoryEnabled] = useState<boolean | null>(null);
+  useEffect(() => { let live = true; api.get<{ enabled: boolean }>('/api/agent/memory').then(r => { if (live) setMemoryEnabled(r.enabled); }, () => {}); return () => { live = false; }; }, []);
   const [state, setState] = useState<ToolsState | null>(preview ?? null);
   const [error, setError] = useState('');
   const [key, setKey] = useState('');
@@ -81,6 +89,8 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const [formError, setFormError] = useState('');
   const [remove, setRemove] = useState<CustomTool | null>(null);
   const [busy, setBusy] = useState(false);
+  const [blockedDraft, setBlockedDraft] = useState('');
+  const ime = useImeKeys();
 
   async function load() {
     try { setState(await api.get<ToolsState>('/api/agent/tools')); setError(''); }
@@ -119,6 +129,15 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
 
   if (!state) return <div className="stack stack--lg settings-models">{error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : <p className="small muted">{tr('Loading the tool list…')}</p>}</div>;
   const keyed = !['builtin', 'rustxng'].includes(state.search.provider);
+  const searchHint = state.search.provider === 'rustxng'
+    ? 'The local RustXNG service searches its enabled providers. No key is required.'
+    : keyed ? 'Searches use your own account with this service.' : 'Results come from DuckDuckGo, or from Bing when DuckDuckGo is busy. You do not need an account or a key.';
+  // #5737: blocked folders. A full path only (a drive, a folder on one, a network share; from / elsewhere): the server checks it again.
+  const blockedList = state.blockedFolders ?? [];
+  const isWindowsPath = state.runAsAdmin?.available === true;
+  const blockedText = blockedDraft.trim().replace(/^"(.*)"$/, '$1');
+  const blockedOk = isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(blockedText) : blockedText.startsWith('/');
+  const addBlocked = async () => { await save({ blockedFolders: { add: blockedText } }); setBlockedDraft(''); };
 
   return <div className="stack stack--lg settings-tools">
     <div><h2 className="h3">{tr('Tools')}</h2><p className="small muted settings-models__intro">{tr('Choose what the assistant may use in your chats. A change applies from your next message. In Manual mode, anything that changes your computer still asks you first.')}</p></div>
@@ -129,20 +148,13 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
         {state.groups.filter(g => g.area === area.id).map(g => <Field key={g.id} label={tr(g.name)} hint={tr(g.about)}>
           <button className="st-toggle" role="switch" aria-checked={g.enabled} aria-label={tr(g.name)} disabled={busy} onClick={() => toggle(g.id, !g.enabled)} />
         </Field>)}
-        {area.id === 'together' ? <Field label={tr('Find skills on demand')} hint={tr('Keep the full list out of agent chats. When automatic application is on, only skills that match a name or trigger phrase are added.')}>
-          <button className="st-toggle" role="switch" aria-checked={state.skillsOnDemand === true} aria-label={tr('Find skills on demand')}
-            disabled={busy || !state.groups.some(g => g.id === 'skills' && g.enabled)} onClick={() => void save({ skillsOnDemand: !state.skillsOnDemand })} />
-        </Field> : null}
       </div>
     </section>)}
 
     <section className="settings-section">
       <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Web search')}</h2>
-      <p className="small muted">{tr('RustXNG Full and DuckDuckGo / Bing work without a key. Search queries are sent to external providers. Use /deepresearch to compare sources, or Search web to attach snippets.')}</p>
-      {state.search.provider === 'rustxng' ? <p className="small muted">{tr('The bundled RustXNG Full service runs on this computer. Full includes providers with restrictive or unreviewed automation terms; use only providers you have permission to access. Paid providers are not enabled by a saved Strata search key.')}</p> : null}
-      {keyed && !state.search.keySet ? <p className="small muted">{tr('No key is saved. Autonomous agent search falls back to DuckDuckGo / Bing. Manual Search web supports the built-in provider only.')}</p> : null}
       <div className="st-card st-card--flush">
-        <Field label={tr('Where results come from')} hint={tr(state.search.provider === 'rustxng' ? 'Runs RustXNG Full locally. Enabled external providers receive your search query.' : keyed ? 'Searches use your own account with this service.' : 'Results come from DuckDuckGo, or from Bing when DuckDuckGo is busy. You do not need an account or a key.')}>
+        <Field label={tr('Where results come from')} hint={tr(searchHint)}>
           <Select ariaLabel={tr('Where results come from')} value={state.search.provider} options={SEARCH_CHOICES} onChange={value => { setKey(''); void save({ search: { provider: value } }); }} />
         </Field>
         {keyed ? <Field label={tr('Your key')} hint={tr(state.search.keySet ? 'A key is saved on this computer. Enter a new one to replace it.' : 'Saved on this computer only. Strata never shows it again.')}>
@@ -165,6 +177,46 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
         </Field>
       </div>
     </section>
+
+    <section className="settings-section">
+      <Field label={tr('Find skills on demand')} hint={tr('Let the assistant look up a saved procedure when it needs one.')}>
+        <button className="st-toggle" role="switch" aria-label={tr('Find skills on demand')} aria-checked={!!state.skillsOnDemand} disabled={busy || !state.groups.some(g => g.id === 'skills' && g.enabled)} onClick={() => void save({ skillsOnDemand: !state.skillsOnDemand })}/>
+      </Field>
+      <Field label={tr('Agent memory')} hint={tr('Let the assistant save and recall notes in the local memory database.')}>
+        <button className="st-toggle" role="switch" aria-label={tr('Agent memory')} aria-checked={memoryEnabled === true} disabled={busy || memoryEnabled === null} onClick={() => {
+          setBusy(true);
+          void api.post<{ enabled: boolean }>('/api/agent/memory', { enabled: !memoryEnabled }).then(r => setMemoryEnabled(r.enabled)).catch(e => pushToast('error', tr('Could not save agent memory setting'), String(e))).finally(() => setBusy(false));
+        }}/>
+      </Field>
+      <Field label={tr('Delete archived chats after 7 days')} hint={tr('When off, archived chats stay available until you delete them.')}>
+        <button className="st-toggle" role="switch" aria-label={tr('Delete archived chats after 7 days')} aria-checked={retainForWeek} onClick={() => { const enabled = !retainForWeek; setArchivedChatRetentionEnabled(enabled); setRetainForWeek(enabled); }}/>
+      </Field>
+    </section>
+    <details className="disclosure"><summary>{tr('Safety & advanced')}</summary><div className="stack stack--lg" style={{ marginTop: 12 }}>
+    {state.runAsAdmin?.available ? <section className="settings-section">
+      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Run as administrator')}</h2>
+      <div className="st-card st-card--flush">
+        <Field label={tr('Run as administrator')} hint={tr('Lets the assistant run one command with administrator rights. Windows asks you each time; nothing runs if you choose No.')}>
+          <button className="st-toggle" role="switch" aria-checked={state.runAsAdmin.enabled} aria-label={tr('Run as administrator')} disabled={busy} onClick={() => void save({ runAsAdmin: { enabled: !state.runAsAdmin?.enabled } })} />
+        </Field>
+      </div>
+    </section> : null}
+
+    <section className="settings-section">
+      <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Blocked folders')}</h2>
+      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Strata refuses any request from the assistant that names a file or folder inside these folders, in every mode, until you remove them here. A program the assistant starts could still reach them without naming them, because Strata doesn\'t change Windows permissions.')}</p>
+      <div className="st-card st-card--flush">
+        {blockedList.length ? blockedList.map(f => <Field key={f} label={<code className="blocked-folder">{f}</code>}>
+          <Btn size="sm" disabled={busy} onClick={() => void save({ blockedFolders: { remove: f } })}>{tr('Remove')}</Btn>
+        </Field>) : <p className="small muted" style={{ padding: '12px 16px' }}>{tr('No folders are blocked.')}</p>}
+      </div>
+      <div className="row" style={{ marginTop: 12 }}>
+        <input className="st-input" style={{ flex: 1 }} aria-label={tr('Add folder')} spellCheck={false} placeholder={isWindowsPath ? 'D:\\Private' : '/home/you/private'} value={blockedDraft} onChange={e => setBlockedDraft(e.target.value)} {...ime.events}
+          onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && blockedOk) void addBlocked(); }} />
+        <Btn size="sm" icon="plus" disabled={busy || !blockedOk} onClick={() => void addBlocked()}>{tr('Add folder')}</Btn>
+      </div>
+    </section>
+    </div></details>
 
     <section className="settings-section">
       <h2 className="h4" style={{ marginBottom: 10 }}>{tr('Your own tools')}</h2>
@@ -195,10 +247,10 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
           <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => setDraft({ ...draft, address: e.target.value })} /></label>
           <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => setDraft({ ...draft, args: e.target.value })} /></label>
         </> : null}
-        {formError ? <p className="small" role="alert" style={{ color: 'var(--danger, #b3261e)' }}>{tr(formError)}</p> : null}
+        {formError ? <p className="small inline-error" role="alert">{tr(formError)}</p> : null}
       </div> : null}
     </Dialog>
-    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="primary" onClick={() => { const id = remove!.id; setRemove(null); void (async () => { try { setState(await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`)); } catch (e) { setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } })(); }}>{tr('Remove')}</Btn></>}>
+    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="danger" onClick={() => { const id = remove!.id; setRemove(null); void (async () => { try { setState(await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`)); } catch (e) { setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } })(); }}>{tr('Remove')}</Btn></>}>
       <p>{remove ? tr('“{0}” will no longer be available to the assistant.', [remove.name]) : null}</p>
     </Dialog>
   </div>;

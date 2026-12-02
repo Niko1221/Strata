@@ -14,33 +14,33 @@ on:
     branches: [main]
     paths:
       - .github/workflows/backends.yml
-      - CMakeLists.txt
-      - CMakePresets.json
-      - cmake/**
-      - src/**
-      - include/**
-      - third_party/**
-      - sycl/**
-      - metal/**
-      - setup.py
-      - packaging/build_cuda_linux.sh
-      - packaging/build_hip_linux.sh
-      - packaging/build_sycl_linux.sh
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/third_party/**
+      - engine/sycl/**
+      - engine/metal/**
+      - terminal/setup.py
+      - tools/packaging/build_cuda_linux.sh
+      - tools/packaging/build_hip_linux.sh
+      - tools/packaging/build_sycl_linux.sh
   pull_request:
     paths:
       - .github/workflows/backends.yml
-      - CMakeLists.txt
-      - CMakePresets.json
-      - cmake/**
-      - src/**
-      - include/**
-      - third_party/**
-      - sycl/**
-      - metal/**
-      - setup.py
-      - packaging/build_cuda_linux.sh
-      - packaging/build_hip_linux.sh
-      - packaging/build_sycl_linux.sh
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/third_party/**
+      - engine/sycl/**
+      - engine/metal/**
+      - terminal/setup.py
+      - tools/packaging/build_cuda_linux.sh
+      - tools/packaging/build_hip_linux.sh
+      - tools/packaging/build_sycl_linux.sh
   workflow_dispatch:
 
 permissions:
@@ -82,12 +82,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-cuda${{ matrix.cuda }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'cmake/**') }}
+          key: ccache-cuda${{ matrix.cuda }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
           restore-keys: ccache-cuda${{ matrix.cuda }}-
       - name: Configure (preset cuda-compile)
         run: |
           nvcc --version | tail -2
-          cmake --preset cuda-compile -B build \
+          cmake -S engine --preset cuda-compile -B build \
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
@@ -114,12 +114,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-hip72-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'cmake/**') }}
+          key: ccache-hip72-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
           restore-keys: ccache-hip72-
       - name: Configure (preset hip-compile)
         run: |
           /opt/rocm/llvm/bin/clang++ --version | head -1
-          cmake --preset hip-compile -B build \
+          cmake -S engine --preset hip-compile -B build \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build strata
@@ -153,14 +153,14 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-sycl-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'sycl/**') }}
+          key: ccache-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
           restore-keys: ccache-sycl-
       - name: Configure and build (the commands of packaging/build_sycl_linux.sh)
         shell: bash
         run: |
           . /opt/intel/oneapi/setvars.sh --force >/dev/null
           icpx --version | head -1
-          cmake -S sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+          cmake -S engine/sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
             -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target strata -j "$(nproc)"
@@ -191,14 +191,14 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-metal-arm64-apple-m1-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'metal/**') }}
+          key: ccache-metal-arm64-apple-m1-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**') }}
           restore-keys: ccache-metal-arm64-apple-m1-
       - name: Configure
         run: |
           uname -m
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
-          cmake -S metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_NATIVE=OFF \
             -DCMAKE_C_FLAGS=-mcpu=apple-m1 -DCMAKE_CXX_FLAGS=-mcpu=apple-m1 -DCMAKE_OBJCXX_FLAGS=-mcpu=apple-m1 \
             -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \

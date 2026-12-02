@@ -312,6 +312,7 @@
      "32768",
      "--resident-budget-gib",
      "24",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -337,6 +338,7 @@
       }
      ]
     },
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-iq4_xs-v31"
     ],
@@ -364,6 +366,7 @@
      "32768",
      "--resident-budget-gib",
      "24",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -461,6 +464,7 @@
      "32768",
      "--resident-budget-gib",
      "24",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",
@@ -487,6 +491,7 @@
       }
      ]
     },
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-iq4_xs-v31"
     ],
@@ -514,6 +519,7 @@
      "32768",
      "--resident-budget-gib",
      "24",
+     "--prompt-cache-spread",
      "--prompt-cache",
      "0",
      "--conversation-cache-mib",

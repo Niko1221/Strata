@@ -3,14 +3,14 @@ import { api } from './client';
 import type { Hardware, RuntimeModels } from './types';
 export interface GpuChoiceOption {key:string;cards:number[];label:string;verdict:'fits'|'tight'|'spills'|'unknown';words:string;notes:string[];recommended:boolean}
 export interface GpuChoice {options:GpuChoiceOption[];recommended:string|null;ignored:{name?:string;why_ignored:string}[];cards:number}
-export interface NativeSize {/** The first engine that reads this size's files (the catalog), and whether the installed engine is older: the screen then says "needs a newer engine" and offers the update. */custom?:boolean;displayName?:string;credit?:string;offered?:boolean;update_available?:boolean;engine_min?:string|null;needsNewerEngine?:boolean;id:string;model:string;about:string;download_gb:number;ram_needed_gb:number;experts_gb:number;on_this_pc:string|null;/** Files excluding the lookup table, for the fit label. */fit_gb?:number|null;format?:string;context_fit?:import('./native-fit').ContextFit|null;hy4?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number};mode:'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;engram_gb:number}|null;inkling?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number;full_vram?:boolean};mode:'full_vram'|'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;context:number;kv_gb:number;parallel_choices?:number[]}|null;installed:boolean;/** DeepSeek: the engine gives 5 experts here on RDNA4 cards (one card, or several holding half of the experts). */rdna4_faster?:boolean|null;gpu_options?:GpuChoice|null;images?:boolean;imagesCapable?:boolean;/** DeepSeek-V4.1-Flash and the like: several big files and an engine of their own. */multi_file?:boolean;/** DeepSeek: the free disk the set needs (its download plus the pack and room to work), from the set itself. */disk_gb?:number}
+export interface NativeSize {/** The first engine that reads this size's files (the catalog), and whether the installed engine is older: the screen then says "needs a newer engine" and offers the update. */custom?:boolean;displayName?:string;customBytes?:number;files_on_disk?:boolean;local_files_path?:string;remaining_download_gb?:number;credit?:string;offered?:boolean;update_available?:boolean;engine_min?:string|null;needsNewerEngine?:boolean;id:string;model:string;about:string;download_gb:number;ram_needed_gb:number;experts_gb:number;on_this_pc:string|null;/** Files excluding the lookup table, for the fit label. */fit_gb?:number|null;format?:string;context_fit?:import('./native-fit').ContextFit|null;hy4?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number};mode:'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;engram_gb:number}|null;inkling?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number;full_vram?:boolean};mode:'full_vram'|'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;context:number;kv_gb:number;parallel_choices?:number[]}|null;installed:boolean;/** DeepSeek: the engine gives 5 experts here on RDNA4 cards (one card, or several holding half of the experts). */rdna4_faster?:boolean|null;gpu_options?:GpuChoice|null;images?:boolean;imagesCapable?:boolean;/** DeepSeek-V4.1-Flash and the like: several big files and an engine of their own. */multi_file?:boolean;/** DeepSeek: the free disk the set needs (its download plus the pack and room to work), from the set itself. */disk_gb?:number}
 export interface NativeFamily {family:string;title:string;about:string;experimental:boolean;images:boolean;sizes:NativeSize[];credit?:string;feed?:boolean;available?:boolean;unavailable_reason?:string}
 export interface NativeField {id:string;label:string;group:string;/** Legacy host projection only; current hosts resolve adapter applicability. */notForModel?:string;type:'number'|'boolean'|'string'|'enum'|'array';min?:number;max?:number;choices?:string[];choiceLabels?:Record<string,string>;defaultLabel?:string;hint?:string;supported?:boolean;forModel?:string;unavailableReason?:string}
 export type Q36MemoryMode = 'legacy' | 'bounded-experts-v1';
 export interface NativeInstance { refusalProjection?: { vectorVerified: boolean; requested: boolean } }
 export interface Q36MemoryReceipt {mode:Q36MemoryMode;cpuStageBytes:number;h2dStageBytes:number;ioScratchBytes:number}
 export interface NativeServingPolicy { id:'q38'|'q38dense'|'q36'|'deepseek41'|'hy4flash'|'inkling2_loop'|'unknown'; ordinaryKv:string[]; note:string }
-export interface NativeJob {id:string;kind:string;guided?:boolean;model?:string;family?:string;state:'running'|'cancelling'|'done'|'error'|'cancelled';startedAt:string;summary:string;error:string|null;details?:string;result:Record<string,any>|null;progress?:Record<string,any>|null;/** An engine update beside a loaded model: which step it is on and the models it concerns (the app words these itself). */step?:'getting-ready'|'stopping'|'stopped';models?:string[]}
+export interface NativeJob {id:string;kind:string;guided?:boolean;model?:string;family?:string;state:'running'|'cancelling'|'done'|'error'|'cancelled';startedAt:string;summary:string;error:string|null;details?:string;result:Record<string,any>|null;progress?:Record<string,any>|null;/** An engine update beside a loaded model: which step it is on and the models it concerns (the app words these itself). */step?:'downloading'|'applying'|'getting-ready'|'stopping'|'stopped';models?:string[]}
 /** Cancellation owns the engine operation until teardown reports a terminal state. */
 export const isNativeJobBusy = (job: Pick<NativeJob, 'state'>): boolean => job.state === 'running' || job.state === 'cancelling';
 export interface NativeInstance {id:string;apiModelId:string;model:string;label:string;custom?:boolean;display_name?:string;arch?:string|null;aliases?:string[];vision?:boolean;resourceProfile?:'work'|'performance'|null;context?:number;port:number;gpus:number[];status:'loading'|'ready'|'unloading'|'error';phase:string;loadedAt:string;error:string|null;/** One short line when the model was loaded without picture reading although it was on (no internet for the picture files, no room on the disk). */picturesNote?:string;metrics:Record<string,any>|null}
@@ -62,17 +62,19 @@ function schedule(){
  timeout=setTimeout(()=>{timeout=null;void refreshNative().finally(schedule);},wait);
 }
 const shown=()=>{if(!hidden()&&users){void refreshNative();schedule();}};
-export function useNative(){
- const value=useSyncExternalStore(fn=>{listeners.add(fn);return()=>listeners.delete(fn);},()=>state);
+const onVisibility=()=>{if(hidden()){if(timeout){clearTimeout(timeout);timeout=null;}}else shown();};
+const identityNative=<T,>(s:NativeState|null):T=>s as unknown as T;
+export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=identityNative):T{
+ const slice=useSyncExternalStore(subscribeNative,()=>selector(state),()=>selector(state));
+ const running=useSyncExternalStore(subscribeNative,()=>state?.jobs?.some(isNativeJobBusy)??false,()=>false);
  useEffect(()=>{
-  users++;void refreshNative().finally(schedule);
-  if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',shown);window.addEventListener('focus',shown);}
-  return()=>{users--;if(!users){if(timeout){clearTimeout(timeout);timeout=null;}if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',shown);window.removeEventListener('focus',shown);}}};
+  users++;if(!hidden())void refreshNative().finally(schedule);
+  if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',onVisibility);window.addEventListener('focus',shown);}
+  return()=>{users--;if(!users){if(timeout){clearTimeout(timeout);timeout=null;}if(watching&&typeof document!=='undefined'){watching=false;document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('focus',shown);}}};
  },[]);
  // a new job (or its end) changes how fast the next poll should come
- const running=value?.jobs?.some(isNativeJobBusy)??false;
  useEffect(()=>{schedule();},[running]);
- return value;
+ return slice;
 }
 export const nativeState=()=>state;
 /** QAGUI 0213: the engine answered but Control's list of installed models has not arrived yet (the first seconds after a start): a downloaded model must not be offered as a download. */

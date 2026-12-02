@@ -9,7 +9,7 @@ SCHEMA_VERSION = 1
 #: two equal, except for a Terminal-only release such as 0.2.3.1 or 0.2.4, whose app stays 0.2.3). On the Hakua fork this matches
 #: repository-root ``VERSION`` (product SemVer). `version()` below is the Control build number, which the engine-compatibility
 #: checks compare, so it stays numeric. CONTROL_VERSION owns it in a source checkout; archives carry it in VERSION.
-PRODUCT_VERSION = "0.6.4"
+PRODUCT_VERSION = "0.9.0"
 
 _BUILD_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 
@@ -17,6 +17,8 @@ _BUILD_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 def version() -> str:
     """Control build: source CONTROL_VERSION, archive VERSION, or the legacy CMake version."""
     root = Path(__file__).resolve().parents[1]
+    if (root.parent / "CONTROL_VERSION").is_file():
+        root = root.parent
     control = root / "CONTROL_VERSION"
     if control.is_file():
         text = control.read_text(encoding="utf-8").strip()
@@ -32,7 +34,7 @@ def version() -> str:
         pass
     try:
         m = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)",
-                      (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+                      (root / "engine" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
         if m:
             return m.group(1)
     except OSError:

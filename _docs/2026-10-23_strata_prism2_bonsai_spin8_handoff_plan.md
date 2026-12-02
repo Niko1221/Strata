@@ -111,6 +111,6 @@ README冒頭とRelease本文の先頭に、AI engineer向け80〜100語のBritis
 - Prism側統合: [2026-10-23_prism_query_integration_Codex.md](2026-10-23_prism_query_integration_Codex.md)
 - Spin8 core: [2026-10-23_spin8_core_Codex.md](2026-10-23_spin8_core_Codex.md)
 - codec/cache: [2026-10-23_quant_cache_Codex.md](2026-10-23_quant_cache_Codex.md)
-- 貢献と検証ルール: [CONTRIBUTING.md](../CONTRIBUTING.md)
+- 貢献と検証ルール: [CONTRIBUTING.md](../.github/CONTRIBUTING.md)
 
 この引き継ぎ計画の作成中に実装試験・build・Git操作・モデル実行は行っていない。

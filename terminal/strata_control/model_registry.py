@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from terminal.strata_control.bundle_identity import VerifiedBundle
+from strata_control.bundle_identity import VerifiedBundle
 
 
 @dataclass(frozen=True)

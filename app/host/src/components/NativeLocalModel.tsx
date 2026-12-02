@@ -13,7 +13,7 @@ import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/cus
 import { useImeKeys } from '../lib/ime-keys';
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
-interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null; local_runtime?: string | null } }
+interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null; local_runtime?: string | null } }
 
 /** The model families Strata's own engines run, in the words of the unsupported-variant message. */
 export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .strata or .gguf files.';
@@ -49,6 +49,8 @@ export function NativeLocalModel({ onBack, onAlternative }: { onBack: () => void
     const [label, setLabel] = useState('');
     const isCustom = selection?.custom === true;
     const usable = !!checked && checked.preview.file_set_status === 'plausible' && !!selection;
+    /* Hy4-Flash GGUF files (NVIDIA builds): the checker accepts them but this release starts them from the terminal only (`strata launch`, the line is in the checker's messages), so there is no Prepare and load here. */
+    const launchOnly = selection?.launch_only === true;
     const version = selection ? nativeCatalogModels(native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.sourceFamily === selection.family && s.model === selection.model) : undefined;
     const family = selection ? nativeCatalogModels(native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.sourceFamily === selection.family && s.model === selection.model)) : undefined;
     async function check(path: string) {
@@ -77,7 +79,7 @@ export function NativeLocalModel({ onBack, onAlternative }: { onBack: () => void
      * folder, so the prepared data is not made a second time. A folder the installer would not accept as a data folder is not passed. */
     const ownDataFolder = (() => { const d = checked?.preview.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
     async function prepare() {
-        if (!usable || !selection || !checked)
+        if (!usable || !selection || !checked || launchOnly)
             return;
         setPending(true);
         setError('');
@@ -103,7 +105,7 @@ export function NativeLocalModel({ onBack, onAlternative }: { onBack: () => void
       ? checked.preview.local_runtime
       : null;
     const alternative = !!checked && !usable && !strataEngine && checked.preview.issues.some(i => /unsupported_architecture|unsupported_or_missing_architecture|unrecognized_or_unsupported_model_variant|expert_quantization/.test(i));
-    return <Screen plainHeader title={tr("Model")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
+    return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
     <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.strata or .gguf)…")}</h2>
@@ -123,7 +125,7 @@ export function NativeLocalModel({ onBack, onAlternative }: { onBack: () => void
        <label>{tr('Conversation memory')}<select aria-label={tr('Conversation memory')} className="st-input" value={denseKv} onChange={e=>setDenseKv(e.target.value)}><option value="">Keep saved choice (new model: auto)</option>{['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'].map(k=><option key={k} value={k}>{k}</option>)}</select></label>
        <p className="small muted">98,304 / 131,072-token full-input quality and five-minute first response remain unqualified. Native admission keeps the selected context or reports failure. MTP and native private KV persistence are unavailable.</p>
       </div> : null}
-      <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(selection?.family === 'qwen36' ? <Btn disabled={pending || !!active} onClick={() => onAlternative(checked!.path, 'PrismML')}>{tr("Try with llama-server")}</Btn> : null)}</div>
+      {!launchOnly && <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(selection?.family === 'qwen36' ? <Btn disabled={pending || !!active} onClick={() => onAlternative(checked!.path, 'PrismML')}>{tr("Try with llama-server")}</Btn> : null)}</div>}
      </> : strataEngine ? <>
       <h2 className="h3">{tr("Ready for Strata")}</h2>
       <p className="small muted">{tr("These files use {0}. Strata starts them with its bundled {0} engine — same Models screen, same chat, tools and web search. No separate pack preparation.", [strataEngine])}</p>

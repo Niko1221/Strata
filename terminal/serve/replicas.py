@@ -171,6 +171,8 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
     if not want or n_replicas < 2:
         return None, ""
+    if cfg.get("arch") == "hy4-flash":
+        return None, "hy4-flash replicas use their own expert placement"
     if platform.startswith("win"):
         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
         name = f"Local{chr(92)}strata-replicas-{os.getpid()}"

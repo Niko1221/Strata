@@ -3,8 +3,8 @@
   "productName": "Strata",
   "identifier": "ai.strata.desktop",
   "build": {
-    "frontendDist": "../../host/dist",
-    "beforeBuildCommand": "node ../host/scripts/build.mjs && node scripts/verify-release.mjs",
+    "frontendDist": "empty-dist",
+    "beforeBuildCommand": "node scripts/prepare-harness-bundle.mjs && node ../host/scripts/build.mjs && node scripts/verify-release.mjs",
     "beforeBundleCommand": "node scripts/verify-release.mjs"
   },
   "app": {

@@ -78,6 +78,17 @@ from strata_control import user_args
 from strata_control import custom_models, hy4_family, hy4_fit, inkling_family, inkling_fit  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
+
+
+def engine_src() -> Path:
+    """The engine's sources: ../engine in a source checkout (0.2.16 layout); ROOT itself in a tree that has them there (an
+    older checkout, a test's tree) or has none (an installed Terminal keeps its few engine-side files, metal/tools and
+    third_party/strata-gguf-py, in ROOT).  A function, like home(): ROOT is the one thing a caller can point elsewhere."""
+    if (ROOT / "CMakeLists.txt").is_file() or not (ROOT.parent / "engine" / "CMakeLists.txt").is_file():
+        return ROOT
+    return ROOT.parent / "engine"
+
+
 # The desktop app runs this installer under Strata Control (its bundled Python, STRATA_CONTROL_INSTALL=1). The source
 # (tools/, data/, serve/) stays in ROOT, inside the app; everything the install writes (run configs, logs, third_party,
 # the data folder beside it) goes to home(), a per-user folder (STRATA_INSTALL_DIR). In that mode it installs no Python
@@ -518,8 +529,8 @@ MODELS = {
     # Gyro (agentionai): "ram_gb" is the memory the weights need in total, VRAM and RAM together ("mem_total"): Gyro-S
     # 27.6 GB, Gyro-M 35 GB (the rest of the download is the n-gram table, read from the SSD).  Neither is anyone's
     # default: setup and the MCP server mention them where the other sizes do not fit.  Images: the same mmproj as every
-    # Flash-Next model; strata-vision reads only the vocabulary and header of the Gyro GGUF (tools/vision/gguf_meta.h),
-    # whose TQK6 / TQK7 tensors llama.cpp does not know.
+    # Flash-Next model; strata-vision never opens the Gyro GGUF (the engine reads the vocabulary), whose TQK6 / TQK7
+    # tensors llama.cpp does not know.
     "Gyro-S": {"about": "the smallest option, for PCs with little memory (27.6 GB of VRAM + RAM together); lower quality "
                         "than the 2-3-bit sizes, and the 2-bit Q2_0 decodes faster",
                "download_gb": 58.5, "ram_gb": 27.6, "arena_gb": 25.8, "families": ("gyro",), "mem_total": True,
@@ -2435,6 +2446,59 @@ def together_ok(found) -> list:
     """The cards that can share one model, in the order they would (empty if fewer than two)."""
     ok_ = sorted([g for g in found if gpu_problem(g, together=True) is None], key=gpu_rank)
     return ok_ if len(ok_) >= 2 else []
+
+
+ASYMMETRIC_PEER_ENV = {
+    "STRATA_PEER_DIRECT_SIGNAL": "1",
+    "STRATA_PEER_AUTONOMOUS": "1",
+    "STRATA_PEER_HOT": "0.0",
+    "STRATA_ADAPT_OVERLAP": "1",
+    "STRATA_ADAPT_SIGNAL": "copy",
+}
+
+
+def asymmetric_dual_gpu_info(primary: dict, peer: dict, primary_link: dict | None = None,
+                             peer_link: dict | None = None) -> dict:
+    """Not wired into an install yet (review of PR 7310: the Qwen3.6 path cannot use these settings, the Flash-Next path writes no --peer-device).
+    Detect whether a 2-GPU CUDA pair is asymmetric (compute capability, VRAM, or PCIe link) and identify the
+    stronger primary card plus the opt-in --peer-device environment stack."""
+    def _rate(link: dict | None) -> float:
+        if not link:
+            return 0.0
+        return float(PCIE_GBPS.get(link.get("gen", 0), 0.0)) * float(link.get("width", 0) or 0)
+
+    def _strength_key(g: dict, rate: float) -> tuple:
+        return (-int(g.get("arch", 0)), -round(float(g.get("vram_gb", 0.0))), -rate, int(g.get("index", 0)))
+
+    p_arch, s_arch = int(primary.get("arch", 0)), int(peer.get("arch", 0))
+    p_vram, s_vram = float(primary.get("vram_gb", 0.0)), float(peer.get("vram_gb", 0.0))
+    p_rate, s_rate = _rate(primary_link), _rate(peer_link)
+
+    reasons = []
+    if p_arch != s_arch:
+        reasons.append(f"compute capability sm_{p_arch} vs sm_{s_arch}")
+    if abs(p_vram - s_vram) > 2.0:
+        reasons.append(f"VRAM {p_vram:.0f} GB vs {s_vram:.0f} GB")
+    if p_rate > 0 and s_rate > 0 and max(p_rate, s_rate) >= 2.0 * min(p_rate, s_rate):
+        reasons.append(
+            f"PCIe {primary_link['gen']}.0 x{primary_link['width']} (~{p_rate:.0f} GB/s) vs "
+            f"{peer_link['gen']}.0 x{peer_link['width']} (~{s_rate:.0f} GB/s)"
+        )
+
+    stronger = min([(primary, p_rate), (peer, s_rate)], key=lambda item: _strength_key(item[0], item[1]))[0]
+    return {
+        "is_asymmetric": bool(reasons),
+        "reasons": reasons,
+        "stronger_index": stronger.get("index", 0),
+        "recommended_env": dict(ASYMMETRIC_PEER_ENV) if reasons else {},
+        "optional_notes": (
+            [
+                "optional decode boost (CUDA): STRATA_ROUTE_TAIL_SKIP=7",
+                "on 32 GB RAM hosts with host-spill / page-locking: pass --ram-keep-gib 8",
+            ]
+            if reasons else []
+        ),
+    }
 
 
 def split_short(cards) -> list:
@@ -4399,55 +4463,33 @@ def check_shards(shards):
 
 #: gguf-py and llama.cpp's HF converter, vendored at the llama.cpp pin (third_party/strata-gguf-py/UPSTREAM.md): the preparation tools import
 #: them, so no llama.cpp download is needed to pack a model. The Terminal and Control packages carry this folder (packaging/package_terminal.py).
-VENDORED_GGUF_PY = ROOT / "third_party" / "strata-gguf-py"
-#: the llama.cpp sources strata-vision builds (llama, mtmd, the whole ggml), vendored at the same pin (third_party/strata-llama/UPSTREAM.md); phase 3 deletes it
-VENDORED_LLAMA = ROOT / "third_party" / "strata-llama"
+VENDORED_GGUF_PY = engine_src() / "third_party" / "strata-gguf-py"
 
 
 def gguf_py_dir() -> Path:
-    """The folder that holds llama.cpp's `gguf` package: STRATA_GGUF_PY=<folder> (an override, kept for two releases), else the vendored copy.
-    The preparation tools read and write GGUF with their own tools/strata_gguf.py and no longer need it; only llama.cpp's HF converter
-    (NVFP4-local) imports it, and tools/_paths.py finds the vendored copy for that."""
-    own = os.environ.get("STRATA_GGUF_PY")
-    if own and (Path(own) / "gguf").is_dir():
-        return Path(own)
+    """The vendored gguf-py folder (llama.cpp's `gguf` package, for the NVFP4-local converter only: tools/_paths.py finds it).  The preparation
+    tools read and write GGUF with their own tools/strata_gguf.py.  There is no override (STRATA_GGUF_PY went with the two-release overrides)."""
     return VENDORED_GGUF_PY
 
 
-def gguf_py_env() -> dict:
-    """The environment the preparation tools get for the GGUF library: STRATA_GGUF_PY only when the user named a gguf-py folder (then the tools
-    use llama.cpp's gguf-py instead of tools/strata_gguf.py); empty by default, so the tools use their own."""
-    own = os.environ.get("STRATA_GGUF_PY")
-    return {"STRATA_GGUF_PY": str(gguf_py_dir())} if own and (Path(own) / "gguf").is_dir() else {}
-
-
 def llama_override():
-    """A llama.cpp checkout named by STRATA_GGML_DIR (an override of the vendored ggml, kept for two releases), else None: the engine then builds
-    from third_party/strata-ggml and nothing is downloaded."""
-    own = os.environ.get("STRATA_GGML_DIR")
-    return Path(own) if own and (Path(own) / "ggml" / "CMakeLists.txt").exists() else None
+    """Always None: no llama.cpp checkout takes part in an engine build (the STRATA_GGML_DIR override is gone).  The name stays until its callers
+    (build_engine's `llama` argument and the tests that patch it) are cleaned."""
+    return None
 
 
-def ggml_defs(llama) -> list:
-    """The CMake definition that points an engine build at a llama.cpp checkout: only for the override; the vendored tree is the default."""
-    return [f"-DSTRATA_GGML_DIR={llama}"] if llama else []
-
-
-def vision_llama(llama) -> Path:
-    """The llama.cpp tree strata-vision builds from: the override (STRATA_GGML_DIR), else the vendored third_party/strata-llama."""
-    return Path(llama) if llama else VENDORED_LLAMA
 
 
 def llama_cpp_if_here():
-    """The llama.cpp override tree (None by default). The preparation tools have their own GGUF code, so nothing is fetched to prepare a model."""
+    """Always None (see llama_override)."""
     if (gguf_py_dir() / "gguf").is_dir():
-        ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py for the preparation tools)")
-    return llama_override()
+        ok(f"gguf-py {LLAMA_CPP_COMMIT[:7]} (the NVFP4-local converter)")
+    return None
 
 
 def get_llama_cpp():
-    """Kept for callers that still name it: the llama.cpp override tree (STRATA_GGML_DIR) or None. Nothing is downloaded any more."""
-    return llama_override()
+    """Always None: nothing is downloaded and no llama.cpp tree is used (see llama_override)."""
+    return None
 
 
 def req_name(line: str) -> str:
@@ -5857,19 +5899,20 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                        "HIP_PATH": str(root)})
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
-    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "llvm" / "bin"), os.environ.get("PATH", "")])
+    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
     say("  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
         if meta.get("backend") == "hip" and (eng / EXE).exists() and has_archs
         else f"  Compiling the Strata engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
              "10-20 minutes, once) ...")
-    cmake_build(ROOT, ROOT / "build-hip", "strata",
+    # Ubuntu's libamdhip64-dev puts other HIP headers in /usr/include, which clang searches before the ones of a
+    # --rocm-path: name the chosen root's include folder first, so the headers match the compiler that is used.
+    cmake_build(engine_src(), ROOT / "build-hip", "strata",
                 ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 "-DSTRATA_PREFILL_MMQ=ON", "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 "-DSTRATA_MMQ=OFF",   # without llama.cpp's MMQ, also in a build folder configured before (its cache says ON)
-                 f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                 "-DSTRATA_Q6K_EXPERTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
-                 f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *ggml_defs(llama), *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
+                 f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
+                 *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
     if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
              f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
@@ -5882,6 +5925,7 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     stamp.write_text(json.dumps(meta, indent=1))
     ok(f"engine compiled: {eng / EXE}")
     return eng
+
 
 
 def hip_vision(asked, vram_gb: float = 0.0) -> str:
@@ -5927,7 +5971,7 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
         os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                            "HIP_PATH": str(root)})
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
-        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "llvm" / "bin"), os.environ.get("PATH", "")])
+        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
     build_vision_cpu(eng, stamp, meta, llama, vsrc)
     meta = json.loads(stamp.read_text(encoding="utf-8"))
     if vision != "gpu":
@@ -5939,10 +5983,10 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
     say("  Compiling the picture reader for your AMD GPU (a few minutes, once) ...")
     try:
         cmake_build(ROOT / "tools" / "vision", ROOT / "build-vision-hip", "strata-vision",
-                    [f"-DLLAMA_DIR={vision_llama(llama)}", "-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(archs),
-                     "-DSTRATA_PORTABLE=OFF", f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}",
+                    ["-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(archs),
+                     "-DSTRATA_PORTABLE=OFF", f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}", "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
-                     f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}"], None, "")
+                     f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}"], None, "")
         shutil.copy2(ROOT / "build-vision-hip" / "bin" / HVEXE, eng / HVEXE)
     except SystemExit:
         raise
@@ -5954,18 +5998,20 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
     return eng
 
 
+
 def build_vision_cpu(eng: Path, stamp: Path, meta: dict, llama, vsrc) -> Path:
     """#304: the CPU image encoder beside the HIP engine (tools/vision without CUDA), recorded in its BUILD.json."""
     if not ((eng / VEXE).exists() and meta.get("vision_src") == vsrc):
         say("  Compiling the image encoder (for the CPU) ...")
         cmake_build(ROOT / "tools" / "vision", ROOT / "build-vision", "strata-vision",
-                    [f"-DLLAMA_DIR={vision_llama(llama)}", "-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=OFF"],
+                    ["-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=OFF"],
                     find_vcvars() if WIN else None,
                     "build-vision-cpu.bat" if WIN else "")   # #881: MSVC's environment on Windows, as the CUDA path has
         shutil.copy2(ROOT / "build-vision" / "bin" / VEXE, eng / VEXE)
     stamp.write_text(json.dumps({**meta, "vision": "cpu", "vision_src": vsrc}, indent=1))
     ok(f"engine: {eng / EXE}, image encoder (CPU): {eng / VEXE}")
     return eng
+
 
 
 # ------------------------------------------------------------------------------------------------ image generation
@@ -6917,12 +6963,24 @@ def toolkit_change_undefs(bdir: Path, defs) -> list:
     return [f"-U{g}" for g in CUDA_CACHE_GLOBS]
 
 
+def forward_slash_defs(defs, win: bool | None = None) -> list:
+    """#5694: the -D definitions of a CMake configure with Windows paths written with forward slashes.  CMake writes a CUDA compiler path it
+    was given as it is into CMakeFiles/<version>/CMakeCUDACompiler.cmake, so `-DCMAKE_CUDA_COMPILER=C:\\Program Files\\...\\nvcc.exe` made
+    CMake 3.26 stop with 'Invalid character escape \\P' (CMAKE_MAKE_PROGRAM, CUDAToolkit_ROOT and STRATA_GGML_DIR kept their back-slashes
+    in the cache the same way).  Windows takes forward slashes everywhere; other systems are left as they are."""
+    win = WIN if win is None else win
+    return [d.replace("\\", "/") if win and isinstance(d, str) and d.startswith("-D") else d for d in defs]
+
+
 def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     acquisition.require("a compile (cmake)")
     cmake, ninja = ensure_build_tools()
     fresh_if_other_generator(bdir)
-    conf = [cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}", "-S", str(src), "-B", str(bdir),
-            *toolkit_change_undefs(bdir, defs), "-DCMAKE_BUILD_TYPE=Release", *defs]
+    defs = forward_slash_defs(defs)                    # #5694: CMake 3.26 stops on a back-slash path
+    # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), Strata's nvcc compiles
+    # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
+    conf = [cmake, "-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"]), "-S", str(src), "-B", str(bdir),
+            *toolkit_change_undefs(bdir, defs), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CCACHE=OFF", *defs]
     build = [cmake, "--build", str(bdir), "--target", target, "-j", str(max(2, (os.cpu_count() or 4) // 2))]
     # A failed build is tried once more: CUDA 13.0's ptxas now and then fails to parse a PTX file it just wrote, and
     # the same command then gets past it (issue #45); a second attempt only compiles what is still missing.
@@ -6933,9 +6991,9 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
                  "needs no compiler: `strata update` fetches it")
         bat = ROOT / bat_name
         q = lambda c: " ".join(f'"{x}"' if " " in str(x) else str(x) for x in c)  # noqa: E731
-        bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
-                       f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n',
-                       encoding="utf-8")
+        bat.write_bytes((f'@echo off\r\ncall "{vcvars}" >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
+                         f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n').encode("utf-8"))
+        # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
         run(["cmd", "/c", str(bat)])
     else:
         run(conf)
@@ -6944,8 +7002,9 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
             run(build)
 
 
+
 ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml")
-VISION_SOURCES = ("tools/vision", "third_party/strata-llama")
+VISION_SOURCES = ("tools/vision", "third_party/stb")
 
 
 def source_hash(parts) -> str:
@@ -7061,13 +7120,10 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
             "10-20 minutes, once) ..." if new_arch else
             "  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
             if local and (eng / EXE).exists() else "  Compiling the Strata engine for your GPU (10-20 minutes, once) ...")
-        cmake_build(ROOT, bdir, "strata",
-                    ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON",
-                     # without llama.cpp's MMQ, also in a build folder configured before (its cache says ON); ARM64 (DGX Spark):
-                     # not measured without MMQ, kept as in 0.2.13
-                     "-DSTRATA_MMQ=" + ("ON" if is_arm64() else "OFF"),
+        cmake_build(engine_src(), bdir, "strata",
+                    ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_Q6K_EXPERTS=ON",
                      f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
-                     f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), *ggml_defs(llama),
+                     f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc),
                      *host_compiler_defs(True), *engine_defs(archs, toolkit),
                      *isa_floor_defs(floor, bdir, meta)],
                     vcvars, "build-strata-cuda12.bat" if t12 else "build-strata.bat")
@@ -7082,7 +7138,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
             (eng / KQ_LIB).unlink()
     if not vision_ok:
         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
-        defs = [f"-DLLAMA_DIR={vision_llama(llama)}", f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}",
+        defs = [f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}",
                 "-DSTRATA_PORTABLE=OFF", *host_compiler_defs(vision == "gpu")]   # native, like the engine
         if vision == "gpu":
             defs += [f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
@@ -7098,6 +7154,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
                                  **({"isa_floor": floor} if floor else {})}, indent=1))
     ok(f"engine compiled: {eng / EXE}")
     return eng
+
 
 
 # ------------------------------------------------------------------------------------------------ the data folder
@@ -8419,12 +8476,60 @@ def upgrade_config(cfg_path: Path, cfg: dict) -> dict:
 
 #: what setup writes into the folder it runs in: a clone made before 0.2.16 has these at its root; from 0.2.16 they are in terminal/
 OLD_LAYOUT_FILES = ("strata-*.json", "strata-*.log", "run-*.bat", "run-*.sh", "build-strata*.bat")
-OLD_LAYOUT_DIRS = ("models", "packs", "mtp", ".strata-mcp", "engine-sycl", "engine-cuda12", ".rocm-win")
+OLD_LAYOUT_DIRS = ("models", "packs", "mtp", ".strata-mcp", "engine-sycl", "engine-cuda12", ".rocm-win",
+                   "engine-dsv41", "engine-hy4", "engine-inkling2")
 #: engine/ of a 0.2.16 clone is the engine's source; anything else in it is the engine an older setup downloaded or compiled there
 ENGINE_SOURCE_ENTRIES = {"src", "include", "cmake", "metal", "sycl", "spark", "third_party", "tests", "bench", "CMakeLists.txt",
-                         "CMakePresets.json"}
+                         "CMakePresets.json", "q38", "dsv41"}
 #: the Terminal's own files, which a run config or run script of the old layout names at the clone's root
 TERMINAL_ENTRIES = ("strata.py", "setup.py", "serve", "strata_cli", "strata_control", "tools", "data", "ref", "bin", ".venv")
+
+
+def _legacy_engine_artifact(path: Path) -> bool:
+    """Only known runtime files move; an unrecognised source or user entry stays."""
+    if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
+        return False
+    if path.is_file():
+        name = path.name.lower()
+        return (name in {"build.json", "build.json.prev", "strata", "strata.exe", "strata-vision", "strata-vision.exe",
+                         "strata-dsv41", "strata-dsv41.exe", "strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe"}
+                or name.endswith((".dll", ".dylib")) or re.search(r"\.so(?:\.[0-9]+)*$", name) is not None)
+    if path.is_dir() and (path / engine_component.MANIFEST).is_file():
+        # A shape/package directory may carry support files beyond library suffixes.
+        try:
+            manifest = json.loads((path / engine_component.MANIFEST).read_text(encoding="utf-8"))
+            names = [item["path"] for item in manifest["files"]]
+            if not names or manifest.get("entrypoint") not in names:
+                return False
+            if any(not isinstance(n, str) or "\\" in n or n.startswith("/")
+                   or any(part in ("", ".", "..") for part in n.split("/")) or ":" in n for n in names):
+                return False
+            entries = list(path.rglob("*"))
+            if any(e.is_symlink() or getattr(e.lstat(), "st_file_attributes", 0) & 0x400 for e in entries):
+                return False
+            files = {e.relative_to(path).as_posix() for e in entries if e.is_file()}
+            return files == set(names) | {engine_component.MANIFEST}
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+    if path.is_dir() and path.name.lower() in {"lib", "bin", "rocm"}:
+        files = list(path.rglob("*"))
+        return bool(files) and all(not f.is_symlink() and not (getattr(f.lstat(), "st_file_attributes", 0) & 0x400)
+                                   and (f.is_dir() or _legacy_engine_artifact(f)) for f in files)
+    return False
+
+
+def _layout_versioned_paths(root: Path) -> set[str] | None:
+    """Index-owned files never move. An unreadable source index stops migration."""
+    if not (root / ".git").exists():
+        return set()
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
+        result = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=10, env=env)
+        if result.returncode == 0:
+            return {p.decode("utf-8", "surrogateescape") for p in result.stdout.split(b"\0") if p}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def move_over_old_layout() -> list:
@@ -8436,14 +8541,24 @@ def move_over_old_layout() -> list:
     old = ROOT.parent
     if ROOT.name != "terminal" or not (old / "engine" / "CMakeLists.txt").is_file() or any(ROOT.glob("strata-*.json")):
         return []
+    versioned = _layout_versioned_paths(old)
+    if versioned is None:
+        warn("the source index could not be read; the old-layout files were left in place")
+        return []
+
+    def unversioned(path: Path) -> bool:
+        rel = path.relative_to(old).as_posix()
+        return not any(p == rel or p.startswith(rel + "/") for p in versioned)
+
     pairs = []
     for pat in OLD_LAYOUT_FILES:
-        pairs += [(f, ROOT / f.name) for f in sorted(old.glob(pat)) if f.is_file()]
-    pairs += [(old / d, ROOT / d) for d in OLD_LAYOUT_DIRS if (old / d).is_dir()]
+        pairs += [(f, ROOT / f.name) for f in sorted(old.glob(pat)) if f.is_file() and unversioned(f)]
+    pairs += [(old / d, ROOT / d) for d in OLD_LAYOUT_DIRS if (old / d).is_dir() and unversioned(old / d)]
     eng = old / "engine"
     if not (ROOT / "engine").exists():
         pairs += [(e, ROOT / "engine" / e.name) for e in sorted(eng.iterdir())
-                  if e.name not in ENGINE_SOURCE_ENTRIES and not e.name.startswith(("build", "."))]
+                  if e.name not in ENGINE_SOURCE_ENTRIES and not e.name.startswith(("build", "."))
+                  and unversioned(e) and _legacy_engine_artifact(e)]
     moved = []
     for src, dst in pairs:
         if dst.exists():
@@ -8458,8 +8573,7 @@ def move_over_old_layout() -> list:
             warn(f"{src} could not be moved to {dst}: {e}")
     if not moved:
         return []
-    swaps = sorted({(str(a), str(b)) for a, b in moved} | {(str(old / n), str(ROOT / n)) for n in TERMINAL_ENTRIES}
-                   | ({(str(eng), str(ROOT / "engine"))} if any(a.parent == eng for a, _ in moved) else set()),
+    swaps = sorted({(str(a), str(b)) for a, b in moved} | {(str(old / n), str(ROOT / n)) for n in TERMINAL_ENTRIES},
                    key=lambda ab: -len(ab[0]))
 
     def rebase(text: str) -> str:
@@ -9466,13 +9580,6 @@ def intel_control_setup(a) -> int:
     return 0
 
 
-def engine_src() -> Path:
-    """The engine's sources: ../engine in a source checkout (0.2.16 layout); ROOT itself in a tree that has them there (an
-    older checkout, a test's tree) or has none (an installed Terminal keeps its few engine-side files, metal/tools and
-    third_party/strata-gguf-py, in ROOT).  A function, like home(): ROOT is the one thing a caller can point elsewhere."""
-    if (ROOT / "CMakeLists.txt").is_file() or not (ROOT.parent / "engine" / "CMakeLists.txt").is_file():
-        return ROOT
-    return ROOT.parent / "engine"
 
 
 def control_engine_step(gpu, vision):
@@ -9546,6 +9653,17 @@ def shape_engine_fetch(a):
     return found
 
 
+def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
+    """#6952: the CUDA build of a shape engine gets code for the same cards as the Strata engine (build_engine): every card the model runs on and
+    every other card Strata can use in the PC (#4662), compiled by the toolkit setup picked.  Without CMAKE_CUDA_ARCHITECTURES,
+    engine/cmake/backends/cuda.cmake builds for sm_120 only: on an RTX 3090 strata-inkling launched no kernel and answered "!!!!" at ~1,000 tok/s."""
+    archs = local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())
+    nvcc, _vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
+    # #5694: build_shape_engine runs CMake itself (not through cmake_build), so the Windows paths get their forward slashes here
+    return forward_slash_defs([f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                               *toolkit_root_defs(nvcc)])
+
+
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
@@ -9571,7 +9689,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         if hip:
             cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-hy4"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
@@ -9580,7 +9698,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         elif sys.platform == "darwin":
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-inkling"
     say(f"  compiling {target} locally (--build) in {build_dir} ...")
     run(cfg_cmd)
@@ -10059,7 +10177,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     pack = data / "packs" / tag.lower()            # only the tokenizer: the engine reads the GGUF itself
     if not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
-            env=dict(os.environ, **gguf_py_env()))
+            env=dict(os.environ))
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
@@ -10956,7 +11074,10 @@ def inkling_folder(a) -> Path:
     if getattr(a, "gguf_dir", None):
         p = Path(a.gguf_dir)
         return p.parent if p.is_file() else p
-    return Path(getattr(a, "models_dir", None) or (home() / "models")) / inkling_family.FAMILY
+    base = Path(getattr(a, "models_dir", None) or (home() / "models"))
+    if not (base / inkling_family.FAMILY).is_dir() and not getattr(a, "models_dir", None) and (home() / "Models" / inkling_family.FAMILY).is_dir():
+        return home() / "Models" / inkling_family.FAMILY
+    return base / inkling_family.FAMILY
 
 
 def inkling_local_source(a, model: str | None = None) -> tuple[Path, Path, bool] | None:
@@ -12098,8 +12219,8 @@ def prepare_pack_only(a) -> int:
     pack = Path(a.prepare_pack)
     step(1, "preparing the model for this graphics card")
     llama = llama_override()
-    ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py)")
-    env = dict(os.environ, **gguf_py_env())
+    ok("model file reader ready")
+    env = dict(os.environ)
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
              *fam.get("pack_args", [])], env=env)
@@ -12319,8 +12440,8 @@ def mac_control_setup(a) -> int:
 
     step(6, "preparing the model for Strata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, **gguf_py_env())
-    shards = [files[0], files[0]] if family == "gyro" else files      # Gyro: one file, the model and its n-gram table
+    env = dict(os.environ)
+    shards = [files[0], files[0]] if family in ("gyro", "swift") else files      # Gyro (one file) and Swift (n-gram table in shard 1)
     pack_todo = not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists()
     prep_lock = mac_prepare_lock(native) if repacked and (pack_todo or not (native.exists() and done(native))) else None
     try:
@@ -12818,6 +12939,12 @@ def main() -> int:
         why = ("--setup" if a.setup else "--check" if a.check else "no model is installed yet")
         warn(f"--calibrate does nothing with {why}: it tunes a model that is already installed. Run setup first, "
              "then " + ("START-HERE.bat" if WIN else "./setup.sh") + " --calibrate [--model NAME]")
+    if have and not (a.setup or a.check) and (a.calibrate or not (a.model or a.family or a.no_start)):
+        given = [f for f, v in (("--kv", a.kv), ("--context", a.context), ("--vision", a.vision)) if v is not None]
+        if given:
+            warn(f"{', '.join(given)} only apply when a model is set up: this start keeps its saved settings. To "
+                 "change them: " + ("START-HERE.bat" if WIN else "./setup.sh") + " --setup --model NAME "
+                 + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
         targets = calibration_targets(have, a.model, a.family)
         if not targets:                                # #2036: --model names a model that is not installed
@@ -13531,7 +13658,7 @@ def main() -> int:
     # ---- 6. the pack and the MTP draft layer
     step(6, "preparing the model for Strata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, **gguf_py_env())
+    env = dict(os.environ)
     prepared = bool(ready and MODELS[model].get("prepare"))
     if prepared and not prepared_done(model, models_dir):
         say("  NVIDIA's checkpoint is turned into a Strata pack on this PC (once; 20-40 minutes, reads the 102 GB, writes about")
@@ -13652,6 +13779,363 @@ def main() -> int:
             f"(later: {'BENCH.bat' if WIN else './bench.sh'})", ["y", "n"], "n", a.yes) == "y":
         subprocess.call([sys.executable, str(ROOT / "tools" / "strata_bench.py"), "--config", str(cfg_path), "--port", str(port)])
     return start(cfg_path, port)
+
+
+UNSLOTH_BUDGET_LEFT_GB = 17
+
+NOMINAL_RAM_GB = (16, 24, 32, 48, 64, 96, 128, 192, 256)
+
+NOMINAL_RAM_MARGIN = 0.03
+
+WORK_BUDGET_KEY = "ui_budget_work_gib"
+
+MOVE_MARK = "ram-budget-0217.done"
+
+SETUP_ENV_VALUES = {"STRATA_RESIDENT_PIN": frozenset({"0"})}
+
+TUNE_QUESTION = ("Tune Strata for this PC now? It measures a few engine settings (about 15-30 minutes, longer on a slow card; the PC is busy "
+                 "meanwhile).\nIf you say no, you can start sooner and tune at any time later by running:  {again} --calibrate\n"
+                 "Tune now? (y = yes, n = no)")
+
+TUNE_DEFAULT_SHOWN = "Enter = no"
+
+PARALLEL_CELL_BYTES = 1850
+
+PARALLEL_PIN_SHARE = 0.75
+
+def strata_folder() -> Path:
+    """The folder a person sees as "Strata" (the checkout, or the install): the data folder Strata-data sits next to it."""
+    return ROOT.parent if engine_src() != ROOT else ROOT
+
+def ms_answers(url: str, timeout: float = 12.0, sleep=time.sleep) -> bool:
+    """#5938: whether ModelScope answers for `url`, asked up to three times (a HEAD, a one-byte ranged GET, a HEAD again after a short pause).
+    One slow or refused HEAD on its CDN is not "ModelScope does not answer": on a network where huggingface.co is blocked that one miss ended the
+    install. Each ask is bounded by `timeout`, so a host that really is down costs three asks, not a hang."""
+    def ranged() -> bool:
+        try:
+            _urlopen(urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": "bytes=0-0"}), timeout=timeout).close()
+            return True
+        except OSError:
+            return False
+    if reachable(url, timeout=timeout) or ranged():
+        return True
+    sleep(3)
+    return reachable(url, timeout=timeout)
+
+_PROGRESS_SENT: dict = {}
+_VT: list = []
+
+
+def progress_event(label: str, done: float, total: float) -> None:
+    """A download's bytes (--output jsonl): at most one line a second per label, and always the last one."""
+    if not _JSONL:
+        return
+    now = time.time()
+    if done < total and now - _PROGRESS_SENT.get(label, 0.0) < 1.0:
+        return
+    _PROGRESS_SENT[label] = now
+    event("progress", label=label, done_bytes=int(done), total_bytes=int(total))
+
+def menu_colour(code: str) -> tuple[str, str]:
+    """(start, reset) ANSI codes for a menu name (#5935), or two empty strings: only on a terminal (never in a pipe, a log or the app's
+    installer), never with NO_COLOR set or TERM=dumb, and on Windows only where the console takes escape codes (switched on here once; a
+    console that refuses keeps plain text)."""
+    try:
+        if not sys.stdout.isatty() or os.environ.get("NO_COLOR") is not None or os.environ.get("TERM", "").lower() == "dumb":
+            return "", ""
+    except (AttributeError, ValueError):
+        return "", ""
+    if WIN and not _windows_vt():
+        return "", ""
+    return f"\033[{code}m", "\033[0m"
+
+def _windows_vt() -> bool:
+    """Windows: ENABLE_VIRTUAL_TERMINAL_PROCESSING on this console's output (Windows 10 1511 and later); False when it cannot be had."""
+    if not _VT:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            handle = k32.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            _VT.append(bool(k32.GetConsoleMode(handle, ctypes.byref(mode))) and
+                       (bool(mode.value & 0x0004) or bool(k32.SetConsoleMode(handle, mode.value | 0x0004))))
+        except Exception:                              # noqa: BLE001 - plain text then
+            _VT.append(False)
+    return _VT[0]
+
+def gguf_dir_choices(folder: Path, family: str | None = None, model: str | None = None) -> list:
+    """P13: the (--family, --model) choices the model files in a --gguf-dir folder stand for: every first shard (or single file) whose name is a
+    published one (gguf_choice), narrowed by a family or model the person already gave. One entry: the folder names the model. None: nothing
+    recognisable. Several: the folder holds more than one model, and the person is asked. Never raises."""
+    try:
+        names = sorted(p.name for p in Path(folder).glob("*.gguf")
+                       if not p.name.lower().startswith("mmproj") and (not SHARD_NAME.search(p.name) or SHARD_NAME.search(p.name).group(1) == "00001"))
+    except OSError:
+        return []
+    found = list(dict.fromkeys(c for c in map(gguf_choice, names) if c))
+    return [c for c in found if (not family or c[0] == family) and (not model or c[1] == model)]
+
+def _budget_gib(model, ram, kv_ram_gb, left) -> int:
+    gib = round(ram) - left - math.ceil(kv_ram_gb)
+    return max(8, min(gib, int(MODELS[model]["arena_gb"] / 1.073741824)))
+
+def nominal_ram_gb(ram) -> float:
+    """0.2.17 (owner 11-19): the RAM reading rounded UP to the size the PC is sold with, where it reads within 3% under it.  A "64 GB" Windows PC reads
+    63.1 GiB (ullTotalPhys; Linux MemTotal 62.5 to 63.7), which gave 46 where the same PC on Linux gave 47.  A PC that really has less (60 GB) is not counted
+    as 64: 3% under 64 is 62.1.  Only the RAM budget rule uses it (resident_budget_gib); every other test keeps the reading."""
+    ram = float(ram)
+    size = next((s for s in NOMINAL_RAM_GB if ram <= s), None)
+    if size is None:
+        size = math.ceil(ram / 8) * 8
+    return float(size) if size * (1 - NOMINAL_RAM_MARGIN) <= ram <= size else ram
+
+def work_budget_key(cfg: dict, work, asked=None) -> None:
+    """0.2.17: write (or leave out) WORK_BUDGET_KEY.  `work` is resident_budget_gib(..., work=True) for a budget setup chose by its rule.  The key is
+    left out when the person asked for the budget (`asked`: --resident-budget-gib N, theirs in every mode), when the args hold no budget (a layer
+    split, every expert in RAM, a mode of its own) and when the two numbers are the same (a unified-memory GPU: 24 in both)."""
+    cfg.pop(WORK_BUDGET_KEY, None)
+    args = cfg.get("args")
+    have = flag_value(args, "--resident-budget-gib") if isinstance(args, list) else None
+    if work is None or asked is not None or have is None:
+        return
+    try:
+        if float(have) == float(work):
+            return
+    except ValueError:
+        return
+    cfg[WORK_BUDGET_KEY] = int(work)
+
+def _unified_memory_pc() -> bool:
+    """True when a graphics chip of this PC shares the RAM (Strix Halo and the like): its budget keeps the 24."""
+    try:
+        return any(bool(g.get("uma")) for g in [*(gpus() or []), *(amd_gpus() or [])])
+    except Exception:                                  # noqa: BLE001 - an unreadable probe: the cautious answer, nothing moves
+        return True
+
+def migrate_ram_budget(cfg: dict, ram=None, uma=None):
+    """0.2.17 (owner 11-19): a 0.2.16 run config (setup's budget under the old rule, the RAM less 24: 40 on 64 GB) without a setup run.  Returns the config
+    with that budget moved to the new rule (47) and WORK_BUDGET_KEY set to the number "Leave 20% for my work" keeps (40), or None when nothing moves.
+    Moves only a number setup wrote: it is the one the old rule gives for this PC's RAM (the reading as 0.2.16 took it, or rounded to the PC's size), and
+    it is the same in "args_written" (an edited args differs), not in "user_args", no RAM setting of the person's is in the env (STRATA_RAM_KEEP_GIB,
+    STRATA_RESIDENT_HEADROOM_GIB, unless the app wrote it: ui_resource_baseline), no mode of the person's is in args (--ram-keep-gib) and no layer split
+    or unified-memory GPU is involved (24 in both rules).  Idempotent: a config with WORK_BUDGET_KEY, or already on the new number, gives None.
+    A hand edit that typed exactly the old number into args looks the same as setup's own (a number in user_args does not)."""
+    args, written = cfg.get("args"), cfg.get(user_args.WRITTEN_KEY)
+    flag = "--resident-budget-gib"
+    have = flag_value(args, flag) if isinstance(args, list) else None
+    if WORK_BUDGET_KEY in cfg or have is None or not isinstance(written, list) or flag_value(written, flag) != have:
+        return None
+    if flag_value(user_args.flat(user_args.groups(cfg.get(user_args.USER_KEY))), flag) is not None or "--ram-keep-gib" in args:
+        return None
+    base = cfg.get("ui_resource_baseline") if isinstance(cfg.get("ui_resource_baseline"), dict) else {}
+    if base.get("ramBudget"):
+        return None                                    # the 0.2.9 app wrote this one (80% of the RAM), not setup
+    env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    for name, own in (("STRATA_RAM_KEEP_GIB", base.get("ramKeep")), ("STRATA_RESIDENT_HEADROOM_GIB", base.get("ramHeadroom"))):
+        if env.get(name) and not own:
+            return None
+    if isinstance(cfg.get("gpu"), list) and len(cfg["gpu"]) > 1:
+        return None                                    # a layer split (#642 keeps the budget there): 24, as RAM64 left it
+    try:
+        have_n = float(have)
+        model = budget_model(cfg)
+        reading = ram_gb() if ram is None else float(ram)
+        ctx = int(flag_value(args, "--max-context") or 0) if "--kv-resident" in args else 0
+        kv_ram = kv_streaming_ram_gb(ctx, flag_value(args, "--kv") or "int8") if ctx else 0.0
+        if reading <= 0 or (_unified_memory_pc() if uma is None else uma):
+            return None
+        wrote = {_budget_gib(model, r, kv_ram, UNSLOTH_RAM_LEFT_GB) for r in (reading, nominal_ram_gb(reading))}   # what 0.2.16 wrote on this PC (or now would)
+        new = resident_budget_gib(model, reading, kv_ram)
+        work = resident_budget_gib(model, reading, kv_ram, work=True)
+    except (ValueError, TypeError, KeyError):
+        return None
+    if have_n not in wrote or new == have_n:
+        return None
+    out = json.loads(json.dumps(cfg))
+    out["args"][out["args"].index(flag) + 1] = str(new)
+    if work != new:
+        out[WORK_BUDGET_KEY] = int(work)
+    user_args.stamp(out)                               # args_written follows: the move is setup's own change, not the person's
+    return out
+
+def migrate_run_configs(folder) -> list:
+    """The run configs (strata-*.json) of `folder` moved by migrate_ram_budget, each written whole through a temporary file, the earlier one kept as
+    <name>.bak.  Returns the names moved.  A file that cannot be read or written is skipped.  strata_cli/ram_budget_move.py calls it once per folder."""
+    moved = []
+    for path in sorted(model_config_files(Path(folder))):
+        try:
+            old = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        new = migrate_ram_budget(old) if isinstance(old, dict) else None
+        if new is None:
+            continue
+        try:
+            shutil.copyfile(path, path.with_name(path.name + ".bak"))
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(new, indent=1), encoding="utf-8")
+            atomic.replace(tmp, path)
+            moved.append(path.name)
+        except OSError:
+            continue
+    return moved
+
+def _next_release_note(what: str, err: Exception) -> None:
+    """F5 (0.2.16 retest): this checkout's own release has no flat engine zip (a clone of main ahead of its release, or every 0.2
+    release: the signed feed carries the engines).  "HTTP Error 404" there is the normal case, not an error: say nothing.  Any other
+    reason (no internet, a blocked address) gets one plain line."""
+    if isinstance(err, urllib.error.HTTPError) and err.code == 404:
+        return
+    say(f"  The ready-made {what} for v{source_version()} could not be reached ({err}): trying the latest release")
+
+def feed_engine_covers(eng: Path, gpu) -> bool:
+    """Whether the engine installed in `eng` has code for every architecture of `gpu` (BUILD.json "archs", or PTX it can run on newer cards).
+    An engine whose BUILD.json names no architectures is taken as covering (the same rule get_prebuilt applies to an installed one)."""
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    have = arch_numbers(meta.get("archs"))
+    miss = [int(x) for x in gpu.get("archs", [gpu["arch"]])
+            if have and int(x) not in have and not (meta.get("ptx") and int(x) > max(have))]
+    return not miss
+
+def _reader_digest(p: Path, size: int, start: bool) -> str:
+    """The SHA-256 of a picture-reader file, from the mark in Strata's own marks/ folder when this very file (real path, size, modification time,
+    change time) was hashed before, else by hashing it (a few seconds); start=True says so and writes the mark, start=False says and writes nothing."""
+    digest = None
+    kept = _alt_reader_mark(p)
+    try:
+        found = _ALT_MARK.match(kept.read_text(encoding="utf-8", errors="replace")) if kept is not None and kept.exists() else None
+        digest = found.group(1) if found else None
+    except OSError:
+        digest = None
+    if digest is None:
+        if start:
+            say(f"  checking {p.name} (SHA-256, {size / 1e9:.1f} GB) ...")
+        digest = _hash_file(p, size)
+        if start and kept is not None:
+            try:
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_text(f"alt-reader sha256 {digest}\n", encoding="utf-8")
+            except OSError:
+                pass                                       # (not remembered: the next run hashes again; nothing else changes)
+    return digest
+
+def own_reader_by_content(gguf_dir, pinned: str, size: int | None = None, sha: str | None = None, *, start: bool = True):
+    """(kind, path) of a picture reader in the person's own folder under ANOTHER name (q38-mmproj-BF16.gguf), or None. Item 4 of 0.2.17: the name says
+    nothing, the content does. A .gguf file in the folder itself, the folder above it or that folder's models/ is taken only when its size AND its
+    SHA-256 are the pinned reader's (`size`, `sha`: the feed's / ISTA_FILES' pin, kind "near"), or the verified Unsloth F16 alternative's
+    (ALT_READERS, kind "alt"). A file of another size is not even read; a file of the same size and other bytes (a reader of another model) is
+    never taken. Files named like the pinned or the alternative file are left to mmproj_beside / accepted_alt_reader (their rules are unchanged).
+    Nothing is written beside the person's file (the hash is remembered in marks/)."""
+    if not gguf_dir:
+        return None
+    wanted = []                                            # (kind, size, sha)
+    if size and sha:
+        wanted.append(("near", int(size), str(sha)))
+    alt = ALT_READERS.get(pinned)
+    if alt is not None:
+        wanted.append(("alt", alt[1], alt[2]))
+    if not wanted:
+        return None
+    base = Path(gguf_dir)
+    skip = {pinned.lower()} | ({alt[0].lower()} if alt is not None else set())
+    for folder in (base, base.parent, base.parent / "models"):
+        try:
+            files = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".gguf" and p.name.lower() not in skip and p.is_file())
+        except OSError:
+            continue
+        for p in files:
+            try:
+                have = p.stat().st_size
+            except OSError:
+                continue
+            for kind, want_size, want_sha in wanted:
+                if have == want_size and _reader_digest(p, have, start) == want_sha:
+                    return kind, p
+    return None
+
+def config_engine_version(cfg: dict) -> tuple:
+    """#4544: the version of the engine a run config starts.  On an Intel (SYCL) install the config's exe is the launcher script
+    sycl/serve/strata-sycl.sh, which carries no version (engine_version read it as 0.1.12 and every --update ended with "the engine
+    was NOT updated"): the folder setup_intel.py stamps (engine-sycl/BUILD.json) says it, else the binary the launcher runs
+    (STRATA_SYCL_BIN from the config's env or this environment, default build-sycl-aot/strata).  Nothing readable: () = unknown."""
+    exe = Path(str(cfg.get("exe") or ""))
+    if cfg.get("backend") != "sycl" and exe.name != "strata-sycl.sh":
+        return engine_version(exe)
+    stamped = engine_version_of(ROOT / "engine-sycl")
+    if stamped != "?":
+        return tuple(int(x) for x in stamped.split(".")[:4] if x.isdigit())
+    rel = (cfg.get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") or "build-sycl-aot/strata"
+    binary = ROOT / rel
+    return engine_version(binary) if binary.is_file() else ()
+
+def setup_command() -> str:
+    return "START-HERE.bat" if WIN else "./setup.sh"
+
+def _parallel_kv_tok(kv: str) -> int:
+    # 12 layers: the measured pin (12.38 GiB at 1M int8), not the 13 of kv_streaming_ram_gb
+    return 12 * KV_CELL_BYTES.get(kv, 1056)
+
+def parallel_pinned_gb(ctx: int, kv: str) -> float:
+    """The RAM one session pins with KV streaming: the host copy of its whole K/V (12.38 GiB at 1M int8, measured).
+    The server's own session and every slot each pin one.  Callers apply it only when streaming."""
+    return ctx * _parallel_kv_tok(kv) / 1e9
+
+def parallel_ram_fits(n: int, ram_gb: float | None, arena_gb: float, ctx: int, kv: str, streaming: bool) -> bool:
+    """Whether the expert arena plus the pinned K/V of the server's session and n slots stay within PARALLEL_PIN_SHARE
+    of the RAM (ram_gb is in GiB, the arena and the pins in GB).
+    Measured on 125.6 GiB with the 50.3 GB IQ3_S arena at 1M: 8 slots stopped the engine (pinning refused at 99 GiB),
+    4 slots started with 8 GiB free and half the arena unpinned, every request 3-4x slower.  ram_gb None: not known."""
+    if ram_gb is None or not streaming:
+        return True
+    pinned_gib = (arena_gb + (n + 1) * parallel_pinned_gb(ctx, kv)) * 1e9 / 2**30
+    return pinned_gib <= PARALLEL_PIN_SHARE * ram_gb
+
+def auto_drafter(a, family: str, fam: dict, model: str, hip: bool, gpu: dict, mtp_here: bool, canonical: bool = False) -> str | None:
+    """P14 (0.2.16): the drafter a fresh setup uses when the person named none (no --drafter, no --mtp): the Terminal's Auto rule
+    (strata_control/drafting.py choice_of, the one `strata launch` and the app use), not a copy of it. "dflash2" when Auto means DFlash2 on this
+    computer and the MTP layer is not on disk yet, so the ~5 GB MTP download is skipped and the 1.2 GB DFlash2 drafter is fetched instead (a P100 got the
+    5 GB layer from setup while the Terminal's Auto picks DFlash2 there). None in every other case: the MTP layer is already here (nothing to save), a
+    drafter was named, or Auto means the MTP; setup then goes on as before. ``canonical``: step 6 builds the canonical pack (Q2_0 on a CPU with AVX-512), which
+    the engine's DFlash2 refuses ("it needs a native pack", #7090): Auto is the MTP then, and the layer is fetched. Never raises."""
+    if getattr(a, "drafter", None) or a.mtp is not None or mtp_here:
+        return None
+    try:
+        from strata_control import drafting
+        backend, archs = drafting.hardware_for("hip" if hip else "cuda")
+        pick = drafting.choice_of("auto", model_name=f"{fam['name']}-{model.lower()}", family=family, backend=backend, archs=archs,
+                                  vram_mib=float(gpu.get("vram_gb") or 0) * 1024 or None, canonical=canonical)
+        return "dflash2" if pick == "dflash2" else None
+    except Exception:                                  # noqa: BLE001 - a rule that cannot be read leaves setup as it was
+        return None
+
+def fetch_dflash2_drafter(data: Path, fam: dict, model: str, hip: bool, gpu: dict) -> bool:
+    """Make the DFlash2 drafter (about 1.2 GB, resumable, checked) exist under `data`, as `strata drafting fetch` does (drafting_fetch.ensure_for).
+    True when it is there; False (with the reason said) when it could not be had: the caller then fetches the MTP layer as before."""
+    try:
+        from strata_control import drafting, drafting_fetch
+        backend, archs = drafting.hardware_for("hip" if hip else "cuda")
+
+        longest = [0]
+
+        def show(step, done, total):
+            if total > 1:                              # a drafter that was already here reports 1 of 1 byte: no sizes then, not "0.00 of 0.00 GB"
+                line = f"  {step} {done / 1e9:.2f} of {total / 1e9:.2f} GB"
+                print("\r" + line.ljust(longest[0]), end="", flush=True)      # padded to the longest line so far: a shorter step leaves no tail of the longer one
+                longest[0] = max(longest[0], len(line))
+        out = drafting_fetch.ensure_for(data, model_name=f"{fam['name']}-{model.lower()}", backend=backend, archs=archs, progress=show,
+                                        vram_mib=float(gpu.get("vram_gb") or 0) * 1024 or None)
+        say()
+        if out is None:
+            warn("the DFlash2 drafter could not be fetched (no answer from the network): fetching the MTP draft layer instead")
+            return False
+        return True
+    except Exception as e:                             # noqa: BLE001 - offline, refused, a failed check: the MTP layer is the fallback, never a stop
+        say()
+        warn(f"the DFlash2 drafter could not be fetched ({e}): fetching the MTP draft layer instead")
+        return False
 
 
 if __name__ == "__main__":

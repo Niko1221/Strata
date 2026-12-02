@@ -50,7 +50,7 @@ test('completed real tools → bounded tool-free review → private skill → la
   };
   let token = await readToken();
   t.after(async () => {
-    await fetch(h.base + '/api/app/quit', { method: 'POST', headers: { origin: h.base, 'x-strata-client': 'learning-test' } }).catch(() => {});
+    await fetch(h.base + '/api/app/quit', { method: 'POST', headers: { ...h.headers, 'x-strata-client': 'learning-test' } }).catch(() => {});
     await h.stop(); adapter.closeAllConnections(); await new Promise(resolve => adapter.close(resolve)); await worker.close();
     // Keep the isolated artifact directory for diagnostic evidence.
   });
@@ -110,7 +110,7 @@ test('completed real tools → bounded tool-free review → private skill → la
   assert.equal((await request('/api/skills')).data.find(row => row.id === learned.id).enabled, false);
   const afterUndo = await run('fixture validation SCRIPT:echo Disabled skill stays off.', 'auto-disabled');
   assert.equal(afterUndo.some(frame => frame.type === 'skills-used' && frame.skills.some(skill => skill.name === 'Fixture validation')), false);
-  await fetch(h.base + '/api/app/quit', { method: 'POST', headers: { origin: h.base, 'x-strata-client': 'learning-test' } }).catch(() => {});
+  await fetch(h.base + '/api/app/quit', { method: 'POST', headers: { ...h.headers, 'x-strata-client': 'learning-test' } }).catch(() => {});
   await h.stop();
   h = await host(home);
   token = await readToken();

@@ -1,3 +1,4 @@
+import '../styles/model-run.css';
 import { tr } from '../lib/i18n';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ActionError, Btn, Dialog, ErrorNotice, Icon, Select } from '../components/ui';

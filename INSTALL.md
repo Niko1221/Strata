@@ -47,7 +47,7 @@ EXE自体のWindowsコード署名はなく、エンジンのコンポーネン�
 | アプリのインストール | この `INSTALL.md` → [Windows導入ガイド](docs/HAKUA_INSTALL.md) |
 | 左フォルダー・会話・ファイルの操作 | [ワークスペース操作](docs/WORKSPACE_FILES.md) |
 | ローカルLLMのWeb検索・ブラウザー操作 | [検索とブラウザー操作](docs/BROWSER_SEARCH.md) |
-| ソースから開発・ビルド | [開発者向け導入](docs/SOURCE_INSTALL.md) · [配布物のビルド](packaging/README.md) |
+| ソースから開発・ビルド | [開発者向け導入](docs/SOURCE_INSTALL.md) · [配布物のビルド](tools/packaging/README.md) |
 | ビルド・検証の作業記録 | `_docs/`。インストール用ファイルではありません。 |
 
 ルートの `START-HERE.bat`、`SETUP.bat`、`setup.sh` はソース導入用です。

@@ -8,10 +8,10 @@ import subprocess
 import sys
 from typing import Any
 
-from terminal.strata_control.childenv import quiet_crash_env
-from terminal.strata_control.bundle_identity import VerifiedBundle
-from terminal.strata_control.backend_contracts import BackendCapabilities
-from terminal.strata_control.model_bundle import inspect_gguf
+from strata_control.childenv import quiet_crash_env
+from strata_control.bundle_identity import VerifiedBundle
+from strata_control.backend_contracts import BackendCapabilities
+from strata_control.model_bundle import inspect_gguf
 
 
 @dataclass(frozen=True)

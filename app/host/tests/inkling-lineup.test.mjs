@@ -21,16 +21,17 @@ const size = (model, extra = {}) => ({
   id: `inkling-2-mini-${model.toLowerCase()}`, model, about: '', download_gb: 12, ram_needed_gb: 12, experts_gb: 10, on_this_pc: 'fits', installed: false, images: true, ...extra,
 });
 const family = sizes => ({ family: 'inkling-2-mini', title: 'Inkling-2-Mini', about: '', images: true, sizes });
-const OFFERED = ['SQ-20', 'SQ-15', 'SQ-10', 'GSQ-RCO-IQ3_S', 'Unbound-v3.1-IQ3_S', 'Unbound-v3.1-IQ3_XXS', 'Unbound-v3.1-Q2_K_XL', 'Unbound-v3.1-IQ2_S', 'Cyber-AP-Q3_K_XL', 'Cyber-IQ4_NL', 'Cyber-Q6_K', 'Cyber-Q8_0', 'UD-Q4_K_XL'];
+const OFFERED = ['SQ-20', 'GSQ-RCO-IQ3_S', 'UD-Q4_K_XL', 'SQ-15', 'SQ-10', 'Unbound-v3.1-IQ3_S', 'Unbound-v3.1-IQ3_XXS', 'Unbound-v3.1-Q2_K_XL', 'Unbound-v3.1-IQ2_S', 'Cyber-AP-Q3_K_XL', 'Cyber-IQ4_NL', 'Cyber-Q6_K', 'Cyber-Q8_0'];
 const inkling = families => catalog.nativeCatalogModels(families).find(g => g.family === 'inkling-2-mini');
 
-test('the five offered versions are listed in the owner order, whatever order Control sent them in', () => {
+test('the official primary trio precedes the remaining offered builds, whatever order Control sent them in', () => {
   const asSent = ['UD-Q4_K_XL', 'Cyber-Q8_0', 'Unbound-v3.1-IQ2_S', 'GSQ-RCO-IQ3_S', 'SQ-10', 'Cyber-AP-Q3_K_XL', 'SQ-15', 'SQ-20', 'Unbound-v3.1-IQ3_S', 'Cyber-Q6_K', 'Unbound-v3.1-Q2_K_XL', 'Unbound-v3.1-IQ3_XXS', 'Cyber-IQ4_NL'];
   assert.deepEqual(inkling([family(asSent.map(m => size(m)))]).sizes.map(s => s.model), OFFERED);
   assert.deepEqual(inkling([family(OFFERED.map(m => size(m)))]).sizes.map(s => s.model), OFFERED);
+  assert.deepEqual(OFFERED.filter(m => catalog.isInklingPrimary(m)), ['SQ-20', 'GSQ-RCO-IQ3_S', 'UD-Q4_K_XL']);
 });
 
-test('the Strata packs are ordered SQ-20, SQ-15, SQ-10, and the group comes before GSQ-RCO and Unsloth', () => {
+test('the official primary order and additional Hakua builds are stable', () => {
   const sent = ['SQ-15', 'UD-Q4_K_XL', 'Cyber-IQ4_NL', 'SQ-10', 'GSQ-RCO-IQ3_S', 'SQ-20', 'Unbound-v3.1-IQ2_S', 'Cyber-Q8_0', 'Unbound-v3.1-IQ3_S', 'Cyber-AP-Q3_K_XL', 'Unbound-v3.1-Q2_K_XL', 'Unbound-v3.1-IQ3_XXS', 'Cyber-Q6_K'];
   assert.deepEqual(catalog.orderInklingSizes(sent.map(m => ({ model: m }))).map(s => s.model), OFFERED);
   assert.deepEqual(OFFERED.map(m => catalog.inklingRank(m)), OFFERED.map((_m, i) => i));
@@ -47,7 +48,7 @@ test('a quant that is no longer offered is hidden unless it is installed, then i
   assert.ok(shown.slice(0, OFFERED.length).every(s => s.offered !== false));
 });
 
-test('labels: GSQ-RCO is its own edition, Unsloth keeps its, the Strata packs have none', () => {
+test('labels: GSQ-RCO is its own edition, UD-Q4_K_XL omits redundant Unsloth prefix in title, the Strata packs have none', () => {
   const group = inkling([family(OFFERED.map(m => size(m)))]);
   const by = Object.fromEntries(group.sizes.map(s => [s.model, s]));
   assert.equal(by['GSQ-RCO-IQ3_S'].edition, 'GSQ-RCO');

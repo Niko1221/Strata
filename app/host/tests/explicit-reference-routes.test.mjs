@@ -13,7 +13,7 @@ test('attachment reaches only plain completion; untrusted snippet cannot activat
     const connection=(await h.call('/api/model-providers',{kind:'custom',name:'Isolated mock',baseUrl:mock.baseUrl,protocol:'openai-chat',models:[{id:'mock-chat',reasoning:false,vision:false}]})).data.connections[0];
     const result=await h.call('/api/chat/web-search',{sessionId:'a',query:'explicit user query',confirmed:true,history:'PRIVATE_HISTORY'});assert.equal(result.status,200);assert.equal(result.data.sources.length,1);
     assert.equal((await h.call('/api/chat/stream',{sessionId:'b',message:'original-question',webResultId:result.data.resultId})).status,400);
-    const res=await fetch(h.base+'/api/chat/stream',{method:'POST',headers:{origin:h.base,'content-type':'application/json'},body:JSON.stringify({sessionId:'a',message:'original-question',agent:true,useTools:true,webResultId:result.data.resultId,remoteModel:{connectionId:connection.id,modelId:'mock-chat'}})});
+    const res=await fetch(h.base+'/api/chat/stream',{method:'POST',headers:{...h.headers,'content-type':'application/json'},body:JSON.stringify({sessionId:'a',message:'original-question',agent:true,useTools:true,webResultId:result.data.resultId,remoteModel:{connectionId:connection.id,modelId:'mock-chat'}})});
     assert.equal(res.status,200);const frames=(await res.text()).trim().split('\n').map(JSON.parse);
     assert.equal(frames.some(f=>f.agent===true||f.type==='tool'),false);
     const request=mock.requests.find(r=>r.path==='/v1/chat/completions');assert.ok(request);assert.equal(request.body.model,'mock-chat');assert.equal(request.body.tools,undefined);

@@ -156,9 +156,11 @@ class _MockServerHarness:
 
         # Create a small wrapper executable script named strata-inkling.bat / strata-inkling so kind detection triggers
         mock_py = TERMINAL / "tools" / "inkling_mock_engine.py"
+        # Windows venv python.exe is a launcher; own the actual interpreter PID.
+        self.python = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
         if os.name == "nt":
             self.exe = tmp / "strata-inkling.bat"
-            self.exe.write_text(f'@echo off\r\n"{sys.executable}" "{mock_py}" %*\r\n', encoding="utf-8")
+            self.exe.write_text(f'@echo off\r\n"{self.python}" "{mock_py}" %*\r\n', encoding="utf-8")
         else:
             self.exe = tmp / "strata-inkling"
             self.exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{mock_py}" "$@"\n', encoding="utf-8")
@@ -194,13 +196,16 @@ class _MockServerHarness:
             "open_browser": False,
         }), encoding="utf-8")
         self.proc: subprocess.Popen | None = None
+        self.healthy = False
 
     def __enter__(self):
         env = os.environ.copy()
-        env["PYTHONPATH"] = str(TERMINAL)
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([str(TERMINAL), *sys.path]))
+        # This engine is scripted and allocates no model RAM.
+        env["STRATA_RAM_SQUEEZE"] = "off"
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
         self.proc = subprocess.Popen(
-            [sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config", str(self.cfg_path),
+            [self.python, "-u", str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config", str(self.cfg_path),
              "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
         )
@@ -209,21 +214,35 @@ class _MockServerHarness:
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1.0) as r:
                     if r.status == 200:
+                        self.healthy = True
                         return self
             except Exception:
                 if self.proc.poll() is not None:
                     out = self.proc.stdout.read() if self.proc.stdout else ""
                     raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out}")
                 time.sleep(0.1)
-        raise RuntimeError("server did not become healthy in time")
+        self.__exit__(None, None, None)
+        out = self.proc.stdout.read() if self.proc.stdout else ""
+        raise RuntimeError(f"server did not become healthy in time:\n{out}")
 
     def __exit__(self, *_exc):
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        if self.proc is None:
+            return
+        try:
+            if self.healthy and self.proc.poll() is None:
+                # Release the owned mock engine before Windows removes its record file.
+                _post_json(f"http://127.0.0.1:{self.port}/unload?wait=10", {}, timeout=20)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+            if self.proc.stdout is not None and self.healthy:
+                self.proc.stdout.close()
+
 
 
 class TestInklingServeE2E(unittest.TestCase):

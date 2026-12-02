@@ -214,7 +214,7 @@ for (const memory of [false, true]) test('a Qwen model with pictures off drops -
     const job = await finish(native, native.operation('load', { model: 'q2_0', vision: 'no' }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(native.state().capabilities.hakuaChatbot, true, 'the fixture is in the Hakua fork');
-    assert.deepEqual(saved[0].args, ['--pack', '/p', '--max-context', '4096', '--kv', 'int8', ...(memory ? ['--prompt-cache', '0', '--conversation-cache-mib', '0'] : [])]);
+    assert.deepEqual(saved[0].args, ['--pack', '/p', '--max-context', '4096', '--kv', 'int8', '--prompt-cache-spread', ...(memory ? ['--prompt-cache', '0', '--conversation-cache-mib', '0'] : [])]);
     assert.equal(saved[0].hakua_harness.enabled, memory);
     if (memory) assert.equal(saved[0].hakua_harness.users[0].principal, 'local');
     const original = JSON.parse(readFileSync(path, 'utf8'));

@@ -154,7 +154,7 @@ test('actual Host routes enforce registered scope, browser origin, CRUD conflict
   const h = await host(profile);
   t.after(async () => { await h.stop(); rmSync(directory, { recursive: true, force: true }); });
   const request = async (method, path, body, origin = h.base) => {
-    const response = await fetch(h.base + path, { method, headers: { origin, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const response = await fetch(h.base + path, { method, headers: { ...h.headers, origin, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: response.status, data: await response.json() };
   };
   const root = (await h.call('/api/workspaces')).data.workspaces[0].id;

@@ -49,7 +49,7 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   let source: EventSource | undefined;
   let disposed = false;
   let seenAt = Date.now();
-  const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake'];
+  const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
   const connect = () => {
     if (disposed) return;
     const previous = source;

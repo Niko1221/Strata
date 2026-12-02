@@ -17,16 +17,24 @@ export const fetchesPictures = (version: { sourceFamily?: string; multi_file?: b
 export const versionNote=(model:string)=>{const nv=nvfp4Version(model);return nv?tr(nv.note):'';};
 /** Whether a display group has a KV-format choice (the Models screen's "Context memory"): Qwen3.6-35B-A3B has none, its engine path ignores --kv and
  *  setup records no format for it, so the select is not shown there (#5919, owner's decision). Every other group keeps it. */
-/** The order of Inkling-2-Mini's versions in every list (owner, 2026-11-26): the Strata packs (SQ-20, SQ-15, SQ-10), then GSQ-RCO IQ3_S, then Unsloth's UD-Q4_K_XL; a quant that is no longer offered (it is
- *  listed only while installed) comes last. Control sends them in this order already; the sort keeps it when an older Control does not. */
-const INKLING_ORDER=['SQ-20','SQ-15','SQ-10','GSQ-RCO-IQ3_S','Unbound-v3.1-IQ3_S','Unbound-v3.1-IQ3_XXS','Unbound-v3.1-Q2_K_XL','Unbound-v3.1-IQ2_S','Cyber-AP-Q3_K_XL','Cyber-IQ4_NL','Cyber-Q6_K','Cyber-Q8_0','UD-Q4_K_XL'];
+/** Inkling-2-Mini display order: primary 3 builds first (SQ-20, GSQ-RCO IQ3_S, UD-Q4_K_XL), then remaining Strata packs (SQ-15, SQ-10) folded under More versions; legacy quants only while installed, last. */
+const INKLING_ORDER=['SQ-20','GSQ-RCO-IQ3_S','UD-Q4_K_XL','SQ-15','SQ-10','Unbound-v3.1-IQ3_S','Unbound-v3.1-IQ3_XXS','Unbound-v3.1-Q2_K_XL','Unbound-v3.1-IQ2_S','Cyber-AP-Q3_K_XL','Cyber-IQ4_NL','Cyber-Q6_K','Cyber-Q8_0'];
+export const INKLING_PRIMARY_MODELS=['SQ-20','GSQ-RCO-IQ3_S','UD-Q4_K_XL'] as const;
+export const isInklingPrimary=(model:string)=>INKLING_PRIMARY_MODELS.includes(String(model).toUpperCase() as typeof INKLING_PRIMARY_MODELS[number]);
 export const inklingRank=(model:string,offered?:boolean)=>{if(offered===false)return 20;const i=INKLING_ORDER.findIndex(x=>x.toUpperCase()===String(model).toUpperCase());return i>=0?i:/^SQ-/i.test(model)?5:(/^GSQ-/i.test(model)||/^Unbound-v3\.1-/i.test(model)||/^Cyber-/i.test(model))?6:7;};
 export function orderInklingSizes<T extends {model:string;offered?:boolean;installed?:boolean;custom?:boolean}>(sizes:T[]):T[]{const rank=(s:T)=>s.custom?10:inklingRank(s.model,s.offered);/* the person's own builds come after the official ones */return sizes.filter(s=>s.offered!==false||s.installed).map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);}
+const HY4_ORDER=['SQ-128','SQ-96','SQ-64'];
+export const hy4Rank=(model:string)=>{const i=HY4_ORDER.indexOf(String(model).toUpperCase());return i>=0?i:/^SQ-/i.test(model)?5:7;};
+export function orderHy4Sizes<T extends {model:string;custom?:boolean}>(sizes:T[]):T[]{const rank=(s:T)=>s.custom?10:hy4Rank(s.model);return sizes.map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);}
+export function orderQwen36Sizes<T extends {model:string;sourceFamily?:string;custom?:boolean}>(sizes:T[]):T[]{
+ const rank=(s:T)=>{if(s.custom)return 10;if(s.sourceFamily===ORNITH_FAMILY)return 2;return /^UD-Q4_K_XL$/i.test(s.model)?0:1;};
+ return sizes.map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);
+}
 export const hasKvChoice=(group?:string)=>group!=='qwen3.6'&&group!==ORNITH_FAMILY&&group!==HY4_FAMILY&&group!==INKLING_FAMILY;
-/** Ornith-1.5-35B-A3B (setup.py OWN_PATH_FAMILIES['ornith'], the Qwen3.6 engine path): a display group of its own, so its Q4_K_M..Q8_0 sizes are not listed under Qwen3.6. */
+/** Ornith-1.5-35B-A3B (setup.py OWN_PATH_FAMILIES['ornith'], the Qwen3.6 engine path): listed inside Qwen3.6-35B-A3B's version dropdown after Qwen3.6's own quants (with UD-Q4_K_XL first). */
 export const ORNITH_FAMILY='ornith';
 const isOrnithFamily=(family:{family:string;title?:string})=>family.family===ORNITH_FAMILY||/ornith/i.test(family.title??'');
-/** Tencent Hy4-Flash (setup.py HY4_FAMILIES, its own engine program): a display group of its own; its KV is fp16 and its builds (SQ-64, SQ-96, SQ-128; there is no SQ-32) are placed by the author's rank-cut rule (native-fit.ts hy4Fit). */
+/** Tencent Hy4-Flash (setup.py HY4_FAMILIES, its own engine program): a display group of its own; SQ-128 is the first recommended option, followed by SQ-96 and SQ-64. */
 export const HY4_FAMILY='hy4-flash';
 /** Thinking Machines Inkling-2-Mini (setup.py INKLING_FAMILIES, its own shape engine strata-inkling). */
 export const INKLING_FAMILY='inkling-2-mini';
@@ -40,10 +48,9 @@ export function sc117Contexts(saved?: number): number[] {
 export function nativeCatalogModels(families:NativeFamily[], state?:Pick<NativeState,'installed'|'servingPolicies'>|null):CatalogModel[]{
  if(!families.length)return[];
  const groups:CatalogModel[]=[{family:'qwen3.8',title:'Qwen3.8-Flash-Next',about:'',experimental:false,images:false,sizes:[]},{family:'qwen3.6',title:'Qwen3.6-35B-A3B',about:'',experimental:false,images:false,sizes:[]}];
- // Ornith-1.5-35B-A3B (#7134) runs on the Qwen3.6 engine path but is its own model: its sizes are a group of their own, listed after Qwen3.6 only when Control offers them (an older Control does not).
  const ornith:CatalogModel={family:ORNITH_FAMILY,title:'Ornith-1.5-35B-A3B',about:'',experimental:false,images:false,sizes:[]};
  for(const family of families){
-  if(family.family===HY4_FAMILY||family.family===INKLING_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:(family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.sizes).map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':''):'',images:family.images}))});continue;}
+  if(family.family===HY4_FAMILY||family.family===INKLING_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:(family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):orderHy4Sizes(family.sizes)).map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':''):'',images:family.images}))});continue;}
   if(family.feed){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,feed:true,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(isOrnithFamily(family)){ornith.images ||= family.images;ornith.sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images})));continue;}
   if(family.family==='deepseek41'){const sizes=family.sizes.filter(size=>!/^UD-Q8/i.test(size.model));if(sizes.length)groups.push({family:'deepseek41',title:family.title||'DeepSeek-V4.1-Flash',available:family.available,unavailable_reason:family.unavailable_reason,about:family.about??'',experimental:false,images:sizes.some(size=>size.images!==false),sizes:sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:size.images!==false}))});continue;}
@@ -53,6 +60,7 @@ export function nativeCatalogModels(families:NativeFamily[], state?:Pick<NativeS
   target.images ||= family.images;
   target.sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition,images:family.images})));
  }
+ groups[1].sizes=orderQwen36Sizes(groups[1].sizes);
  const inkling=groups.find(group=>group.family===INKLING_FAMILY);
  if(inkling){
   for(const quant of ['10','15','20']){

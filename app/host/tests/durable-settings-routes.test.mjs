@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {host} from './helpers/reference-host.mjs';
 const options={preloads:['./tests/fixtures/state-persistence-fault.mjs']};
 const markdown=name=>`---\nname: ${name}\ndescription: Test instructions.\n---\n\nDURABILITY_SENTINEL\n`;
-async function put(h,body){const r=await fetch(h.base+'/api/agent/tools',{method:'PUT',headers:{origin:h.base,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
+async function put(h,body){const r=await fetch(h.base+'/api/agent/tools',{method:'PUT',headers:{...h.headers,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
 
 for(const enabled of [false,true])test(`failed ${enabled?'workspace-scoped':'disabled'} import cannot be rediscovered with broader permissions after restart`,{timeout:90000},async t=>{
  const home=await mkdtemp(join(tmpdir(),'strata-import-durable-'));let h=await host(home,options);

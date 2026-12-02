@@ -32,6 +32,7 @@ export const NATIVE_FIELDS=[
  {id:'vram_elastic',label:'Elastic GPU expert cache',group:'GPU & memory',type:'boolean'},
  {id:'q36_memory',label:'Q36 expert working storage',group:'GPU & memory',type:'enum',choices:['legacy','bounded-experts-v1'],defaultLabel:'Legacy (default)',choiceLabels:{legacy:'Legacy','bounded-experts-v1':'Bounded experts (experimental)'},hint:'Default is legacy. Bounded experts is an experimental opt-in, not yet qualified. Only modes verified for this binary are offered. Requires mapped-pack and positive explicit expert slots in JSON arguments. Bounds expert working storage only, not total process memory; it does not guarantee the model fits.'},
  {id:'vram_reserve_mib',label:'GPU memory for other apps (MiB)',group:'GPU & memory',type:'number',min:0,max:131072,hint:'Applied as --vram-reserve-mib when loading.'},
+ {id:'prompt_cache_spread',label:'Spread prompt cache checkpoints',group:'GPU & memory',type:'boolean',hint:'Keeps conversation cache checkpoints spaced back through the chat instead of only the latest turns. Uses the same RAM and speeds up agent compaction on hybrid models. Default is on in the desktop app.'},
  {id:'cache_type_k',label:'KV cache K format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native K cache quantization (--cache-type-k).'},
  {id:'cache_type_v',label:'KV cache V format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native V cache quantization (--cache-type-v).'},
  {id:'spin8_mode',label:'Spin(8) KV rotation mode',group:'GPU & memory',type:'enum',choices:NATIVE_SPIN8_MODES,hint:'Optional native Spin(8) KV cache transform (--spin8-mode).'},
@@ -106,6 +107,13 @@ export function withoutDraftLayer(args){
  const out=[];const list=(args??[]).map(String);
  for(let i=0;i<list.length;i++){const a=list[i];if(a==='--batch-mtp')continue;if(a==='--mtp'||a==='--spec-min-p'){if(i+1<list.length&&!list[i+1].startsWith('--'))i++;continue;}out.push(a);}
  return out;
+}
+export function withPromptCacheSpread(args){
+ const list=(args??[]).map(String);
+ return list.includes('--prompt-cache-spread')?list:[...list,'--prompt-cache-spread'];
+}
+export function withoutPromptCacheSpread(args){
+ return (args??[]).map(String).filter(a=>a!=='--prompt-cache-spread');
 }
 export function validateNativeSettings(values){
  if(!values||typeof values!=='object'||Array.isArray(values))throw new Error('Native settings must be an object.');

@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -73,6 +74,64 @@ class MoveOver(unittest.TestCase):
         self.assertIn(str(t / "strata.py"), bat)
         self.assertIn(str(c), out)
         self.assertEqual(len(moved), 8)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required for the versioned-source migration regression")
+    def test_versioned_sources_and_unknown_user_entries_stay_in_place(self):
+        self.assertTrue(self.clone.resolve().is_relative_to(self.tmp.resolve()))
+        sources = ("q38/src/native.cpp", "dsv41/src/native.cpp", "future-backend/source.cpp", "bin/strata.exe")
+        for rel in sources:
+            path = self.clone / "engine" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"versioned source")
+        for args in (("init", "-q"), ("add", "--", *["engine/" + rel for rel in sources])):
+            subprocess.run(["git", "-C", str(self.clone), *args], check=True, capture_output=True)
+        note = self.clone / "engine" / "user-settings" / "notes.txt"
+        note.parent.mkdir()
+        note.write_bytes(b"keep user notes")
+        unknown = self.clone / "engine" / "future-feature.json"
+        unknown.write_bytes(b"keep unknown metadata")
+        cfg_path = self.clone / "strata-q2_0.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["custom_notes"] = str(note)
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.run_it()
+        for rel in sources:
+            self.assertEqual((self.clone / "engine" / rel).read_bytes(), b"versioned source")
+            self.assertFalse((self.root / "engine" / rel).exists())
+        self.assertEqual(note.read_bytes(), b"keep user notes")
+        self.assertEqual(unknown.read_bytes(), b"keep unknown metadata")
+        self.assertTrue((self.root / "models" / "note.txt").is_file())
+        moved_cfg = json.loads((self.root / "strata-q2_0.json").read_text(encoding="utf-8"))
+        self.assertEqual(moved_cfg["custom_notes"], str(note))
+        self.assertEqual(moved_cfg["exe"], str(self.root / "engine" / "strata.exe"))
+
+    def test_documented_shape_and_runtime_folders_still_migrate(self):
+        for name in ("engine-dsv41", "engine-hy4", "engine-inkling2"):
+            folder = self.clone / name
+            folder.mkdir()
+            (folder / "BUILD.json").write_text("{}", encoding="utf-8")
+        package = self.clone / "engine" / "custom-shape"
+        (package / "support").mkdir(parents=True)
+        (package / "strata-custom.exe").write_bytes(b"exe")
+        (package / "support" / "config.dat").write_bytes(b"runtime support")
+        (package / "engine-component.json").write_text(json.dumps({
+            "entrypoint": "strata-custom.exe", "files": [{"path": n} for n in ("strata-custom.exe", "support/config.dat")]
+        }), encoding="utf-8")
+        self.run_it()
+        for name in ("engine-dsv41", "engine-hy4", "engine-inkling2"):
+            self.assertTrue((self.root / name / "BUILD.json").is_file())
+        self.assertEqual((self.root / "engine" / "custom-shape" / "support" / "config.dat").read_bytes(), b"runtime support")
+        self.assertTrue((self.root / "engine" / "lib" / "cudart.dll").is_file())
+
+    def test_an_unreadable_source_index_leaves_everything_in_place(self):
+        (self.clone / ".git").mkdir()
+        with mock.patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"unavailable")):
+            moved, out = self.run_it()
+        self.assertEqual(moved, [])
+        self.assertIn("source index could not be read", out)
+        self.assertTrue(self.exe.is_file())
+        self.assertTrue((self.clone / "models" / "note.txt").is_file())
+        self.assertFalse((self.root / "models").exists())
 
     def test_it_happens_once(self):
         self.run_it()

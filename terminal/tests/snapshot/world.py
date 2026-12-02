@@ -216,6 +216,8 @@ class World:
             os.environ["PATH"] = str(self.engine_dir)           # nothing on PATH is probed; the engine is named by the config
             st.enter_context(mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", True))
             st.enter_context(mock.patch.object(drafting, "_HARDWARE", [(m.backend, archs)]))
+            # The matrix owns its simulated hardware, including under pytest's no-card fixture.
+            st.enter_context(mock.patch.object(drafting, "detect_hardware", return_value=(m.backend, archs)))
             st.enter_context(mock.patch.object(drafting, "converted_ok", fake_converted_ok))
             st.enter_context(mock.patch.object(drafting, "_here", exists))
             st.enter_context(mock.patch.object(drafting, "engine_has_selector_q4", lambda: True))

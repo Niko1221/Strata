@@ -1,3 +1,4 @@
+import { useImeKeys } from '../lib/ime-keys';
 import { useEffect, useId, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { userError } from '../lib/format';
@@ -17,6 +18,7 @@ const failureMessage = (failure: unknown) => userError(failure instanceof Error 
 
 /** On-demand real files, beside the workspace's chat list. No model or agent is needed. */
 export function WorkspaceFiles({ workspace, hidden = false, command }: { workspace: { id: string; name: string; path: string }; hidden?: boolean; command?: WorkspaceFileCommand }) {
+    const ime = useImeKeys();
     const [expanded, setExpanded] = useState(false);
     const [directory, setDirectory] = useState('');
     const [listing, setListing] = useState<Listing | null>(null);
@@ -160,7 +162,7 @@ export function WorkspaceFiles({ workspace, hidden = false, command }: { workspa
                 {action?.kind !== 'recovery' && (action?.kind !== 'edit' || editable) ? <Btn variant={action?.kind === 'trash' ? 'danger' : 'primary'} disabled={busy || (action?.kind === 'edit' ? !dirty : action?.kind !== 'trash' && !name.trim())} onClick={() => void save()}>{tr(busy ? 'Saving…' : action?.kind === 'trash' ? 'Move to trash' : 'Save')}</Btn> : null}
             </>}>
             <p className="small muted workspace-files__path">{workspace.name} / {action?.kind === 'edit' ? document?.path : directory}</p>
-            {action?.kind === 'create-file' || action?.kind === 'create-dir' || action?.kind === 'rename' || action?.kind === 'move' ? <label className="input-field" htmlFor={id + '-name'}><span>{tr(action.kind === 'move' ? 'Workspace-relative path' : 'File or folder name')}</span><input id={id + '-name'} className="st-input" autoFocus value={name} onChange={event => setName(event.target.value)} disabled={busy} onKeyDown={event => { if (event.key === 'Enter' && name.trim() && !busy) { event.preventDefault(); void save(); } }}/></label> : null}
+            {action?.kind === 'create-file' || action?.kind === 'create-dir' || action?.kind === 'rename' || action?.kind === 'move' ? <label className="input-field" htmlFor={id + '-name'}><span>{tr(action.kind === 'move' ? 'Workspace-relative path' : 'File or folder name')}</span><input id={id + '-name'} className="st-input" autoFocus value={name} onChange={event => setName(event.target.value)} disabled={busy} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && name.trim() && !busy) { e.preventDefault(); void save(); } }}/></label> : null}
             {action?.kind === 'move' ? <p className="small muted">{tr('Choose an existing destination folder inside this workspace. Existing items are never overwritten.')}</p> : null}
             {action?.kind === 'recovery' ? <><p className="small muted">{tr('Deleted items and previous file contents are kept here. Restore never overwrites an existing item.')}</p>
                 {busy && !trash ? <p role="status">{tr('Loading files…')}</p> : null}

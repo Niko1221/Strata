@@ -12,20 +12,20 @@
  *      the summary replaces it), the pieces are summarised one after the other, each building on the summary before it, and a piece the
  *      server still refuses is halved and tried again.
  *
- * How. It wraps `tokenMeter.measure` and `llm.stream` in place, once each (the same way strata-models wraps the subagent tools). Only a
- * request the Harness marks `purpose: 'compaction'` is touched in `llm.stream`. Nothing in the Harness is rewritten: a Harness update
- * that renames either leaves compaction as it was, and the test that runs the real Harness fails.
+ * The plugin wraps the token meter and compaction stream once. At adapter preparation it also removes foreign reasoning from the
+ * outgoing request, and for local models it sets the request's reply ceiling. The real Harness tests exercise these hooks.
  */
-import { replyCap } from '../reply-cut.mjs';
+import { existsSync } from 'node:fs';
+import { optimizeContext, savedContextOptimizer } from '../context-optimizer.mjs';
 import { createHash } from 'node:crypto';
 import { retireSkillCatalogues } from './strata-skills.mjs';
+import { replyCap } from '../reply-cut.mjs';
 import { densityOf, estimateMessage, estimateTools, isContextOverflow, MAX_DENSITY, pressureNow, promptTokensOf, splitMessages, summaryBudget, usageOfEvent, WINDOW_SLACK, withSummaryLanguage } from '../context-budget.mjs';
 
 export const name = 'strata-context';
 
 /** The routes the host writes for models on this computer (profile.mjs): `strata-local`, `strata-local-<id>`, and their `~s<budget>` copies. */
 const isLocalRoute = provider => typeof provider === 'string' && provider.startsWith('strata-local');
-
 /** Clone this call's profile; a concurrent chat must never see another chat's affinity. */
 export function privateConversationSnapshot(options, snapshot) {
   if (!isLocalRoute(options?.provider)) return snapshot;
@@ -42,7 +42,15 @@ export function privateConversationSnapshot(options, snapshot) {
 }
 export const inject = ['tokenMeter', 'llm'];
 
-/** Give a new model the visible transcript and tool evidence. Native reasoning stays on disk and replays verbatim only to the same provider and model (#6516). */
+/** Real prompt measurements per session: { real, estimated } for the last answer the model server reported. */
+const samples = new WeakMap();
+const bySessionId = new Map();
+const wrapped = new WeakSet();
+/** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
+const careful = new Map();
+
+/** Give a new model the visible transcript and tool evidence. Native reasoning
+ * remains on disk and is replayed verbatim only to the same provider and model. */
 export function projectForeignReasoning(options) {
   if (!options?.provider || !options.model || !Array.isArray(options.messages)) return options;
   let changed = false;
@@ -59,17 +67,17 @@ export function projectForeignReasoning(options) {
   return changed ? { ...options, messages } : options;
 }
 
-/** Real prompt measurements per session: { real, estimated } for the last answer the model server reported. */
-const samples = new WeakMap();
-const bySessionId = new Map();
-const wrapped = new WeakSet();
-/** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
-const careful = new Map();
-
 export function apply(ctx, config = {}) {
   if (config.retireSkillCatalogues === true) retireSkillCatalogues(ctx);
+  const pauseFile = process.env.STRATA_UPDATE_PAUSE_FILE;
+  const paused = () => pauseFile && existsSync(pauseFile);
+  const pauseReason = 'Agent work is paused for the Strata update.';
+  if (pauseFile) ctx.on('tools/pre-execute', (exec, next) => paused() ? { kind: 'deny', reason: pauseReason } : next());
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
+  const optimizer = savedContextOptimizer(config.contextOptimizer);
+  let optimizing = false;
+  let lastOptimization = null;
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
 
   // 1. The measured size of the prompt, from the model server's own report for each answer.
@@ -87,6 +95,15 @@ export function apply(ctx, config = {}) {
       return { ...m, totalTokens: total, nodes: m.nodes.map(n => ({ ...n, tokens: Math.ceil(n.tokens * density) })) };
     };
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'model/selection') {
+        // The previous prompt was rendered for a different model or adapter.
+        samples.delete(session);
+        if (session.id) {
+          bySessionId.delete(String(session.id));
+          careful.delete(String(session.id));
+        }
+        return;
+      }
       if (event.type !== 'assistant/message') return;
       const real = promptTokensOf(usageOfEvent(event));
       if (!(real > 0)) return;
@@ -108,6 +125,7 @@ export function apply(ctx, config = {}) {
     wrapped.add(llm);
     const original = llm.stream;
     llm.stream = function stream(options) {
+      if (paused()) throw new Error(pauseReason);
       if (options?.purpose !== 'compaction') return original.call(this, options);
       return summaryStream.call(this, options, original);
     };
@@ -125,26 +143,28 @@ export function apply(ctx, config = {}) {
     const original = llm.prepareCall;
     const raised = new WeakSet();
     const prepare = async function prepareCall(config, signal, configure) {
-      try { raiseReplyCeiling(config?.provider, raised); } catch (e) { log('warn', `could not raise the reply ceiling: ${e.message}`); }
+      if (paused()) throw new Error(pauseReason);
+      try { prepareAdapter(config?.provider, raised); } catch (e) { log('warn', `could not prepare the model adapter: ${e.message}`); }
       return original.call(this, config, signal, configure);
     };
     wrapped.add(prepare);
     llm.prepareCall = prepare;
   }
-  function raiseReplyCeiling(provider, raised) {
-    if (!isLocalRoute(provider)) return;
+  function prepareAdapter(provider, raised) {
     const adapter = llm.adapters?.get?.(provider)?.adapter;
     if (!adapter || raised.has(adapter) || typeof adapter.streamWithSnapshot !== 'function' || typeof adapter.modelOf !== 'function') return;
     raised.add(adapter);
     const stream = adapter.streamWithSnapshot;
     adapter.streamWithSnapshot = function streamWithSnapshot(options, snapshot) {
-      let next = projectForeignReasoning(options);          // #6516: never replay another model's native reasoning
+      if (paused()) throw new Error(pauseReason);
+      let next = projectForeignReasoning(options);
       try {
-        if (isLocalRoute(options?.provider)) {
+        if (isLocalRoute(options?.provider) && options.purpose === undefined) {
           const model = this.modelOf(snapshot, options.provider, options.model);
           const asked = options.maxTokens ?? model.maxTokens ?? 0;
-          // Only the agent's own reply budget is raised: a summary or a title asks for far less and keeps what it asked.
-          if (model.contextWindow > 0 && asked >= Math.floor(model.contextWindow * 0.25)) {
+          // Raise the profile's default agent budget. It is capped at 32K, even on windows larger than 128K.
+          // Auxiliary requests carry a purpose, and callers with a different explicit limit keep it.
+          if (model.contextWindow > 0 && asked === model.maxTokens) {
             const cap = replyCap(model.contextWindow, asked);
             if (cap > asked) next = { ...next, maxTokens: cap };
           }
@@ -168,7 +188,8 @@ export function apply(ctx, config = {}) {
           const config = session.requestHeader?.()?.config;
           let window = 0;
           if (config) window = (await llm.resolveModelInfo(config.provider, config.model))?.context?.contextWindow ?? 0;
-          return { kind: 'success', text: JSON.stringify({ tokens, window }) };
+          const outcome = lastOptimization?.sessionId === session.id ? lastOptimization.outcome : null;
+          return { kind: 'success', text: JSON.stringify({ tokens, window, ...(outcome ? { optimizer: outcome } : {}) }) };
         } catch (e) { return { kind: 'error', text: `strata-context: ${e.message}` }; }
       },
     });
@@ -188,7 +209,31 @@ export function apply(ctx, config = {}) {
   const refusedForSize = finish => finish?.kind === 'error' && isContextOverflow(finish.failure ?? finish);
 
   async function* summaryStream(options, original) {
-    options = { ...options, messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
+    if (optimizer.enabled && !optimizing) {
+      const started = performance.now();
+      optimizing = true;
+      let result;
+      try { result = await optimizeContext(optimizer, options); }
+      catch { result = { reason: 'optimizer-failed' }; }
+      finally { optimizing = false; }
+      if (paused()) throw new Error(pauseReason);
+      options.signal?.throwIfAborted();
+      const elapsed = Math.round(performance.now() - started);
+      const outcome = result.text
+        ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed }
+        : { state: 'fallback', reason: result.reason, durationMs: elapsed };
+      lastOptimization = { sessionId: options.sessionId, outcome };
+      if (result.text) {
+        log('info', `Context Optimizer selected excerpts (${result.sourceBytes} → ${result.outputBytes} bytes, ${elapsed} ms)`);
+        yield { type: 'text-delta', index: 0, text: result.text };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      log('info', `Context Optimizer used standard compaction (${result.reason}, ${elapsed} ms)`);
+    }
+    // Default compaction reasoning to 'off' (#7385) so summarization doesn't waste time and tokens thinking ('off' is the Harness effort key in profile.mjs).
+    const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
+    options = { ...options, ...(compactionReasoning ? {} : { reasoningEffort: 'off' }), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
     let window = 0;
     try { window = (await llm.resolveModelInfo(options.provider, options.model, options.signal))?.context?.contextWindow ?? 0; } catch { window = 0; }
     const messages = options.messages ?? [];
@@ -215,17 +260,14 @@ export function apply(ctx, config = {}) {
     if (tools && estimateTools({ tools }) * density > window / 3) tools = undefined;   // a long tool list only describes tools: the summary does not need it
     const fixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
     let budget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
-    let previousFingerprint = '';
+    // Keep completed work across a size retry. Re-split the original messages
+    // after that boundary, so a retry never clips an already clipped copy.
+    let summarised = 0, summary = '';
     for (let attempt = 0; ; attempt++) {
-      const runs = splitMessages(body, Math.max(1024, budget), density);
-      const fingerprint = runs.map(run => run.reduce((n, m) => n + estimateMessage(m), 0)).join(',');
-      // Same oversized request again: retries alone will not shrink it (F08).
-      if (fingerprint && fingerprint === previousFingerprint) {
-        throw Object.assign(new Error('the summary request does not fit the window after shrinking tool blocks'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
-      }
-      previousFingerprint = fingerprint;
-      log('info', `summarising ${body.length} messages in ${runs.length} piece(s) for a ${window}-token window (density ${density.toFixed(2)}, about ${Math.round(budget)} tokens a piece)`);
-      let failed = null, summary = '';
+      const remaining = body.slice(summarised);
+      const runs = splitMessages(remaining, Math.max(1024, budget), density);
+      log('info', `summarising ${remaining.length} messages in ${runs.length} piece(s) for a ${window}-token window (density ${density.toFixed(2)}, about ${Math.round(budget)} tokens a piece)`);
+      let failed = null;
       for (let i = 0; i < runs.length && !failed; i++) {
         options.signal?.throwIfAborted?.();
         const carried = summary ? [{ role: 'user', content: [{ type: 'text', text: `<compacted-summary>\n${summary}\n</compacted-summary>` }] }] : [];
@@ -236,6 +278,7 @@ export function apply(ctx, config = {}) {
         // The last piece's answer is the summary the Harness reads; a piece that ended in another error ends the request the same way.
         if (i === runs.length - 1 || finish?.kind === 'error' || finish?.kind === 'aborted') { for (const chunk of chunks) yield chunk; return; }
         summary = text;
+        summarised += runs[i].length;
       }
       if (!failed || attempt >= 3) throw Object.assign(new Error(failed?.failure?.message ?? 'the summary request does not fit the window'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
       density = Math.min(MAX_DENSITY, density * 1.6);

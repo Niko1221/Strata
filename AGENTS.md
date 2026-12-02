@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Version 0.2.21, engine 0.1.67. The public model families are
+Version 0.2.24, engine 0.1.72. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
-Current Hakua source version: 0.8.5 with Control 0.6.3 and the Gen-N CUDA 13.5 SM120 engine. See [the 0.8.5 release notes](_docs/2026-11-27_v085-release-notes.md) for measurements and limits.
+Current Hakua source version: 0.9.0, Control 0.7.0 and CUDA engine 0.9.0. See the [0.9.0 integration record](_docs/2026-12-02_upstream-024_Codex.md). The following measurements are historical. See [the 0.8.5 release notes](_docs/2026-11-27_v085-release-notes.md) for measurements and limits.
 Previous 0.8.3 release notes: `_docs/2026-11-26_v083-release-notes.md`. Historical 0.8.1: Hakua product version 0.8.1; app 0.8.1, Control 0.6.3, native engine 0.7.0 (upstream v0.2.21 / 0.1.67 3-way merged + Gen-K Ryzen 5 4500 / RTX 5060 Ti optimizations: Sakura 98K median tg 20.25 -> 33.54 t/s [+65.6%], warm load 62.84s -> 11.87s [5.3x], UD 16K median tg 16.23 -> 35.99 t/s [+121.7%], warm load 72.69s -> 3.86s [18.8x], 32/32 bit-exact parity; unsigned local build, `releaseQualified=false`). See `_docs/2026-11-24_v081-upstream-0221-genk-release_Antigravity.md`.
 Formal v0.6.3 is published as GitHub Latest (unsigned local candidate; see the release notes). See `_docs/2026-11-17_stable-062-release_Antigravity.md` for 0.6.2 details.
 ## Historical 0.6.1 records
@@ -160,7 +160,7 @@ existing executable defaults may differ, so inspect the plan and choose the fami
 
 ## Installing this Hakua fork
 
-For a Hakua Windows request, use [docs/HAKUA_INSTALL.md](docs/HAKUA_INSTALL.md) and the [stable fork release](https://github.com/zapabob/Strata/releases/tag/v0.5.9): `Strata-0.5.9-windows-x64-setup.exe`. The identical per-user Tauri NSIS installer, signed native 0.5.9 CUDA component, Control 0.5.9, instructions and checksums are also in `Strata-0.5.9-windows-x64.tar.7z`. The app carries private Node/Python; the GPU component remains separate and the EXE has no Windows code signature. Use immutable SemVer tag `v0.5.9`, the mutable `latest` alias and GitHub Latest. Preserve older published assets. Read [docs/HAKUA_RELEASE.md](docs/HAKUA_RELEASE.md) for independently measured native limits, passing exact-source CI and retained historical failures and actual publication status. The stable app designation does not qualify full-window generation or low-precision model quality; `releaseQualified=false` remains explicit.
+For Hakua on Windows, use [the installation guide](docs/HAKUA_INSTALL.md) and the per-user installer from [the Hakua release](https://github.com/zapabob/Strata/releases/tag/v0.9.0). See [the verification record](docs/HAKUA_RELEASE.md) for measured behavior.
 
 The model-family overview above is upstream reference. This fork Windows release has no native image input or separate native DeepSeek engine. See docs/HAKUA_RELEASE.md for the measured paths and limits.
 
@@ -170,7 +170,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.21-windows-x64-setup.exe`, `Strata-0.2.21-linux-x86_64.AppImage`, `Strata-0.2.21-macos-arm64.dmg`.
+  `Strata-0.2.24-windows-x64-setup.exe`, `Strata-0.2.24-linux-x86_64.AppImage`, `Strata-0.2.24-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
