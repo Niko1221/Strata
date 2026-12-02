@@ -1525,6 +1525,37 @@ struct InkHybridEngine {
         stage_ready = true;
         exact_graph = exact_mode;
     }
+    // Elastic expert pool (ink_elastic_sec4.hpp): the same in-graph staging as exact_prepare, but sized for any expert of the pack (which experts will be
+    // cold is not known yet) and with a key-bytes table the pool rewrites whenever an expert leaves the card or returns (exact_set_key_bytes / _flush).
+    // d_stage may already exist (the pool reserved it at load). false: no pinned arena, so the cold experts are not staged inside the graph.
+    std::vector<uint32_t> key_bytes_host;
+    bool key_bytes_dirty = false;
+    bool exact_prepare_elastic(size_t max_body, size_t n_keys) {
+        if (stage_ready) return true;
+        if (lane_pref == 2 || !active || ssd_only || !sec4_is_pinned || !h_sec4_pinned || max_body == 0) return false;
+        if (const char* e = std::getenv("STRATA_INK_EXACT_GRAPH")) if (e[0] == '0') return false;
+        stage_slot_bytes = (max_body + 255ull) & ~255ull;
+        if (!d_stage && cudaMalloc(&d_stage, stage_slot_bytes * kInkTopK) != cudaSuccess) { (void)cudaGetLastError(); d_stage = nullptr; return false; }
+        key_bytes_host.assign(n_keys, 0u);
+        d_key_bytes = dalloc<uint32_t>(n_keys);
+        INK_CK(cudaMemset(d_key_bytes, 0, n_keys * 4));
+        d_stage_state = dalloc<InkStageState>(1);
+        INK_CK(cudaMemset(d_stage_state, 0, sizeof(InkStageState)));
+        stage_ready = true;
+        exact_graph = exact_mode;
+        return true;
+    }
+    void exact_set_key_bytes(int key, uint32_t bytes) {
+        if (key < 0 || (size_t)key >= key_bytes_host.size() || key_bytes_host[(size_t)key] == bytes) return;
+        key_bytes_host[(size_t)key] = bytes;
+        key_bytes_dirty = true;
+    }
+    void exact_flush_key_bytes(cudaStream_t st) {
+        if (!key_bytes_dirty || !d_key_bytes) return;
+        INK_CK(cudaMemcpyAsync(d_key_bytes, key_bytes_host.data(), key_bytes_host.size() * 4, cudaMemcpyHostToDevice, st));
+        INK_CK(cudaStreamSynchronize(st));   // key_bytes_host may change again before the copy would read it
+        key_bytes_dirty = false;
+    }
     uint32_t promo_step = 0;      // cadence counter so step_promote does NOT sync every single token!
     // Expert-cache statistics of the batched path (M <= 16, i.e. decode): every routed expert counted, and those that were not in the card
     // (host RAM or SSD) counted as misses; STATS reports the hit rate (the share of routed experts served from the card).
@@ -2759,6 +2790,8 @@ struct InkHybridEngine {
         fr(d_promo_pool); fr(d_pf_stage[0]); fr(d_pf_stage[1]);
         fr(d_pf_exp_tmp[0]); fr(d_pf_exp_tmp[1]);
         fr(d_v_y); fr(d_v_p);
+        fr(d_stage); fr(d_key_bytes); fr(d_stage_state);
+        stage_ready = false; exact_graph = false;
         for (int b = 0; b < 2; ++b) {
             if (h_pf_exp_pin[b]) { cudaFreeHost(h_pf_exp_pin[b]); h_pf_exp_pin[b] = nullptr; }
             if (h_pf_bounce[b])  { cudaFreeHost(h_pf_bounce[b]);  h_pf_bounce[b]  = nullptr; }
