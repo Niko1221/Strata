@@ -206,15 +206,17 @@ class EngineUpdate(UpdaterCase):
         self.assertEqual(again["results"][0]["status"], "current")
         self.assertEqual(len(self.archive_requests()), 1)
 
-    def test_updates_keep_every_older_engine_until_the_person_deletes_one(self):
+    def test_updates_keep_active_and_one_previous_engine_and_prune_older(self):
         self.install_current()
         self.publish(("0.1.46", fx.GOOD_ENGINE))
-        updater.run_update(self.ctx(), control=False)
+        first = updater.run_update(self.ctx(), control=False)
+        self.assertEqual(self.engine_folders(), [f"0.1.45-{self.platform}-{self.tag}", f"0.1.46-{self.platform}-{self.tag}"])
+        self.assertEqual(first["results"][0]["removed"], [])
         self.publish(("0.1.47", fx.GOOD_ENGINE))
         out = updater.run_update(self.ctx(), control=False)
         self.assertEqual(out["results"][0]["status"], "updated")
-        self.assertEqual(self.engine_folders(), [f"0.1.45-{self.platform}-{self.tag}", f"0.1.46-{self.platform}-{self.tag}", f"0.1.47-{self.platform}-{self.tag}"])
-        self.assertEqual(out["results"][0]["removed"], [])
+        self.assertEqual(self.engine_folders(), [f"0.1.46-{self.platform}-{self.tag}", f"0.1.47-{self.platform}-{self.tag}"])
+        self.assertEqual(out["results"][0]["removed"], [f"0.1.45-{self.platform}-{self.tag}"])
         self.assertEqual(self.resolved(), "0.1.47")
 
     def test_a_failing_test_start_keeps_the_old_engine(self):

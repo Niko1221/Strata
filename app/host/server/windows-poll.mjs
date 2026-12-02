@@ -31,7 +31,15 @@ export function createPowerShellLoop({ script, onLine, spawnFn = spawn, maxStart
   }
   return {
     start,
-    stop() { try { child?.kill(); } catch { /* gone */ } child = null; },
+    stop() {
+      const proc = child;
+      child = null;
+      buffer = '';
+      if (proc) {
+        if (starts > 0) starts--;
+        try { proc.kill(); } catch { /* gone */ }
+      }
+    },
     get starts() { return starts; },
   };
 }
@@ -42,4 +50,14 @@ export function endWithHost(loop) {
   if (!stoppers) { stoppers = new Set(); process.once('exit', () => stoppers.forEach(l => l.stop())); }
   stoppers.add(loop);
   return loop;
+}
+
+/** Remove a stopped loop from the host exit set so re-created readers do not accumulate. */
+export function untrackWithHost(loop) {
+  stoppers?.delete(loop);
+}
+
+/** Stop every tracked PowerShell loop immediately. */
+export function stopPowerShellLoops() {
+  stoppers?.forEach(l => l.stop());
 }

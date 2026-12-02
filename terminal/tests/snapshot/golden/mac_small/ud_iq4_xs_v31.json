@@ -213,6 +213,7 @@
     "open_browser": false,
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-iq4_xs-v31"
     ],
@@ -342,6 +343,7 @@
     "drafting": "auto",
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-iq4_xs-v31"
     ],

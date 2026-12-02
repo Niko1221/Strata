@@ -9,6 +9,7 @@
 #include "ink_hip_r9700_cfg.hpp"
 #include "ink_hip_r9700_fp8.hip.h"
 #include "ink_hip_r9700_spec.hip.h"
+#include "ink_hip_r9700_v2.hip.h"
 
 #include <hip/hip_runtime.h>
 
@@ -395,9 +396,72 @@ struct R9700State {
     GpuBuffer sc_x_fp8;
     GpuBuffer sc_x_fp8_sc;
 
-    // Persistent BM=16 FP8 WMMA MoE tile queue (reuses sc_x_q8_/sc_act_q8_ for FP8 activations!)
-    GpuBuffer d_moe_tiles;   // MoeTile16[4096]
-    GpuBuffer d_moe_meta;    // int32_t[4]
+    // Persistent BM=16 FP8 WMMA MoE tile queue + Hybrid K-Coalesced m_e<=8 small expert queue + fused CTA counters
+    GpuBuffer d_moe_tiles;       // MoeTile16[4096]
+    GpuBuffer d_moe_small_eids;  // int32_t[128]
+    GpuBuffer d_moe_meta;        // int32_t[8]
+    GpuBuffer d_sync_cnt;        // uint32_t[256] (self-resetting L2 CTA completion counters)
+    GpuBuffer d_ctrl_ss;         // float[64]     (self-resetting L2 sum-of-squares for fused loop_ctrl_up+norm+quant)
+
+    // v2/v8: Outlier-Protected Per-32 Q8_g32 + Q6_g32 Trunk + Q8 Router + Q8 Loop Controllers
+    std::vector<Q8PinMatrix> q8_qkvrg;
+    std::vector<Q8PinMatrix> q8_wo;
+    std::vector<Q6PinMatrix> q6_qkvrg;
+    std::vector<Q6PinMatrix> q6_wo;
+    std::vector<Q5PinMatrix> q5_qkvrg;
+    std::vector<Q5PinMatrix> q5_wo;
+    std::vector<Q8PinMatrix> q8_router;      // [n_phys]: [128, 2304] with exact col-2027 pin
+    std::vector<Q8PinMatrix> q8_ctrl_down;   // [4 * n_phys]: [64, 4608] (pin_col = -1)
+    std::vector<Q8CtrlGf>    q8_ctrl_gf;     // [4 * n_phys]: [2304, 128] (gain[64] + forget[64])
+    std::vector<Sf4PinMatrix> sf4_qkvrg;
+    std::vector<Sf4PinMatrix> sf4_wo;
+    std::vector<Q4PinMatrix> q4_gv;
+    std::vector<Q4PinMatrix> q4_wo;
+    std::vector<Q4PinMatrix> q4_gatea;
+    bool q8_trunk_ready = false;
+    bool q6_trunk_ready = false;
+    bool q5_trunk_ready = false;
+    bool q5_wo_ready = false;
+    bool q8_router_ready = false;
+    bool q8_ctrl_ready = false;
+    bool sf4_trunk_ready = false;
+    bool q4_gvwo_ready = false;
+    bool q4_gatea_ready = false;
+    int q8_act_cap = 0;
+    GpuBuffer d_x_q8_pin;        // int8_t[3 * cap, 4096]
+    GpuBuffer d_x_sc_pin;        // float[3 * cap, 128]
+    GpuBuffer d_x_pin_v;         // float[3 * cap]
+    GpuBuffer d_ctrl_cin_q8;     // int8_t[3 * cap, 4608]
+    GpuBuffer d_ctrl_cin_sc;     // float[3 * cap, 144]
+    GpuBuffer d_core_msg_q;      // float[48, 2304] (stacked cross-pass msg_queries for all 12 core layers)
+    int pass_msg_cap = 0;
+    GpuBuffer d_pass_msgs;       // float[12 * pass_msg_cap * 4 * 2304]
+    GpuBuffer d_pass_mq8;        // int8_t[12 * pass_msg_cap * 4 * 2304]
+    GpuBuffer d_pass_msc;        // float[12 * pass_msg_cap * 4 * 72]
+
+    // v2: GQA-4 Decode/Tree Split-KV partials scratch + Multi-Slot WMMA tile descriptors
+    int gqa_part_cap = 0;
+    GpuBuffer d_gqa_part;        // float[cap * 8 * 16 * 4 * 130]
+    int ms_attn_tile_cap = 0;
+    GpuBuffer d_ms_attn_tiles;   // MultiSlotAttnTile[cap]
+    uint64_t scratch_gen = 1;    // Incremented whenever any R9700State GPU scratch buffer reallocates!
+
+    // v2: Full-200K Q4_g32 Unembed Screen (259 MiB) + Top-512 Exact S6_K Rescore Scratch
+    GpuBuffer d_screen_q4_full;
+    GpuBuffer d_screen_sc32_full;
+    int screen_q4_full_vocab = 0;
+    int scr_cand_cap = 0;
+    GpuBuffer d_scr_cand512;     // int32_t[cap, 512]
+    GpuBuffer d_scr_scores512;   // float[cap, 512]
+    GpuBuffer d_scr_lse256;      // float2[cap, 256]
+    bool cand_in_graph = false;
+    bool cand_graph_q4 = false;  // the captured candidate graph ends in the Q4 screen head (greedy rows) and not in the exact unembed + top-128 (sampled rows)
+    uint64_t graph_seen_gen = 0;
+    int graph_seen_B = 0;
+    int graph_seen_cnt = 0;
+    uint64_t tgraph_seen_gen[2][17]{};
+    int tgraph_seen_slot[2][17]{};
+    int tgraph_seen_cnt[2][17]{};
 
     // Compact Top-32K MALL-Resident INT4 Unembed Screen Head for DSpark drafter (~39 MB -> fits 64 MiB MALL! 100% lossless!)
     GpuBuffer d_screen_q4;
@@ -452,6 +516,8 @@ struct R9700State {
         for (int i = 0; i <= 16; ++i) {
             t16_g_slot[i] = -1;
             t16_s_slot[i] = -1;
+            tgraph_seen_slot[0][i] = -1;
+            tgraph_seen_slot[1][i] = -1;
         }
     }
 
@@ -463,7 +529,15 @@ struct R9700State {
             t16_g_slot[i] = -1; t16_g_gen[i] = 0; t16_g_scB[i] = 0;
             t16_s_slot[i] = -1; t16_s_gen[i] = 0; t16_s_scB[i] = 0;
             t16_ctx_gen[i] = 0; t16_ctx_scB[i] = 0;
+            for (int sm = 0; sm < 2; ++sm) {
+                tgraph_seen_gen[sm][i] = 0;
+                tgraph_seen_slot[sm][i] = -1;
+                tgraph_seen_cnt[sm][i] = 0;
+            }
         }
+        graph_seen_gen = 0;
+        graph_seen_B = 0;
+        graph_seen_cnt = 0;
     }
 
     void release() noexcept {
@@ -489,7 +563,73 @@ struct R9700State {
         free_gpu_buffer(sc_x_fp8);
         free_gpu_buffer(sc_x_fp8_sc);
         free_gpu_buffer(d_moe_tiles);
+        free_gpu_buffer(d_moe_small_eids);
         free_gpu_buffer(d_moe_meta);
+        free_gpu_buffer(d_sync_cnt);
+        free_gpu_buffer(d_ctrl_ss);
+        for (auto& qm : q8_qkvrg) qm.release();
+        for (auto& qm : q8_wo) qm.release();
+        for (auto& q6 : q6_qkvrg) q6.release();
+        for (auto& q6 : q6_wo) q6.release();
+        for (auto& q5 : q5_qkvrg) q5.release();
+        for (auto& q5 : q5_wo) q5.release();
+        for (auto& qr : q8_router) qr.release();
+        for (auto& cd : q8_ctrl_down) cd.release();
+        for (auto& cg : q8_ctrl_gf) cg.release();
+        for (auto& sm : sf4_qkvrg) sm.release();
+        for (auto& sm : sf4_wo) sm.release();
+        for (auto& fm : q4_gv) fm.release();
+        for (auto& fm : q4_wo) fm.release();
+        for (auto& fm : q4_gatea) fm.release();
+        q8_qkvrg.clear();
+        q8_wo.clear();
+        q6_qkvrg.clear();
+        q6_wo.clear();
+        q5_qkvrg.clear();
+        q5_wo.clear();
+        q8_router.clear();
+        q8_ctrl_down.clear();
+        q8_ctrl_gf.clear();
+        sf4_qkvrg.clear();
+        sf4_wo.clear();
+        q4_gv.clear();
+        q4_wo.clear();
+        q4_gatea.clear();
+        q8_trunk_ready = false;
+        q6_trunk_ready = false;
+        q5_trunk_ready = false;
+        q5_wo_ready = false;
+        q8_router_ready = false;
+        q8_ctrl_ready = false;
+        sf4_trunk_ready = false;
+        q4_gvwo_ready = false;
+        q4_gatea_ready = false;
+        free_gpu_buffer(d_x_q8_pin);
+        free_gpu_buffer(d_x_sc_pin);
+        free_gpu_buffer(d_x_pin_v);
+        free_gpu_buffer(d_ctrl_cin_q8);
+        free_gpu_buffer(d_ctrl_cin_sc);
+        free_gpu_buffer(d_core_msg_q);
+        free_gpu_buffer(d_pass_msgs);
+        free_gpu_buffer(d_pass_mq8);
+        free_gpu_buffer(d_pass_msc);
+        pass_msg_cap = 0;
+        q8_act_cap = 0;
+        free_gpu_buffer(d_gqa_part);
+        gqa_part_cap = 0;
+        free_gpu_buffer(d_ms_attn_tiles);
+        ms_attn_tile_cap = 0;
+        free_gpu_buffer(d_screen_q4_full);
+        free_gpu_buffer(d_screen_sc32_full);
+        screen_q4_full_vocab = 0;
+        free_gpu_buffer(d_scr_cand512);
+        free_gpu_buffer(d_scr_scores512);
+        free_gpu_buffer(d_scr_lse256);
+        scr_cand_cap = 0;
+        cand_in_graph = false;
+        cand_graph_q4 = false;
+        graph_seen_gen = 0;
+        graph_seen_B = 0;
         free_gpu_buffer(d_screen_q4);
         free_gpu_buffer(d_screen_sc64);
         free_gpu_buffer(d_cand_val);
@@ -519,13 +659,32 @@ struct R9700State {
 
     size_t allocated_bytes() const noexcept {
         size_t tot = d_r_clip_f16.bytes + d_k_chunk_f16.bytes + d_v_chunk_f16.bytes +
-                     sc_x_fp8.bytes + sc_x_fp8_sc.bytes + d_moe_tiles.bytes + d_moe_meta.bytes +
+                     sc_x_fp8.bytes + sc_x_fp8_sc.bytes + d_moe_tiles.bytes + d_moe_small_eids.bytes + d_moe_meta.bytes +
+                     d_sync_cnt.bytes + d_ctrl_ss.bytes +
+                     d_x_q8_pin.bytes + d_x_sc_pin.bytes + d_x_pin_v.bytes + d_gqa_part.bytes + d_ms_attn_tiles.bytes +
+                     d_screen_q4_full.bytes + d_screen_sc32_full.bytes + d_scr_cand512.bytes + d_scr_scores512.bytes + d_scr_lse256.bytes +
                      d_screen_q4.bytes + d_screen_sc64.bytes +
                      d_cand_val.bytes + d_cand_idx.bytes + d_cand_fin.bytes +
                      d_st_tok.bytes + d_st_par.bytes + d_st_qprob.bytes + d_winpath.bytes +
                      d_bspec_snap_k.bytes + d_bspec_snap_v.bytes + d_bspec_snap_attn.bytes + d_bspec_snap_mlp.bytes +
                      d_bspec_rec_k.bytes + d_bspec_rec_v.bytes + d_bspec_rec_attn.bytes + d_bspec_rec_mlp.bytes +
                      d_bspec_slots.bytes + d_bspec_keeps.bytes;
+        for (const auto& qm : q8_qkvrg) tot += qm.bytes();
+        for (const auto& qm : q8_wo) tot += qm.bytes();
+        for (const auto& q6 : q6_qkvrg) tot += q6.bytes();
+        for (const auto& q6 : q6_wo) tot += q6.bytes();
+        for (const auto& q5 : q5_qkvrg) tot += q5.bytes();
+        for (const auto& q5 : q5_wo) tot += q5.bytes();
+        for (const auto& qr : q8_router) tot += qr.bytes();
+        for (const auto& cd : q8_ctrl_down) tot += cd.bytes();
+        for (const auto& cg : q8_ctrl_gf) tot += cg.bytes();
+        tot += d_ctrl_cin_q8.bytes + d_ctrl_cin_sc.bytes + d_core_msg_q.bytes +
+               d_pass_msgs.bytes + d_pass_mq8.bytes + d_pass_msc.bytes;
+        for (const auto& sm : sf4_qkvrg) tot += sm.bytes();
+        for (const auto& sm : sf4_wo) tot += sm.bytes();
+        for (const auto& fm : q4_gv) tot += fm.bytes();
+        for (const auto& fm : q4_wo) tot += fm.bytes();
+        for (const auto& fm : q4_gatea) tot += fm.bytes();
         for (const auto& b : rel_proj_t_f16) tot += b.bytes;
         for (const auto& o : fp8_owned) tot += o.w.bytes + o.sc.bytes;
         for (int k = 0; k < 4; ++k) tot += d_tree16_taps_win[k].bytes;
@@ -536,6 +695,8 @@ struct R9700State {
 
     bool ensure_cand_cap(int rows) noexcept {
         if (rows <= cand_cap && d_cand_val.dev_ptr && h_cand_val) return true;
+        ++scratch_gen;
+        invalidate_graphs();
         const int nc = (rows > cand_cap * 2) ? rows : (cand_cap > 0 ? cand_cap * 2 : std::max(rows, 16));
         free_gpu_buffer(d_cand_val); free_gpu_buffer(d_cand_idx); free_gpu_buffer(d_cand_fin);
         if (h_cand_val) { (void)hipHostFree(h_cand_val); h_cand_val = nullptr; }
@@ -556,18 +717,147 @@ struct R9700State {
     }
 
     bool ensure_attn_chunk(int B, int n_head, int kv_dim) noexcept {
-        if (B <= attn_chunk_cap && d_k_chunk_f16.dev_ptr) return true;
-        free_gpu_buffer(d_r_clip_f16);
-        free_gpu_buffer(d_k_chunk_f16);
-        free_gpu_buffer(d_v_chunk_f16);
-        if (alloc_gpu_buffer(d_r_clip_f16, static_cast<size_t>(B) * n_head * 16 * sizeof(half_t), false) != hipSuccess ||
-            alloc_gpu_buffer(d_k_chunk_f16, static_cast<size_t>(B) * kv_dim * sizeof(half_t), false) != hipSuccess ||
-            alloc_gpu_buffer(d_v_chunk_f16, static_cast<size_t>(B) * kv_dim * sizeof(half_t), false) != hipSuccess) {
+        const size_t need_r = static_cast<size_t>(B) * n_head * 16u * sizeof(half_t);
+        const bool r_ok = (d_r_clip_f16.dev_ptr != nullptr && d_r_clip_f16.bytes >= need_r);
+        const bool kv_ok = (B <= attn_chunk_cap && d_k_chunk_f16.dev_ptr != nullptr && d_v_chunk_f16.dev_ptr != nullptr);
+        if (r_ok && kv_ok) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        if (!r_ok) {
+            free_gpu_buffer(d_r_clip_f16);
+            if (alloc_gpu_buffer(d_r_clip_f16, need_r, false) != hipSuccess) {
+                (void)hipGetLastError();
+                attn_chunk_cap = 0;
+                return false;
+            }
+        }
+        if (!kv_ok) {
+            free_gpu_buffer(d_k_chunk_f16);
+            free_gpu_buffer(d_v_chunk_f16);
+            if (alloc_gpu_buffer(d_k_chunk_f16, static_cast<size_t>(B) * kv_dim * sizeof(half_t), false) != hipSuccess ||
+                alloc_gpu_buffer(d_v_chunk_f16, static_cast<size_t>(B) * kv_dim * sizeof(half_t), false) != hipSuccess) {
+                (void)hipGetLastError();
+                attn_chunk_cap = 0;
+                return false;
+            }
+            attn_chunk_cap = B;
+        }
+        return true;
+    }
+
+    bool ensure_q8_act(int B) noexcept {
+        if (B <= q8_act_cap && d_x_q8_pin.dev_ptr && d_ctrl_cin_q8.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        const int cap = std::max(B, std::max(64, q8_act_cap * 2));
+        free_gpu_buffer(d_x_q8_pin);
+        free_gpu_buffer(d_x_sc_pin);
+        free_gpu_buffer(d_x_pin_v);
+        free_gpu_buffer(d_ctrl_cin_q8);
+        free_gpu_buffer(d_ctrl_cin_sc);
+        if (alloc_gpu_buffer(d_x_q8_pin, static_cast<size_t>(3 * cap) * 4096u, false) != hipSuccess ||
+            alloc_gpu_buffer(d_x_sc_pin, static_cast<size_t>(3 * cap) * 128u * sizeof(float), false) != hipSuccess ||
+            alloc_gpu_buffer(d_x_pin_v,  static_cast<size_t>(3 * cap) * sizeof(float), false) != hipSuccess ||
+            alloc_gpu_buffer(d_ctrl_cin_q8, static_cast<size_t>(3 * cap) * 4608u, false) != hipSuccess ||
+            alloc_gpu_buffer(d_ctrl_cin_sc, static_cast<size_t>(3 * cap) * 144u * sizeof(float), false) != hipSuccess) {
             (void)hipGetLastError();
-            attn_chunk_cap = 0;
+            q8_act_cap = 0;
             return false;
         }
-        attn_chunk_cap = B;
+        q8_act_cap = cap;
+        return true;
+    }
+
+    bool ensure_pass_msgs(int B) noexcept {
+        if (B <= pass_msg_cap && d_pass_msgs.dev_ptr && d_pass_mq8.dev_ptr && d_pass_msc.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        free_gpu_buffer(d_pass_msgs);
+        free_gpu_buffer(d_pass_mq8);
+        free_gpu_buffer(d_pass_msc);
+        const size_t slots = static_cast<size_t>(12) * static_cast<size_t>(B) * 4u;
+        if (alloc_gpu_buffer(d_pass_msgs, slots * 2304u * sizeof(float), false) != hipSuccess ||
+            alloc_gpu_buffer(d_pass_mq8,  slots * 2304u, false) != hipSuccess ||
+            alloc_gpu_buffer(d_pass_msc,  slots * 72u * sizeof(float), false) != hipSuccess) {
+            (void)hipGetLastError();
+            free_gpu_buffer(d_pass_msgs);
+            free_gpu_buffer(d_pass_mq8);
+            free_gpu_buffer(d_pass_msc);
+            pass_msg_cap = 0;
+            return false;
+        }
+        pass_msg_cap = B;
+        return true;
+    }
+
+    bool ensure_r_clip(int B, int n_head) noexcept {
+        const size_t need = static_cast<size_t>(B) * n_head * 16u * sizeof(half_t);
+        if (d_r_clip_f16.bytes >= need && d_r_clip_f16.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        free_gpu_buffer(d_r_clip_f16);
+        if (alloc_gpu_buffer(d_r_clip_f16, need, false) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    bool ensure_gqa_part(int B, int n_head) noexcept {
+        if (B <= gqa_part_cap && d_gqa_part.dev_ptr && d_r_clip_f16.bytes >= static_cast<size_t>(B) * n_head * 16 * sizeof(half_t)) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        const int cap = std::max(B, std::max(64, gqa_part_cap * 2));
+        constexpr int splits = 64;
+        free_gpu_buffer(d_gqa_part);
+        if (alloc_gpu_buffer(d_gqa_part, static_cast<size_t>(cap) * 8u * splits * 4u * 130u * sizeof(float), false) != hipSuccess) {
+            (void)hipGetLastError();
+            gqa_part_cap = 0;
+            return false;
+        }
+        if (d_r_clip_f16.bytes < static_cast<size_t>(cap) * n_head * 16 * sizeof(half_t)) {
+            free_gpu_buffer(d_r_clip_f16);
+            if (alloc_gpu_buffer(d_r_clip_f16, static_cast<size_t>(cap) * n_head * 16 * sizeof(half_t), false) != hipSuccess) {
+                (void)hipGetLastError();
+                gqa_part_cap = 0;
+                return false;
+            }
+        }
+        gqa_part_cap = cap;
+        return true;
+    }
+
+    bool ensure_scr_cand(int rows) noexcept {
+        if (rows <= scr_cand_cap && d_scr_cand512.dev_ptr && d_scr_scores512.dev_ptr && d_scr_lse256.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        const int cap = std::max(rows, std::max(64, scr_cand_cap * 2));
+        free_gpu_buffer(d_scr_cand512);
+        free_gpu_buffer(d_scr_scores512);
+        free_gpu_buffer(d_scr_lse256);
+        if (alloc_gpu_buffer(d_scr_cand512,   static_cast<size_t>(cap) * 512u * sizeof(int32_t), false) != hipSuccess ||
+            alloc_gpu_buffer(d_scr_scores512, static_cast<size_t>(cap) * 512u * sizeof(float), false) != hipSuccess ||
+            alloc_gpu_buffer(d_scr_lse256,    static_cast<size_t>(cap) * 256u * sizeof(float2), false) != hipSuccess) {
+            (void)hipGetLastError();
+            scr_cand_cap = 0;
+            return false;
+        }
+        scr_cand_cap = cap;
+        return true;
+    }
+
+    bool ensure_ms_attn_tiles(int n_tiles) noexcept {
+        if (n_tiles <= ms_attn_tile_cap && d_ms_attn_tiles.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
+        const int cap = std::max(n_tiles, std::max(256, ms_attn_tile_cap * 2));
+        free_gpu_buffer(d_ms_attn_tiles);
+        if (alloc_gpu_buffer(d_ms_attn_tiles, static_cast<size_t>(cap) * sizeof(MultiSlotAttnTile), false) != hipSuccess) {
+            (void)hipGetLastError();
+            ms_attn_tile_cap = 0;
+            return false;
+        }
+        ms_attn_tile_cap = cap;
         return true;
     }
 
@@ -575,6 +865,8 @@ struct R9700State {
         const size_t need_x = static_cast<size_t>(M) * K;
         const size_t need_s = static_cast<size_t>(M) * std::max(1, K >> 6) * sizeof(float);
         if (sc_x_fp8.bytes >= need_x && sc_x_fp8_sc.bytes >= need_s) return true;
+        ++scratch_gen;
+        invalidate_graphs();
         free_gpu_buffer(sc_x_fp8);
         free_gpu_buffer(sc_x_fp8_sc);
         if (alloc_gpu_buffer(sc_x_fp8, need_x, false) != hipSuccess ||
@@ -587,6 +879,8 @@ struct R9700State {
 
     bool ensure_bspec_cap(int P, int n_visits, int kv_dim, int D) noexcept {
         if (P <= bspec_cap_P && d_bspec_snap_k.dev_ptr) return true;
+        ++scratch_gen;
+        invalidate_graphs();
         free_gpu_buffer(d_bspec_snap_k); free_gpu_buffer(d_bspec_snap_v);
         free_gpu_buffer(d_bspec_snap_attn); free_gpu_buffer(d_bspec_snap_mlp);
         free_gpu_buffer(d_bspec_rec_k); free_gpu_buffer(d_bspec_rec_v);
@@ -613,6 +907,8 @@ struct R9700State {
         bspec_cap_P = P;
         return true;
     }
+
+    bool graphs_prewarmed = false;
 };
 
 }  // namespace strata::inkling2::hip::r9700
