@@ -20,6 +20,8 @@ import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
 import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer } from './agent/context-optimizer.mjs';
+import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
+import { skipAutoTitle } from './title-policy.mjs';
 import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
@@ -813,6 +815,14 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
+/** The agent is not started on a local model whose window leaves it no room (agent/agent-window.mjs): the sentence for the chat, or null. */
+function agentWindowNoteFor(body) {
+  if (body?.remoteModel || !(native.hasLive() || body?.nativeModelId)) return null;
+  let window = 0;
+  try { window = Number(native.resolveInstance(body.nativeModelId ?? native.state().defaultId)?.context) || 0; } catch { return null; }
+  const verdict = agentWindowVerdict(window);
+  return verdict.ok ? null : agentWindowNote(verdict);
+}
 async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
@@ -2548,6 +2558,7 @@ async function api(req, res, path, method, url) {
     if (native.hasLive() || b?.nativeModelId) {
       try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
     }
+    if (instance && skipAutoTitle(instance)) return json(res, 200, { title: null });   // one slot: the request would replace the chat the agent works in (title-policy.mjs)
     if (instance) {
       try {
         const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
@@ -2646,7 +2657,7 @@ async function api(req, res, path, method, url) {
       : body.agent === false || body.tools === false || chatOnlyMode ? 'This chat runs without the agent.'
       : !chatId ? 'This request did not name a chat.'
       : !(body.remoteModel || native.hasLive()) ? 'The agent needs a loaded Strata model or an API model.'
-      : null;
+      : agentWindowNoteFor(body);
     if (chatId && !agentSkip) {
       const capability = agent.status();
       const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
