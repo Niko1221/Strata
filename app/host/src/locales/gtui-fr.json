@@ -70,5 +70,11 @@
  "tr35": "URL du réseau local",
  "tr36": "URL du tunnel Cloudflare",
  "tr37": "Modèle de requête",
- "tr38": "Fonctionnement des tâches planifiées"
+ "tr38": "Fonctionnement des tâches planifiées",
+ "hg01": "GGUF · NVIDIA",
+ "hg02": "Modèle complet",
+ "hg03": "Moins de RAM",
+ "hg04": "Le FP16 est exact et utilise plus de mémoire que l’INT8 pour la mémoire de conversation.",
+ "hg05": "Cette version demande environ {0} Go de RAM et ce PC en a {1} Go : les experts qui ne tiennent pas sont lus depuis le SSD, ce qui est bien plus lent.",
+ "hg06": "La version qui demande moins de RAM en veut environ {0} Go."
 }
