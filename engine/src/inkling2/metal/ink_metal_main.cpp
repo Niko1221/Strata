@@ -516,8 +516,18 @@ int main(int argc, char** argv) {
     if (do_warm) mod.warm(8);
 
     const bool want_dspark = (draft_mode != "off");
+    const char* kv8 = std::getenv("INK_METAL_KV_FP8");   // test hook: FP8 KV pages without the serve stack
     InkMetalRunner runner;
-    if (!runner.init(cx, mod, max_slots, max_ctx, max_batch, want_dspark, vision_path, kernel_dir, err)) {
+#ifdef INK_EMBED_KERNELS
+    if (kv8 && kv8[0] == '1') {                          // the fp8 library recompiles ops.metal from this text (backend.mm fills it on the serve path)
+        for (const auto& f : hy4_emb_files) {
+            if (std::string(f.name) == "ink_metal_ops.metal")
+                runner.ops_src_text.assign(reinterpret_cast<const char*>(f.data), f.size);
+        }
+    }
+#endif
+    if (!runner.init(cx, mod, max_slots, max_ctx, max_batch, want_dspark, vision_path, kernel_dir,
+                     kv8 && kv8[0] == '1', err)) {
         fprintf(stderr, "[ERROR] runner init: %s\n", err.c_str());
         return 1;
     }
