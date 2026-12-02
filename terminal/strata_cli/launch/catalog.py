@@ -455,6 +455,17 @@ class Catalog:
             pass
         return None
 
+    def installed_engine_root(self) -> str | None:
+        """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
+        try:
+            from strata_control import engine_component as ec
+            rep = ec.status()
+            if rep.get("usable"):
+                return (rep.get("engine") or {}).get("root")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return None
+
     def engine_vendor(self, hw: dict | None = None) -> str | None:
         """The make of card the engine drives: the installed engine's; with none installed, the engine setup would fetch (NVIDIA first when the
         computer has several makes)."""
@@ -743,6 +754,8 @@ class Catalog:
             else:
                 vram = max(0.0, float(comp.main_vram_gb or 0.0) - 0.75)         # the driver and the desktop keep about 0.75 GiB (as the slot plan)
                 kw["desktop"] = True
+                if inkling_fit.engine_elastic_experts(self.installed_engine_root()):      # the installed engine says "elastic_experts": true in its BUILD.json
+                    kw["elastic_experts"] = True
             if ctx is None:
                 return inkling_fit.default_context(model, vram, ram, unified, **kw)
             return inkling_fit.context_check(model, int(ctx), vram, ram, unified, **kw)

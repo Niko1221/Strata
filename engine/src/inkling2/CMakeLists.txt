@@ -116,6 +116,7 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
+  ${_ink_engine_root}/src/platform/vram_guard.cpp
 )
 target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/include

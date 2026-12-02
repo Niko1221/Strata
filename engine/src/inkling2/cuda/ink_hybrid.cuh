@@ -18,6 +18,7 @@
 #include "ink_cuda.cuh"
 #include "ink_moe_cuda.cuh"
 #include "../ink_cold_store.hpp"
+#include "../ink_elastic_sec4.hpp"
 #include "../ink_host_avx2.h"
 #include "../ink_host_avx512.h"
 #include "strata/platform/commit.hpp"
@@ -1525,6 +1526,37 @@ struct InkHybridEngine {
         stage_ready = true;
         exact_graph = exact_mode;
     }
+    // Elastic expert pool (ink_elastic_sec4.hpp): the same in-graph staging as exact_prepare, but sized for any expert of the pack (which experts will be
+    // cold is not known yet) and with a key-bytes table the pool rewrites whenever an expert leaves the card or returns (exact_set_key_bytes / _flush).
+    // d_stage may already exist (the pool reserved it at load). false: no pinned arena, so the cold experts are not staged inside the graph.
+    std::vector<uint32_t> key_bytes_host;
+    bool key_bytes_dirty = false;
+    bool exact_prepare_elastic(size_t max_body, size_t n_keys) {
+        if (stage_ready) return true;
+        if (lane_pref == 2 || !active || ssd_only || !sec4_is_pinned || !h_sec4_pinned || max_body == 0) return false;
+        if (const char* e = std::getenv("STRATA_INK_EXACT_GRAPH")) if (e[0] == '0') return false;
+        stage_slot_bytes = (max_body + 255ull) & ~255ull;
+        if (!d_stage && cudaMalloc(&d_stage, stage_slot_bytes * kInkTopK) != cudaSuccess) { (void)cudaGetLastError(); d_stage = nullptr; return false; }
+        key_bytes_host.assign(n_keys, 0u);
+        d_key_bytes = dalloc<uint32_t>(n_keys);
+        INK_CK(cudaMemset(d_key_bytes, 0, n_keys * 4));
+        d_stage_state = dalloc<InkStageState>(1);
+        INK_CK(cudaMemset(d_stage_state, 0, sizeof(InkStageState)));
+        stage_ready = true;
+        exact_graph = exact_mode;
+        return true;
+    }
+    void exact_set_key_bytes(int key, uint32_t bytes) {
+        if (key < 0 || (size_t)key >= key_bytes_host.size() || key_bytes_host[(size_t)key] == bytes) return;
+        key_bytes_host[(size_t)key] = bytes;
+        key_bytes_dirty = true;
+    }
+    void exact_flush_key_bytes(cudaStream_t st) {
+        if (!key_bytes_dirty || !d_key_bytes) return;
+        INK_CK(cudaMemcpyAsync(d_key_bytes, key_bytes_host.data(), key_bytes_host.size() * 4, cudaMemcpyHostToDevice, st));
+        INK_CK(cudaStreamSynchronize(st));   // key_bytes_host may change again before the copy would read it
+        key_bytes_dirty = false;
+    }
     uint32_t promo_step = 0;      // cadence counter so step_promote does NOT sync every single token!
     // Expert-cache statistics of the batched path (M <= 16, i.e. decode): every routed expert counted, and those that were not in the card
     // (host RAM or SSD) counted as misses; STATS reports the hit rate (the share of routed experts served from the card).
@@ -2599,9 +2631,21 @@ struct InkHybridEngine {
     }
 
     // Allocate the pool and the bookkeeping; call after start_workers() (needs d_use_cnt) and after the prefill staging buffers.
+    // Elastic expert pool: when tier_vmm is set before tier_alloc(), the slot pool lives in that pool's virtual memory instead of one cudaMalloc, and the
+    // global K/V can take chunks from its tail (tier_shrink) and give them back (tier_regrow). Every expert of the tier has a host copy, so a slot that
+    // goes away only has its table entry turned back to the host copy: nothing is copied off the card.
+    strata::ink::InkElasticSec4Pool* tier_vmm = nullptr;
     bool tier_alloc() {
         if (tclass.empty() || tier_pool_bytes == 0 || !active || !d_use_cnt) return false;
-        if (cudaMalloc(&d_promo_pool, tier_pool_bytes) != cudaSuccess) { (void)cudaGetLastError(); d_promo_pool = nullptr; return false; }
+        if (tier_vmm) {
+            if (tier_vmm->init_vmm(tier_pool_bytes, tier_pool_bytes, {})) {
+                d_promo_pool = tier_vmm->base();
+            } else {
+                std::fprintf(stderr, "[InkTier] the slot pool could not be placed in virtual memory: one allocation instead\n");
+                tier_vmm = nullptr;
+            }
+        }
+        if (!tier_vmm && cudaMalloc(&d_promo_pool, tier_pool_bytes) != cudaSuccess) { (void)cudaGetLastError(); d_promo_pool = nullptr; return false; }
         key_to_slot.assign((size_t)n_layers * n_experts, -1);
         // initial owners: the policy knows slot_of for every resident key
         for (auto& tc : tclass)
@@ -2636,6 +2680,61 @@ struct InkHybridEngine {
         const int sl = tc.pol.slot_of(key_local[(size_t)key]);
         return sl < 0 ? nullptr : d_promo_pool + tc.pool_off + (size_t)sl * tc.slot_bytes;
     }
+
+    // The K/V needs `want` chunks: the slots in the top of the pool are switched off (their experts go back to the host copy, their table entries
+    // are rewritten), the card is synchronised, and the chunks go to the pool's donor list. Returns the chunks gained (the pool's floor may allow fewer).
+    // Called between tokens by the runner.
+    // layer_has_host[il] is set for every layer that lost an expert: the decode graph and the dispatch only look for cold experts in such layers.
+    int64_t tier_shrink(InkExpertDev* const d_experts[24], cudaStream_t st, int64_t want, bool* layer_has_host) {
+        if (!tier_on || !tier_vmm || !tier_vmm->active() || want <= 0) return 0;
+        INK_CK(cudaDeviceSynchronize());   // the swaps of the last round and the decode graph are done: nothing reads the slots
+        const uint64_t gran = tier_vmm->granularity();
+        const int64_t take = std::min<int64_t>(want, (int64_t)(tier_vmm->reclaimable_bytes() / gran));   // the pool keeps its floor
+        if (take <= 0) return 0;
+        const uint64_t new_bytes = (uint64_t)(tier_vmm->mapped_chunks() - take) * gran;
+        int demoted = 0;
+        for (int c = (int)tclass.size() - 1; c >= 0; --c) {
+            auto& tc = tclass[(size_t)c];
+            bool all_below = false;
+            for (int s = tc.n_slots - 1; s >= 0; --s) {
+                const uint64_t end = (uint64_t)tc.pool_off + (uint64_t)(s + 1) * tc.slot_bytes;
+                if (end <= new_bytes) { all_below = true; break; }
+                if (!tc.pol.slot_alive(s)) continue;
+                const int owner = tc.pol.kill_slot(s);
+                if (owner < 0) continue;
+                const int out_g = tc.keys[(size_t)owner];
+                const auto& om = host_meta[(size_t)out_g];
+                InkExpertDev dem{};
+                dem.body_off = orig_host_off[(size_t)out_g];
+                dem.dn_off = om.dn_off;
+                dem.gu_code = om.gu_code;
+                dem.dn_code = om.dn_code;
+                dem.tier = 2;
+                tier_flip(&d_experts[out_g / n_experts][out_g % n_experts], dem, st);
+                key_to_slot[(size_t)out_g] = -1;
+                ++demoted;
+                if (layer_has_host) layer_has_host[out_g / n_experts] = true;
+            }
+            if (all_below) break;
+        }
+        INK_CK(cudaStreamSynchronize(st));
+        const int64_t got = tier_vmm->unmap_tail(take, /*release_to_os=*/false);
+        tier_demoted_total += (uint64_t)demoted;
+        return got;
+    }
+    // The K/V gave chunks back: they map behind the pool again and the slots they hold come back empty; the next rounds fill them with the experts
+    // the router asks for. Returns the chunks mapped.
+    int64_t tier_regrow(cudaStream_t st, int64_t max_chunks, bool allow_os_alloc) {
+        if (!tier_on || !tier_vmm || !tier_vmm->active() || max_chunks <= 0 || (!allow_os_alloc && tier_vmm->donated_chunk_count() == 0)) return 0;
+        INK_CK(cudaStreamSynchronize(st));
+        const int64_t got = tier_vmm->map_tail(max_chunks, allow_os_alloc);
+        const uint64_t bytes = tier_vmm->mapped_bytes();
+        for (auto& tc : tclass)
+            for (int s = 0; s < tc.n_slots; ++s)
+                if (!tc.pol.slot_alive(s) && (uint64_t)tc.pool_off + (uint64_t)(s + 1) * tc.slot_bytes <= bytes) tc.pol.revive_slot(s);
+        return got;
+    }
+    uint64_t tier_demoted_total = 0;
 
     void tier_flip(InkExpertDev* d_entry, const InkExpertDev& v, cudaStream_t st) {
         InkExpertDev* h = &h_flip[flip_idx++ & (kFlipCap - 1)];
@@ -2756,9 +2855,12 @@ struct InkHybridEngine {
         }
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fr(d_seq); fr(d_cur_seq); fr(d_use_cnt); fr(d_want_keys); fr(d_n_want); fr(d_stat); fr(d_trace); fr(d_trace_n);
+        if (tier_vmm) d_promo_pool = nullptr;   // the pool's virtual range belongs to the elastic pool, which the model releases
         fr(d_promo_pool); fr(d_pf_stage[0]); fr(d_pf_stage[1]);
         fr(d_pf_exp_tmp[0]); fr(d_pf_exp_tmp[1]);
         fr(d_v_y); fr(d_v_p);
+        fr(d_stage); fr(d_key_bytes); fr(d_stage_state);
+        stage_ready = false; exact_graph = false;
         for (int b = 0; b < 2; ++b) {
             if (h_pf_exp_pin[b]) { cudaFreeHost(h_pf_exp_pin[b]); h_pf_exp_pin[b] = nullptr; }
             if (h_pf_bounce[b])  { cudaFreeHost(h_pf_bounce[b]);  h_pf_bounce[b]  = nullptr; }
@@ -2844,6 +2946,7 @@ inline void launch_ink_moe_hybrid(
             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ink_tail_args_now(ws.y_pair, experts));   // opt-in tail skip: a dropped slot has id < 0
+    ink_heat_launch(st, ws.topk_idx, M);
 
     if (M == 1 && hyb.exact_mode && hyb.exact_graph) {
         // exact mode: the card copies the cold experts in and computes them itself (see k_ink_stage_plan)

@@ -49,6 +49,22 @@ request stopped 1.2 to 1.8 GB short of the context that had been planned ("VRAM 
   request ends with a message that says how much is free and what to do, and the engine stays up;
 - several slots, layer split and cards without virtual memory keep the earlier growth; `STRATA_INK_KV_VMM=0` takes it back on any card.
 
+## The elastic expert pool (0.2.25)
+
+On an NVIDIA card with virtual memory, one slot, the experts live in one virtual address range (`d_sec4`, or the hybrid engine's slot pool) packed in the pack's own order,
+the 3x-looped core layers first, the 1x layers last. The global K/V does not reserve its full size up front and does not go to host RAM when the card is short: it grows through
+its own virtual memory, and when the card has less than the K/V needs (256 MiB stay free), whole 2 MiB chunks of the coldest experts go to the K/V. An expert that leaves is copied to a
+pinned host arena first and then computed by the card itself after a copy-in (the exact lane: the same bits as when it was on the card), staged inside the decode graph; with
+`STRATA_INK_EXACT=0` the CPU computes it and the answer can differ in rounding. When the conversation ends the K/V goes back to its start size and the experts return.
+Measured against 0.2.24 behaviour (K/V on host RAM), decode tokens per second, drafter off, SQ-10, FP8 K/V: RTX 4060 Ti 16 GB 200K deep 8.3 -> 27.0; RTX 5070 12 GB 128K deep 8.1 -> 42.7,
+262K deep 4.1 -> 27.8; short contexts are unchanged. Hybrid loads (the pack does not fit) 4.5 -> 20.5 at 128K, but their prompt processing is not bit-identical to the old placement
+(it never was between placements: the batched cold-expert path depends on which experts are cold). Teacher-forced KL at 128K against the all-resident run: 0.0032 for the old placement, 0.0032 for the elastic one (0.0002 between the two).
+
+A live guard (`STRATA_INK_VRAM_GUARD=0` turns it off) watches the card's free memory (on Windows also the other programs' memory through the adapter counters): when another program takes
+memory the pool gives experts back to the OS (shed), and when it is given back the experts return. `STRATA_INK_ELASTIC_EXPERTS=0` goes back to one allocation and the old K/V
+placement; `STRATA_INK_ELASTIC_MIN_EXP_MIB` (default 1536) is the floor of experts that stay on the card; `STRATA_INK_VRAM_LOW_MIB` / `_HIGH_MIB` (192 / 512) are the guard's watermarks.
+RTX 50 16 GB COMPACT, several slots, layer split, AMD and Intel keep their earlier behaviour (see the notes for what is covered).
+
 ## The default context is 128K (0.2.25)
 
 A start that names no context gets 128K (131072 tokens) on every machine, 8 GB cards included: where the K/V of 128K does not fit the card it goes to host RAM (2.15 GB at 128K
