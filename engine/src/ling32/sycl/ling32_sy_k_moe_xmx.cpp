@@ -225,11 +225,11 @@ inline void phase_a(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, 
 
 // the body of one tile (TN = 16 or 32 pairs) for one weight code
 template <int CODE, bool DN, int JN, int TN, int CB>
-inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out, const int* pairs, int nt, int top_k, int row0, int dbg) {
+inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out, const int* pairs, int nt, int top_k, int row0, int dbg, int ostride, bool accum, int tok0) {
     constexpr bool kJm = (JN == 16 && L32_PASS_JM16) || (JN == 8 && L32_PASS_JM8);
     const int tid = b.tid(), nsb = K >> 8;
     const int sgi = tid / JN, lane = tid % JN;
-    if (tid < TN) sm.sPairs[tid] = tid < nt ? pairs[tid] : 0;
+    if (tid < TN) sm.sPairs[tid] = tid < nt ? (pairs ? pairs[tid] : tok0 + tid) : 0;   // pairs == nullptr: the trunk GEMM, token tok0 + m
     b.sync();
     const int rbase = sgi * JN;
     float* sCs = sm.sC + sgi * TN * JN;
@@ -334,7 +334,7 @@ inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows
         const int row = row0 + rbase + lane;
         if (row < rows)
             for (int m = 0; m < TN; ++m)
-                if (m < nt) out[static_cast<size_t>(pairs[m]) * rows + row] = sCs[m * JN + lane];
+                if (m < nt) { float* o = out + static_cast<size_t>(sm.sPairs[m]) * ostride + row; *o = accum ? *o + sCs[m * JN + lane] : sCs[m * JN + lane]; }
     } else {
         float tot[TN];
         for (int m = 0; m < TN; ++m) tot[m] = 0.0f;
@@ -356,7 +356,7 @@ inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows
         const int row = row0 + rbase + lane;
         if (row < rows)
             for (int m = 0; m < TN; ++m)
-                if (m < nt) out[static_cast<size_t>(pairs[m]) * rows + row] = tot[m];
+                if (m < nt) { float* o = out + static_cast<size_t>(sm.sPairs[m]) * ostride + row; *o = accum ? *o + tot[m] : tot[m]; }
     }
     (void)sCs;
 }
@@ -388,12 +388,12 @@ void launch_xmx(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc,
             Smem sm(lm.get_multi_ptr<sycl::access::decorated::no>().get(), TN);
             const int row0 = bx * kBmr;
             switch (code) {
-            case 2: tile_body<2, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
-            case 3: tile_body<3, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
-            case 4: tile_body<4, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
-            case 5: tile_body<5, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
-            case 6: tile_body<6, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
-            default: tile_body<8, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            case 2: tile_body<2, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
+            case 3: tile_body<3, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
+            case 4: tile_body<4, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
+            case 5: tile_body<5, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
+            case 6: tile_body<6, DN, JN, TN, CB>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
+            default: tile_body<8, DN, JN, TN, 8>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg, rows, false, 0); break;
             }
         };
         if constexpr (JN == 16) {
@@ -405,6 +405,44 @@ void launch_xmx(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(gx) * ntile_bound * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { body(it); });
         } else {
             h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(gx) * ntile_bound * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(L32_SG8_SIZE)]] { body(it); });
+        }
+    });
+}
+
+// the trunk GEMM: out[t][r] (+)= W[r] . x[t] for one S_K matrix [rows, K] and N float token rows, tiles of TN tokens x 128 weight rows (the grouped expert kernel with the pair list replaced by the token range)
+template <int JN, int TN, int CB>
+void launch_trunk(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accum, cudaStream_t s) {
+    const int gx = (rows + kBmr - 1) / kBmr;
+    const int ntt = (N + TN - 1) / TN;
+    auto& q = strata::sy::queue_of(s);
+    const size_t smem = Smem::bytes(TN);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<char, 1> lm(sycl::range<1>(smem), h);
+        auto body = [=](sycl::nd_item<1> it) {
+            const sy::Blk b{it};
+            const int bx = b.bid() % gx, t = b.bid() / gx;
+            const int first = t * TN, nt = sycl::min(TN, N - first);
+            Smem sm(lm.get_multi_ptr<sycl::access::decorated::no>().get(), TN);
+            const int row0 = bx * kBmr;
+            switch (code) {
+            case 2: tile_body<2, true, JN, TN, CB>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            case 3: tile_body<3, true, JN, TN, CB>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            case 4: tile_body<4, true, JN, TN, CB>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            case 5: tile_body<5, true, JN, TN, CB>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            case 6: tile_body<6, true, JN, TN, CB>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            default: tile_body<8, true, JN, TN, 8>(b, sm, W, rows, K, x, out, nullptr, nt, 1, row0, 0, out_stride, accum, first); break;
+            }
+        };
+        const size_t total = static_cast<size_t>(gx) * ntt * kWg;
+        if constexpr (JN == 16) {
+            static const bool grf256 = !std::getenv("STRATA_L32_MOE_GRF") || std::atoi(std::getenv("STRATA_L32_MOE_GRF")) != 0;
+            if (grf256)
+                h.parallel_for(sycl::nd_range<1>(total, kWg), sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { body(it); });
+            else
+                h.parallel_for(sycl::nd_range<1>(total, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { body(it); });
+        } else {
+            h.parallel_for(sycl::nd_range<1>(total, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(L32_SG8_SIZE)]] { body(it); });
         }
     });
 }
@@ -505,6 +543,32 @@ bool moe_xmx_try(bool dn, const MoeTcWork& w, const uint8_t* sec4, const ExpertD
     }
 #undef L32_PICK_CB
 #undef L32_LAUNCH
+    return true;
+}
+
+// the trunk projections of a prefill chunk on XMX (called by gemm_sk_tc of ling32_sy_k_trunk.cpp): true when the XMX kernel ran.  N >= STRATA_L32_TRUNK_XMX_MIN tokens (default 32), tiles of 32 tokens
+// from 24 tokens on (16 below); STRATA_L32_TRUNK_XMX=0 turns it off.  Same device rule as the experts: Battlemage-class automatically, Alchemist with STRATA_L32_MOE_XMX=8.
+bool trunk_xmx_try(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    static const int off = std::getenv("STRATA_L32_TRUNK_XMX") ? std::atoi(std::getenv("STRATA_L32_TRUNK_XMX")) : 1;
+    static const int nmin = std::getenv("STRATA_L32_TRUNK_XMX_MIN") ? std::atoi(std::getenv("STRATA_L32_TRUNK_XMX_MIN")) : 32;
+    if (!off || (K & 255) != 0 || N < nmin || N < 1) return false;
+    const int width = xmx_width(s);
+    if (width == 0) return false;
+    static const int xch_env = std::getenv("STRATA_L32_MOE_XCH") ? std::atoi(std::getenv("STRATA_L32_MOE_XCH")) : 0;
+    const int cb = xch_env == 4 || xch_env == 8 ? xch_env : (width == 16 ? 4 : 8);
+    const bool big = N >= 24;
+    // work-groups of the launch: with fewer than STRATA_L32_TRUNK_XMX_TILES (default 128) the scalar GEMV wins (A750: [2560 x 4096] at N = 128 has 80 tiles and is 0.86x, [6144 x 2560] has 192 and is 1.6x)
+    static const int tmin = std::getenv("STRATA_L32_TRUNK_XMX_TILES") ? std::atoi(std::getenv("STRATA_L32_TRUNK_XMX_TILES")) : 128;
+    if (static_cast<long>((rows + kBmr - 1) / kBmr) * ((N + (big ? 32 : 16) - 1) / (big ? 32 : 16)) < tmin) return false;
+#define L32_TR(JNV, TNV, CBV) launch_trunk<JNV, TNV, CBV>(W, code, rows, K, x, N, out, out_stride, accumulate, s)
+    if (width == 16) {
+        if (big) { if (cb == 8) L32_TR(16, 32, 8); else L32_TR(16, 32, 4); }
+        else { if (cb == 8) L32_TR(16, 16, 8); else L32_TR(16, 16, 4); }
+    } else {
+        if (big) { if (cb == 8) L32_TR(8, 32, 8); else L32_TR(8, 32, 4); }
+        else { if (cb == 8) L32_TR(8, 16, 8); else L32_TR(8, 16, 4); }
+    }
+#undef L32_TR
     return true;
 }
 

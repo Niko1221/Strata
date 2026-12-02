@@ -121,7 +121,10 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     });
 }
 
+bool trunk_xmx_try(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s);   // ling32_sy_k_moe_xmx.cpp: the XMX trunk GEMM
+
 void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool act_q8, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if (!act_q8 && g_tc_min_n > 0 && N >= g_tc_min_n && trunk_xmx_try(W, code, rows, K, static_cast<const float*>(act), N, out, out_stride, accumulate, s)) return;   // prefill chunks: XMX tiles where the device has them
     switch (code) {
     case 2: launch_gemv_code<2>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
     case 3: launch_gemv_code<3>(W, rows, K, act, act_q8, N, out, out_stride, accumulate, s); break;
@@ -133,8 +136,9 @@ void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool 
     }
 }
 
-// the tensor-core GEMM of the CUDA build: here the float GEMV (same results up to rounding; the XMX version is a later step)
+// the tensor-core GEMM of the CUDA build: the XMX GEMM where the device has it (ling32_sy_k_moe_xmx.cpp), else the float GEMV (same results up to rounding)
 void gemm_sk_tc(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
+    if (trunk_xmx_try(W, code, rows, K, x, N, out, out_stride, accumulate, s)) return;
     gemv_sk(W, code, rows, K, x, false, N, out, out_stride, accumulate, s);
 }
 

@@ -592,6 +592,62 @@ void run_swiglu_and_combine() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------- the trunk GEMM (gemm_sk_tc: XMX tiles where the device has them) against the float GEMV
+std::vector<uint8_t> make_matrix(int code, int rows, int K) {
+    std::vector<uint8_t> W(size_t(rows) * (K / 256) * sbb(code));
+    for (size_t i = 0; i < size_t(rows) * (K / 256); ++i) fill_sb(code, W.data() + i * sbb(code));
+    return W;
+}
+void run_trunk(int code, int rows, int K, int N, bool accumulate) {
+    const std::vector<uint8_t> W = make_matrix(code, rows, K);
+    const std::vector<float> x = make_act(size_t(N) * K);
+    std::vector<float> o0(size_t(N) * rows);
+    for (auto& v : o0) v = nrm();
+    uint8_t* dW = dev(W);
+    float *dx = dev(x), *dref = dev(o0), *dout = dev(o0);
+    gemv_sk(dW, code, rows, K, dx, false, N, dref, rows, accumulate, 0);
+    gemm_sk_tc(dW, code, rows, K, dx, N, dout, rows, accumulate, 0);
+    cudaDeviceSynchronize();
+    const auto a = host(dref, o0.size()), b = host(dout, o0.size());
+    double e = 0, r = 0;
+    for (size_t i = 0; i < a.size(); ++i) { e = std::fmax(e, std::fabs(double(a[i]) - b[i])); r += double(a[i]) * a[i]; }
+    const double rel = e / std::sqrt(r / a.size() + 1e-30);
+    const bool same = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+    check(rel < 2e-5, "trunk GEMM S" + std::to_string(code) + " [" + std::to_string(rows) + " x " + std::to_string(K) + "] N=" + std::to_string(N) + (accumulate ? " accumulate" : "") + " vs the float GEMV: " +
+                          (same ? "bit for bit" : "max error " + std::to_string(rel) + " of the rms"));
+    cudaFree(dW); cudaFree(dx); cudaFree(dref); cudaFree(dout);
+}
+
+// L32MOE_BENCH=trunk: the prefill GEMMs of the trunk at the real shapes (S8_K), scalar float GEMV vs gemm_sk_tc
+void bench_trunk() {
+    struct Shape { const char* name; int rows, K; };
+    const Shape shapes[] = {{"KDA qkvfg [20480 x 2560]", 20480, 2560}, {"KDA/MLA o [2560 x 4096]", 2560, 4096}, {"MLA q [6144 x 2560]", 6144, 2560}, {"[2560 x 768]", 2560, 768},
+                            {"dense / shared up-gate [6144 x 2560]", 6144, 2560}, {"dense down [2560 x 6144]", 2560, 6144}};
+    for (const Shape& sh : shapes) {
+        const std::vector<uint8_t> W = make_matrix(8, sh.rows, sh.K);
+        uint8_t* dW = dev(W);
+        for (int N : {32, 128, 512, 2048}) {
+            const std::vector<float> x = make_act(size_t(N) * sh.K);
+            float *dx = dev(x), *dout = dev_alloc<float>(size_t(N) * sh.rows);
+            auto time_ms = [&](auto&& fn) {
+                fn();
+                cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                const int reps = N >= 512 ? 3 : 8;
+                for (int i = 0; i < reps; ++i) fn();
+                cudaDeviceSynchronize();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+            };
+            const double t_sc = time_ms([&] { gemv_sk(dW, 8, sh.rows, sh.K, dx, false, N, dout, sh.rows, false, 0); });
+            const double t_xm = time_ms([&] { gemm_sk_tc(dW, 8, sh.rows, sh.K, dx, N, dout, sh.rows, false, 0); });
+            const double fl = 2.0 * N * sh.rows * sh.K;
+            std::printf("  S8 %-38s N=%4d: scalar GEMV %8.3f ms = %6.2f TFLOP/s, gemm_sk_tc %8.3f ms = %6.2f TFLOP/s (%.2fx)\n", sh.name, N, t_sc, fl / (t_sc * 1e9), t_xm, fl / (t_xm * 1e9), t_sc / t_xm);
+            cudaFree(dx); cudaFree(dout);
+        }
+        cudaFree(dW);
+    }
+}
+
 // L32MOE_BENCH=decode: the decode path (1 and 4 tokens, top_k 8): moe_gu / moe_act / moe_dn with float and Q8 activations, rotating expert sets (weights from DRAM), GB/s of weights read.
 void bench_decode() {
     const int D = 2560, I = 768, E = 64, top_k = 8, nsets = 8;
@@ -669,6 +725,7 @@ void bench_batches() {
 }
 
 int main(int argc, char** argv) {
+    if (!std::getenv("L32MOE_BENCH")) setenv("STRATA_L32_TRUNK_XMX_TILES", "0", 0);   // the small trunk shapes of the test must reach the XMX kernel (the default needs 128 tiles)
     if (argc < 2) { std::printf("usage: ling32_moe_sy_test DATA_DIR\n"); return 2; }
     if (const char* e = std::getenv("L32MOE_FMA")) g_fmask = std::atoi(e);
     int ndev = 0;
@@ -677,7 +734,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     std::printf("device 0: %s\n", prop.name);
-    if (const char* bm = std::getenv("L32MOE_BENCH")) { if (std::strcmp(bm, "decode") == 0) bench_decode(); else bench_batches(); return 0; }
+    if (const char* bm = std::getenv("L32MOE_BENCH")) { if (std::strcmp(bm, "decode") == 0) bench_decode(); else if (std::strcmp(bm, "trunk") == 0) bench_trunk(); else bench_batches(); return 0; }
     for (int code : {4, 5, 6, 8})
         if (!slurp(std::string(argv[1]) + "/pack_s" + std::to_string(code) + ".bin", g_pack[code])) { std::printf("pack_s%d.bin missing\n", code); return 2; }
 
@@ -712,6 +769,9 @@ int main(int argc, char** argv) {
     run_router(512, 8, 1, 8, 2, true, false, true);
     std::printf("[swiglu, shared expert (gemv2_swiglu_s8), combine]\n");
     run_swiglu_and_combine();
+    std::printf("[trunk GEMM: gemm_sk_tc (XMX tiles where the device has them) against the float GEMV, row counts that are no multiple of the 128-row tile, token counts around the tile widths]\n");
+    for (int code : {8, 5, 4, 6, 2, 3})
+        for (int N : {1, 31, 33, 40, 100, 129}) run_trunk(code, code == 8 ? 200 : 392, code == 8 ? 768 : 512, N, N % 2 == 0);
     std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
