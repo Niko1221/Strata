@@ -742,6 +742,20 @@ int cmd_run(const RunOpts& o) {
     eo.mla_hipx = o.mla_hipx;
     eo.mla_hipx_slab = o.mla_hipx_slab;
     eo.tier_grouped = o.tier_grouped || std::getenv("STRATA_L32_TIER_GROUPED") != nullptr;
+#if !defined(STRATA_USE_HIP)
+    {   // Turing (sm_75): the tensor-core kernels (mma.sync m16n8k16, ldmatrix, cp.async) exist from sm_80 and compile to nothing below it, so they must never run there: every path that uses them is
+        // switched to its SIMT kernel (what --exact selects); the decode kernels are the same on every card
+        int ccmaj = 0;
+        cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, o.device);
+        cudaGetLastError();
+        if (ccmaj > 0 && ccmaj < 8) {
+            eo.tc_min_n = 0;
+            eo.tc_moe_min_n = 0;
+            eo.tier_grouped = false;
+            std::printf("compute capability %d.x: no tensor-core kernels (sm_80+): trunk, grouped experts and expanded MLA use the SIMT kernels\n", ccmaj);
+        }
+    }
+#endif
     eo.capture = !o.layer_out.empty();
     eo.latent = o.latent;
 #if defined(STRATA_USE_HIP)
