@@ -151,8 +151,9 @@ def test_advise_words_and_flags():
     # turbo-ssd outside tier C says it does nothing, and adds no false promise
     n = F.advise(96, 128, turbo_ssd=True)
     assert any("changes nothing" in w for w in n["warnings"])
-    # other backends are not ready
-    assert any("NVIDIA" in w for w in F.advise(24, 64, backend="hip")["warnings"])
+    # AMD and Apple Silicon have an engine now; a backend that has none (Intel) is told
+    assert not any("no engine yet" in w for w in F.advise(24, 64, backend="hip")["warnings"] + F.advise(24, 64, backend="metal")["warnings"])
+    assert any("no engine yet" in w for w in F.advise(24, 64, backend="sycl")["warnings"])
 
 
 def test_tier_args_defaults_are_empty_and_aliases_map():
