@@ -431,7 +431,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
         out.append(Notice("warn", "Ling-3.2-Air on AMD: tested on Radeon RX 9070 and Strix Halo class cards (RDNA 4, gfx1201 and gfx1151); other cards run unverified, older ones use slow fallback kernels.",
                           "Windows and Linux; the engine picks its kernels by the card."))
     elif v == "apple":
-        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet): it needs a Mac with 128 GB of memory.", "Smaller Macs cannot run it."))
+        out.append(Notice("warn", "Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB, no tiers, no pictures yet): it needs a Mac with " + ling32_family.metal_min_ram_words() + " of memory.", "Smaller Macs cannot run it."))
     elif v and v not in ("nvidia", "cuda"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
     if not adv["plan"]["ok"]:
