@@ -22797,6 +22797,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_GOV_BACKOFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 579,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 579,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2",
+   "note": "[reviewed] 0.2.25 item 6: 0 = after a failed drafting window the governor (--draft-adapt) pauses a fixed 40 plain steps (before 0.2.25); default: the pause grows 40, 80, 160, 320 with consecutive failed windows and returns to 40 when a window pays (ink_gov.h); drafting stays exact, only when it runs changes",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_HASH",
    "backends": [
     "cuda-hip",
@@ -24309,7 +24348,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 562,
+     "line": 568,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24323,11 +24362,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "948cfa5372",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "948cfa5372",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2",
    "note": "[reviewed] 0.2.25 item 2: cap in MiB of the encoded pictures kept for reuse (default 256, least recently used out first; 0 = none kept, the prefix is still reused)",
@@ -24342,13 +24381,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/ink_serve.h",
-     "line": 560,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/inkling2/ink_serve.h",
-     "line": 560,
+     "line": 565,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24362,11 +24395,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "948cfa5372",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f69ffe7cf3",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2",
    "note": "[reviewed] 0.2.25 item 2: 0 = a prompt with pictures is read whole every turn (before 0.2.25); default on: the last prompt's prefix, its prompt-end checkpoint and the encoded pictures are kept for a chat with pictures, keyed by a SHA-256 of the exact encoder pixels (ink_pic_reuse.h); rollback switch",
