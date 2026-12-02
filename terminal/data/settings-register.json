@@ -66310,14 +66310,14 @@
    }
   },
   {
-   "name": "--mtp FILE --spec-k 3 (Mac)",
+   "name": "--mtp FILE --spec mtp (Mac)",
    "kind": "engine-flag",
    "family": "ling-3.2-air",
    "status": "default",
    "default": "on for Mac starts",
-   "note": "the Metal engine takes the MTP sidecar as --mtp FILE --spec-k K (up to K = 3 measured); serve writes it from the run config key ling32_mtp and the config's backend, with no probe (that program has no --info --kv yet). A Mac keeps the whole model in memory: no tiers, no pictures",
+   "note": "the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures",
    "where": {
-    "terminal/strata_control/ling32_family.py": "\"metal\": [\"--spec-k\", \"3\"]"
+    "terminal/strata_control/ling32_family.py": "\"metal\": [\"--spec\", \"mtp\", \"--spec-adaptive\"]"
    }
   }
  ]

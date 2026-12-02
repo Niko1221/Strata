@@ -132,14 +132,15 @@ class EngineArgs(unittest.TestCase):
             self.assertEqual(args[:6], cfg["args"])                                              # the person's and the launcher's arguments first, untouched
             self.assertNotIn("--mtp", cfg["args"])                                               # and the config itself never holds the flag
 
-    def test_the_metal_program_gets_its_own_mtp_flags_without_a_probe(self):
+    def test_every_backend_gets_the_same_mtp_flags_when_the_engine_says_mtp_1(self):
         import os
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            os.environ["LING32_MOCK_CAPS"] = ""                                       # an engine that would say "no MTP" to a probe: the Metal program is not asked
+            os.environ["LING32_MOCK_CAPS"] = ""                                       # an engine that says "no MTP" to the probe: no flags, on Metal too
             cfg = self.cfg(Path(td), backend="metal")
+            self.assertNotIn("--mtp", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1"
             args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
-            at = args.index("--mtp")
-            self.assertEqual(args[at:], ["--mtp", cfg["ling32_mtp"], "--spec-k", "3"])
+            self.assertEqual(args[args.index("--mtp"):], ["--mtp", cfg["ling32_mtp"], "--spec", "mtp", "--spec-adaptive"])
             cfg2 = self.cfg(Path(td), backend="hip")
             os.environ["LING32_MOCK_CAPS"] = "mtp=1"
             args2 = ling32_kind.engine_args(cfg2, self.exe(Path(td)), announce=False)

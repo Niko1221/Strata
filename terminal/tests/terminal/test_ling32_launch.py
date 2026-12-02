@@ -404,7 +404,7 @@ class Notices(unittest.TestCase):
         self.assertEqual(ling32_family.backend_of(sycl=True), "sycl")
         self.assertEqual(ling32_family.ENGINE_FLAGS["hip"], ["--graph"])                         # not the NVIDIA-tuned --tc / --mla-kernel
         self.assertEqual(ling32_family.ENGINE_FLAGS["metal"], [])
-        self.assertEqual(ling32_family.MTP_ENGINE_FLAGS["metal"], ["--spec-k", "3"])
+        self.assertEqual(ling32_family.MTP_ENGINE_FLAGS["metal"], ling32_family.MTP_ENGINE_FLAGS["cuda"])      # one command line on every backend
         self.assertEqual(ling32_family.hip_support("gfx1151:sramecc-:xnack-")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1201")[0], "tested")
         self.assertEqual(ling32_family.hip_support("gfx1100")[0], "compiled")

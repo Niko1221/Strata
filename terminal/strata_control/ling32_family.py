@@ -74,9 +74,9 @@ BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD 
 #: `--mla-kernel` are not repeated (the engine's own choice for AMD is the measured one: P4 ran its goldens with no flags); `--graph` is the one that was checked on HIP.  Metal (`ling32-metal`):
 #: no tiers, no tuning flags, no pictures.
 ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": []}
-#: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the CUDA / HIP program takes `--spec mtp --spec-adaptive`; the Metal program takes `--spec-k K` (up to K = 3 measured)
-#: until its command line is aligned with the others.
-MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec-k", "3"]}
+#: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the same on every backend since the Metal program's command line was aligned (L32-METAL f9fbc1d186:
+#: `--version`, `--info FILE --kv` with mtp=1, `--spec mtp [--spec-adaptive]`; `--mtp FILE` alone only names the sidecar).  A Metal engine from before that commit takes `--spec-k K`.
+MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"]}
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it needs a 128 GB-class Mac.
 HIP_TESTED = ("gfx1151", "gfx1201")
 HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")

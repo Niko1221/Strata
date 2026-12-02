@@ -185,16 +185,15 @@ def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
     backend = str((cfg or {}).get("backend") or "cuda").lower()
     if backend not in ling32_family.MTP_ENGINE_FLAGS:
         backend = "cuda"
-    # the Metal program has no `--info FILE --kv` yet: the backend says it takes the sidecar
-    info = probe(exe, args, cfg) if exe and backend != "metal" else None
-    if backend != "metal" and not has_mtp(info):
+    info = probe(exe, args, cfg) if exe else None            # every backend answers `--info FILE --kv` with mtp=1 (the Metal program since f9fbc1d186)
+    if not has_mtp(info):
         if announce:
             print(f"[strata] {NO_MTP_NOTE}", flush=True)
         return args
     out = [*args, "--mtp", str(path), *ling32_family.MTP_ENGINE_FLAGS[backend]]
     block = (cfg or {}).get("ling32_spec_block")
     if isinstance(block, int) and not isinstance(block, bool) and 1 <= block <= 8:
-        out += ["--spec-block", str(block)] if backend != "metal" else []
+        out += ["--spec-block", str(block)]
     return out
 
 
