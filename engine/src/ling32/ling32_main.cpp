@@ -335,6 +335,7 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         trunk += kv.second.bytes;
     }
     sz.trunk_bytes = trunk + 56ull * 1048576ull;
+    if (o.mla_hipx) sz.trunk_bytes += 256ull * 1048576ull;   // the expanded-form MLA (--mla-hipx): fp16 copies of wk_b / wv_b (7 layers) and the slab / query / state workspace
     sz.lookahead_bytes = static_cast<uint64_t>(51.25 * 1048576.0);
     {   // the latent cache of every MLA layer (7 in Ling-3.2-Air; the MTP layer adds one when the drafter is loaded) at the chosen precision
         int n_mla = 0;
