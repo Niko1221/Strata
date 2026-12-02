@@ -120,6 +120,36 @@ class Package(unittest.TestCase):
                 package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
             self.assertIn("libmystery.so.1", str(caught.exception))
 
+    @staticmethod
+    def elf_with_runpath(path_text: str) -> bytes:
+        """A minimal 64-bit little-endian ELF: header, a .dynstr, a .dynamic holding one DT_RUNPATH, and three section headers (null, .dynamic, .dynstr)."""
+        import struct
+        dynstr = b"\x00" + path_text.encode() + b"\x00"
+        dyn = struct.pack("<qQ", 29, 1) + struct.pack("<qQ", 0, 0)                              # DT_RUNPATH -> offset 1 of dynstr, DT_NULL
+        ehsize, off_dynstr = 64, 64
+        off_dyn = off_dynstr + len(dynstr)
+        off_dyn += (-off_dyn) % 8
+        shoff = off_dyn + len(dyn)
+        header = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) + struct.pack("<HHIQQQIHHHHHH", 3, 0xB7, 1, 0, 0, shoff, 0, ehsize, 0, 0, 64, 3, 0)
+        sh_null = bytes(64)
+        sh_dynamic = struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0, off_dyn, len(dyn), 2, 0, 8, 16)   # link = section 2 (.dynstr)
+        sh_dynstr = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, off_dynstr, len(dynstr), 0, 0, 1, 0)
+        body = header + dynstr + bytes(off_dyn - off_dynstr - len(dynstr)) + dyn
+        return body + sh_null + sh_dynamic + sh_dynstr
+
+    def test_a_program_that_looks_in_the_build_machines_toolkit_is_refused(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            bad, good = Path(td) / "bad", Path(td) / "good"
+            bad.write_bytes(self.elf_with_runpath("/usr/local/cuda-13.0/targets/sbsa-linux/lib"))
+            good.write_bytes(self.elf_with_runpath("$ORIGIN"))
+            problems = verify_pkg.runpath_problems(bad)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("/usr/local/cuda-13.0", problems[0])
+            self.assertEqual(verify_pkg.runpath_problems(good), [])
+            self.assertEqual(verify_pkg.runpath_problems(Path(td) / "missing"), [])
+            (Path(td) / "text").write_text("not an elf")
+            self.assertEqual(verify_pkg.runpath_problems(Path(td) / "text"), [])
+
     def test_the_scripts_exist_and_name_the_ling_shape(self):
         sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
         py = (PACK / "ling32" / "build_windows.py").read_text(encoding="utf-8")
