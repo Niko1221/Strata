@@ -82,6 +82,46 @@ class Picture(unittest.TestCase):
                 srv.server_close()
 
 
+class PresignedSource(unittest.TestCase):
+    def test_a_pre_signed_link_that_refuses_head_is_downloaded_with_a_ranged_get(self):
+        """The private Ling source is pre-signed GET links: a HEAD request answers 403.  The size then comes from a one-byte ranged GET and the file arrives."""
+        import setup
+        body = bytes(range(256)) * 400
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(403)
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                start, end = 0, len(body) - 1
+                if rng:
+                    a, b = rng.split("=")[1].split("-")
+                    start, end = int(a), int(b) if b else len(body) - 1
+                chunk = body[start:end + 1]
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Length", str(len(chunk)))
+                if rng:
+                    self.send_header("Content-Range", f"bytes {start}-{start + len(chunk) - 1}/{len(body)}")
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+                dst = Path(d) / "x.bin"
+                setup.download(f"http://127.0.0.1:{srv.server_address[1]}/x.bin", dst, "x.bin")
+                self.assertEqual(dst.read_bytes(), body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class ContextOfTheInstalledModel(unittest.TestCase):
     def test_the_context_comes_from_ling32s_own_flag(self):
         from strata_control import models

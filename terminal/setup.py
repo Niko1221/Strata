@@ -3700,6 +3700,8 @@ def download(url, dst: Path, what=None):
                 url = hf_unpinned(url)
                 pin = None
                 continue
+            if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
+                break
             fail(f"cannot reach {url.split('/')[2]} ({e})",
                  "check your internet connection and run it again" + proxy_hint() + source_hint(url))
         except tls.CertificateProblem as e:           # the same answer every time: no retry
