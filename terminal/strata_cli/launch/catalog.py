@@ -611,6 +611,8 @@ class Catalog:
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
+        if family == "hy4-flash" and model.lower() == "q4_k_m":
+            return family, "Q4_K_M"
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))

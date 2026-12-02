@@ -82,17 +82,108 @@ export function improvementPrompt({ request, steps, lever, doneSummaries }) {
 
 const stepObjectiveBriefing = ctx => ctx;
 
-export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000 }) {
+const ROLLBACK_MAX_RUNS = 3;
+const ROLLBACK_MAX_AGE_MS = 48 * 3600_000;
+
+export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000, rollbackMaxRuns = ROLLBACK_MAX_RUNS, rollbackMaxAgeMs = ROLLBACK_MAX_AGE_MS }) {
   mkdirSync(dir, { recursive: true });
   const runs = new Map();     // id -> internal run
 
   const pub = r => ({
     id: r.id, kind: 'fork', phase: r.phase, workspace: r.workspace, prompt: r.prompt, startedAt: r.startedAt / 1000, finishedAt: r.finishedAt ? r.finishedAt / 1000 : null,
-    attempts: [], checkpoints: [], selectedCheckpoint: null, decision: null, needsUserReview: r.phase === 'completed' && !!r.b?.root,
+    attempts: [], checkpoints: [], selectedCheckpoint: null, decision: r.decision ?? null, needsUserReview: r.phase === 'completed' && !!r.b?.root && !r.decision,
     error: r.error, plan: r.plan, lever: r.lever, a: r.a, b: r.b, labels: { original: 'A', updated: 'B' }, activity: r.activity,
   });
   const saveFile = r => join(dir, r.id, 'run.json');
   const persist = r => { try { mkdirSync(join(dir, r.id), { recursive: true }); const tmp = saveFile(r) + '.tmp'; writeFileSync(tmp, JSON.stringify(pub(r))); renameSync(tmp, saveFile(r)); } catch { /* memory only */ } };
+
+  function pruneRollbacks() {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const cutoff = now() - rollbackMaxAgeMs;
+    const found = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const runDir = join(dir, entry.name);
+      const back = join(runDir, 'rollback');
+      if (!existsSync(back)) continue;
+      let mtimeMs = 0;
+      try { mtimeMs = statSync(back).mtimeMs; } catch { continue; }
+      if (mtimeMs <= cutoff) {
+        try { rmSync(back, { recursive: true, force: true }); } catch { /* ignore */ }
+        if (!existsSync(join(runDir, 'A')) && !existsSync(join(runDir, 'B'))) {
+          try { rmSync(runDir, { recursive: true, force: true }); } catch { /* ignore */ }
+          runs.delete(entry.name);
+        }
+      } else {
+        found.push({ id: entry.name, runDir, back, mtimeMs });
+      }
+    }
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of found.slice(Math.max(0, rollbackMaxRuns))) {
+      try { rmSync(old.back, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (!existsSync(join(old.runDir, 'A')) && !existsSync(join(old.runDir, 'B'))) {
+        try { rmSync(old.runDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        runs.delete(old.id);
+      }
+    }
+  }
+
+  function sweepAndReloadOnStartup() {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    const cutoff = now() - rollbackMaxAgeMs;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const runDir = join(dir, entry.name);
+      const metaFile = join(runDir, 'run.json');
+      let parsed = null;
+      try {
+        if (existsSync(metaFile)) parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
+      } catch { parsed = null; }
+      if (!parsed || typeof parsed !== 'object' || parsed.phase !== 'completed' || !parsed.id || !parsed.workspace) {
+        // Dead-session in-progress, failed, cancelled, or corrupt run directory: remove orphaned A/ & B/ copies.
+        try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        continue;
+      }
+      let tsMs = parsed.finishedAt ? parsed.finishedAt * 1000 : parsed.startedAt ? parsed.startedAt * 1000 : 0;
+      if (!tsMs) {
+        try { tsMs = statSync(runDir).mtimeMs; } catch { tsMs = 0; }
+      }
+      const hasA = existsSync(join(runDir, 'A'));
+      const hasB = existsSync(join(runDir, 'B'));
+      const hasBack = existsSync(join(runDir, 'rollback'));
+      if (tsMs <= cutoff || (!hasA && !hasB && !hasBack)) {
+        try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        continue;
+      }
+      if (parsed.decision && (hasA || hasB)) {
+        try { rmSync(join(runDir, 'A'), { recursive: true, force: true }); } catch { /* ignore */ }
+        try { rmSync(join(runDir, 'B'), { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      const id = String(parsed.id);
+      runs.set(id, {
+        id,
+        chatId: null,
+        prompt: String(parsed.prompt ?? ''),
+        workspace: resolve(parsed.workspace),
+        phase: 'completed',
+        startedAt: Number(parsed.startedAt ?? 0) * 1000,
+        finishedAt: parsed.finishedAt ? Number(parsed.finishedAt) * 1000 : tsMs,
+        decision: parsed.decision ?? null,
+        error: parsed.error ?? null,
+        plan: parsed.plan ?? null,
+        lever: parsed.lever ?? null,
+        a: { ...(parsed.a ?? { state: 'done' }), root: join(runDir, 'A') },
+        b: parsed.b ? { ...parsed.b, ...(parsed.b.root ? { root: join(runDir, 'B') } : {}) } : null,
+        activity: parsed.activity ?? null,
+        stopping: false,
+        chats: [],
+      });
+    }
+    pruneRollbacks();
+  }
+  sweepAndReloadOnStartup();
   let lastSent = new Map();
   const announce = r => {
     persist(r);
@@ -292,12 +383,18 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         cpSync(back, r.workspace, { recursive: true, force: true });
         for (const rel of readIndex(back).created) { try { rmSync(join(r.workspace, rel), { force: true }); } catch { /* gone */ } }
         rmSync(back, { recursive: true, force: true });
+        r.decision = null;
+        persist(r);
+        if (!existsSync(join(dir, r.id, 'A')) && !existsSync(join(dir, r.id, 'B'))) {
+          try { rmSync(join(dir, r.id), { recursive: true, force: true }); } catch { /* ignore */ }
+        }
         return { restored: true };
       }
       if (r.phase !== 'completed') throw new Error('This run has not finished.');
+      if (existsSync(back)) throw new Error('A result is already in your files. Put the original back first.');
       const from = which === 'a' ? r.a.root : (r.b?.root && r.b.state === 'done' ? r.b.root : null);
       if (!from) throw new Error('B is not available: only A can be kept.');
-      if (existsSync(back)) throw new Error('A result is already in your files. Put the original back first.');
+      if (!existsSync(from)) throw new Error('The trial copies for this run are no longer on disk.');
       mkdirSync(back, { recursive: true });
       const created = []; let copied = 0;
       for (const rel of walk(from)) {
@@ -308,6 +405,11 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         mkdirSync(dirname(dst), { recursive: true }); cpSync(src, dst); copied += 1;
       }
       writeFileSync(join(back, '.index.json'), JSON.stringify({ created }));
+      try { rmSync(join(dir, r.id, 'A'), { recursive: true, force: true }); } catch { /* best effort */ }
+      try { rmSync(join(dir, r.id, 'B'), { recursive: true, force: true }); } catch { /* best effort */ }
+      r.decision = which;
+      persist(r);
+      pruneRollbacks();
       return { applied: which, files: copied };
     },
   };
