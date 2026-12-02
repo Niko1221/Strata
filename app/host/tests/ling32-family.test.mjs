@@ -49,6 +49,7 @@ test('the picture reader of a Ling start is --vision FILE and goes with its devi
   assert.equal(ling32VisionShard({ arch: 'qwen4exp', args: ['--vision', 'x'] }), null);
   assert.deepEqual(withoutLing32Vision(lingCfg.args), ['--model', '/m/Ling-3.2-Air-SQ-96.strata', '--ctx', '131072', '--tc', '16', '--graph']);
   assert.deepEqual(withoutLing32Vision(['--vision', '--graph']), ['--graph']);
+  assert.deepEqual(withoutLing32Vision(['--ctx', '131072', '--vision', '/m/V.strata', '--vision-device', 'cpu', '--vision-max-pixels', '1000000', '--graph']), ['--ctx', '131072', '--graph']);
   assert.equal(nativeStrataVisionShard(lingCfg), '/m/Ling-3.2-Air-Vision.strata');
   assert.equal(nativeStrataVisionShard({ arch: 'inkling2_loop', args: ['--vision', 'i.strata'] }), 'i.strata');
   assert.equal(nativeStrataVisionShard({ arch: 'hy4flash', args: ['--vision', 'h.strata'] }), 'h.strata');
