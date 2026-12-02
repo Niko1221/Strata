@@ -589,6 +589,7 @@ struct StrixHaloState {
     strata::hip_uma::GpuBuffer d_sf4_x_f16;     // [3 * 16 * max(D, q_dim)] half_t
     strata::hip_uma::GpuBuffer d_sf4_x_o16;     // [3 * 16 * 16] float
     bool sf4_trunk_ready = false;
+    bool q4_trunk_ready = false;
 
     // WS3A IU4 WMMA prefill scratch (grown on demand only when pf_iu4 is active)
     int iu4_scratch_B = 0;
@@ -685,6 +686,7 @@ struct StrixHaloState {
         strata::hip_uma::free_gpu_buffer(d_sf4_x_f16);
         strata::hip_uma::free_gpu_buffer(d_sf4_x_o16);
         sf4_trunk_ready = false;
+        q4_trunk_ready = false;
         strata::hip_uma::free_gpu_buffer(d_iu4_x_q4);
         strata::hip_uma::free_gpu_buffer(d_iu4_x_d16);
         strata::hip_uma::free_gpu_buffer(d_iu4_a_q4);

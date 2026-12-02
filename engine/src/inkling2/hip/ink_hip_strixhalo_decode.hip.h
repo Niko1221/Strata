@@ -1447,6 +1447,328 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv1_wo_sconv_halo(
 }
 
 // =================================================================================================
+// Opt-in Strix Point / Strix Halo Q4_G32 sdot4_i32 Dense Trunk (STRATA_INK_HALO_Q4_TRUNK=1):
+// Symmetric 4-bit [-7..+7] stored as (q + 8) in [1..15], 32 weights -> 16 B (lo=0..15, hi=16..31)
+// + 1 half_t scale. Halves qkvrg + wo decode DRAM traffic (1,288 -> 682 MB) with zero-borrow SWAR.
+// =================================================================================================
+__device__ __forceinline__ int swar_q4_u8_to_i8(uint32_t u4) {
+    return static_cast<int>(((u4 | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+}
+
+__global__ void __launch_bounds__(256) k_quant_bf16_to_q4_g32(
+    const uint16_t* __restrict__ W_bf16, // [N, K]
+    uint8_t* __restrict__ W_q4,          // [N, K/2]
+    half_t* __restrict__ W_sc,           // [N, K/32]
+    int N, int K) {
+    const int g = blockIdx.x * 256 + threadIdx.x;
+    const int ng = K >> 5;
+    if (g >= N * ng) return;
+    const int row = g / ng;
+    const int grp = g - row * ng;
+    const uint16_t* src = W_bf16 + static_cast<size_t>(row) * K + (grp << 5);
+    float vals[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float v = bf16_to_f32(src[i]);
+        vals[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const float sc = amax * (1.0f / 7.0f);
+    const float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+    W_sc[g] = static_cast<half_t>(sc);
+    uint8_t* dst = W_q4 + static_cast<size_t>(row) * (K >> 1) + (grp << 4);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int q0 = __float2int_rn(vals[i] * inv);
+        int q1 = __float2int_rn(vals[i + 16] * inv);
+        if (q0 > 7) q0 = 7; else if (q0 < -7) q0 = -7;
+        if (q1 > 7) q1 = 7; else if (q1 < -7) q1 = -7;
+        dst[i] = static_cast<uint8_t>(((q0 + 8) & 15) | (((q1 + 8) & 15) << 4));
+    }
+}
+
+template <int MT>
+__global__ void __launch_bounds__(256) k_q4_g32_gemv_halo(
+    const uint8_t* __restrict__ W_q4,   // [N, K/2]
+    const half_t* __restrict__ W_sc,    // [N, K/32]
+    const int8_t* __restrict__ X_q8,    // [M, K]
+    const float* __restrict__ X_d,      // [M, K/32]
+    float* __restrict__ Y,              // [M, N]
+    int M, int N, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+    constexpr int kLdsCap = (MT == 1) ? 4096 : ((MT <= 8) ? (MT * 2560) : 16);
+    constexpr int kScCap  = (MT == 1) ? 128  : ((MT <= 8) ? (MT * 80)   : 1);
+    const bool use_lds_x = (MT == 1 && K <= 4096) || (MT <= 8 && K <= 2560);
+    __shared__ alignas(16) int8_t sXq[kLdsCap];
+    __shared__ float sXd[kScCap];
+    if constexpr (MT <= 8) {
+        if (use_lds_x) {
+            const int tot16 = M * k16;
+            const int tot_g = M * ng;
+            const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+            int4* sx4 = reinterpret_cast<int4*>(sXq);
+            for (int i = tid; i < tot16; i += 256) sx4[i] = x4[i];
+            for (int i = tid; i < tot_g; i += 256) sXd[i] = X_d[i];
+            sync_lds_halo_pf();
+        }
+    }
+    if (row >= N) return;
+
+    const int8_t* xb = (MT <= 8 && use_lds_x) ? sXq : X_q8;
+    const float*  db = (MT <= 8 && use_lds_x) ? sXd : X_d;
+    const uint8_t* wr = W_q4 + static_cast<size_t>(row) * (K >> 1);
+    const half_t*  sr = W_sc + static_cast<size_t>(row) * ng;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int g = lane; g < ng; g += 32) {
+        const uint4 w32 = *reinterpret_cast<const uint4*>(wr + (g << 4));
+        const float wsc = static_cast<float>(sr[g]);
+        const int wl0 = swar_q4_u8_to_i8(w32.x & 0x0F0F0F0Fu);
+        const int wl1 = swar_q4_u8_to_i8(w32.y & 0x0F0F0F0Fu);
+        const int wl2 = swar_q4_u8_to_i8(w32.z & 0x0F0F0F0Fu);
+        const int wl3 = swar_q4_u8_to_i8(w32.w & 0x0F0F0F0Fu);
+        const int wh0 = swar_q4_u8_to_i8((w32.x >> 4) & 0x0F0F0F0Fu);
+        const int wh1 = swar_q4_u8_to_i8((w32.y >> 4) & 0x0F0F0F0Fu);
+        const int wh2 = swar_q4_u8_to_i8((w32.z >> 4) & 0x0F0F0F0Fu);
+        const int wh3 = swar_q4_u8_to_i8((w32.w >> 4) & 0x0F0F0F0Fu);
+        const int k = g << 5;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 xl = *reinterpret_cast<const uint4*>(xb + static_cast<size_t>(m) * K + k);
+                const uint4 xh = *reinterpret_cast<const uint4*>(xb + static_cast<size_t>(m) * K + k + 16);
+                int dot = sdot4_i32(wl0, static_cast<int>(xl.x), 0);
+                dot = sdot4_i32(wl1, static_cast<int>(xl.y), dot);
+                dot = sdot4_i32(wl2, static_cast<int>(xl.z), dot);
+                dot = sdot4_i32(wl3, static_cast<int>(xl.w), dot);
+                dot = sdot4_i32(wh0, static_cast<int>(xh.x), dot);
+                dot = sdot4_i32(wh1, static_cast<int>(xh.y), dot);
+                dot = sdot4_i32(wh2, static_cast<int>(xh.z), dot);
+                dot = sdot4_i32(wh3, static_cast<int>(xh.w), dot);
+                acc[m] = fmaf(static_cast<float>(dot), wsc * db[static_cast<size_t>(m) * ng + g], acc[m]);
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m < M) {
+            const float v = wave32_sum(acc[m]);
+            if (lane == 0) Y[static_cast<size_t>(m) * N + row] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_q4_g32_gemv1_wo_sconv_halo(
+    const uint8_t* __restrict__ W_q4,      // [D, K/2]
+    const half_t* __restrict__ W_sc,       // [D, K/32]
+    const int8_t* __restrict__ X_q8,       // [K]
+    const float* __restrict__ X_d,         // [K/32]
+    const float* __restrict__ static_w,    // [D, 4]
+    const int32_t* __restrict__ slot_ids,  // [1]
+    uint16_t* __restrict__ hist_pool,      // [max_slots, 3, D]
+    float* __restrict__ cur,               // [D]
+    float* __restrict__ blk_save,          // nullptr or [D]
+    int D, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+    __shared__ alignas(16) int8_t sXq[4096];
+    __shared__ float sXd[128];
+    const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+    int4* sx4 = reinterpret_cast<int4*>(sXq);
+    for (int i = tid; i < k16; i += 256) sx4[i] = x4[i];
+    for (int i = tid; i < ng; i += 256) sXd[i] = X_d[i];
+    sync_lds_halo_pf();
+    if (row >= D) return;
+
+    const uint8_t* wr = W_q4 + static_cast<size_t>(row) * (K >> 1);
+    const half_t*  sr = W_sc + static_cast<size_t>(row) * ng;
+    float acc = 0.0f;
+    for (int g = lane; g < ng; g += 32) {
+        const uint4 w32 = *reinterpret_cast<const uint4*>(wr + (g << 4));
+        const int k = g << 5;
+        const uint4 xl = *reinterpret_cast<const uint4*>(sXq + k);
+        const uint4 xh = *reinterpret_cast<const uint4*>(sXq + k + 16);
+        int dot = sdot4_i32(swar_q4_u8_to_i8(w32.x & 0x0F0F0F0Fu), static_cast<int>(xl.x), 0);
+        dot = sdot4_i32(swar_q4_u8_to_i8(w32.y & 0x0F0F0F0Fu), static_cast<int>(xl.y), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8(w32.z & 0x0F0F0F0Fu), static_cast<int>(xl.z), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8(w32.w & 0x0F0F0F0Fu), static_cast<int>(xl.w), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8((w32.x >> 4) & 0x0F0F0F0Fu), static_cast<int>(xh.x), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8((w32.y >> 4) & 0x0F0F0F0Fu), static_cast<int>(xh.y), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8((w32.z >> 4) & 0x0F0F0F0Fu), static_cast<int>(xh.z), dot);
+        dot = sdot4_i32(swar_q4_u8_to_i8((w32.w >> 4) & 0x0F0F0F0Fu), static_cast<int>(xh.w), dot);
+        acc = fmaf(static_cast<float>(dot), static_cast<float>(sr[g]) * sXd[g], acc);
+    }
+    const float x0 = wave32_sum(acc);
+    if (lane == 0) {
+        const int slot = slot_ids[0];
+        uint16_t* h_slot = hist_pool + static_cast<size_t>(slot) * 3 * D;
+        const float h0 = bf16_to_f32(h_slot[0 * D + row]);
+        const float h1 = bf16_to_f32(h_slot[1 * D + row]);
+        const float h2 = bf16_to_f32(h_slot[2 * D + row]);
+        const float4 sw = *reinterpret_cast<const float4*>(static_w + static_cast<size_t>(row) * 4);
+        const float y = (x0 + sw.x * h0 + sw.y * h1 + sw.z * h2 + sw.w * x0) * 0.44721359549995793f;
+        h_slot[0 * D + row] = h_slot[1 * D + row];
+        h_slot[1 * D + row] = h_slot[2 * D + row];
+        h_slot[2 * D + row] = f32_to_bf16(x0);
+        if (blk_save != nullptr) {
+            blk_save[row] = cur[row];
+            cur[row] = y;
+        } else {
+            cur[row] += y;
+        }
+    }
+}
+
+template <int MT, bool THREE_IN>
+__global__ void __launch_bounds__(256) k_q4_g32_qkvrg_split_halo(
+    const uint8_t* __restrict__ W_q4,   // [tot_n, K/2]
+    const half_t* __restrict__ W_sc,    // [tot_n, K/32]
+    const int8_t* __restrict__ X_q8,    // [THREE_IN ? 3 : 1, M, K]
+    const float* __restrict__ X_d,      // [THREE_IN ? 3 : 1, M, K/32]
+    const float* __restrict__ X0_f32,   // [M, K] (for optional FP32 W_sink)
+    const float* __restrict__ W_sink,   // nullptr or [n_sink, K] FP32
+    float* __restrict__ q_out,
+    float* __restrict__ r_out,
+    float* __restrict__ g_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    float* __restrict__ sinks_out,
+    int M, int q_dim, int r_dim, int kv_dim, int n_sink, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
+    return;
+#endif
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int o_r = q_dim;
+    const int o_g = q_dim + r_dim;
+    const int o_k = o_g + q_dim;
+    const int o_v = o_k + kv_dim;
+    const int tot_n = o_v + kv_dim;
+    const int ng = K >> 5;
+    const int k16 = K >> 4;
+    constexpr int kNB = THREE_IN ? 3 : 1;
+    constexpr int kMaxLdsM = THREE_IN ? 4 : 8;
+    constexpr int kLdsM = (MT <= kMaxLdsM) ? MT : 1;
+    const bool use_lds_x = (MT <= kMaxLdsM && K <= 2304);
+    __shared__ alignas(16) int8_t sXq[kNB * kLdsM * 2304];
+    __shared__ float sXd[kNB * kLdsM * 72];
+    if constexpr (MT <= kMaxLdsM) {
+        if (use_lds_x) {
+            const int tot16 = kNB * M * k16;
+            const int tot_g = kNB * M * ng;
+            const int4* x4 = reinterpret_cast<const int4*>(X_q8);
+            int4* sx4 = reinterpret_cast<int4*>(sXq);
+            for (int i = tid; i < tot16; i += 256) sx4[i] = x4[i];
+            for (int i = tid; i < tot_g; i += 256) sXd[i] = X_d[i];
+            sync_lds_halo_pf();
+        }
+    }
+    if (row >= tot_n + n_sink) return;
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    if (row >= tot_n) {
+        const int sr_idx = row - tot_n;
+        const float* ws = W_sink + static_cast<size_t>(sr_idx) * K;
+        for (int k = lane * 4; k < K; k += 128) {
+            const float4 wv = *reinterpret_cast<const float4*>(ws + k);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4 xv = *reinterpret_cast<const float4*>(X0_f32 + static_cast<size_t>(m) * K + k);
+                    acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const float v = wave32_sum(acc[m]);
+                if (lane == 0) sinks_out[static_cast<size_t>(m) * n_sink + sr_idx] = v;
+            }
+        }
+        return;
+    }
+
+    int br = 0;
+    if constexpr (THREE_IN) {
+        br = (row < o_k) ? 0 : ((row < o_v) ? 1 : 2);
+    }
+    const int8_t* xb = (MT <= kMaxLdsM && use_lds_x) ? (sXq + static_cast<size_t>(br) * M * K) : (X_q8 + static_cast<size_t>(br) * M * K);
+    const float*  db = (MT <= kMaxLdsM && use_lds_x) ? (sXd + static_cast<size_t>(br) * M * ng) : (X_d + static_cast<size_t>(br) * M * ng);
+    const uint8_t* wr = W_q4 + static_cast<size_t>(row) * (K >> 1);
+    const half_t*  sr = W_sc + static_cast<size_t>(row) * ng;
+
+    for (int g = lane; g < ng; g += 32) {
+        const uint4 w32 = *reinterpret_cast<const uint4*>(wr + (g << 4));
+        const float wsc = static_cast<float>(sr[g]);
+        const int wl0 = swar_q4_u8_to_i8(w32.x & 0x0F0F0F0Fu);
+        const int wl1 = swar_q4_u8_to_i8(w32.y & 0x0F0F0F0Fu);
+        const int wl2 = swar_q4_u8_to_i8(w32.z & 0x0F0F0F0Fu);
+        const int wl3 = swar_q4_u8_to_i8(w32.w & 0x0F0F0F0Fu);
+        const int wh0 = swar_q4_u8_to_i8((w32.x >> 4) & 0x0F0F0F0Fu);
+        const int wh1 = swar_q4_u8_to_i8((w32.y >> 4) & 0x0F0F0F0Fu);
+        const int wh2 = swar_q4_u8_to_i8((w32.z >> 4) & 0x0F0F0F0Fu);
+        const int wh3 = swar_q4_u8_to_i8((w32.w >> 4) & 0x0F0F0F0Fu);
+        const int k = g << 5;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 xl = *reinterpret_cast<const uint4*>(xb + static_cast<size_t>(m) * K + k);
+                const uint4 xh = *reinterpret_cast<const uint4*>(xb + static_cast<size_t>(m) * K + k + 16);
+                int dot = sdot4_i32(wl0, static_cast<int>(xl.x), 0);
+                dot = sdot4_i32(wl1, static_cast<int>(xl.y), dot);
+                dot = sdot4_i32(wl2, static_cast<int>(xl.z), dot);
+                dot = sdot4_i32(wl3, static_cast<int>(xl.w), dot);
+                dot = sdot4_i32(wh0, static_cast<int>(xh.x), dot);
+                dot = sdot4_i32(wh1, static_cast<int>(xh.y), dot);
+                dot = sdot4_i32(wh2, static_cast<int>(xh.z), dot);
+                dot = sdot4_i32(wh3, static_cast<int>(xh.w), dot);
+                acc[m] = fmaf(static_cast<float>(dot), wsc * db[static_cast<size_t>(m) * ng + g], acc[m]);
+            }
+        }
+    }
+
+    float* dst_ptr = nullptr;
+    int dst_stride = 0;
+    int dst_col = 0;
+    if (row < o_r)      { dst_ptr = q_out; dst_stride = q_dim;  dst_col = row; }
+    else if (row < o_g) { dst_ptr = r_out; dst_stride = r_dim;  dst_col = row - o_r; }
+    else if (row < o_k) { dst_ptr = g_out; dst_stride = q_dim;  dst_col = row - o_g; }
+    else if (row < o_v) { dst_ptr = k_out; dst_stride = kv_dim; dst_col = row - o_k; }
+    else                { dst_ptr = v_out; dst_stride = kv_dim; dst_col = row - o_v; }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m < M) {
+            const float v = wave32_sum(acc[m]);
+            if (lane == 0) dst_ptr[static_cast<size_t>(m) * dst_stride + dst_col] = v;
+        }
+    }
+}
+
+// =================================================================================================
 // WS5 (Opt-In Turbo): Slack-Bounded Pass 1 & 2 Tail Expert Skip (<= 6% cumulative sigmoid mass!)
 // Sets skipped expert IDs to -1 (ignored cleanly by k_moe_build_buckets & direct MoE kernels!)
 // Grid: (B,), Block: 32
