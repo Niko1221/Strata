@@ -21470,7 +21470,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "inkling2",
-   "note": "[reviewed] 0.2.25 item 25: 1 = the K/V planner reserves room for the DFlash 2 context rings of every slot the drafter serves (32 on a card of 24 GB and more, 16 below) instead of the first 8, so slots 25 to 31 of a 64-slot RTX 5090 run keep a drafter (rel0223/bench71 logs: no GPU memory for slot 25); off until the 5090 C64 A/B; speed only, the tokens are the same (ink_df2_budget.h)",
+   "note": "[reviewed] 0.2.25 item 25: 1 = the K/V planner reserves room for the DFlash 2 context rings of every slot the drafter serves (32 on a card of 24 GB and more, 16 below) instead of the first 8, so slots 25 to 31 of a 64-slot RTX 5090 run keep a drafter (rel0223/bench71 logs: no GPU memory for slot 25); MEASURED 12-02 on an RTX 5090, C64, 3 rounds each: ON loses (920 vs 1,285 tok/s at 128 new tokens, 970 vs 1,593 at 512; tokens identical in all 64 requests) the K/V split loses its 768 device tokens (cause not isolated), so it stays off (ink_df2_budget.h)",
    "retire_after": "",
    "retired_in": ""
   },
