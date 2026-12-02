@@ -6,14 +6,9 @@
 #include <cstdio>
 #include <cstring>
 
-// Which cards this engine has code for is the same question on both HIP backends: the wave32 one (STRATA_USE_HIP) and
-// the gfx906 wave64 compat build (STRATA_HIP_GFX906).  The answer is the build's own architecture list, and the terminal
-// reads it back from `strata-device --list-devices` ("arch gfx…, N GiB" and "cannot run: …") to pick an Automatic start's
-// card.  A compat build printed neither line before this, so on a gfx906 box the automatic choice found no card while the
-// engine skipped the card it has no code for on its own.
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-#define STRATA_HIP_ARCH_REPORTING 1
-#endif
+// Both HIP backends answer the same question - which cards this engine has code for - and both read the answer back from
+// `strata-device --list-devices` ("arch gfx…, N GiB" and "cannot run: …") to pick an Automatic start's card.  The switch
+// lives in device.hpp (STRATA_HIP_ARCH_REPORTING) so the probe's summary uses it too.
 
 namespace strata::core {
 
@@ -272,7 +267,7 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_ARCH_REPORTING)
         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
 #else
         throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
@@ -293,6 +288,7 @@ DeviceInfo device_info(int ordinal) {
     d.cc_major = p.major;
     d.cc_minor = p.minor;
     d.multi_processor_count = p.multiProcessorCount;
+    d.warp_size = p.warpSize;
 
     size_t free_b = 0, total_b = 0;
     check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -306,17 +302,18 @@ DeviceInfo device_info(int ordinal) {
     // fp32-FMA fallback below sm_80, the tensor-core prompt kernels refuse and fall back).  Compiling for a
     // supported arch is enforced by CMake; RUNNING on an older card is caught here, because a binary can be carried
     // to a machine with an older card and would otherwise silently take whatever path the driver chose.  The HIP
-    // backend checks the card against the architectures the binary was compiled for (and wave32).
+    // backends check the card against the architectures the binary was compiled for (and their wave size).
 #if defined(STRATA_HIP_GFX906)
     // AMD gfx906 (the STRATA_HIP_GFX906 compat build, not STRATA_USE_HIP): the build targets one gfx arch
-    // (CMAKE_HIP_ARCHITECTURES, wave64); a card of another arch fails at the first kernel launch with
-    // hipErrorInvalidDeviceFunction.  gcnArchName says which it is.
+    // (CMAKE_HIP_ARCHITECTURES, wave64).  gcnArchName says which the card is; a card of another arch would fail at the
+    // first kernel launch with hipErrorInvalidDeviceFunction, so it is refused here with the same sentence as wave32.
     {
         std::string arch(p.gcnArchName);
         if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
         d.arch = arch;
     }
     if (p.gcnArchName[0] != 0) d.name += std::string(" (") + p.gcnArchName + ")";
+    if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
 #elif defined(STRATA_USE_HIP)
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
