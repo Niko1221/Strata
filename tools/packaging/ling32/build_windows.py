@@ -29,9 +29,9 @@ PACK = REPO / "tools" / "packaging"
 
 def run(cmd: list[str], vcvars: str | None, cwd: Path | None = None, env: dict | None = None) -> None:
     if vcvars:
-        line = 'call "{}" >nul && '.format(vcvars) + subprocess.list2cmdline(cmd)
+        line = 'call "{}" >nul && '.format(str(vcvars).replace("/", "\\")) + subprocess.list2cmdline(cmd)
         print("+", line, flush=True)
-        subprocess.run(["cmd", "/c", line], check=True, cwd=cwd, env=env)
+        subprocess.run('cmd /d /s /c "' + line + '"', check=True, cwd=cwd, env=env)      # one string: cmd's own quoting (/s strips the outer pair), not Python's list quoting
     else:
         print("+", subprocess.list2cmdline(cmd), flush=True)
         subprocess.run(cmd, check=True, cwd=cwd, env=env)
