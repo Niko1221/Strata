@@ -1459,9 +1459,13 @@ int cmd_vision_encode(int argc, char** argv) {
 
 }  // namespace
 
+#ifndef LING32_VERSION
+#error "LING32_VERSION is defined by engine/src/ling32/CMakeLists.txt (the shared engine version); there is no literal version in the sources"
+#endif
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
-    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 0.2.24\n"); return 0; }   // no GPU, no model: the engine installer probes this
+    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s\n", LING32_VERSION); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
         const uint64_t cap = probe_gpu_alloc_cap(0);

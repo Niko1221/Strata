@@ -49,7 +49,7 @@ def vc_redist_dirs(vcvars: str) -> list[str]:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", required=True, help="the package version (the feed's engine version), for example 0.2.25")
+    ap.add_argument("--version", default="", help="not needed: the version is the shared engine version (engine/CMakeLists.txt); if given it must equal it")
     ap.add_argument("--backend", choices=("cuda", "hip"), default="cuda")
     ap.add_argument("--cuda-variant", choices=("cuda13", "cuda12"), default="cuda13")
     ap.add_argument("--cuda-archs", default="75;80;86;89;120")
@@ -63,6 +63,12 @@ def main(argv=None) -> int:
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
     a = ap.parse_args(argv)
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import engine_version
+    ver = engine_version.engine_version(REPO)
+    if a.version and a.version != ver:
+        ap.error(f"--version {a.version} is not the engine version {ver} (engine/CMakeLists.txt): the version is not taken by hand")
+    a.version = ver
     variant = a.cuda_variant if a.backend == "cuda" else ""
     build = a.build_dir or REPO / f"build-ling32-win-{a.backend}{('-' + variant) if variant else ''}"
     out = a.out or REPO / f"out-ling32-win-{variant or a.backend}"
@@ -107,8 +113,8 @@ def main(argv=None) -> int:
                 shutil.copy2(src, stage / "licenses" / name)
         # the licence texts of the bundled libraries are added by package_engine.py (tools/packaging/lib_notices.py); verify_pkg.py checks them
         first = subprocess.run([str(stage / "strata-ling32.exe"), "--version"], capture_output=True, text=True, timeout=60).stdout.strip().splitlines()[:1]
-        if not first or not first[0].startswith("strata-ling32"):
-            print(f"build_windows.py: strata-ling32.exe --version said {first!r}, not 'strata-ling32 <version>'", file=sys.stderr)
+        if not first or first[0].strip() != f"strata-ling32 {a.version}":
+            print(f"build_windows.py: strata-ling32.exe --version said {first!r}, not 'strata-ling32 {a.version}'", file=sys.stderr)
             return 1
         print("build_windows.py:", first[0])
         out.mkdir(parents=True, exist_ok=True)

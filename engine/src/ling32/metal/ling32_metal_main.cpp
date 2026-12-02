@@ -981,8 +981,8 @@ static std::string kernels_dir(const std::string& req) {
 static std::string kernels_dir(const std::string& req) { return req; }
 #endif
 
-#ifndef L32_VERSION
-#define L32_VERSION "0.2.25"
+#ifndef LING32_VERSION
+#error "LING32_VERSION is a build define: the shared engine version (tools/packaging/ling32/engine_version.py; build_mac.sh passes it)"
 #endif
 #ifndef L32_BUILD_ID
 #define L32_BUILD_ID __DATE__ " " __TIME__
@@ -1033,7 +1033,7 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
 
 int main(int argc, char** argv) {
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
-    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", L32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
+    if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s (metal, build %s)\n", LING32_VERSION, L32_BUILD_ID); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2], argc >= 4 && !std::strcmp(argv[3], "--kv"));
     Opts o;
     for (int i = 1; i < argc; ++i) {

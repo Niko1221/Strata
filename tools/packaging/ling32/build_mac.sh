@@ -1,14 +1,17 @@
 #!/bin/bash
 # Build the macOS (Metal) package of the Ling-3.2-Air engine, strata-ling32, with the Command Line Tools only (clang, no cmake needed).  Local only: nothing is uploaded.
 #
-#   VERSION=0.2.25 tools/packaging/ling32/build_mac.sh            # run on the Mac, from a copy of the repository (engine/, tools/, terminal/strata_control/, LICENSE)
+#   tools/packaging/ling32/build_mac.sh            # run on the Mac, from a copy of the repository (engine/, tools/, terminal/strata_control/, LICENSE)
 #
 # The program is built from engine/src/ling32/metal/ling32_metal_main.cpp with the MSL kernel sources embedded (the CLT have no offline Metal compiler: they are compiled at run time),
 # for macOS 15.0 and later (the packager refuses a program that needs more).  Mach-O imports are system frameworks only, so nothing is bundled.  The program prints
 # `strata-ling32 <version> (metal, build <id>)`.  Mac rules (rules-mac.md): the build takes ~/strata-mac/locks/heavy.lock (mkdir lock, released on exit); nothing here uses the GPU.
 set -eu
-ver=${VERSION:?VERSION is required (the package version, for example 0.2.25)}
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+py=${PYTHON:-python3}
+# the ONE version: the shared engine version (engine/CMakeLists.txt, tools/packaging/ling32/engine_version.py); a VERSION in the environment must equal it
+ver=$("$py" "$repo/tools/packaging/ling32/engine_version.py") || exit 1
+[ -z "${VERSION:-}" ] || [ "$VERSION" = "$ver" ] || { echo "build_mac.sh: VERSION=$VERSION is not the engine version $ver: the version is not taken by hand" >&2; exit 2; }
 work=${WORK:-$repo/build-ling32-mac}
 out=${OUT:-$repo/out-ling32-mac}
 py=${PYTHON:-python3}
@@ -32,7 +35,7 @@ for f in common/debug common/entropy_common common/error_private common/fse_deco
   clang -O2 $min -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ -I"$Z" -I"$Z/common" -I"$Z/decompress" -c "$Z/$f.c" -o "$O/zstd/$(basename "$f").o"
 done
 "$py" "$M/embed_metal.py" "$O/gen/l32_embedded.inc" "$M/ling32_core.metal" "$M/ling32_decode.metal" "$M/ling32_attn.metal" "$M/ling32_mtp.metal" "$M/ling32_mpp.metal"
-clang++ $CXXF $INC -DL32_EMBED -I"$O/gen" -DL32_VERSION="\"$ver\"" -DL32_BUILD_ID="\"$id\"" \
+clang++ $CXXF $INC -DL32_EMBED -I"$O/gen" -DLING32_VERSION="\"$ver\"" -DL32_BUILD_ID="\"$id\"" \
     "$M/ling32_metal_main.cpp" "$S/src/ling32/ling32_file.cpp" "$S/src/artifact/strata_reader.cpp" "$O"/zstd/*.o "$O/mtl_rt.o" \
     -framework Metal -framework Foundation -lpthread -o "$O/strata-ling32"
 
@@ -46,8 +49,8 @@ cp "$repo/LICENSE" "$stage/licenses/LICENSE-strata.txt" 2>/dev/null || true
 cp "$repo/tools/packaging/ling32/NOTICE-ling32.txt" "$stage/licenses/NOTICE-ling32.txt"
 first=$("$stage/strata-ling32" --version | head -n 1)
 case "$first" in
-  strata-ling32*) echo "build_mac.sh: $first" ;;
-  *) echo "build_mac.sh: --version said '$first', not 'strata-ling32 <version>'" >&2; exit 1 ;;
+  "strata-ling32 $ver "*) echo "build_mac.sh: $first" ;;
+  *) echo "build_mac.sh: --version said '$first', not 'strata-ling32 $ver (metal, ...)'" >&2; exit 1 ;;
 esac
 "$py" "$repo/tools/packaging/package_engine.py" --src "$stage" --backend metal --version "$ver" --out "$out" --arch apple-gpu --platform macos-arm64 \
     --build-id "$id" --shape ling32 --entrypoint strata-ling32 --include 'licenses/*'
