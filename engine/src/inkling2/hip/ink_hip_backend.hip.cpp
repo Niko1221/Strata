@@ -2628,6 +2628,13 @@ public:
                          elastic_.active() ? ", the coldest experts give chunks when the card is full" : "");
         } else {
             kv_vmm_on_ = false;
+            const char* off_env = std::getenv("STRATA_INK_KV_VMM");
+            const char* off_env2 = std::getenv("STRATA_INK_ELASTIC_EXPERTS");
+            if (!(off_env && off_env[0] == '0') && !(off_env2 && off_env2[0] == '0')) {
+                std::fprintf(stderr, "[ink-hip] elastic K/V and expert pool: off (%s); the K/V and the experts are allocated as before\n",
+                             mem_info_.is_uma ? "this GPU shares system memory with the CPU: there is no card memory to give back"
+                                              : (ep2_active_ ? "two GPUs (EP2)" : "virtual memory is not available here (ROCm older than 6, gfx906, or STRATA_HIP_VMM=0)"));
+            }
         }
 
         const size_t kv_all_b = static_cast<size_t>(c_.n_visits) * max_slots_ * 3 * kv_dim * sizeof(uint16_t);
