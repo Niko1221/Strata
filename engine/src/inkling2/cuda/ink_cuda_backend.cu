@@ -18,6 +18,7 @@
 #include "strata/core/arch_probe.hpp"
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
+#include "strata/core/ink_kv_rule.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -142,6 +143,7 @@ struct VramPlanIn {
 
 struct VramPlan {
     KvDtype kv_dtype = KvDtype::FP16;
+    std::string kv_why;         // why auto chose it (the start-up line)
     strata::ink::InkKvDtype cuda_kvd = strata::ink::InkKvDtype::FP16;
     int eff_chunk = 64;
     size_t swa_r = 0;
@@ -158,29 +160,22 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     const BackendOpts& opts = *in.opts;
     const auto& opt5060 = *in.c5060;
     VramPlan p;
-    // Keep lossless FP16 KV as default when Host KV Offload handles capacity (#552)!
+    // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule): FP8 on every card and slot count (CUDA stores FP8 K/V everywhere). K8V8 and K8V4 only when asked for (--kv, or the
+    // tester's STRATA_INK_ELASTIC_1M=1 + STRATA_INK_KV_K8V4=1 for K8V4). An explicit --kv wins (opts.kv_dtype_auto is false then and nothing below changes it).
     p.kv_dtype = opts.kv_dtype;
     if (opts.kv_dtype_auto) {
-        if (in.max_slots >= 16) {
-            p.kv_dtype = KvDtype::FP8_E4M3;
-        } else if (in.kv_offload_mode < 0) {
-            if (in.total_vram <= (13ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
-            } else if (in.sm_cc >= 89 && opts.max_ctx > 16384 && in.total_vram < (40ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
+        const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(strata::core::InkKvAutoIn());
+        p.kv_dtype = KvDtype::FP8_E4M3;
+        p.kv_why = ao.why;
+        if (strata::ink::ink_elastic_1m_enabled(in.gpu_id)) {
+            const auto dt = strata::ink::ink_elastic_select_kv_dtype(strata::ink::InkKvDtype::FP8, true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
+            if (dt == strata::ink::InkKvDtype::K8V4) {
+                p.kv_dtype = KvDtype::K8V4;
+                p.kv_why = "STRATA_INK_KV_K8V4 (elastic 1M)";
             }
         }
-    }
-    if (opt5060.c64_spec && in.max_slots >= 16 && opts.kv_dtype_auto) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (opt5060.compact_vram && opt5060.compact_kv && in.max_slots == 1 && opts.kv_dtype_auto && strata::ink::ink_elastic_ram_cap_bytes() == 0) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (strata::ink::ink_elastic_1m_enabled(in.gpu_id) && opts.kv_dtype_auto) {
-        auto dt = strata::ink::ink_elastic_select_kv_dtype(
-            p.kv_dtype == KvDtype::FP8_E4M3 ? strata::ink::InkKvDtype::FP8 : strata::ink::InkKvDtype::FP16,
-            true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
-        if (dt == strata::ink::InkKvDtype::FP8) p.kv_dtype = KvDtype::FP8_E4M3;
-        else if (dt == strata::ink::InkKvDtype::K8V4) p.kv_dtype = KvDtype::K8V4;
+    } else {
+        p.kv_why = "--kv given";
     }
     auto map_kvd = [](KvDtype d) -> strata::ink::InkKvDtype {
         if (d == KvDtype::FP8_E4M3) return strata::ink::InkKvDtype::FP8;
@@ -314,6 +309,19 @@ public:
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
     bool last_failure_is_kv_growth() const override { return kv_grow_failed_; }
+    int kv_reachable_tokens() override {
+        if (!initialized_ || !runner_ || !runner_->kv_vmm || runner_->kv_offload_mode >= 0 || runner_->kv_host_ctx > 0) return 0;
+        size_t vf = 0, vt = 0;
+        if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) != cudaSuccess) return 0;
+        return strata::core::ink_kv_reach_ctx(runner_->kv_alloc_ctx, vf, 256ull << 20, kv_bytes_per_position(), runner_->max_ctx);
+    }
+    // bytes of one more context position on this card: all global visits of the K/V plus the classic drafter's global context
+    size_t kv_bytes_per_position() const {
+        int n_glob = 0;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) if (!model_.man.c.is_swa[strata::ink::ink_visit_phys(v)]) ++n_glob;
+        return (size_t)std::max(1, n_glob) * strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(runner_->kv_dtype)
+             + ((dspark_ && dspark_->ready && !dspark_->df2) ? (size_t)4096u : (size_t)0u);
+    }
     int kv_capacity_tokens() const override { return (initialized_ && runner_) ? runner_->kv_alloc_ctx : 0; }
 
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
@@ -459,6 +467,36 @@ public:
             err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        // A positive expert budget skips COMPACT in the native single-GPU loader, including its refusal checks.
+        // Clear the dependent fast paths before choosing the K/V format, workspace reserve and drafting policy.
+        if (mf.is_native_strata() && all_gpus.size() == 1 && opts.layer_split.empty() &&
+            opts.vram_experts_gb > 0.0 && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+            std::fprintf(stderr, "[Ink5060Ti] COMPACT refused: --vram-experts-gb %.2f skips the compact layout; the old path (every RTX 50 part off) runs\n",
+                         opts.vram_experts_gb);
+            strata::ink::sm120_compact_refuse(gpu_id_);
+        }
+        {
+            // RTX 50 fast mode / COMPACT is only prepared by InkCudaModel::load() (single-GPU .strata v1.1).
+            // Multi-GPU (cuda-ls / cuda-ep2) and non-.strata files (GGUF / safetensors) go through
+            // load_from_model_file(), which never runs COMPACT or sm120_compact_refuse(). Leaving fast-mode
+            // flags enabled on an RTX 5060 Ti in cuda-ls corrupts output completely (v0.2.23 regression).
+            const bool multi_gpu_req = (all_gpus.size() >= 2) || (peer_gpu_id >= 0 && peer_gpu_id != gpu_id_);
+            const bool uses_load_from_mf = !(mf.is_native_strata() && !multi_gpu_req && opts.layer_split.empty());
+            if (multi_gpu_req) {
+                for (int g : all_gpus) {
+                    if (strata::ink::sm120_cfg(g).fast || strata::ink::ink_rtx5060ti_cfg(g).enabled) {
+                        std::fprintf(stderr, "[Ink5060Ti] COMPACT/fast mode refused on GPU %d: multi-GPU mode uses the standard path; the old path (every RTX 50 part off) runs\n", g);
+                        strata::ink::sm120_compact_refuse(g);
+                    }
+                }
+            } else if (uses_load_from_mf && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+                std::fprintf(stderr, "[Ink5060Ti] COMPACT refused on GPU %d: %s; the old path (every RTX 50 part off) runs\n",
+                             gpu_id_,
+                             mf.is_native_strata() ? "explicit --layer-split uses the standard path"
+                                                   : "non-.strata model does not use COMPACT");
+                strata::ink::sm120_compact_refuse(gpu_id_);
+            }
+        }
         {
             // the card's table row (RTX 50 fast mode); every flag is false and every number the shipped one when no switch is set
             const auto& s120 = strata::ink::sm120_cfg(gpu_id_);
@@ -482,6 +520,27 @@ public:
         const int sm_cc = prop.major * 10 + prop.minor;
         dev_cc_ = sm_cc;
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
+
+        {   // COMPACT keeps every expert in one VRAM slab and reads only SF4 / MX8 experts (the loader's own check, ink_runner.cuh). When the model has others it refuses,
+            // but only AFTER the sizing below has planned for it (FP8 K/V, drafter loaded on the compact budget): measured on an RTX 5060 Ti 16 GB (SQ-15, rented, quiet box)
+            // the refused run kept the compact plan, its whole global K/V in mapped host memory, and decoded a 4K / 8K document at 26 / 19 tok/s against 46 / 46 with
+            // STRATA_INK_SM120=0. Decide it here, before anything is sized, with the loader's conditions: the result is the same old path, planned for what it is.
+            const auto& c5e = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+            if (c5e.compact_vram && !c5e.compact_hybrid && sm_cc >= 80 && !opts.ssd_experts && opts.vram_experts_gb <= 0.0 && opts.ram_experts_gb != 0.0 &&
+                strata::ink::ink_elastic_ram_cap_bytes() == 0 &&
+                prop.totalGlobalMem <= ((size_t)std::max(1, strata::ink::sm120_cfg(gpu_id_).compact_max_vram_gib) << 30)) {
+                bool all_sf4_or_mx8 = true;
+                for (const auto& e : mf.expert_directory()) {
+                    const bool gu_ok = (e.gu_code_id == strata::ink::FMT_SF4 || e.gu_code_id == strata::ink::FMT_MX8);
+                    const bool dn_ok = (e.dn_code_id == strata::ink::FMT_SF4 || e.dn_code_id == strata::ink::FMT_MX8);
+                    if (!gu_ok || !dn_ok || e.gu_code_id != e.dn_code_id) { all_sf4_or_mx8 = false; break; }
+                }
+                if (!all_sf4_or_mx8) {
+                    std::fprintf(stderr, "[Ink5060Ti] COMPACT refused before the sizing: the model has experts that are not SF4 / MX8; the old path (every RTX 50 part off) runs\n");
+                    strata::ink::sm120_compact_refuse(gpu_id_);
+                }
+            }
+        }
 
         // A binary built without code for this card (the CUDA 13 packages hold sm_75 and newer) loads fine, then every kernel launch
         // fails with "no kernel image" without a message and the logits stay 0: token id 0 forever (#6759). Say so before anything loads.
@@ -609,6 +668,11 @@ public:
             }
         }
         kv_dtype_ = plan.kv_dtype;
+        {   // the one start-up line: the K/V type and why
+            const strata::core::InkKvKind kk = plan.kv_dtype == KvDtype::K8V8 ? strata::core::InkKvKind::K8V8 : plan.kv_dtype == KvDtype::K8V4 ? strata::core::InkKvKind::K8V4
+                                             : plan.kv_dtype == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
+            std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("cuda", kk, !opts.kv_dtype_auto, plan.kv_why).c_str());
+        }
         const auto cuda_kvd = plan.cuda_kvd;
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;
@@ -784,6 +848,33 @@ public:
             }
         }
         strata::ink::ink_alloc_throws() = false;
+        // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
+        // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
+        // set here, to what the card really reaches (never above what was asked), instead of a number that fails at run time with a gigabyte free.
+        if (runner_->kv_vmm && runner_->kv_offload_mode < 0) {
+            size_t vf = 0, vt = 0;
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess) {
+                const size_t per_pos = kv_bytes_per_position();
+                const size_t floor_b = 256ull << 20;
+                const int reach_a = strata::core::ink_kv_reach_ctx(runner_->kv_alloc_ctx, vf, floor_b, per_pos, std::max(runner_->max_ctx, runner_->kv_req_ctx));
+                if (reach_a != runner_->max_ctx) {
+                    std::fprintf(stderr, "[InkCUDA] max_ctx %d -> %d: what the card holds with the drafter and the workspaces loaded (%.0f MiB free, %zu B per position, 256 MiB kept free)\n",
+                                 runner_->max_ctx, reach_a, (double)vf / 1048576.0, per_pos);
+                    runner_->max_ctx = reach_a;
+                    eff_max_ctx_ = reach_a;
+                    if (dspark_) dspark_->max_ctx = reach_a;
+                }
+            }
+        }
+        if (runner_->kv_vmm && (opts.kv_prealloc || (std::getenv("STRATA_INK_KV_PREALLOC") && std::getenv("STRATA_INK_KV_PREALLOC")[0] == '1'))) {
+            if (!runner_->kv_prealloc_all() || (dspark_ && dspark_->ready && !dspark_->ctx_prealloc())) {
+                err = "--kv-prealloc: the global K/V for the whole context (" + std::to_string(runner_->max_ctx) + " tokens) does not fit in the card next to the model; use a smaller --max-context";
+                return false;
+            }
+        } else if (opts.kv_prealloc || (std::getenv("STRATA_INK_KV_PREALLOC") && std::getenv("STRATA_INK_KV_PREALLOC")[0] == '1')) {
+            std::fprintf(stderr, "[InkCUDA] --kv-prealloc ignored: it needs one slot on one card with the K/V in virtual memory (here: %s)\n",
+                         max_slots_ != 1 ? "several slots" : (model_.ls_active ? "layer split" : "no CUDA virtual memory, or the context fits at the start"));
+        }
         std::fprintf(stderr, "[InkCUDA] memory: %.0f MiB free after load, runner+KV took %.0f MiB (max_batch=%d), DSpark took %.0f MiB, %.0f MiB free now\n",
                      led_loaded, led_loaded - led_runner, runner_->max_batch, led_runner - free_mib(), free_mib());
 
@@ -1241,7 +1332,11 @@ public:
             }
         }
         if (!runner_->ensure_global_kv_cap(max_pos_req + 1)) {
-            err = "VRAM exhausted growing elastic global KV cache to " + std::to_string(max_pos_req + 1) + " tokens";
+            // the card had room when the context was planned and has less now (another program took video memory, #6770): say so, and what to do, instead of an empty answer
+            size_t vf_now = 0, vt_now = 0;
+            (void)strata::ink::ink_cuda_mem_info(&vf_now, &vt_now, gpu_id_);
+            err = "VRAM exhausted growing elastic global KV cache to " + std::to_string(max_pos_req + 1) + " tokens (" + std::to_string(vf_now >> 20) + " MiB free now, " +
+                  std::to_string(runner_->kv_alloc_ctx) + " tokens are on the card; another program may have taken video memory; --kv-offload auto keeps the rest of the context in host RAM, a smaller --max-context plans less)";
             kv_grow_failed_ = true;
             return false;
         }

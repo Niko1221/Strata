@@ -968,6 +968,34 @@ class FlagsCommand(unittest.TestCase):
         code, out, err = run_cli(["launch", "--plan", "--turbo", "--turbo-max"])              # one of the two
         self.assertNotEqual(code, 0)
 
+    def test_fast_kernels_flag_is_listed_planned_and_copyable(self):
+        """Owner 2026-11-30: --fast-kernels is the opt-in fast kernel set of the card (R9700), STRATA_INK_FAST_KERNELS=1; never the default."""
+        code, out, err = run_cli(["launch", "--help"])
+        self.assertIn("--fast-kernels", out)
+        self.assertEqual(self.plan("--model", "q2_0")["settings"]["extra"], {})              # off by default
+        p = self.plan("--model", "q2_0", "--fast-kernels")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_INK_FAST_KERNELS": "1"})
+        self.assertIn("--fast-kernels", p["flags"])                                          # the copyable line says what was typed
+        self.assertNotIn("--set STRATA_INK_FAST_KERNELS", p["flags"])
+        self.assertTrue(any("differ slightly" in w for w in p["warnings"]), p["warnings"])
+        p = self.plan("--model", "q2_0", "--fast-kernels", "--set", "STRATA_INK_FAST_KERNELS=0")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_INK_FAST_KERNELS": "0"})         # the person's own --set wins, with a warning
+        self.assertTrue(any("is ignored" in w for w in p["warnings"]), p["warnings"])
+
+    def test_deterministic_flag_is_listed_planned_and_copyable(self):
+        """ioq-sweep 2026-12-01 (owner decision): --deterministic is the opt-in repeatable-answers mode, STRATA_DETERMINISTIC=1; never the default."""
+        code, out, err = run_cli(["launch", "--help"])
+        self.assertIn("--deterministic", out)
+        self.assertEqual(self.plan("--model", "q2_0")["settings"]["extra"], {})              # off by default
+        p = self.plan("--model", "q2_0", "--deterministic")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_DETERMINISTIC": "1"})
+        self.assertIn("--deterministic", p["flags"])                                          # the copyable line says what was typed
+        self.assertNotIn("--set STRATA_DETERMINISTIC", p["flags"])
+        self.assertTrue(any("same answer on every run" in w for w in p["warnings"]), p["warnings"])
+        p = self.plan("--model", "q2_0", "--deterministic", "--set", "STRATA_DETERMINISTIC=0")
+        self.assertEqual(p["settings"]["extra"], {"STRATA_DETERMINISTIC": "0"})              # the person's own --set wins, with a warning
+        self.assertTrue(any("is ignored" in w for w in p["warnings"]), p["warnings"])
+
     def test_vision_help_says_the_picture_rule(self):
         code, out, err = run_cli(["launch", "--help"])
         text = " ".join(out.split())
