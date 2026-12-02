@@ -879,23 +879,27 @@ The DFlash 2 column above includes the rebased 0.2.24 `gfx1150` fast-mode additi
 projections with fused activation quantization (`STRATA_INK_HALO_DF2_FAST=1`, 526 -> 490 MiB weights,
 draft 14.6 -> 12.8 ms), a calibrated `gfx1150` millisecond draft-window and 2nd-branch sibling tree policy
 (`STRATA_INK_HALO_DF2_POLICY=1`, `STRATA_INK_HALO_DF2_TREE=1`, keeping `pass0_survive >= 8` for DFlash 2),
-and FP16 WMMA 16x16x16 GQA + 5-token split-KV tree attention (`STRATA_INK_HALO_GQA_TREE_WMMA=1`), lifting
-DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 / 17.1 to
-27.8 / 32.1 / 23.3 / 21.5 tok/s (with per-slot online confidence calibration `cal_gamma` active by default)
+and FP16 WMMA 16x16x16 GQA + single-KV-pass split-KV tree attention (`STRATA_INK_HALO_GQA_TREE_WMMA=1`,
+`STRATA_INK_HALO_GQA_TREE_SINGLE_PASS=1`, assigning 1 wave per 5-token Q-tile so 16K/32K KV is read once
+for all `M <= 16` instead of 2x-3x) plus hybrid DFlash 2 + PLD leaf-grafting (`STRATA_INK_HALO_DF2_LEAF_PLD=1`),
+lifting DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 / 17.1 to
+27.8 / 32.1 / 23.9 / 22.9 tok/s (with per-slot online confidence calibration `cal_gamma` active by default)
 while keeping 64/64 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD
 (0.003908, 94.82% top-1). Enabling opt-in Zero-Draft Root-PLD (`STRATA_INK_HALO_ROOT_PLD=1`, 5-gram exact
 match skipping the 13 ms draft pass with exponential miss backoff and lifted speculative commit capacity up
-to `M <= 12`) reaches 51.0 tok/s at 4K (up from 46.4 tok/s at `M <= 8`; 64/64 greedy parity on
-`details-4096.ids`; earlier `M <= 8` measured 29.9 / 46.4 / 41.9 / 30.9 tok/s at 1K / 4K / 16K / 32K, while
-`M <= 12` at 16K measured 38.1 tok/s because `M > 10` adds a third 5-token WMMA GQA block), and stays
-off by default so non-repeating outputs (such as `Inkling-2-Mini-SQ-10.strata`, which measured 438 / 12.4 / 12.8
-tok/s at 4K — slower than 11 GB `IQ3_S.gguf` despite being 9.8 GB because `S_K` uses FP16 `fdot2` dequant)
-never pay false-positive Root-PLD misses. Opt-in `STRATA_INK_HALO_Q4_TRUNK=1` quantizes the decode dense
-trunk (`qkvrg` + `wo`) to symmetric `Q4_G32` with SWAR `int4 -> int8` `sdot4_i32` kernels (1,288 -> 682 MB
-trunk VRAM), lifting 4K plain `B=1` decode from 14.9 to 16.3 tok/s (+9.4%, 16/16 greedy parity on
-`details-4096.ids`; DFlash 2 31.9 tok/s). Pre-dequantizing GGUF `IQ3_S` MoE experts to `Q8_32` for prefill
-was tested and dropped (408.1 vs ~498 tok/s at 4K): expanding 3.44-bit `IQ3_S` weights 2.5x increases
-68 GB/s LPDDR5X traffic more than it saves in dequantization ALU.
+to `M <= 12`) reaches 51.0 tok/s at 4K (up from 46.4 tok/s at `M <= 8`) and 41.5 tok/s at 16K (up from
+38.1 tok/s before single-KV-pass GQA; 64/64 greedy parity on `details-4096.ids`), and stays off by default
+so non-repeating outputs never pay false-positive Root-PLD misses. For `S_K` `.strata` packs
+(`Inkling-2-Mini-SQ-10.strata`, 9.8 GB), native `sdot4_i32` grouped-MoE decode (`STRATA_INK_HALO_SK_I8_DEC=1`,
+default on) lifts 4K DFlash 2 decode from 10.4 to 19.1 tok/s (+83.7%, 16/16 greedy parity on `details-4096.ids`).
+Opt-in `STRATA_INK_HALO_Q4_TRUNK=1` quantizes the decode dense trunk (`qkvrg` + `wo`) to symmetric `Q4_G32`
+with SWAR `int4 -> int8` `sdot4_i32` kernels (1,288 -> 682 MB trunk VRAM), lifting 4K plain `B=1` decode
+from 14.9 to 16.3-16.5 tok/s (+9.4%, 16/16 greedy parity on `details-4096.ids`; DFlash 2 31.9 tok/s).
+On prefill, fusing `RMSNorm + Q8_ROW` (`STRATA_INK_HALO_FUSED_NORM_Q8=1`) and 3-channel SWA loop-controller
+`RMS + Down` (`STRATA_INK_HALO_FUSED_CTRL3_SWA=1`) saves ~100-130 ms per 4K chunk (`res_ctrl` 687 -> 601-620 ms,
+`qkvrg` 879 -> 834-852 ms, 64/64 exact greedy parity). Two prefill experiments were tested and dropped:
+pre-dequantizing `IQ3_S` MoE experts to `Q8_32` (408.1 vs ~498 tok/s: 2.5x DRAM expansion on 68 GB/s UMA)
+and W4A4 `iu4` WMMA on the dense prefill trunk (slower `qkvrg` 953 ms and `ref600.bin` KLD 0.056378).
 
 On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
 reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
@@ -906,7 +910,11 @@ DFlash 2 tree verify. With opt-in concurrent XDNA 2 NPU MoE W13 offload
 reached 503.2 tok/s prefill / 23.3 tok/s decode, and `--bench` 16,384 reached 430.2 tok/s (38.08 s);
 real-document 16,384 was 451.5 tok/s (36.29 s, 8/8 greedy token match) due to the shared 33.5 W STAPM limit.
 `--kv fp8` halves KV RAM (`ref600.bin` mean KLD 0.004441, 94.66% top-1) but is slower on `gfx1150`
-(4K: 485.2 / 13.4 / 25.6 tok/s; 32K: 296.3 / 9.3 / 16.7 tok/s) because FP8 unpacks in software ALU.
+(4K: 485.2 / 13.4 / 25.6 tok/s; 32K: 296.3 / 9.3 / 16.7 tok/s) because FP8 unpacks in software ALU;
+adding opt-in `STRATA_INK_HALO_KV_INT8=1` stores symmetric `int8_t` with `amax/127` scales in the same
+1-byte `--kv fp8` pools, improving `ref600.bin` mean KLD to 0.004189 (93.82% top-1) and lifting DFlash 2
+decode to 33.5 tok/s at 4K (+30.9% over FP8, beating FP16's 32.1 tok/s at half the KV RAM) and 18.9 tok/s
+at 32K (+13.2% over FP8; 32K prefill 296.3 -> 318.2 tok/s).
 Clocks were unlocked and other GPUs or non-GSQ-RCO formats were not tested.
 
 ## Opt-in XDNA 2 NPU offload setup and kernel compilation (Linux / Fedora)
