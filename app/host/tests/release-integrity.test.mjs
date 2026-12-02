@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {verifyTree,verifyHost,verifyEngine,verifyNativeBuild,hostSources,nativeSources,sha256,verifyPublicAssets,PUBLIC_ASSET_COMMIT} from '../scripts/release-integrity.mjs';
 
@@ -21,6 +21,53 @@ test('release freshness rejects stale, missing and leftover Python sources', t=>
  writeFileSync(join(staged,'memory.py'),'needed');
  writeFileSync(join(staged,'removed.py'),'old');
  assert.throws(()=>verifyTree(source,staged,{pythonOnly:true}),/membership/);
+});
+
+test('Control serve membership matches packaging exclusions but rejects the same entries in staged output',t=>{
+ const root=mkdtempSync(join(tmpdir(),'hakua-control-members-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const source=join(root,'source','serve'),staged=join(root,'staged','serve');
+ const put=(base,name)=>{const path=join(base,name);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,'current');};
+ const runtime=['server.py','client.js','parts/api.py','test_runtime.ts','example_golden.txt','parts/.golden.json'];
+ const omitted=['test_api.py','test_client.js','parts/test_nested.py','mcp_fake_server.py','parts/mcp_fake_server.py',
+   'reply_golden.json','parts/reply_golden.json','fixtures/data.json','parts/fixtures/server.py',
+   'test_directory.py/payload.txt','.DS_Store','parts/.DS_Store','__pycache__/cached.pyc','parts/unused.pyc'];
+ for(const name of runtime){put(source,name);put(staged,name);}
+ for(const name of omitted)put(source,name);
+ assert.doesNotThrow(()=>verifyTree(source,staged));
+ for(const name of omitted){
+   put(staged,name);
+   assert.throws(()=>verifyTree(source,staged),/Stale staged membership/,name+' must not be hidden in staged output');
+   rmSync(join(staged,name));
+ }
+ writeFileSync(join(staged,'server.py'),'changed');
+ assert.throws(()=>verifyTree(source,staged),/Stale staged source/);
+});
+
+test('packaging exclusions prune source fixture links but never allow links in the staged payload',t=>{
+ const root=mkdtempSync(join(tmpdir(),'hakua-control-links-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const source=join(root,'source','serve'),staged=join(root,'staged','serve'),target=join(root,'fixtures');
+ for(const path of [source,staged,target])mkdirSync(path,{recursive:true});
+ for(const base of [source,staged])writeFileSync(join(base,'server.py'),'current');
+ writeFileSync(join(target,'fixture.py'),'never shipped');
+ symlinkSync(target,join(source,'fixtures'),process.platform==='win32'?'junction':'dir');
+ assert.doesNotThrow(()=>verifyTree(source,staged));
+ symlinkSync(target,join(staged,'fixtures'),process.platform==='win32'?'junction':'dir');
+ assert.throws(()=>verifyTree(source,staged),/Linked build input/);
+});
+
+test('serve-only packaging exclusions do not hide runtime names elsewhere in Control',t=>{
+ const root=mkdtempSync(join(tmpdir(),'hakua-control-scope-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const source=join(root,'source','strata_control'),staged=join(root,'staged','strata_control');
+ for(const name of ['test_runtime.py','test_client.js','fixtures/runtime.py','mcp_fake_server.py','reply_golden.json']){
+   for(const base of [source,staged]){const path=join(base,name);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,'current');}
+ }
+ writeFileSync(join(source,'.DS_Store'),'not packaged');
+ assert.doesNotThrow(()=>verifyTree(source,staged));
+ rmSync(join(staged,'fixtures/runtime.py'));
+ assert.throws(()=>verifyTree(source,staged),/Stale staged membership/);
 });
 
 test('GUI/host source and generated asset changes stop packaging',t=>{

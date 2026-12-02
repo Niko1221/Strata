@@ -1,5 +1,5 @@
 /** Refuse to package a current shell around stale GUI, Control or engine payloads. */
-import {existsSync,readFileSync,readdirSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {resolve,join,relative} from 'node:path';
 import {files,sha256,verifyHost,verifyTree,verifyEngine,verifyNativeBuild,verifyControlData} from '../../host/scripts/release-integrity.mjs';
@@ -111,9 +111,8 @@ if(process.platform==='win32') {
    if(run.error||run.status!==0||!run.stdout.includes('SM120 cudart=13050 cublas=131000'))throw new Error('Q38 preview version probe failed');
    console.log('Verified the Q38 preview companion payload (155 files, digest-based)');
   } else {
-  const manifests=files(join(resources,'engine-bundle')).filter(path=>path.endsWith('engine-component.json'));
- if(manifests.length!==1) throw new Error('Stage exactly one current Windows engine package');
- const path=manifests[0],folder=resolve(path,'..');
+  // The staging recipe may link this one package root; payload members remain strict and digest-bound below.
+  const folder=realpathSync(resolve(engineManifestPath(),'..'));
  const manifest=verifyEngine(folder,engine);
  const nativeSource=verifyNativeBuild(folder,root,manifest,{
   sourceRoot:process.env.STRATA_NATIVE_SOURCE_ROOT,

@@ -4,13 +4,13 @@ import {existsSync, readFileSync, readdirSync, statSync} from 'node:fs';
 import {join, relative, resolve, isAbsolute} from 'node:path';
 
 export const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
-export function files(root) {
+export function files(root, ignore=(_directory,name)=>name==='__pycache__'||name.endsWith('.pyc')) {
   if (!existsSync(root)) throw new Error(`Missing build input: ${root}`);
   return readdirSync(root, {withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name)).flatMap(entry => {
-    if (entry.name === '__pycache__' || entry.name.endsWith('.pyc')) return [];
+    if (ignore(root,entry.name)) return [];
     const path=join(root,entry.name);
     if (entry.isSymbolicLink()) throw new Error(`Linked build input: ${path}`);
-    return entry.isDirectory() ? files(path) : [path];
+    return entry.isDirectory() ? files(path,ignore) : [path];
   });
 }
 export function hostSources(root) {
@@ -65,10 +65,15 @@ export function ggmlIdentity(root, dependency) {
   if(dirty.error||dirty.status!==0||dirty.stdout.trim())throw new Error('The ggml dependency has unrecorded changes');
   return {mode:'external',commit:git.stdout.trim()};
 }
+// Match tools/packaging/package_terminal.py ignore(): prune expected entries before recursion.
+const packagingIgnored=(directory,name)=>name==='__pycache__'||name==='.DS_Store'||name.endsWith('.pyc')||
+  (directory.split(/[\\/]/).includes('serve')&&((name.startsWith('test_')&&(name.endsWith('.py')||name.endsWith('.js')))||
+    name==='fixtures'||name==='mcp_fake_server.py'||name.endsWith('_golden.json')));
 export function verifyTree(source, staged, {pythonOnly=false}={}) {
-  const select=root=>files(root).filter(path=>!pythonOnly || path.endsWith('.py'));
-  const expected=select(source).map(path=>relative(source,path).replaceAll('\\','/')).sort();
-  const actual=select(staged).map(path=>relative(staged,path).replaceAll('\\','/')).sort();
+  const select=(root,ignore)=>files(root,ignore).filter(path=>!pythonOnly || path.endsWith('.py'));
+  const expected=select(source,packagingIgnored).map(path=>relative(source,path).replaceAll('\\','/')).sort();
+  // Never apply packaging exclusions to staged membership: omitted fixtures/caches are still extras.
+  const actual=select(staged,()=>false).map(path=>relative(staged,path).replaceAll('\\','/')).sort();
   if (JSON.stringify(expected)!==JSON.stringify(actual)) throw new Error(`Stale staged membership: ${staged}`);
   for (const name of expected) {
     const a=join(source,name), b=join(staged,name);
