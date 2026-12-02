@@ -534,7 +534,9 @@ class Install(unittest.TestCase):
         self.assertFalse(any(s.startswith("warn AMD") for s in says))
         _, _, says, _ = self.run_install(backend="hip", gfx="gfx1100", vram_gb=24.0, ram=64)
         self.assertTrue(any(s.startswith("warn AMD") and "not run on it" in s for s in says), says)
-        _, _, says, _ = self.run_install(backend="hip", gfx="gfx1031", vram_gb=12.0, ram=32)
+        _, _, says, _ = self.run_install(backend="hip", gfx="gfx1031", vram_gb=12.0, ram=32)                  # RDNA2 is a target: built for, not run yet
+        self.assertTrue(any(s.startswith("warn AMD") and "not run on it" in s for s in says), says)
+        _, _, says, _ = self.run_install(backend="hip", gfx="gfx906", vram_gb=12.0, ram=32)                    # an Instinct MI50: no engine code, said with the way it falls back
         self.assertTrue(any(s.startswith("warn AMD") and "slow fallback" in s for s in says), says)
 
     def test_a_mac_keeps_the_whole_model_in_memory_and_a_small_one_is_refused(self):
@@ -573,6 +575,14 @@ class Install(unittest.TestCase):
         tk, why = setup.cuda_choice([61], None, 580)
         self.assertEqual(tk, 12)
         self.assertIn("experimental", why)                                                               # the other families' wording is unchanged
+
+    def test_the_amd_cards_of_the_hip_release_list_are_admitted_by_setup(self):
+        for arch in ling32_family.HIP_RELEASE_ARCHS:                                               # RDNA2 / RDNA3 are targets: setup must not call them unsupported
+            if arch == "gfx1150":
+                continue                                                                           # Strix Point is behind the existing STRATA_EXPERIMENTAL_GFX1150 opt-in
+            self.assertIn(arch, setup.AMD_ARCHS, arch)
+            self.assertIsNone(setup.amd_problem({"arch": arch}), arch)
+        self.assertIn("gfx906", setup.AMD_ARCHS)
 
     def test_a_small_mac_is_warned_and_installed_anyway(self):
         for ram in (64, 96):                                                           # no hard minimum (owner, 2026-12-02): "anyone can load it, it is just best with at least 128 GB"

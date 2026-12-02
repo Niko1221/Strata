@@ -91,7 +91,10 @@ ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kern
 MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec", "mtp", "--spec-adaptive"], "sycl": ["--spec", "mtp", "--spec-adaptive"]}
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it is best on a 128 GB-class Mac (a recommendation, not a minimum).
 HIP_TESTED = ("gfx1151", "gfx1201")
-HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
+#: the release packages are built for these (tools/packaging/ling32/build_linux.sh / build_windows.py default HIP list: RDNA2 gfx103x run the float kernels, RDNA3 gfx110x share one WMMA path, Strix
+#: Point gfx1150, RDNA4 gfx1200); never run with this model yet.  Owner 2026-12-02: RDNA2 and RDNA3 are targets with full support, so a card here starts without a switch, with one honest line.
+HIP_COMPILED = ("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1200")
+HIP_RELEASE_ARCHS = tuple(sorted(HIP_COMPILED + HIP_TESTED))                      # what a HIP package of the release holds code for
 METAL_MIN_RAM_GIB = 120.0      # the RAM that Ling is RECOMMENDED to have on a Mac, as the OS reports it (a 128 GB Mac shows 128 GiB): a recommendation only, the owner decided on 2026-12-02 that there is no hard minimum ("anyone can load it, it is just best with at least 128 GB"): below it the installer and the launcher warn and go on.  L32-METAL measured 91.4 GiB resident at 128K context and chunk 4096 (m1002, Metal working-set limit 107.5 GiB); the model buffers alone are 81.5 GiB.  One constant: setup.py and the launcher read it
 
 
