@@ -10536,7 +10536,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.reasoning_budget_grace:
         print(f"[strata] thinking budget: closed at a sentence or line end, at most {svc.reasoning_budget_grace} tokens "
               "past it (reasoning_budget_grace)", flush=True)
-    svc.loop_guard = loop_guard_setting(cfg)            # (STRATA_LOOP_GUARD=0 or "loop_guard": false: off)
+    svc.loop_guard = loop_guard_setting(cfg)            # (off unless STRATA_LOOP_GUARD=1 or "loop_guard": true)
     if not svc.loop_guard:
         print("[strata] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     try:                                                # item 33: the behaviour counters (default: log only)
