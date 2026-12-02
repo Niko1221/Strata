@@ -1,5 +1,13 @@
 # Hakua Windows release qualification
 
+## 0.10.0 Windows release
+
+Hakua 0.10.0 adds a Settings editor for private `SOUL.md` and `MEMORY.md` profile documents. Hakua's in-app memory chat can opt in to read notes from one selected Agent memory workspace for a single turn. Saving the Hakua summary remains a separate choice. Existing Strata model, chat and local memory paths continue from 0.9.0.
+
+The desktop and Terminal product version is 0.10.0. The Control package is 0.7.1 because this release includes a backward-compatible fix in its private-memory request path. The separately versioned CUDA engine remains 0.9.0.
+
+Build, installed file inventory, user-data preservation, download checksums and publication status will be added to the versioned record after release.
+
 ## 0.9.0 Windows integration
 
 Hakua 0.9.0 incorporates the official 0.2.24 release and its subsequent minimal-runtime test correction. The desktop and Terminal product version is 0.9.0, the Control source version is 0.7.0 and the CUDA engine source version is 0.9.0. Build and installation checks are recorded in the [integration record](../_docs/2026-12-02_upstream-024_Codex.md). Measurements below refer to the specific versions and configurations named in each section.

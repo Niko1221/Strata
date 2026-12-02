@@ -1,4 +1,4 @@
-# Hakua / Strata 0.9.0
+# Hakua / Strata 0.10.0
 
 [English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
@@ -8,11 +8,11 @@ Hakua / Strata é o fork para Windows do [Niko1221/Strata](https://github.com/Ni
 
 ## Respeito e gratidão ao RustXNG
 
-Registramos nosso mais profundo respeito e gratidão ao **[RustXNG](https://github.com/RustXNG/RustXNG)** de **sahenjp** (e ao espelho no GitLab **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**, AGPL-3.0-or-later). Com 40 mecanismos de busca, circuit breakers por mecanismo, ranqueamento cruzado e APIs locais Content/MCP, o RustXNG viabiliza pesquisa web rápida e privada para agentes de IA locais sem chaves de API externas. O Hakua 0.9.0 inclui o **RustXNG v0.40.1** (compilado do GitLab, verificado por SHA-256, com código-fonte AGPL incluído).
+Registramos nosso mais profundo respeito e gratidão ao **[RustXNG](https://github.com/RustXNG/RustXNG)** de **sahenjp** (e ao espelho no GitLab **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**, AGPL-3.0-or-later). Com 40 mecanismos de busca, circuit breakers por mecanismo, ranqueamento cruzado e APIs locais Content/MCP, o RustXNG viabiliza pesquisa web rápida e privada para agentes de IA locais sem chaves de API externas. O Hakua 0.10.0 inclui o **RustXNG v0.40.1** (compilado do GitLab, verificado por SHA-256, com código-fonte AGPL incluído).
 
-## Como começar (v0.9.0)
+## Como começar (v0.10.0)
 
-[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [Windows](docs/HAKUA_INSTALL.md)
+[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.0) · [Windows](docs/HAKUA_INSTALL.md)
 
 ## Fluxos de trabalho e licenças
 

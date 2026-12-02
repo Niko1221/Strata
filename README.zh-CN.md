@@ -1,4 +1,4 @@
-# Hakua / Strata 0.9.0
+# Hakua / Strata 0.10.0
 
 [English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
@@ -8,11 +8,11 @@ Hakua / Strata 是 [Niko1221/Strata](https://github.com/Niko1221/Strata) 面向 
 
 ## 向 RustXNG 致敬与致谢
 
-我们向由 **sahenjp** 开发的开源 Rust 元搜索引擎 **[RustXNG](https://github.com/RustXNG/RustXNG)**（及 GitLab 镜像 **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**，AGPL-3.0-or-later）致以最诚挚的敬意与感谢。凭借 40 个搜索引擎支持、按引擎熔断器、跨引擎排序以及本地 Content/MCP API，RustXNG 让本地 AI 智能体无需外部 API 密钥或追踪即可完成高速网页搜索。Hakua 0.9.0 内置从 GitLab 镜像构建并经 SHA-256 校验的 **RustXNG v0.40.1**（随附完整 AGPL 对应源码），直接为 Strata 智能体提供搜索能力。
+我们向由 **sahenjp** 开发的开源 Rust 元搜索引擎 **[RustXNG](https://github.com/RustXNG/RustXNG)**（及 GitLab 镜像 **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**，AGPL-3.0-or-later）致以最诚挚的敬意与感谢。凭借 40 个搜索引擎支持、按引擎熔断器、跨引擎排序以及本地 Content/MCP API，RustXNG 让本地 AI 智能体无需外部 API 密钥或追踪即可完成高速网页搜索。Hakua 0.10.0 内置从 GitLab 镜像构建并经 SHA-256 校验的 **RustXNG v0.40.1**（随附完整 AGPL 对应源码），直接为 Strata 智能体提供搜索能力。
 
-## 开始使用（v0.9.0）
+## 开始使用（v0.10.0）
 
-[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [Windows](docs/HAKUA_INSTALL.md)
+[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.0) · [Windows](docs/HAKUA_INSTALL.md)
 
 ## 复用智能体工作流程
 
