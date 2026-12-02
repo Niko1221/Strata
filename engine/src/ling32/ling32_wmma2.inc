@@ -115,7 +115,7 @@ constexpr int kW2Tok = 16 * kW2NT;       // tokens per block
 
 // One wave: 32 weight rows (rows row0 .. row0 + 31 of the matrix W, K wide) times NT tiles of 16 activation rows.  xrow[nt] = this lane's activation row (hi part) of tile nt, the lo / mid parts
 // sit dl / dm halves further.  ntv = how many of the NT tiles are real.  tot[t][nt][i]: row row0 + 16 t + wmma_row_of(i), token (lane & 15) of tile nt.
-template <int CODE, int MODE, int NT>
+template <int CODE, int MODE, int NT, bool FULL = false>   // FULL: all NT tiles are real (ntv == NT): no per-tile branch in the k loop
 __device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows, int K, int row0, int ntv, const __half* const (&xrow)[NT], const float* const (&iscrow)[NT], size_t dl, size_t dm, wacc_t (&tot)[2][NT], int lane) {
     constexpr int KB = Sk<CODE>::kBytes;
     const int nsb = K >> 8;
@@ -163,7 +163,7 @@ __device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows,
                 const int k0 = sb * 256 + kk;
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    if (nt < ntv) {
+                    if (FULL || nt < ntv) {
                         const __half* p = xrow[nt] + k0;
                         const wfrag_t bh = wmma_load(p, lane), bl = wmma_load(p + dl, lane);
                         wacc_t c0 = (MODE & 2) ? wacc_t{0, 0, 0, 0, 0, 0, 0, 0} : cg[0][nt];
@@ -189,7 +189,7 @@ __device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows,
                 for (int i = 0; i < 8; ++i) eff[i] = group_scale<CODE>(W + roff[t][i] + static_cast<size_t>(sb) * KB, Dh[t][i], g);
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    const float is = nt < ntv ? iscrow[nt][sb * 4 + g] : 1.0f;   // the inverse power-of-two scale of this token's group
+                    const float is = (FULL || nt < ntv) ? iscrow[nt][sb * 4 + g] : 1.0f;   // the inverse power-of-two scale of this token's group
 #pragma unroll
                     for (int i = 0; i < 8; ++i) tot[t][nt][i] += (eff[i] * is) * cg[t][nt][i];
                 }
@@ -215,7 +215,8 @@ __global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restri
         iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
     }
     wacc_t tot[2][NTK];
-    w2_core<CODE, MODE, NTK>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), xm ? static_cast<size_t>(xm - xh) : 0, tot, lane);
+    if (ntv == NTK) w2_core<CODE, MODE, NTK, true>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), xm ? static_cast<size_t>(xm - xh) : 0, tot, lane);
+    else w2_core<CODE, MODE, NTK, false>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), xm ? static_cast<size_t>(xm - xh) : 0, tot, lane);
 #pragma unroll
     for (int nt = 0; nt < NTK; ++nt) {
         const int tk = tok0 + nt * 16 + (lane & 15);
@@ -236,27 +237,23 @@ __global__ void __launch_bounds__(128) gemm_sk_w2_kernel(const uint8_t* __restri
 
 // Routed experts of a token batch, grouped by expert (tile = one expert, up to 16 pairs).  DN: the activation rows are the pairs themselves (act [P][K]), else the token of the pair (x [N][K], token = pair / top_k).
 // xh / xl / xm: the split activations; out [P][rows].
-template <int CODE, bool DN, int MODE, int NTE>
-__device__ __forceinline__ void w2_expert_body(const uint8_t* wbase, int rows, int K, const __half* xh, size_t dl, size_t dm, const int* pairs, int nt_pairs, int top_k, float* out) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * kW2Waves + warp) * kW2Rows;
-    if (row0 >= rows) return;
-    const int ntv = (nt_pairs + 15) >> 4;   // valid 16-pair tiles of this block (NTE at most)
-    int pr[NTE];
-    const __half* xrow[NTE];
-    const float* iscrow[NTE];
+template <int CODE, bool DN, int MODE, int NT>
+__device__ __forceinline__ void w2_expert_tiles(const uint8_t* wbase, int rows, int K, const __half* xh, size_t dl, size_t dm, const int* pairs, int nt_pairs, int top_k, float* out, int row0, int lane) {
+    int pr[NT];
+    const __half* xrow[NT];
+    const float* iscrow[NT];
 #pragma unroll
-    for (int nt = 0; nt < NTE; ++nt) {
+    for (int nt = 0; nt < NT; ++nt) {
         const int pn = nt * 16 + (lane & 15) < nt_pairs ? nt * 16 + (lane & 15) : 0;
         pr[nt] = pairs[pn];
         const size_t arow = static_cast<size_t>(DN ? pr[nt] : pr[nt] / top_k);
         xrow[nt] = xh + arow * K;
         iscrow[nt] = reinterpret_cast<const float*>(xh + 3 * dl) + arow * (K >> 6);   // the scales sit after the hi / lo / mid arrays
     }
-    wacc_t tot[2][NTE];
-    w2_core<CODE, MODE, NTE>(wbase, rows, K, row0, ntv, xrow, iscrow, dl, dm, tot, lane);
+    wacc_t tot[2][NT];
+    w2_core<CODE, MODE, NT, true>(wbase, rows, K, row0, NT, xrow, iscrow, dl, dm, tot, lane);   // every tile of the instantiation is real (the caller picks NT from the pair count)
 #pragma unroll
-    for (int nt = 0; nt < NTE; ++nt) {
+    for (int nt = 0; nt < NT; ++nt) {
         if (nt * 16 + (lane & 15) < nt_pairs) {
 #pragma unroll
             for (int t = 0; t < 2; ++t)
@@ -267,6 +264,16 @@ __device__ __forceinline__ void w2_expert_body(const uint8_t* wbase, int rows, i
                 }
         }
     }
+}
+
+// a tile of up to 16 * NTE pairs of one expert: the k loop runs with the number of 16-pair tiles that the pair count needs (one or NTE), never with a per-tile branch inside
+template <int CODE, bool DN, int MODE, int NTE>
+__device__ __forceinline__ void w2_expert_body(const uint8_t* wbase, int rows, int K, const __half* xh, size_t dl, size_t dm, const int* pairs, int nt_pairs, int top_k, float* out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kW2Waves + warp) * kW2Rows;
+    if (row0 >= rows) return;
+    if (NTE == 1 || nt_pairs <= 16) w2_expert_tiles<CODE, DN, MODE, 1>(wbase, rows, K, xh, dl, dm, pairs, nt_pairs, top_k, out, row0, lane);
+    else w2_expert_tiles<CODE, DN, MODE, NTE>(wbase, rows, K, xh, dl, dm, pairs, nt_pairs, top_k, out, row0, lane);
 }
 
 // one launch per S_K code (a switch over the four decoders in one kernel spills): the blocks of tiles with another code leave at once
