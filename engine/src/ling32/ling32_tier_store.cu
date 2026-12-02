@@ -407,6 +407,7 @@ struct ExpertStore::Impl {
         if (const char* e = std::getenv("STRATA_L32_PF_SSDONLY")) pf_ssdonly = e[0] == '1';
         if (const char* e = std::getenv("STRATA_L32_SPLIT")) io_split = std::max(1, std::min(std::atoi(e), 8));
         if (const char* e = std::getenv("STRATA_L32_PF_COV")) pf_cov = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_K")) { const int k = std::atoi(e); if (k == 0 || k == 1 || k == 2 || k == 4) pf_k = k; }   // which predictor drives the prefetch in a genjobs run (0: the mode's own; 2 / 4: the loaded lookahead lists; measurement)
         if (const char* e = std::getenv("STRATA_L32_PF_NOPROMOTE")) pf_nopromote = e[0] == '1';
         cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
@@ -735,6 +736,33 @@ struct ExpertStore::Impl {
         }
         if (freed) std::printf("tier store: lazy KV gave %d dynamic slots (%.0f MiB) back, %d of %d small slots left\n", static_cast<int>(freed / slot_small), freed / 1048576.0, n_small - dyn_dead, n_small);
         return freed;
+    }
+
+    // scratch regrow (the engine freed the activation scratch of a prompt): take chunks of small dynamic slots that release_bytes freed back, lowest chunk first, as long as the card keeps `reserve` bytes free
+    // and at most MAX_BYTES.  The new slots start empty (state 0: the prefetch and the demand copies fill them).  Called between forwards, like release_bytes.
+    size_t grow_bytes(size_t max_bytes) {
+        if (dyn_dead == 0 || slot_small == 0 || dyn_chunks.empty()) return 0;
+        static const size_t reserve = [] { const char* e = std::getenv("STRATA_L32_REGROW_RESERVE_MB"); return static_cast<size_t>(e && e[0] ? std::atoi(e) : 192) * 1048576ull; }();
+        std::unique_lock<std::mutex> lk(mu);
+        size_t taken = 0;
+        int slots = 0;
+        for (int ci = 0; ci < static_cast<int>(dyn_chunks.size()) && taken < max_bytes; ++ci) {
+            if (dyn_chunks[static_cast<size_t>(ci)]) continue;
+            const int s0 = ci * kDynChunk, s1 = std::min(n_small, s0 + kDynChunk);
+            const size_t cb = static_cast<size_t>(s1 - s0) * slot_small;
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < cb + reserve) { (void)cudaGetLastError(); break; }
+            uint8_t* cp = nullptr;
+            if (cudaMalloc(reinterpret_cast<void**>(&cp), cb) != cudaSuccess) { (void)cudaGetLastError(); break; }
+            dyn_chunks[static_cast<size_t>(ci)] = cp;
+            for (int sl = s0; sl < s1; ++sl) dyn[static_cast<size_t>(sl)].state = 0;
+            dyn_dead -= s1 - s0;
+            gpu_alloc += cb;
+            taken += cb;
+            slots += s1 - s0;
+        }
+        if (taken) std::printf("tier store: scratch regrow took %d dynamic slots (%.0f MiB) back, %d of %d small slots live\n", slots, taken / 1048576.0, n_small - dyn_dead, n_small);
+        return taken;
     }
 
     // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
@@ -1848,6 +1876,7 @@ const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ri
 int ExpertStore::passes() { return p_->passes(); }
 bool ExpertStore::serves_mtp() { return p_->serves_mtp(); }
 size_t ExpertStore::release_bytes(size_t need) { return p_->release_bytes(need); }
+size_t ExpertStore::grow_bytes(size_t max_bytes) { return p_->grow_bytes(max_bytes); }
 bool ExpertStore::cpu_pending() { return p_->cpu_pending(); }
 void ExpertStore::cpu_begin(int, int, const float* d_ah, float* d_gu, float* d_actp, float* d_ye, void*) { p_->cpu_begin(d_ah, d_gu, d_actp, d_ye); }
 void ExpertStore::cpu_after_gu(void* stream) { p_->cpu_after_gu(static_cast<cudaStream_t>(stream)); }

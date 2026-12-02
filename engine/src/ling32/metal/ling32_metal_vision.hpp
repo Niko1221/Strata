@@ -3,9 +3,11 @@
 // without its GPU encoder.  Header only (included by ling32_metal_serve.hpp and ling32_metal_main.cpp).
 #pragma once
 
+#include "ling32_metal_vision_gpu.hpp"
 #include "strata/ling32/ling32_vision.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,27 +32,53 @@ struct MmChunk {
     const int* mpos = nullptr;
 };
 
+// The picture encoder object: the Metal GPU encoder (ling32_metal_vision_gpu.hpp) when a Metal context is given and the backend is auto or gpu, else the CPU encoder; a GPU encoder that cannot run
+// a picture (memory, a kernel that does not compile) falls back to the CPU one for that picture, with one log line.
 class VisionRun {
 public:
-    explicit VisionRun(const VisionRunOpts& o) : o_(o) {}
-    const VisionCfg& cfg() const { return w_.c; }
-    std::string backend() const { return "cpu"; }   // the only encoder of this engine
+    explicit VisionRun(const VisionRunOpts& o, mtl::Context* cx = nullptr, const std::string& kernel_dir = "") : o_(o), cx_(cx), kdir_(kernel_dir) {}
+    const VisionCfg& cfg() const { return cfg_; }
+    std::string backend() const { return backend_; }   // "cpu" or "gpu"
     bool init(std::string& err) {
         if (o_.file.empty()) { err = "pictures need --vision FILE (Ling-3.2-Air-Vision.strata)"; return false; }
         if (o_.backend != "auto" && o_.backend != "cpu" && o_.backend != "gpu") { err = "--vision-device must be auto, cpu or gpu"; return false; }
-        if (o_.backend == "gpu") std::fprintf(stderr, "[vision] --vision-device gpu: the Metal engine has the CPU encoder only, using it\n");
-        return w_.load(o_.file, err);
+        backend_ = (o_.backend == "cpu" || !cx_) ? "cpu" : "gpu";
+        if (o_.backend == "gpu" && !cx_) std::fprintf(stderr, "[vision] --vision-device gpu: no Metal context here, using the CPU encoder\n");
+        if (!w_.load(o_.file, err)) return false;   // the config; the CPU weights stay only when the CPU encoder is the one in use (a fallback reloads them)
+        cfg_ = w_.c;
+        if (backend_ == "gpu") {
+            gpu_.reset(new VisionGpu(*cx_, o_.file, kdir_));
+            w_ = VisionWeights{};
+            w_.c = cfg_;
+        }
+        return true;
     }
+    VisionGpu* gpu() { return gpu_.get(); }
+    void force_cpu(bool v) { force_cpu_ = v; }   // tests: use the CPU encoder although the GPU one exists
     bool encode(const PreparedImage& im, std::vector<float>& out, std::string& err, double* ms = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = strata::ling32::vision_encode_cpu(w_, im, out, err, o_.threads);
+        bool ok = false;
+        if (gpu_ && !force_cpu_) {
+            std::string gerr;
+            ok = gpu_->encode(im, out, gerr);
+            if (!ok) std::fprintf(stderr, "[vision] Metal encoder: %s; using the CPU encoder for this picture\n", gerr.c_str());
+        }
+        if (!ok) {
+            if (w_.blk.empty() && !w_.load(o_.file, err)) return false;
+            ok = strata::ling32::vision_encode_cpu(w_, im, out, err, o_.threads);
+        }
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;
     }
 
 private:
     VisionRunOpts o_;
+    mtl::Context* cx_;
+    bool force_cpu_ = false;
+    std::string kdir_, backend_ = "cpu";
+    VisionCfg cfg_;
     VisionWeights w_;
+    std::unique_ptr<VisionGpu> gpu_;
 };
 
 struct MmPrompt {
@@ -113,7 +141,7 @@ inline bool build_mm_prompt(VisionRun& vr, const VisionRunOpts& o, const std::ve
         for (float v : e)
             if (!std::isfinite(v)) { err = "NaN / Inf in the picture embeddings of " + o.images[k]; return false; }
         std::copy(e.begin(), e.end(), mp.emb.begin() + static_cast<std::ptrdiff_t>(at * D));
-        if (log) std::printf("picture %zu: %s -> %dx%d, %d embeddings, cpu encoder %.0f ms\n", k + 1, o.images[k].c_str(), ims[k].w, ims[k].h, tok[k], ms);
+        if (log) std::printf("picture %zu: %s -> %dx%d, %d embeddings, %s encoder %.0f ms\n", k + 1, o.images[k].c_str(), ims[k].w, ims[k].h, tok[k], vr.backend().c_str(), ms);
         at += static_cast<size_t>(tok[k]);
         i += static_cast<size_t>(tok[k]);
         ++k;
