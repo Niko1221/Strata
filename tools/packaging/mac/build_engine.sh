@@ -10,8 +10,7 @@
 #   pkg      stage the files, package_engine.py, --verify, binary_deps.py, `strata --version`
 # It does NOT sign: the package made here is unsigned (tools/packaging/mac/sign-and-notarize.sh --engine signs the folder form; see tools/packaging/ENGINE-COMPONENT.md).
 #
-# ggml's sources are the vendored engine/third_party/strata-ggml (the reader is Strata's own): nothing is downloaded. STRATA_GGML_DIR=<llama.cpp checkout>
-# builds from that checkout instead (an override, kept for two releases). Needs Xcode Command Line Tools, cmake + ninja (a pip venv is enough) and Apple's
+# The engine links no ggml and the reader is Strata's own: nothing is downloaded. Needs Xcode Command Line Tools, cmake + ninja (a pip venv is enough) and Apple's
 # metal-cpp (METAL_CPP_DIR, default ~/strata-mac/metal-cpp).
 #
 # Layout of the package (the engine finds these beside its executable, engine/metal/src/resource_path.h):
@@ -46,8 +45,6 @@ if [ -z "$BUILD_ID" ]; then   # the commit the binary is built from: the tree's 
   BUILD_ID=$(git -C "$ROOT" rev-parse --short=9 HEAD 2>/dev/null || head -1 "$ROOT/BUILD_ID" 2>/dev/null || echo unknown)
 fi
 [ "$BUILD_ID" != unknown ] || { echo "no build id: build from a git checkout, put the commit in BUILD_ID, or pass --build-id"; exit 2; }
-GGML=""; [ -z "${STRATA_GGML_DIR:-}" ] || GGML="-DSTRATA_GGML_DIR=$STRATA_GGML_DIR"      # override only; default the vendored engine/third_party/strata-ggml
-VISION_LLAMA=""; [ -z "${STRATA_GGML_DIR:-}" ] || VISION_LLAMA="--llama $STRATA_GGML_DIR"
 BUILD="$WORK/metal-build"
 STAGE="$WORK/stage-metal"
 OUT="$WORK/pkg-mac"
@@ -62,7 +59,7 @@ if has engine; then
   echo "== metal engine build (strata)"
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
-  nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" $GGML \
+  nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" \
       -DSTRATA_BUILD_ID="$BUILD_ID" $sym_cmake > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
   nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" strata > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
   tail -3 "$WORK/metal-build.log"
@@ -72,7 +69,7 @@ if has vision; then
   echo "== strata-vision (Metal GPU reader + CPU fallback)"
   rm -rf "$WORK/vision-out"
   # shellcheck disable=SC2086
-  nice -n 19 bash tools/packaging/build_vision_mac.sh $VISION_LLAMA --out "$WORK/vision-out" --build "$WORK/vision-build" --jobs "$JOBS"
+  nice -n 19 bash tools/packaging/build_vision_mac.sh --out "$WORK/vision-out" --build "$WORK/vision-build" --jobs "$JOBS"
 fi
 
 if has pkg; then

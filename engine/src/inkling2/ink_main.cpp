@@ -28,7 +28,7 @@
 using namespace ink2;
 
 #ifndef INKLING_VERSION
-#define INKLING_VERSION "0.1.71"
+#define INKLING_VERSION "0.1.72"
 #endif
 
 static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
@@ -340,19 +340,43 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     return 0;
 }
 
+// Row-selected reference (long documents): INK_KLD_TAIL=N INK_KLD_STRIDE=s on --dump-ref keeps the logits of only every s-th of the last N scorable input
+// positions (the logits that predict token i + 1), so a 32K or 128K document costs N / s rows (200058 floats each) instead of one row per token.
+// The file then starts with -n_tokens, vocab, tail, stride; --kld-eval reads that header and scores the same rows. The legacy file (no env) is unchanged.
+static std::vector<int> kld_selected_rows(int n_tok, int tail, int stride) {
+    std::vector<int> rows;
+    const int last = n_tok - 2;               // the last position that has a target
+    const int first = std::max(0, last - std::max(1, tail) + 1);
+    for (int i = first; i <= last; i += std::max(1, stride)) rows.push_back(i);
+    return rows;
+}
+
 // Teacher-forced KLD/PPL/Top-1 evaluation against a binary reference file:
 // Header: int32 n_tokens, int32 vocab_unpadded, int32 tokens[n_tokens], float ref_logits[n_tokens * vocab_unpadded]
+// (row-selected form: int32 -n_tokens, int32 vocab, int32 tail, int32 stride, int32 tokens[n_tokens], float ref_logits[n_rows * vocab])
 static int cmd_kld_eval(const std::string& model_path, const std::string& ref_path, const BackendOpts& bopts, bool force_cpu) {
     FILE* f = std::fopen(ref_path.c_str(), "rb");
     if (!f) { fprintf(stderr, "kld-eval: cannot open %s\n", ref_path.c_str()); return 1; }
     int32_t n_tok = 0, V_ref = 0;
-    if (std::fread(&n_tok, 4, 1, f) != 1 || std::fread(&V_ref, 4, 1, f) != 1 || n_tok <= 1) {
+    if (std::fread(&n_tok, 4, 1, f) != 1 || std::fread(&V_ref, 4, 1, f) != 1 || n_tok == 0 || n_tok == 1 || n_tok == -1) {
         fprintf(stderr, "kld-eval: invalid reference header\n");
         std::fclose(f);
         return 1;
     }
+    const bool sel = n_tok < 0;
+    int32_t sel_tail = 0, sel_stride = 1;
+    if (sel) {
+        n_tok = -n_tok;
+        if (std::fread(&sel_tail, 4, 1, f) != 1 || std::fread(&sel_stride, 4, 1, f) != 1 || sel_tail < 1 || sel_stride < 1) {
+            fprintf(stderr, "kld-eval: invalid row-selected header\n");
+            std::fclose(f);
+            return 1;
+        }
+    }
+    const std::vector<int> sel_rows = sel ? kld_selected_rows(n_tok, sel_tail, sel_stride) : std::vector<int>();
+    const size_t n_ref_rows = sel ? sel_rows.size() : static_cast<size_t>(n_tok);
     std::vector<int32_t> ids(n_tok);
-    std::vector<float> ref_lg(static_cast<size_t>(n_tok) * V_ref);
+    std::vector<float> ref_lg(n_ref_rows * V_ref);
     if (std::fread(ids.data(), 4, n_tok, f) != static_cast<size_t>(n_tok) ||
         std::fread(ref_lg.data(), 4, ref_lg.size(), f) != ref_lg.size()) {
         fprintf(stderr, "kld-eval: truncated reference file\n");
@@ -372,26 +396,53 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     const int V = mf.m.c.vocab_unpadded;
     if (V != V_ref) { fprintf(stderr, "vocab mismatch %d vs %d\n", V, V_ref); return 1; }
 
-    std::vector<float> got_lg(static_cast<size_t>(n_tok) * V);
+    std::vector<float> got_lg(n_ref_rows * V);
     StepBatch batch;
     // INK_KLD_CHUNK=n feeds the tokens n at a time (as INK_DUMP_CHUNK does for --dump-ref; 16 = the verify-width kernels, 1 = the one-token decode kernels), default: all in one batch
-    int kld_chunk = n_tok;
+    // (the row-selected form: 2048). INK_KLD_CHUNK_TAIL=n does the same for the scored region only (default: the same as the rest).
+    int kld_chunk = sel ? std::min(2048, n_tok) : n_tok;
     if (const char* kc = std::getenv("INK_KLD_CHUNK"); kc && std::atoi(kc) > 0) kld_chunk = std::min<int>(std::atoi(kc), n_tok);
-    for (int i0 = 0; i0 < n_tok; i0 += kld_chunk) {
-        const int i1 = std::min<int>(n_tok, i0 + kld_chunk);
+    int kld_chunk_tail = kld_chunk;
+    if (const char* kc = std::getenv("INK_KLD_CHUNK_TAIL"); kc && std::atoi(kc) > 0) kld_chunk_tail = std::min<int>(std::atoi(kc), n_tok);
+    const int sel_first = sel ? (sel_rows.empty() ? n_tok : sel_rows.front()) : 0;
+    size_t sel_next = 0;      // index of the next selected row
+    size_t out_row = 0;       // rows of got_lg written so far
+    for (int i0 = 0; i0 < n_tok;) {
+        const int ck = (sel && i0 < sel_first) ? kld_chunk : kld_chunk_tail;
+        int i1 = std::min<int>(n_tok, i0 + ck);
+        if (sel && i0 < sel_first) i1 = std::min(i1, sel_first);      // a chunk of the head never runs into the scored region
         batch.clear();
-        for (int i = i0; i < i1; ++i) batch.push(0, i, ids[i], true);
-        if (!backend->forward_batch(batch, got_lg.data() + static_cast<size_t>(i0) * V, nullptr, err)) {
+        size_t n_want = 0;
+        for (int i = i0; i < i1; ++i) {
+            bool want = true;
+            if (sel) {
+                want = (sel_next < sel_rows.size() && sel_rows[sel_next] == i);
+                if (want) ++sel_next;
+            }
+            batch.push(0, i, ids[i], want);
+            if (want) ++n_want;
+        }
+        if (n_want == 0) {
+            // a head chunk without a scored row: the backend still needs one row to run (the last one), its logits are dropped
+            batch.want_logits.back() = 1;
+            std::vector<float> scratch(V);
+            if (!backend->forward_batch(batch, scratch.data(), nullptr, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        } else if (!backend->forward_batch(batch, got_lg.data() + out_row * V, nullptr, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;
         }
+        out_row += n_want;
+        i0 = i1;
     }
 
-    double kld_sum = 0.0, nll_sum = 0.0;
-    int top1_ok = 0;
-    for (int t = 0; t < n_tok - 1; ++t) {
-        const float* p_lg = ref_lg.data() + static_cast<size_t>(t) * V;
-        const float* q_lg = got_lg.data() + static_cast<size_t>(t) * V;
+    double kld_sum = 0.0, nll_sum = 0.0, ref_nll_sum = 0.0;
+    int top1_ok = 0, n_scored = 0;
+    const int n_loop = sel ? static_cast<int>(sel_rows.size()) : n_tok - 1;
+    for (int r = 0; r < n_loop; ++r) {
+        const int t = sel ? sel_rows[r] : r;
+        const float* p_lg = ref_lg.data() + static_cast<size_t>(r) * V;
+        const float* q_lg = got_lg.data() + static_cast<size_t>(r) * V;
+        ++n_scored;
         float mp = p_lg[0], mq = q_lg[0];
         int bp = 0, bq = 0;
         for (int v = 1; v < V; ++v) {
@@ -411,10 +462,11 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
         }
         kld_sum += kld;
         nll_sum += -(q_lg[ids[t + 1]] - lzq);
+        ref_nll_sum += -(p_lg[ids[t + 1]] - lzp);
     }
-    const int n_eval = n_tok - 1;
-    printf("[kld-eval] n=%d | Mean KLD=%.6f | Top-1=%.2f%% | PPL=%.3f\n",
-           n_eval, kld_sum / n_eval, 100.0 * top1_ok / n_eval, std::exp(nll_sum / n_eval));
+    const int n_eval = sel ? n_scored : n_tok - 1;
+    printf("[kld-eval] n=%d | Mean KLD=%.6f | Top-1=%.2f%% | PPL=%.3f | refPPL=%.3f | dNLL=%+.5f\n",
+           n_eval, kld_sum / n_eval, 100.0 * top1_ok / n_eval, std::exp(nll_sum / n_eval), std::exp(ref_nll_sum / n_eval), (nll_sum - ref_nll_sum) / n_eval);
     return 0;
 }
 
@@ -437,28 +489,66 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     }
     const int32_t n_tok = static_cast<int32_t>(ids.size());
     const int32_t V = mf.m.c.vocab_unpadded;
-    std::vector<float> logits(static_cast<size_t>(n_tok) * V);
+    // Row-selected dump for long documents (see kld_selected_rows): INK_KLD_TAIL=N (the last N scorable positions) and INK_KLD_STRIDE=s (every s-th of them).
+    int32_t sel_tail = 0, sel_stride = 1;
+    if (const char* te = std::getenv("INK_KLD_TAIL"); te && std::atoi(te) > 0) {
+        sel_tail = std::atoi(te);
+        if (const char* se = std::getenv("INK_KLD_STRIDE"); se && std::atoi(se) > 0) sel_stride = std::atoi(se);
+    }
+    const bool sel = sel_tail > 0 && n_tok >= 2;
+    const std::vector<int> sel_rows = sel ? kld_selected_rows(n_tok, sel_tail, sel_stride) : std::vector<int>();
+    std::vector<float> logits((sel ? sel_rows.size() : static_cast<size_t>(n_tok)) * V);
     StepBatch batch;
-    // INK_DUMP_CHUNK=n feeds the tokens n at a time (1 = the single-token decode kernels), default: all in one batch
-    int dump_chunk = n_tok;
+    // INK_DUMP_CHUNK=n feeds the tokens n at a time (1 = the single-token decode kernels), default: all in one batch (the row-selected form: 2048).
+    // INK_DUMP_CHUNK_TAIL=n does the same for the scored region only.
+    int dump_chunk = sel ? std::min(2048, n_tok) : n_tok;
     if (const char* dc = std::getenv("INK_DUMP_CHUNK"); dc && std::atoi(dc) > 0) dump_chunk = std::min<int>(std::atoi(dc), n_tok);
-    for (int i0 = 0; i0 < n_tok; i0 += dump_chunk) {
-        const int i1 = std::min<int>(n_tok, i0 + dump_chunk);
+    int dump_chunk_tail = dump_chunk;
+    if (const char* dc = std::getenv("INK_DUMP_CHUNK_TAIL"); dc && std::atoi(dc) > 0) dump_chunk_tail = std::min<int>(std::atoi(dc), n_tok);
+    const int sel_first = sel ? (sel_rows.empty() ? n_tok : sel_rows.front()) : 0;
+    size_t sel_next = 0, out_row = 0;
+    for (int i0 = 0; i0 < n_tok;) {
+        const int ck = (sel && i0 < sel_first) ? dump_chunk : dump_chunk_tail;
+        int i1 = std::min<int>(n_tok, i0 + ck);
+        if (sel && i0 < sel_first) i1 = std::min(i1, sel_first);
         batch.clear();
-        for (int i = i0; i < i1; ++i) batch.push(0, i, ids[i], true);
-        if (!backend->forward_batch(batch, logits.data() + static_cast<size_t>(i0) * V, nullptr, err)) {
+        size_t n_want = 0;
+        for (int i = i0; i < i1; ++i) {
+            bool want = true;
+            if (sel) {
+                want = (sel_next < sel_rows.size() && sel_rows[sel_next] == i);
+                if (want) ++sel_next;
+            }
+            batch.push(0, i, ids[i], want);
+            if (want) ++n_want;
+        }
+        if (n_want == 0) {
+            batch.want_logits.back() = 1;      // the backend needs one row to run; its logits are dropped
+            std::vector<float> scratch(V);
+            if (!backend->forward_batch(batch, scratch.data(), nullptr, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+        } else if (!backend->forward_batch(batch, logits.data() + out_row * V, nullptr, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;
         }
+        out_row += n_want;
+        i0 = i1;
     }
     FILE* f = std::fopen(out_path.c_str(), "wb");
     if (!f) { fprintf(stderr, "dump-ref: cannot write %s\n", out_path.c_str()); return 1; }
-    std::fwrite(&n_tok, 4, 1, f);
-    std::fwrite(&V, 4, 1, f);
+    if (sel) {
+        const int32_t neg = -n_tok;
+        std::fwrite(&neg, 4, 1, f);
+        std::fwrite(&V, 4, 1, f);
+        std::fwrite(&sel_tail, 4, 1, f);
+        std::fwrite(&sel_stride, 4, 1, f);
+    } else {
+        std::fwrite(&n_tok, 4, 1, f);
+        std::fwrite(&V, 4, 1, f);
+    }
     std::fwrite(ids.data(), 4, n_tok, f);
     std::fwrite(logits.data(), 4, logits.size(), f);
     std::fclose(f);
-    printf("[dump-ref] wrote %s (n_tok=%d, V=%d, backend=%s)\n", out_path.c_str(), n_tok, V, backend->backend_name());
+    printf("[dump-ref] wrote %s (n_tok=%d, V=%d, rows=%zu, backend=%s)\n", out_path.c_str(), n_tok, V, logits.size() / static_cast<size_t>(V), backend->backend_name());
     return 0;
 }
 
@@ -937,6 +1027,7 @@ int main(int argc, char** argv) {
     bool vision_reader_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
+    bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
     float cli_temp = 0.0f;
@@ -984,6 +1075,8 @@ int main(int argc, char** argv) {
             turbo_preset = "turbo";
         } else if (a == "--turbo-max") {
             turbo_preset = "turbo-max";
+        } else if (a == "--fast-kernels") {
+            fast_kernels_flag = true;
         } else if (a == "--tail-calib") {
             tkl_calib = next();
         } else if (a == "--tail-only") {
@@ -1026,6 +1119,8 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--kv-offload") {
             cfg.bopts.kv_offload = next();
+        } else if (a == "--kv-prealloc") {
+            cfg.bopts.kv_prealloc = true;
         } else if (a == "--draft") {
             cfg.draft_mode = next();
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
@@ -1114,8 +1209,11 @@ int main(int argc, char** argv) {
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
+                   "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
+                   "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
+                   "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
+                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1167,10 +1265,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Auto-select FP8_E4M3 KV when parallel >= 16 unless user explicitly forced a format
-    if (cfg.bopts.kv_dtype_auto && cfg.bopts.parallel >= 16) {
-        cfg.bopts.kv_dtype = KvDtype::FP8_E4M3;
+    // --fast-kernels: the card's opt-in fast kernel set, through the same environment switch as STRATA_INK_FAST_KERNELS=1 (a value the person set wins)
+    if (fast_kernels_flag && !(std::getenv("STRATA_INK_FAST_KERNELS") && std::getenv("STRATA_INK_FAST_KERNELS")[0])) {
+#ifdef _WIN32
+        _putenv_s("STRATA_INK_FAST_KERNELS", "1");
+#else
+        setenv("STRATA_INK_FAST_KERNELS", "1", 1);
+#endif
     }
+
+    // `--kv auto` is decided by each backend (strata/core/ink_kv_rule.hpp): CUDA FP8, HIP the 0.2.23 rule (FP16; FP8 from 16 slots on a card of 36 GiB or less), Metal FP16, SYCL see its backend;
+    // each prints the [kv] start-up line. (This function used to set FP8 here at 16 slots for every backend, which also made a Mac and an Intel card take FP8 by the back door.)
 
     // The picture reader (ink_vision_policy.h): --vision-reader wins over STRATA_INK_VISION_READER; both default to "auto" (the 24 GB rule).
     if (!vision_reader_given) {
@@ -1258,6 +1363,11 @@ int main(int argc, char** argv) {
         if (mode_serve) proto("ERR init: %s", err.c_str());
         else fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
+    }
+
+    if (const char* fk = std::getenv("STRATA_INK_FAST_KERNELS");
+        fk && (fk[0] == '1' || fk[0] == 't' || fk[0] == 'T' || fk[0] == 'y' || fk[0] == 'Y') && !backend->fast_kernel_set_active()) {
+        fprintf(stderr, "[inkling] --fast-kernels: no fast kernel set for this GPU\n");
     }
 
     if (const char* ts = std::getenv("STRATA_INK_TAIL_SKIP"); ts && ts[0] && std::string(ts) != "off" && std::string(ts) != "0") {

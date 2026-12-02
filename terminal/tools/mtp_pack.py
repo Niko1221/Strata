@@ -38,7 +38,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _paths import gguf_lib  # noqa: E402
-gguf = gguf_lib()  # noqa: E402  (tools/strata_gguf.py; STRATA_GGUF_PY selects llama.cpp's gguf-py instead)
+gguf = gguf_lib()  # noqa: E402  (tools/strata_gguf.py)
 
 EXPERT_TENSORS = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
 
