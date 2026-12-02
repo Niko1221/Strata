@@ -146,6 +146,9 @@ public:
         const char* e = std::getenv("STRATA_INK_ELASTIC_EXPERTS");
         return !(e && e[0] == '0');
     }
+    // One slot only. With several slots a visit's K/V is one block [slot][position] of a fixed size per slot, which cannot grow one slot at a time inside one
+    // address range, so no chunk could ever go to the K/V: the experts are placed as before (one allocation, nothing elastic), and the log says so once.
+    static bool slots_allowed(int slots) noexcept { return slots == 1; }
 
     static uint64_t env_min_expert_bytes() noexcept {
         if (const char* e = std::getenv("STRATA_INK_ELASTIC_MIN_EXP_MIB")) {
