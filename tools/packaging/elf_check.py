@@ -69,6 +69,35 @@ def problems(path: Path) -> list[str]:
     return [f"{Path(path).name}: RUNPATH names {p!r}: it must be $ORIGIN only (build with CMAKE_BUILD_WITH_INSTALL_RPATH=ON and CMAKE_INSTALL_RPATH=$ORIGIN)" for p in bad_entries(data)]
 
 
+MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+
+def archive_problems(archive: Path, entrypoint: str = "") -> list[str]:
+    """For a Linux / macOS engine package archive (.tar.gz / .tar.xz / .tar): the program must be executable in the tar header, or a PC that unpacks it gets "Permission denied" (a package
+    copied through a Windows folder loses the bits).  Checked: the entrypoint, and every top-level ELF / Mach-O file that is not a library (strata-vision, strata-split-*, ...)."""
+    import tarfile
+    out: list[str] = []
+    try:
+        with tarfile.open(archive, "r:*") as t:
+            seen = False
+            for m in t:
+                if not m.isfile():
+                    continue
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                fh = t.extractfile(m)
+                head = fh.read(4) if fh else b""
+                is_program = "/" not in name and (head == b"\x7fELF" or head in MACHO_MAGICS) and ".so" not in name and not name.endswith(".dylib")
+                if name == entrypoint:
+                    seen = True
+                if (name == entrypoint or is_program) and not m.mode & 0o111:
+                    out.append(f"{name}: mode {oct(m.mode)} in the archive, it must be executable (0o755)")
+            if entrypoint and not seen:
+                out.append(f"{entrypoint}: not in the archive")
+    except (tarfile.TarError, OSError) as exc:
+        out.append(f"{archive}: cannot be read as a tar archive ({exc})")
+    return out
+
+
 def main(argv=None) -> int:
     paths = [Path(a) for a in (sys.argv[1:] if argv is None else argv)]
     if not paths:
