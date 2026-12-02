@@ -51,7 +51,18 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_CUDA_PEER_PINNED` | number | NVIDIA and AMD | - |
 | `STRATA_DBG_GDN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_DENSE_F32` | number | NVIDIA | [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-12-p40-sm61-kernels/README.md) |
+| `STRATA_DENSE_I8` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_CHECK` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_CLIP` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_F32O` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_MIN_N` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_QV2` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT64` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT_BLOCK` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_SKIP_K` | number | NVIDIA and AMD | - |
 | `STRATA_DENSE_I8_TC` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_UPMIX` | on / off | NVIDIA and AMD | - |
 | `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
 | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_DETERMINISTIC` | on / off | NVIDIA and AMD | [DETERMINISTIC.md](DETERMINISTIC.md) |
