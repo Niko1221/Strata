@@ -881,8 +881,14 @@ draft 14.6 -> 12.8 ms), a calibrated `gfx1150` millisecond draft-window and 2nd-
 (`STRATA_INK_HALO_DF2_POLICY=1`, `STRATA_INK_HALO_DF2_TREE=1`, keeping `pass0_survive >= 8` for DFlash 2),
 and FP16 WMMA 16x16x16 GQA + 5-token split-KV tree attention (`STRATA_INK_HALO_GQA_TREE_WMMA=1`), lifting
 DFlash 2 decode over the earlier scalar GQA tree kernel from 25.2 / 29.4 / 21.7 / 17.1 to
-27.8 / 30.9 / 23.3 / 21.5 tok/s (+10% at 1K, +5% at 4K, +7% at 16K, +26% at 32K) while keeping
-16/16 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD (0.003908, 94.82% top-1).
+27.8 / 32.1 / 23.3 / 21.5 tok/s (with per-slot online confidence calibration `cal_gamma` active by default)
+while keeping 64/64 exact greedy token parity on `details-4096.ids` and unchanged `ref600.bin` mean KLD
+(0.003908, 94.82% top-1). Enabling opt-in Zero-Draft Root-PLD (`STRATA_INK_HALO_ROOT_PLD=1`, 5-gram exact
+match skipping the 13 ms draft pass with exponential miss backoff) reaches 29.9 / 46.4 / 41.9 / 30.9 tok/s
+at 1K / 4K / 16K / 32K on repeating `--bench` prompts (64/64 greedy parity on `details-4096.ids`), and stays
+off by default so non-repeating outputs (such as `Inkling-2-Mini-SQ-10.strata`, which measured 438 / 12.4 / 12.8
+tok/s at 4K — slower than 11 GB `IQ3_S.gguf` despite being 9.8 GB because `S_K` uses FP16 `fdot2` dequant)
+never pay false-positive Root-PLD misses.
 
 On real-document prompts (`details-4096.ids` and `details-16384.ids`), GPU-only `STRATA_INK_STRIXHALO=1`
 reached 505.1 tok/s (8.11 s) at 4,096 and 456.3 tok/s (35.90 s) at 16,384, with `ref600.bin` mean KLD
