@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight, hy4_flash
+from strata_control import gguf_preflight, hy4_flash, hy4_gguf
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -644,11 +644,7 @@ def hy4_gguf_runs_here() -> bool:
     """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
     family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
     computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
-    from strata_control import engine_component as ec
-    try:
-        return ec.detect_backend()[0] == "cuda"
-    except Exception:                                    # noqa: BLE001 - a probe that fails means "not known to be NVIDIA"
-        return False
+    return hy4_gguf.runs_here()
 
 
 ISSUE_WORDS = {
