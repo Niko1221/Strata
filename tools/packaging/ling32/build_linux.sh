@@ -73,8 +73,7 @@ cp "$repo/tools/packaging/ling32/NOTICE-ling32.txt" "$stage/licenses/NOTICE-ling
 search_args=""; for d in $libsearch; do search_args="$search_args --search $d"; done          # LIBSEARCH (space separated) names more folders than the toolkit default
 # shellcheck disable=SC2086
 "$py" "$repo/tools/packaging/collect_libs.py" --binary "$exe" $search_args --out "$stage"
-"$py" "$repo/tools/packaging/ling32/lib_notices.py" add "$stage" --backend "$backend"     # the licence texts of the libraries just bundled (verify_pkg.py fails without them)
-if [ "$backend" = cuda ] && [ -f "${CUDA_HOME:-/usr/local/cuda}/EULA.txt" ]; then cp "${CUDA_HOME:-/usr/local/cuda}/EULA.txt" "$stage/licenses/NVIDIA-CUDA-EULA.txt"; fi
+# (the licence texts of the bundled libraries are added by package_engine.py: tools/packaging/lib_notices.py; verify_pkg.py checks them)
 # the program must name itself before anything is packaged (the engine installer probes this): "strata-ling32 <version>"
 first=$(env LD_LIBRARY_PATH="$stage" "$stage/strata-ling32" --version 2>/dev/null | head -n 1)
 case "$first" in

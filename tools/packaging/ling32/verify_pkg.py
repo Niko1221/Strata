@@ -7,7 +7,7 @@ What it checks (exit 0 when all pass, 1 with the reasons):
   1. the manifest and every file's size and sha256 (package_engine.py --verify) and that no import is missing (binary_deps);
   2. the manifest is the Ling engine: id and name `strata-ling32`, shape `ling32`, entrypoint `strata-ling32[.exe]`, a backend, at least one arch;
   3. the program holds no ggml symbol or string (the engine is Strata's own code: no llama.cpp / ggml in a Ling package);
-  4. the licence notice is in the package (licenses/NOTICE-ling32.txt) and names the MIT sidecar; every bundled shared library has its own notice in licenses/ (lib_notices.py: ROCm, LLVM, the
+  4. the licence notice is in the package (licenses/NOTICE-ling32.txt) and names the MIT sidecar; every bundled shared library has its own notice in licenses/ (tools/packaging/lib_notices.py: ROCm, LLVM, the
      ROCm system libraries, NVIDIA CUDA runtime, Visual C++ runtime ...), and a library with no rule is a failure;
   5. unless --no-run: `strata-ling32 --version` (the libraries beside it on the loader path) prints `strata-ling32 <version>`; with --fixture MODEL: `--info MODEL --kv` prints the
      facts serve reads (`arch=ling32`, `mtp=1`) - run it on a machine of the package's platform and backend (a CUDA package needs the driver's libcuda to start).

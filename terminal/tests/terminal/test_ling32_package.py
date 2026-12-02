@@ -96,31 +96,29 @@ class Package(unittest.TestCase):
             bad = self.build(td, binary=b"#!/bin/sh\necho 'strata 0.1.70'\n")
             self.assertTrue(any("not 'strata-ling32 <version>'" in p for p in verify_pkg.check(bad, run=True)))
 
-    def test_a_bundled_library_without_its_notice_is_refused(self):
-        import lib_notices
+    def test_the_packager_adds_the_notices_of_the_bundled_libraries_and_verify_pkg_checks_them(self):
+        """The generic rule (tools/packaging/lib_notices.py, called by package_engine.py): the ROCm / LLVM libraries bring their notices into the package, and verify_pkg.py checks them."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             src = stage(Path(td) / "stage")
             for name in ("libamdhip64.so.7", "libamd_comgr.so.3", "libLLVM.so.23.0git", "libhsa-runtime64.so.1", "librocm_sysdeps_z.so.1"):
                 (src / name).write_bytes(b"lib" * 40)
-            # the staging folder itself is what lib_notices looks at: the same rule on a package folder
-            problems = lib_notices.missing(src, EXE)
-            self.assertEqual(len(problems), 5, problems)
-            self.assertTrue(all("licenses/rocm-" in p for p in problems), problems)
-            lib_notices.add(src, "hip")                                                        # the build script's step
-            self.assertEqual(lib_notices.missing(src, EXE), [])
-            (src / "libmystery.so.1").write_bytes(b"x" * 20)
-            self.assertEqual(len(lib_notices.missing(src, EXE)), 1)                              # a library no rule knows is a failure too
-            self.assertIn("no licence notice is defined", lib_notices.missing(src, EXE)[0])
+            (Path(td) / "out").mkdir()
+            folder = package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
+            names = {f["path"] for f in json.loads((folder / "engine-component.json").read_text())["files"]}
+            for n in ("rocm-hip.txt", "rocm-comgr-llvm.txt", "rocm-rocr.txt", "rocm-sysdeps.txt", "strata-static-components.txt", "NOTICE-ling32.txt"):
+                self.assertIn(f"licenses/{n}", names)
+            self.assertEqual(verify_pkg.check(folder, run=False), [])
+            (folder / "licenses" / "rocm-hip.txt").unlink()                                 # a package that lost a notice fails verify_pkg
+            self.assertTrue(any("rocm-hip.txt" in p for p in verify_pkg.check(folder, run=False)))
 
-    def test_the_notice_files_are_the_real_texts(self):
-        n = PACK / "notices"
-        comgr = (n / "rocm-comgr-llvm.txt").read_text(encoding="utf-8")
-        self.assertIn("Apache License", comgr)
-        self.assertIn("LLVM Exceptions", comgr)
-        self.assertIn("MIT License", (n / "rocm-hip.txt").read_text(encoding="utf-8"))
-        self.assertIn("University of Illinois/NCSA", (n / "rocm-rocr.txt").read_text(encoding="utf-8"))
-        for name in set(sum((list(v) for v in __import__("lib_notices").BACKEND_NOTICES.values()), [])):
-            self.assertTrue((n / name).is_file(), name)
+    def test_a_library_no_rule_knows_stops_the_packaging(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = stage(Path(td) / "stage")
+            (src / "libmystery.so.1").write_bytes(b"x" * 20)
+            (Path(td) / "out").mkdir()
+            with self.assertRaises(SystemExit) as caught:
+                package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
+            self.assertIn("libmystery.so.1", str(caught.exception))
 
     def test_the_scripts_exist_and_name_the_ling_shape(self):
         sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
