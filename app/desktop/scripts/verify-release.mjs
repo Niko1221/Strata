@@ -73,7 +73,7 @@ if(!patch || patch.beforeSha256!==HARNESS_BUDGET_PATCH.beforeSha256 || patch.aft
 if(missingHarnessImports(harness).length)throw new Error('Missing Harness runtime dependencies');
 if(process.platform==='win32') {
  const search=join(harness,'rustxng'),searchSource=json(join(search,'SOURCE.json'));
- if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!=='a8ba33d8c9ceed91236f3abf029254d0f84995bb' || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
+ if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!=='86d190c3d956c2b5ab81e5633f5ef0bb1716af40' || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
  for(const name of ['LICENSE','NOTICE','corresponding-source.tar.gz'])if(!searchSource.files?.[name] || sha256(join(search,name))!==searchSource.files[name].sha256)throw new Error('RustXNG source or attribution changed: '+name);
  const node=join(resources,'node/node.exe');
  if(sha256(join(resources,'node/LICENSE'))!=='ed34dd8e3f0a78dbaf00d0444ce8e285b015b765379c2e17880455f70370f8e9')throw new Error('Stage the official Node 24.22.3 licence');
