@@ -40,11 +40,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::string error;
         const long long cache = env_int("FNX_PLE_CACHE_ROWS", 1048576);
         if (cache < 0) throw std::runtime_error("FNX_PLE_CACHE_ROWS must be nonnegative");
-        if (!reader->open(m_.g.shard_path(table.shard),table.offset,(uint64_t)table.ne[1],128,
-                          (uint64_t)cache,error,true,(uint32_t)table.row_bytes()))
-            throw std::runtime_error("PLE direct reader: "+error);
+        const uint64_t rows = table.ne[1];
+        const uint64_t cache_rows = std::min(rows, (uint64_t) cache);
+        if (!reader->open(m_.g.shard_path(table.shard), table.offset, rows, 128,
+                          cache_rows, error, true, (uint32_t) table.row_bytes()))
+            throw std::runtime_error("PLE direct reader: " + error);
         ple_reader_ = std::move(reader);
-        std::fprintf(stderr,"fnx: PLE direct reader: 128 reads in flight, %lld cached raw rows\n",cache);
+        std::fprintf(stderr, "fnx: PLE direct reader: 128 reads in flight, up to %llu cached raw rows\n",
+                     (unsigned long long) cache_rows);
     }
 #endif
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a

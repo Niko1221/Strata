@@ -93,3 +93,18 @@ with two big cards, and contexts over 128K have not been run. The copy-engine ri
 
 `-DSTRATA_BUILD_SPLIT=ON [-DSTRATA_SPLIT_CARDS="2;3"] [-DSTRATA_SPLIT_ARCH=86]` builds
 `strata-split-N` per card count; `tools/packaging/build_split_cuda.sh` does that with the release engine's toolchain rules and checks the result (`tools/packaging/build_split_hip.sh` for AMD).
+
+### Optional memory settings for two Linux SM75 cards
+
+Configure with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_ARCH=75 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_SM75_MEMORY=ON`.
+Start the split engine explicitly with `--split-engine on`. The following switches apply to a plain model load.
+
+* `FNX_STATIC_EXPERTS=1 FNX_ARENA=0` keeps each hot routed expert in VRAM and stores only the cold experts in pinned host memory.
+  `FNX_EXPERT_RAM_GIB` controls the placement target for the cold weights across the model. Reducing it uses more VRAM.
+  The loader still needs working RAM for the current tensors and the rest of the runtime. Insufficient pinned RAM or VRAM causes loading to fail.
+* `FNX_PLE_DIRECT=1` reads PLE rows from their GGUF shard as needed. `FNX_PLE_CACHE_ROWS` sets the row cache limit
+  (default 1,048,576). A value of zero disables row caching and trades memory for repeated file reads.
+* With fixed experts, `FNX_PF_DECODE_CACHE=1` lets single-lane decode use idle prompt staging buffers as additional
+  expert slots after 4,096 positions. `FNX_PF_DECODE_CACHE_KV=1` also lends unused KV pages. The engine keeps
+  `FNX_PF_DECODE_CACHE_KV_KEEP_PAGES` pages free (default `8192 / KVP_POS + 2`). It returns borrowed storage before a new prompt,
+  a new lane, or a KV allocation that needs those pages. Every evicted expert has a cold host copy.

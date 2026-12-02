@@ -1795,7 +1795,14 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+#if FNX_SM75_MEMORY
+// Fixed expert placement is plain-load only. Its 24 bytes of device cache
+// bookkeeping belong to the live model and have no fields in the holder image.
+constexpr size_t card_bytes = 920;
+#else
+constexpr size_t card_bytes = 896;
+#endif
+static_assert(sizeof(CardW) == card_bytes, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>
