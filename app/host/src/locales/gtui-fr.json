@@ -92,5 +92,10 @@
  "lg13": "La couche d’ébauche devine plusieurs mots à l’avance pour répondre plus vite. C’est un fichier de 1 Go.",
  "lg14": "Réflexion par défaut",
  "lg15": "Ling-3.2-Air ne réfléchit que si une requête le demande (le menu Réflexion d’une conversation le fait). Activé, chaque requête qui ne dit rien réfléchit d’abord : plus lent, meilleur sur les questions difficiles.",
- "lg16": "La couche d’ébauche MTP devine plusieurs mots à l’avance, ce qui accélère les réponses. C’est un fichier de 1 Go (Ling-3.2-Air-MTP.strata) que l’installation télécharge à côté du modèle ; une carte de 12 Go ou moins démarre sans, sauf si vous l’activez."
+ "lg16": "Auto : le moteur ne charge la couche d’ébauche MTP que là où elle accélère les réponses sur cette carte (il mesure la liaison au démarrage). Activé la force, Désactivé ne la charge jamais. Le fichier fait 1 Go.",
+ "lg17": "Auto : la couche d’ébauche n’est utilisée que là où elle accélère les réponses sur cette carte ; le moteur le mesure au démarrage. Le fichier fait 1 Go.",
+ "lg18": "Couche d’ébauche : activée.",
+ "lg19": "Couche d’ébauche : désactivée. La liaison de cette carte débite {0} Go/s, ce qui est trop peu pour un gain.",
+ "lg20": "Couche d’ébauche : désactivée.",
+ "lg21": "Auto (activée quand elle sert)"
 }

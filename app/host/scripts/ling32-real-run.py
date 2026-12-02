@@ -300,7 +300,11 @@ try:
         m = (metrics().get("engine") or {}).get("ling32") or {}
         print("STATS", json.dumps({k: m.get(k) for k in ("tier", "experts", "spec", "mtp", "images", "vision")}), json.dumps(m.get("last_request")), flush=True)
         check("stats: tier, experts, MTP block, last request", "tier" in m and "mtp" in m and "last_request" in m, list(m))
-        check("stats: MTP on (spec=mtp)", (m.get("mtp") or {}).get("on") is True and m.get("spec") == "mtp", json.dumps(m.get("mtp")))
+        mtp_stat = m.get("mtp") or {}
+        forced = os.environ.get("LING32_MTP") == "on"
+        print("MTP-STATE", json.dumps({"spec": m.get("spec"), "mtp": mtp_stat, "h2d_gbps": m.get("h2d_gbps"), "line": mtp_stat.get("line")}), flush=True)
+        # forced (LING32_MTP=on): the engine must run the sidecar; auto (nothing said): the engine decides (it loads it where the link has room), the stat must only agree with itself
+        check("stats: MTP state is what the engine says (forced on: spec=mtp)", (mtp_stat.get("on") is True and m.get("spec") == "mtp") if forced else (mtp_stat.get("on") is (m.get("spec") == "mtp")), json.dumps(mtp_stat))
         if os.environ.get("LING32_BENCH") == "1":                  # decode speed of the host's instance: a warm-up and five greedy requests of 256 tokens
             import importlib.util
             spec = importlib.util.spec_from_file_location("ling32_bench_common", WT / "app" / "host" / "scripts" / "ling32-bench-common.py")

@@ -180,11 +180,13 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
             setKv(installed.kv ?? 'int8');
             setLowRam(installed.lowRamMode ?? 'auto');
             setDrafting(installed.drafting ?? 'auto');
+            setLingMtp(installed.lingMtp ?? 'auto');
             // A model never tuned has no saved choice: keep the page's own (Leave room for my work) rather than flipping to Full performance.
             if (installed.resourceProfile && !loadedSelected?.resourceProfile)
                 setResourceProfile(installed.resourceProfile);
         }
         else {
+            setLingMtp('auto');
             setDrafting('auto');    // a model that is not installed has no saved choice: Auto (the page never carries the last model's Drafting over to another one)
             setVision(shownVision(visionPicks.current.get(selectedSize.id), undefined));
             if (!contextPicked)    // a context the person picked stays; otherwise 128K
@@ -217,7 +219,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     async function load() { if (!selectedSize)
         return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed?.ready && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam) && !(isLingSelected && lingMtp === 'on' && installed.draftLayer === false)) {
-        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : isLingSelected && lingMtp !== 'auto' ? { values: { mtp: lingMtp === 'on' } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
+        const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : isLingSelected && lingMtp !== (installed?.lingMtp ?? 'auto') ? { values: { ling_mtp: lingMtp } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
         setJobId(result.id);
     }
     else {
@@ -254,7 +256,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
         return; presetPending.current = true; setFamily(f.family); setSize(f.sizes.find(s => s.model === v.model && (s.sourceFamily === v.family || f.family === v.family))?.id ?? ''); setContext(v.context ?? 32768); setVision(v.vision ?? 'no'); setKv(v.kv ?? 'int8'); setLowRam(v.low_ram ?? 'auto'); }}/> : null}<Btn icon="models" size="sm" variant="ghost" onClick={() => setManage(true)}>{tr("Manage models")}</Btn></span></div>
       <div className="native-version"><VersionPicker pick={native?.catalog?.recommendation} versions={selectedFamily?.sizes ?? []} details={expert} selectedId={selectedSize.id} hardware={labelHardware} cache={{ context, kv, drafter: fitDrafter }} downloaded={readyIds} onSelect={id => { const f = families.find(f => f.sizes.some(s => s.id === id)); if (f) { setFamily(f.family); setSize(id); setError(''); setLoadedError(''); } }} onOwnGguf={() => (onImport ?? onOtherModels)()}/></div>
       {tr(fitState === 'ssd' ? <p className="small muted native-spill-note"><Icon name="disk" size={16}/>{tr("may run slower")}</p> : null)}
-      {tr(ling ? <LingPlan ling={ling} mtp={lingMtp} onMtp={setLingMtp} installedMtp={installed?.draftLayer} disabled={!!active}/> : null)}
+      {tr(ling ? <LingPlan ling={ling} mtp={lingMtp} onMtp={setLingMtp} installedMtp={installed?.draftLayer} live={loadedSelected?.metrics?.engine?.ling32} disabled={!!active}/> : null)}
       {tr(isGgufSelected && selectedSize?.hy4?.fit?.level === 'tight' ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This build wants about {0} GB of RAM and this PC has {1} GB: the experts that do not fit are read from the SSD, which is much slower.", [selectedSize.hy4.ram_need_gb, Math.round(pcRam ?? 0)])}{tr(selectedSize.hy4.fit.suggest ? <> {tr("The less-RAM build needs about {0} GB.", [selectedFamily?.sizes.find(s => s.model === selectedSize.hy4!.fit!.suggest)?.ram_needed_gb])}</> : null)}</p> : null)}
       <div className="native-choice__row">
        <div className="native-choice__col"><span className="native-choice__label">{tr("Conversation context")}</span><Select ariaLabel={tr("Conversation context")} value={String(context)} options={contextChoices(contextList, context).map(n => ({ value: String(n), label: n % 1024 === 0 ? `${n / 1024}K` : `${n.toLocaleString()} tokens` }))} onChange={n => { setContextPicked(true); setContext(Number(n)); }}/></div>
@@ -371,12 +373,15 @@ export function NativeProgress({ job, label }: {
 }
 /** Ling-3.2-Air on this PC (terminal/strata_control/ling32_fit.py through the catalog): the memory tier in words, where the experts go, what is different about this make of card, and the draft layer (MTP).
  *  Written here, never the planner's own sentences: they carry the Terminal's measured speed figures, which the app does not print. */
-function LingPlan({ ling, mtp, onMtp, installedMtp, disabled }: { ling: NonNullable<CatalogVersion['ling32']>; mtp: string; onMtp: (v: string) => void; installedMtp?: boolean; disabled: boolean }) {
+function LingPlan({ ling, mtp, onMtp, installedMtp, live, disabled }: { ling: NonNullable<CatalogVersion['ling32']>; mtp: string; onMtp: (v: string) => void; installedMtp?: boolean; live?: { spec?: string | null; mtp?: { on?: boolean } | null; h2d_gbps?: number | null } | null; disabled: boolean }) {
     const tier = ling.tier, p = ling.placement;
     const notes = ling.notes ?? [];
     const has = (code: string) => notes.find(n => n.code === code);
     const mac = has('mac_memory'), old = has('old_nvidia'), amd = has('amd_compiled') ?? has('amd_unsupported');
-    const mtpWords: Record<string, string> = { auto: 'Auto (recommended)', on: 'On', off: 'Off' };
+    const mtpWords: Record<string, string> = { auto: 'Auto (on when it pays)', on: 'On', off: 'Off' };
+    // what the engine really does (the INFO line of its start): the setting alone says nothing, a card whose link has no room for the draft layer starts without it
+    const link = typeof live?.h2d_gbps === 'number' && live.h2d_gbps > 0 ? live.h2d_gbps : null;
+    const state = !live || live.spec == null ? null : live.spec === 'mtp' || live.mtp?.on === true ? 'on' : 'off';
     return <div className="native-ling-plan">
         {ling.mac ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr("On a Mac the whole model stays in memory (about 84 GB), with no memory tiers.")}</p>
             : !ling.feasible ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("Ling-3.2-Air cannot run with this much memory. Strata will try it; more RAM or video memory helps.")}</p>
@@ -387,6 +392,6 @@ function LingPlan({ ling, mtp, onMtp, installedMtp, disabled }: { ling: NonNulla
         {old ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr("This NVIDIA card has no tensor cores for this engine, so Ling-3.2-Air runs on plain kernels, slower than on an RTX 20 series or newer.")}</p> : null}
         {has('no_card') ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("No graphics card was found. Ling-3.2-Air needs one.")}</p> : null}
         {ling.engine_exists !== false && !ling.mac ? <div className="native-choice__row"><div className="native-choice__col"><span className="native-choice__label">{tr("Draft layer (MTP)")}</span><Select ariaLabel={tr("Draft layer (MTP)")} value={mtp} disabled={disabled} options={['auto', 'on', 'off'].map(v => ({ value: v, label: tr(mtpWords[v]) }))} onChange={v => onMtp(String(v))}/>
-            <small className="muted native-kv-hint">{tr(has('mtp_off_small_card') ? "The draft layer is off by default on a card of 12 GB or less. Turn it on to download its 1 GB file and try it." : mtp === 'on' && installedMtp === false ? "The draft layer file (1 GB) is downloaded once, then the model loads with it." : "The draft layer guesses several words ahead to answer faster. It is a 1 GB file.")}</small></div></div> : null}
+            <small className="muted native-kv-hint">{tr(has('mtp_off_small_card') ? "The draft layer is off by default on a card of 12 GB or less. Turn it on to download its 1 GB file and try it." : mtp === 'on' && installedMtp === false ? "The draft layer file (1 GB) is downloaded once, then the model loads with it." : mtp === 'auto' ? "Auto: the draft layer is used only where it speeds answers up on this card; the engine measures this when it starts. The file is 1 GB." : "The draft layer guesses several words ahead to answer faster. It is a 1 GB file.")}</small>{state ? <small className="muted native-kv-hint" role="status">{tr(state === 'on' ? "Draft layer: on." : link ? "Draft layer: off. This card’s link moves {0} GB/s, which is too little for a gain." : "Draft layer: off.", link ? [link.toFixed(0)] : undefined)}</small> : null}</div></div> : null}
     </div>;
 }

@@ -92,5 +92,10 @@
  "lg13": "The draft layer guesses several words ahead to answer faster. It is a 1 GB file.",
  "lg14": "Thinking by default",
  "lg15": "Ling-3.2-Air thinks only when a request asks for it (the Thinking menu of a chat does). On makes every request that says nothing think first: slower, better on hard questions.",
- "lg16": "The MTP draft layer guesses several words ahead, which makes answers faster. It is a 1 GB file (Ling-3.2-Air-MTP.strata) that setup downloads beside the model; a card of 12 GB or less starts without it unless you turn it on."
+ "lg16": "Auto: the engine loads the MTP draft layer only where it speeds answers up on this card (it measures the link when it starts). On forces it, Off never loads it. The file is 1 GB.",
+ "lg17": "Auto: the draft layer is used only where it speeds answers up on this card; the engine measures this when it starts. The file is 1 GB.",
+ "lg18": "Draft layer: on.",
+ "lg19": "Draft layer: off. This card’s link moves {0} GB/s, which is too little for a gain.",
+ "lg20": "Draft layer: off.",
+ "lg21": "Auto (on when it pays)"
 }
