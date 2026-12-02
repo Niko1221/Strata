@@ -7,6 +7,10 @@
 //     dot_sk_q8_1_row (sequential group order) stays below 2e-5 of sum|w x|, like ling32_kernel_test.
 //   * moe_act: float output against the CPU swiglu / S_xd / FWHT-128 (exp is the device's: a relative tolerance), the Q8 output = CPU quantiser of the kernel's own float output, bit for bit.
 //   * null slab entries write nothing; moe_tc_* (grouped by expert) equal moe_gu / moe_dn with float activations bit for bit; ALF-LB routing, swiglu, gemv2_swiglu_s8, moe_combine(_norm).
+#if defined(_WIN32)
+#include <stdlib.h>
+#define setenv(k, v, o) _putenv_s((k), (v))   // MSVC runtime: no setenv
+#endif
 #include "ling32_kernels.hpp"
 
 #include "strata/ling32/ling32_sk.hpp"
