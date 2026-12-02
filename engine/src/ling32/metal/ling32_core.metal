@@ -579,7 +579,9 @@ kernel void mla_prep_q(device float* q [[buffer(0)]], device const float2* rope_
 }
 // q_abs[t][h][k] = sum_d q_nope[t][h][d] * wk_b[h][d][k].  grid (N*H, kvl/128), 128 threads
 kernel void mla_qabs(device const float* q [[buffer(0)]], device const ushort* wk [[buffer(1)]], device float* qabs [[buffer(2)]],
+                     device const int* d_pos0 [[buffer(3)]], constant int& absmin [[buffer(4)]], constant int& Nq [[buffer(5)]],
                      uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;   // the expanded-form prefill attention handles this chunk (it needs no absorbed queries)
     const int th = int(gid.x), h = th % L32_H;
     threadgroup float qs[L32_NOPE];
     for (int d = int(tid); d < L32_NOPE; d += 128) qs[d] = q[(ulong)th * (L32_NOPE + L32_ROPE) + d];

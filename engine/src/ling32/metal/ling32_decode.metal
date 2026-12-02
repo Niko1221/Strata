@@ -106,7 +106,9 @@ kernel void mla_attn_part2(device const float* qabs [[buffer(0)]], device const 
 
 // out[t][h][v] = (sum_k ctx[t][h][k] * wv_b[h][v][k]) * sigmoid(gate_logit[t][h]); the 128 rows of a head over 4 threadgroups.  grid (N, H, 4), 128 threads
 kernel void mla_out2(device const float* ctx [[buffer(0)]], device const ushort* wv [[buffer(1)]], device const float* gate [[buffer(2)]], device float* out [[buffer(3)]],
+                     device const int* d_pos0 [[buffer(4)]], constant int& absmin [[buffer(5)]], constant int& Nq [[buffer(6)]],
                      uint3 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;   // the expanded-form attention wrote av itself
     const int t = int(gid.x), h = int(gid.y), th = t * L32_H + h, z = int(gid.z);
     threadgroup float cs[L32_KVL];
     for (int k = int(tid); k < L32_KVL; k += 128) cs[k] = ctx[(ulong)th * L32_KVL + k];
