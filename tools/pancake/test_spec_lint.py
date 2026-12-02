@@ -180,7 +180,8 @@ def test_the_real_register_and_sources_are_found():
     """The v0.2.23 layout: the register loads, git lists the sources, and a setting only the server reads is known."""
     assert len(S.register_names()) > 100
     srcs = S.git_ls()
-    assert any(p.endswith("serve/server.py") for p in srcs) and any("/engine/src/" in p for p in srcs)
+    posix = [Path(p).as_posix() for p in srcs]   # git_ls gives OS paths: backslashes on Windows
+    assert any(p.endswith("serve/server.py") for p in posix) and any("/engine/src/" in p for p in posix)
     S._TEXT_CACHE.clear()
     assert S.check_arm(Path("s.json"), "a", "STRATA_AGENT_COUNTERS", "env", srcs, True)
     assert S.check_arm(Path("s.json"), "a", "STRATA_LOOP_GUARD", "env", srcs, True)

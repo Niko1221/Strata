@@ -21817,6 +21817,9 @@ int main(int argc, char** argv) {
             const strata::program::MessageCut msg_cut = strata::program::message_cut(
                 ids, resume, turn_at, o.turn_token, o.prompt_cache > 0, message_checkpoint, multi_gpu, msg_ckpt_tail_env());
             const int64_t message_at = msg_cut.at;
+            if (message_at >= 0 && msg_ckpt_tail_env() > 0)   // proof line of STRATA_MSG_CKPT_TAIL (replay specs 440c); off: nothing printed
+                std::fprintf(stderr, "strata serve: message checkpoint (STRATA_MSG_CKPT_TAIL) at %lld (read from %lld, prompt %lld)\n",
+                             (long long) message_at, (long long) read_from, (long long) n);
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;

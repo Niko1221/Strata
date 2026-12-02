@@ -107,3 +107,41 @@ def test_shared_system_prompt_is_cut_for_short_prompts():
         assert convs.shared_for(70) is None and convs.shared_for(70 + RT.SHARED_ROOM) is not None
     finally:
         RT.SHARED_SYSTEM = 0
+
+
+def test_multiturn_plan_shape():
+    """The multi-turn cache plan (specs 440b / 402b): S is reused turn by turn with a transient last message, the dead family
+    repeats, the twin T leaves S's first message, and the transient message is not in the history the next turn builds on."""
+    plan = RT.plan_multiturn(gap_s=0.5)
+    S = [e for e in plan if e["conv"] == "S"]
+    assert len(S) == 10 and S[0]["target"] == 9000 and S[-1]["target"] == 19800 and all(e["target"] >= 8192 for e in S)
+    assert [e["transient"] for e in S] == [False] + [True] * 9
+    assert sum(e.get("family") == "titles" for e in plan) >= 6          # a family serve calls dead from its sixth sample
+    assert [e["twin"] for e in plan if e.get("twin")] == ["S"]
+    assert [e["i"] for e in plan] == list(range(len(plan)))
+    C = RT.Counter("/nonexistent")
+    convs = RT.Conversations(C, RT.Corpus(RT.ROOT))
+    seen = []
+    for e in plan[:9]:
+        msgs, n = convs.build(e)
+        seen.append((e, msgs))
+        convs.placeholder_reply(e)
+    s1 = [m for e, m in seen if e["conv"] == "S" and e["turn"] == 1][0]
+    s0 = [m for e, m in seen if e["conv"] == "S" and e["turn"] == 0][0]
+    assert s1[-1]["content"].startswith("<system-reminder>")            # sent with the request ...
+    assert not any(m["content"].startswith("<system-reminder>") for m in convs.msgs["S"])   # ... never kept in the history
+    assert s1[:len(s0)] == s0                                           # the turn extends the previous history
+    fam = [m for e, m in seen if e.get("family")][0]
+    assert fam[0]["role"] == "system" and "title" in fam[0]["content"]
+    tw = RT.Conversations(C, RT.Corpus(RT.ROOT))
+    t_first = next(e for e in plan if e.get("twin"))
+    s_first = next(e for e in plan if e["conv"] == "S")
+    ms, _ = tw.build(s_first)
+    mt, _ = tw.build(t_first)
+    assert ms[0] == mt[0] and mt[1]["content"].startswith(ms[1]["content"][:2000])   # same system, same first text
+
+
+def test_proof_counts():
+    log = "x\nstrata serve: divergence checkpoint at 9000 (read from 0, prompt 9600)\nstrata serve: divergence checkpoint at 1\n"
+    assert RT.proof_counts(log, ["divergence checkpoint at", "never there"]) == {"divergence checkpoint at": 2, "never there": 0}
+    assert RT.proof_counts(log, None) == {}
