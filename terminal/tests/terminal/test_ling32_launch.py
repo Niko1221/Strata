@@ -578,6 +578,36 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(shipped["sources"][0]["base"], "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")
         self.assertEqual(ling32_family.sources(env={}), [])                                      # so nothing is offered by default
 
+    def test_intel_cards_get_the_chunk_of_their_class_and_no_cuda_tuning_flags(self):
+        # L32-SYCL: the 20 to 44 GiB class (the 32 GB B70) 2048 like everywhere, the 8 to 16 GiB cards (A750, B580) 1024 (the CUDA rule gives them 256: pool slots), no --tc / --graph / --mla-kernel
+        self.assertEqual([ling32_fit.chunk_for(g, backend="sycl") for g in (8, 12, 15.9, 19.9, 20, 31.16, 43.9, 44, 96)], [1024, 1024, 1024, 1024, 2048, 2048, 2048, 1024, 1024])
+        self.assertEqual([ling32_fit.chunk_for(g) for g in (8, 12, 15.9)], [256, 256, 1024])               # NVIDIA and AMD are unchanged
+        self.assertEqual(ling32_fit.plan(8.0, 32.0, backend="sycl")["chunk"], 1024)
+        self.assertEqual(ling32_fit.plan(31.16, 64.0, backend="sycl")["chunk"], 2048)
+        self.assertEqual(ling32_fit.plan(8.0, 32.0)["chunk"], 256)
+        from strata_cli.launch import adopt
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td = Path(td)
+            models = td / "models"
+            models.mkdir()
+            (models / ling32_family.MODEL_FILE).write_bytes(b"x")
+            tok = td / "packs" / "ling-3.2-air-sq-96" / "tokenizer"
+            tok.mkdir(parents=True)
+            (tok / "tokenizer.json").write_text("{}")
+
+            def args_for(backend, vram):
+                cfg, problems = adopt.plan(family="ling-3.2-air", model="SQ-96", model_dir=models, data_dir=td, src=td, context=32768, kv=None, model_name="m", family_def={},
+                                           log=td / "l.log", backend=backend, vram_gb=vram, pack_name="ling-3.2-air-sq-96")
+                self.assertFalse(problems, problems)
+                return cfg["args"]
+            a = args_for("sycl", 31.16)
+            self.assertEqual(a[a.index("--chunk") + 1], "2048")
+            for flag in ("--tc", "--tc-moe", "--graph", "--mla-kernel"):
+                self.assertNotIn(flag, a)
+            self.assertEqual(args_for("sycl", 8.0)[args_for("sycl", 8.0).index("--chunk") + 1], "1024")
+            self.assertIn("--tc", args_for("cuda", 24.0))
+            self.assertEqual(args_for("hip", 32.0)[-1], "--graph")
+
     def test_the_intel_switch_turns_the_no_engine_warning_into_the_normal_flow(self):
         def intel_notes():
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=16.0, ram_gb=64.0, vendor="intel"))

@@ -27,6 +27,11 @@ REPLY = "Hello there." + ROLE_END
 MTP_ENV = {"LING32_MOCK_CAPS": "mtp=1", "LING32_MOCK_MTP": "accept=0.87 tok_per_verify=1.9 k=2 drafts=30/40"}
 
 
+def ling32_family_cap(args, backend, engine_vision):
+    from strata_control import ling32_family
+    return ling32_family.with_pixel_cap(args, backend, engine_vision=engine_vision)
+
+
 def sidecar(td: Path) -> Path:
     p = td / "Ling-3.2-Air-MTP.strata"
     p.write_bytes(b"STRATA\x00\x01" + b"\x00" * 64)
@@ -170,6 +175,10 @@ class EngineArgs(unittest.TestCase):
             self.assertEqual(a[a.index("--vision-max-pixels") + 1], "2000000")
             cfg = self.cfg(Path(td), backend="metal")                                              # pictures off: nothing to cap
             self.assertNotIn("--vision-max-pixels", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
+            self.assertEqual(ling32_family_cap(["--vision", "v"], "metal", "gpu"), ["--vision", "v"])                            # a Metal engine that says vision=gpu (its GPU encoder): no cap
+            self.assertEqual(ling32_family_cap(["--vision", "v"], "metal", "cpu")[-1], "1000000")                             # one that says vision=cpu keeps it
+            self.assertEqual(ling32_family_cap(["--vision", "v", "--vision-device", "cpu"], "metal", "gpu")[-1], "1000000")     # --vision-device cpu forces the CPU encoder whatever the engine says
+            self.assertEqual(ling32_family_cap(["--vision", "v"], "cuda", "gpu"), ["--vision", "v"])
             os.environ["LING32_MOCK_CAPS"] = ""                                                    # an engine that reads no pictures: the picture flags go, the cap never comes
             self.assertNotIn("--vision-max-pixels", args_for("metal"))
             self.assertNotIn("--vision-max-pixels", args_for("metal", ["--vision-max-pixels", "1000000"]))      # a config that already holds the cap loses it with the shard

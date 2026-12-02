@@ -95,18 +95,21 @@ VISION_PIXELS_FLAG = "--vision-max-pixels"
 CPU_ENCODER_NOTE = "Pictures are read on the processor with this engine, so a big picture is downscaled to about 1 megapixel before the model sees it (a photo of 12 megapixels would take over a minute)."
 
 
-def uses_cpu_encoder(backend, args=None, planned_device: str | None = None) -> bool:
-    """Will the engine read pictures on the processor: Metal and SYCL always (no GPU encoder yet), any `--vision-device cpu`, or the planner's device word `cpu` (a card under 24 GiB on CUDA / HIP)."""
-    if str(backend or "").lower() in CPU_ENCODER_BACKENDS or planned_device == "cpu":
-        return True
+def uses_cpu_encoder(backend, args=None, planned_device: str | None = None, engine_vision: str | None = None) -> bool:
+    """Will the engine read pictures on the processor.  A `--vision-device cpu` always (it forces the CPU encoder).  Else the engine's own word when it gives one (`vision=gpu|cpu` in its `--info --kv` line: a Metal engine with the GPU encoder
+    says gpu and loses the cap).  Else by backend and plan: Metal and SYCL until their engine says otherwise (CPU_ENCODER_BACKENDS), or the planner's device word `cpu` (a card under 24 GiB on CUDA / HIP)."""
     a = [str(x) for x in (args or [])]
-    return "--vision-device" in a and a.index("--vision-device") + 1 < len(a) and a[a.index("--vision-device") + 1] == "cpu"
+    if "--vision-device" in a and a.index("--vision-device") + 1 < len(a) and a[a.index("--vision-device") + 1] == "cpu":
+        return True
+    if engine_vision in ("gpu", "cpu"):
+        return engine_vision == "cpu"
+    return str(backend or "").lower() in CPU_ENCODER_BACKENDS or planned_device == "cpu"
 
 
-def with_pixel_cap(args, backend, planned_device: str | None = None) -> list:
+def with_pixel_cap(args, backend, planned_device: str | None = None, engine_vision: str | None = None) -> list:
     """`args` plus `--vision-max-pixels 1000000` when pictures are on (`--vision FILE`), the engine reads them on the processor and the person gave no cap of their own."""
     out = list(args)
-    if "--vision" in [str(x) for x in out] and VISION_PIXELS_FLAG not in [str(x) for x in out] and uses_cpu_encoder(backend, out, planned_device):
+    if "--vision" in [str(x) for x in out] and VISION_PIXELS_FLAG not in [str(x) for x in out] and uses_cpu_encoder(backend, out, planned_device, engine_vision):
         out += [VISION_PIXELS_FLAG, str(CPU_ENCODER_MAX_PIXELS)]
     return out
 
