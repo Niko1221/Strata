@@ -48,8 +48,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
@@ -87,8 +87,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
@@ -120,8 +120,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
@@ -136,7 +136,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8719,
+     "line": 9059,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -561,7 +561,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1445,
+     "line": 1693,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -603,7 +603,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1389,
+     "line": 1637,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -719,7 +719,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1379,
+     "line": 1627,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -817,8 +817,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "0962a447f2",
-   "last_date": "2026-12-01",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "program",
    "note": "[reviewed] \"adaptive swap copies overlap the next window\"; measured gain, engine turns it off on layer splits. [checklist-143.md:9]",
@@ -1009,6 +1009,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ALLOC_TRACE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 179,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "",
+   "note": "per-allocation callers for the Windows host-leak investigation (#6162)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_AMD_COMMUNITY_TUNING",
    "backends": [
     "cuda-hip"
@@ -1042,6 +1075,46 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/AMD_HIP.md:687), 2 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ARENA_COPY_REGISTER",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/pinned.dp.cpp",
+     "line": 379,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:423",
+    "docs/INTEL_ARC.md:484",
+    "docs/INTEL_ARC.md:533",
+    "docs/INTEL_ARC.md:550",
+    "docs/INTEL_ARC.md:567",
+    "docs/INTEL_ARC.md:779"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "",
+   "note": "the B60 arena import for device copies (prepare_for_device_copy); 0 turns it off, needed on this B70 where the 40 GiB import costs the device (#4698)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -1154,19 +1227,25 @@
     },
     {
      "file": "engine/sycl/src/core/pinned.dp.cpp",
-     "line": 460,
+     "line": 370,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/pinned.dp.cpp",
-     "line": 500,
+     "line": 475,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/pinned.dp.cpp",
-     "line": 557,
+     "line": 515,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/pinned.dp.cpp",
+     "line": 577,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1237,25 +1316,25 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 219,
+     "line": 401,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 219,
+     "line": 401,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1864,
+     "line": 2140,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1864,
+     "line": 2140,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1451,13 +1530,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6510,
+     "line": 6850,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6510,
+     "line": 6850,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1650,7 +1729,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 765,
+     "line": 801,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1663,7 +1742,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:346",
+    "docs/INTEL_ARC.md:348",
+    "docs/INTEL_ARC.md:385"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -1859,7 +1942,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3886,
+     "line": 4023,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2318,7 +2401,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11459,
+     "line": 11799,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2503,7 +2586,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3428,
+     "line": 3432,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2546,7 +2629,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4410,
+     "line": 4710,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2637,7 +2720,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4377,
+     "line": 4677,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3329,7 +3412,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 959,
+     "line": 995,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3371,7 +3454,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11628,
+     "line": 11969,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3440,13 +3523,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 405,
+     "line": 587,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14305,
+     "line": 14648,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3709,13 +3792,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11069,
+     "line": 11409,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11142,
+     "line": 11482,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3983,7 +4066,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3162,
+     "line": 3166,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4579,8 +4662,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:33=1); opt-in elsewhere; the variable overrides it",
@@ -4734,7 +4817,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 401,
+     "line": 419,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4798,7 +4881,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5409,
+     "line": 5546,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4864,7 +4947,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14162,
+     "line": 14505,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4976,7 +5059,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3973,
+     "line": 4110,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5082,7 +5165,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2976,
+     "line": 2980,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -5094,31 +5177,31 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1311,
+     "line": 1351,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4843,
+     "line": 4980,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5334,
+     "line": 5471,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5644,
+     "line": 5785,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5846,
+     "line": 5987,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5244,7 +5327,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11737,
+     "line": 12079,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5348,8 +5431,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "7e1f6a04fa",
-   "last_date": "2026-11-27",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -5387,7 +5470,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9211
+     "line": 9225
     }
    ],
    "doc_mentions": [
@@ -5619,8 +5702,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "dad6ae9ae6",
-   "last_date": "2026-11-30",
+   "last_commit": "64b02d0c3f",
+   "last_date": "2026-11-19",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/AMD_HIP.md:272), 1 more",
@@ -6477,7 +6560,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7908,
+     "line": 8248,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6970,13 +7053,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7909,
+     "line": 8249,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12917,
+     "line": 13259,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7164,8 +7247,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "a14c910fe6",
+   "last_date": "2026-11-21",
    "status": "default",
    "owner": "core",
    "note": "[reviewed] \"Keep (owner rule: bit-exact gains are kept)\"; sm_90+ only, kept off elsewhere unmeasured. [blackwell/decisions/E21.md:14]",
@@ -7286,7 +7369,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5772,
+     "line": 6112,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7444,7 +7527,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:290"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -7730,7 +7815,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1937,
+     "line": 1977,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7809,7 +7894,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14173,
+     "line": 14516,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7925,7 +8010,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3856,
+     "line": 3993,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7991,7 +8076,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14125,
+     "line": 14468,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8031,7 +8116,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2814,
+     "line": 3114,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8152,8 +8237,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "dad6ae9ae6",
-   "last_date": "2026-11-30",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -8313,8 +8398,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] \"Documented opt-in\" (#2042) with known warnings. [review-perfprs.md:40]",
@@ -9220,7 +9305,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4734,
+     "line": 5034,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9447,7 +9532,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5378,
+     "line": 5712,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9482,7 +9567,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5270,
+     "line": 5599,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9524,7 +9609,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11755,
+     "line": 12097,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9599,7 +9684,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11764,
+     "line": 12106,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9657,8 +9742,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4e94b05592",
+   "last_date": "2026-11-19",
    "status": "research",
    "owner": "dsv41",
    "note": "[auto] off unless set, not documented for users",
@@ -9744,8 +9829,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "accfd7ace3",
+   "last_date": "2026-11-23",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -12104,7 +12189,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3143,
+     "line": 3184,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -12259,7 +12344,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1513,
+     "line": 1553,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13131,7 +13216,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 418,
+     "line": 436,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13688,7 +13773,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 396,
+     "line": 414,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14181,7 +14266,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 378,
+     "line": 396,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14274,7 +14359,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3464,
+     "line": 3601,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14803,7 +14888,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 234,
+     "line": 416,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14882,31 +14967,31 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8758,
+     "line": 8764,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8960,
+     "line": 8966,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9865,
+     "line": 9871,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11967,
+     "line": 11973,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12402,
+     "line": 12408,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -14920,11 +15005,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "HIP debug switch: prints a hash of intermediate buffers for A/B identity checks; off by default.",
@@ -14939,13 +15024,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3665,
+     "line": 3671,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3665,
+     "line": 3671,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15148,8 +15233,8 @@
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "4ce01c3f08",
-   "last_date": "2026-12-01",
+   "last_commit": "51a605564a",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "inkling2/hip",
    "note": "HIP cards of 13 GB and less keep an FP16 K/V by default (lossless: FP8 K/V costs KLD 0.005-0.09 against FP16); =1 gives them the FP8 K/V (AMD-RDNA32, 11-27).",
@@ -15237,25 +15322,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3871,
+     "line": 3877,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3871,
+     "line": 3877,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7930,
+     "line": 7936,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7930,
+     "line": 7936,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15272,8 +15357,8 @@
    "first_commit": "145dc302ec",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "720ec73cac",
+   "last_date": "2026-11-22",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "diagnostic per-op HIP timing profiler in engine/src/inkling2/hip/ink_hip_backend.hip.cpp:3030",
@@ -15590,49 +15675,49 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3872,
+     "line": 3878,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3872,
+     "line": 3878,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5229,
+     "line": 5235,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5229,
+     "line": 5235,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11342,
+     "line": 11348,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11342,
+     "line": 11348,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 13078,
+     "line": 13084,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 13078,
+     "line": 13084,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15649,8 +15734,8 @@
    "first_commit": "a6adfb9d98",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "e4fdcef21e",
+   "last_date": "2026-11-26",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "diagnostic DSpark tree verify HIP profiler in engine/src/inkling2/hip/ink_hip_backend.hip.cpp:1685,4443",
@@ -15726,7 +15811,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 297,
+     "line": 315,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15745,11 +15830,11 @@
     },
     {
      "file": "engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp",
-     "line": 468
+     "line": 472
     },
     {
      "file": "engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp",
-     "line": 470
+     "line": 474
     }
    ],
    "engine_defaults": [
@@ -15887,7 +15972,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2235,
+     "line": 2535,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15907,8 +15992,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:1097), 1 more",
@@ -15937,11 +16022,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -15976,11 +16061,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16009,11 +16094,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16042,11 +16127,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "dad6ae9ae6",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16075,11 +16160,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16114,11 +16199,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16147,11 +16232,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16180,11 +16265,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16213,11 +16298,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16246,11 +16331,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16279,11 +16364,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "7c5cdce7fd",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16312,11 +16397,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "7c5cdce7fd",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16345,11 +16430,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16384,11 +16469,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16417,11 +16502,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16456,11 +16541,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16489,11 +16574,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16522,11 +16607,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16561,11 +16646,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16594,11 +16679,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16627,11 +16712,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16666,11 +16751,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16699,11 +16784,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16734,11 +16819,11 @@
    "doc_mentions": [
     "docs/hy4-flash/README.md:108"
    ],
-   "first_commit": "30f5457cc7",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16776,11 +16861,11 @@
     "docs/hy4-flash/README.md:107",
     "docs/hy4-flash/README.zh-CN.md:112"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16809,11 +16894,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16842,11 +16927,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16875,11 +16960,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16908,11 +16993,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16941,11 +17026,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -16974,11 +17059,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17007,11 +17092,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17052,11 +17137,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17085,11 +17170,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17118,11 +17203,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17151,11 +17236,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17184,11 +17269,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17217,11 +17302,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17256,11 +17341,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17289,11 +17374,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17322,11 +17407,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17355,11 +17440,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17388,11 +17473,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17429,11 +17514,11 @@
     "docs/hy4-flash/README.md:114",
     "docs/hy4-flash/README.zh-CN.md:118"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17462,11 +17547,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17495,11 +17580,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17528,11 +17613,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17561,11 +17646,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17594,11 +17679,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17627,11 +17712,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17660,11 +17745,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17693,11 +17778,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17726,11 +17811,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17759,11 +17844,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17798,11 +17883,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "2d8506118f",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17831,11 +17916,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17864,11 +17949,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17897,11 +17982,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17930,11 +18015,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17963,11 +18048,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "08e7dba242",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -17996,11 +18081,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "5021fab3fc",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18029,11 +18114,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18062,11 +18147,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18107,11 +18192,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18140,11 +18225,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18173,11 +18258,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18218,11 +18303,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18254,11 +18339,11 @@
     "docs/hy4-flash/README.md:113",
     "docs/hy4-flash/README.zh-CN.md:117"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18287,11 +18372,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18320,11 +18405,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18353,11 +18438,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18392,11 +18477,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18431,11 +18516,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18464,11 +18549,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18508,11 +18593,11 @@
     "docs/hy4-flash/README.zh-CN.md:114",
     "docs/hy4-flash/README.zh-CN.md:122"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18550,11 +18635,11 @@
     "docs/hy4-flash/README.md:109",
     "docs/hy4-flash/README.zh-CN.md:113"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "08e7dba242",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18589,11 +18674,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18625,11 +18710,11 @@
     "docs/hy4-flash/README.md:112",
     "docs/hy4-flash/README.zh-CN.md:116"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18658,11 +18743,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18694,11 +18779,11 @@
     "docs/hy4-flash/README.md:111",
     "docs/hy4-flash/README.zh-CN.md:115"
    ],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18733,11 +18818,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18766,11 +18851,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18799,11 +18884,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18832,11 +18917,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18865,11 +18950,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18904,11 +18989,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18943,11 +19028,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -18976,11 +19061,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19009,11 +19094,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19042,11 +19127,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19075,11 +19160,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "c917eb38e1",
-   "first_date": "2026-11-26",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c917eb38e1",
-   "last_date": "2026-11-26",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19108,11 +19193,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "c917eb38e1",
-   "first_date": "2026-11-26",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c917eb38e1",
-   "last_date": "2026-11-26",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19141,11 +19226,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "c917eb38e1",
-   "first_date": "2026-11-26",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c917eb38e1",
-   "last_date": "2026-11-26",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19174,11 +19259,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19207,11 +19292,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19240,11 +19325,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19273,11 +19358,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19312,11 +19397,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19345,11 +19430,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19378,11 +19463,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19411,11 +19496,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19444,11 +19529,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19477,11 +19562,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19510,11 +19595,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19543,11 +19628,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19576,11 +19661,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19609,11 +19694,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19648,11 +19733,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19681,11 +19766,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19714,11 +19799,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19747,11 +19832,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19780,11 +19865,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19813,11 +19898,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19846,11 +19931,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19879,11 +19964,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19912,11 +19997,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19945,11 +20030,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -19978,11 +20063,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -20011,11 +20096,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -20670,7 +20755,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3753,
+     "line": 3890,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -20825,7 +20910,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3652,
+     "line": 3789,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -20985,7 +21070,7 @@
    "doc_mentions": [],
    "first_commit": "d6d0e90f1c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "rollback",
@@ -21024,7 +21109,7 @@
    "doc_mentions": [],
    "first_commit": "d6d0e90f1c",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "d6d0e90f1c",
    "last_date": "2026-11-27",
    "status": "opt-in",
@@ -21057,7 +21142,7 @@
    "doc_mentions": [],
    "first_commit": "90577e65a5",
    "first_date": "2026-11-28",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "90577e65a5",
    "last_date": "2026-11-28",
    "status": "rollback",
@@ -21080,7 +21165,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1721,
+     "line": 1742,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21096,7 +21181,7 @@
    "doc_mentions": [],
    "first_commit": "e473dc980a",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "e473dc980a",
    "last_date": "2026-11-27",
    "status": "research",
@@ -21647,25 +21732,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3598,
+     "line": 3604,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3598,
+     "line": 3604,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4807,
+     "line": 4813,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4807,
+     "line": 4813,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21682,8 +21767,8 @@
    "first_commit": "b94ec1fdd1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "b94ec1fdd1",
+   "last_date": "2026-11-26",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "AMD-RDNA32 (RDNA2 / RDNA3 DFlash 2 HIP port and IQ decode): tuning / A/B switch for the HIP backend.",
@@ -21845,13 +21930,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3560,
+     "line": 3566,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 5117,
+     "line": 5123,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21868,8 +21953,8 @@
    "first_commit": "28666d64d7",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "28666d64d7",
+   "last_date": "2026-11-26",
    "status": "research",
    "owner": "inkling2/hip",
    "note": "AMD-RDNA32 (RDNA2 / RDNA3 DFlash 2 HIP port and IQ decode): tuning / A/B switch for the HIP backend.",
@@ -21884,7 +21969,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14615,
+     "line": 14621,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21917,7 +22002,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8052,
+     "line": 8058,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -21983,7 +22068,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3460,
+     "line": 3466,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22023,13 +22108,13 @@
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3873,
+     "line": 3879,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3873,
+     "line": 3879,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -22058,8 +22143,8 @@
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "45b66d971a",
+   "last_date": "2026-11-26",
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "DFlash 2 drafter tuning / format switches (weights format, slots, codebook, confidence exponent, profile, dump).",
@@ -22074,7 +22159,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3457,
+     "line": 3463,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22212,7 +22297,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14616,
+     "line": 14622,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22401,7 +22486,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:634"
+   ],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22437,11 +22524,11 @@
    "doc_mentions": [
     "docs/DETAILS.md:306"
    ],
-   "first_commit": "a7fdddffda",
-   "first_date": "2026-11-24",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "a7fdddffda",
-   "last_date": "2026-11-24",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2",
    "note": "[reviewed] #7100: N MiB of extra page-locked host RAM for a frequency-replaced cache of streamed experts (native CUDA packs with pageable RAM experts, no SSD tier); 0 / unset = off, nothing changes",
@@ -22475,8 +22562,8 @@
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "ff17a139fa",
-   "last_date": "2026-12-01",
+   "last_commit": "22f73e018a",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA: the 3-tier elastic K/V cache (VRAM, host RAM, SSD) for 64K to 1M tokens, off unless =1. A separate feature of the long-context lane, not part of the RTX 50 fast mode.",
@@ -22634,11 +22721,11 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:395"
    ],
-   "first_commit": "318ff6b8b0",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "7f7055c96d",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Opt-in fast kernel set of the card (--fast-kernels; Terminal: strata launch --fast-kernels). On a verified Radeon AI PRO R9700 it turns on the whole R9700 fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384); answers differ slightly. Never the default. Any other GPU: one line, nothing changes.",
@@ -22654,13 +22741,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 551,
+     "line": 572,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 551,
+     "line": 572,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22910,7 +22997,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1396,
+     "line": 1417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23223,7 +23310,7 @@
    "doc_mentions": [],
    "first_commit": "93e5e3932a",
    "first_date": "2026-11-28",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "93e5e3932a",
    "last_date": "2026-11-28",
    "status": "research",
@@ -23329,8 +23416,8 @@
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "ff17a139fa",
-   "last_date": "2026-12-01",
+   "last_commit": "4fca9fd414",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic K/V (STRATA_INK_ELASTIC_1M): K8V4 K/V type selection.",
@@ -23345,25 +23432,25 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 848,
+     "line": 869,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 848,
+     "line": 869,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 853,
+     "line": 874,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 853,
+     "line": 874,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23379,11 +23466,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:46"
    ],
-   "first_commit": "d5026839ff",
-   "first_date": "2026-12-01",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "d5026839ff",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "Opt-in (0.2.24, #6770; also --kv-prealloc): maps the global K/V of the whole context the card holds (at most --max-context) at start-up (CUDA, one slot, one card), so nothing grows while a request runs; the start refuses, with a message, if the mapping fails.",
@@ -23513,11 +23600,11 @@
    "doc_mentions": [
     "docs/INKLING_KV.md:50"
    ],
-   "first_commit": "d5026839ff",
-   "first_date": "2026-12-01",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "d5026839ff",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "Rollback (0.2.24, #6770): =0 takes the global K/V back to the earlier growth (new buffer, copy, free the old one: a card needs one old visit buffer extra, and it stopped 1.2 to 1.8 GB short of the planned context). Default on: with one slot on one CUDA card the K/V is an address range for max_ctx and physical memory is mapped as the context grows, no copy.",
@@ -23582,8 +23669,8 @@
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "d1d0f59c7c",
-   "last_date": "2026-12-01",
+   "last_commit": "9bdc12b26c",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-m5max",
    "note": "Metal opt-in for the Apple M5 Max (Apple10, Metal 4, 32+ GPU cores, 64+ GiB), off by default; the master switch checks the real device and refuses with one log line on any other Mac. Fast mode (lossy int8 trunk, FP8 KV, bigger chunk).",
@@ -23855,11 +23942,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "8b0a7f4cc9",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "8b0a7f4cc9",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2",
    "note": "[reviewed] #7110: N >= 64 sets the HIP dispatch guard's prompt chunk cap by hand (an R9700's 64 CUs read as 32, so it lands in the <= 36 class, 2048); unset = the guard's own number",
@@ -23946,7 +24033,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 763,
+     "line": 784,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24012,7 +24099,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 756,
+     "line": 777,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24391,7 +24478,7 @@
    "doc_mentions": [],
    "first_commit": "e473dc980a",
    "first_date": "2026-11-27",
-   "since": null,
+   "since": "v0.2.24",
    "last_commit": "e473dc980a",
    "last_date": "2026-11-27",
    "status": "rollback",
@@ -24414,7 +24501,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 768,
+     "line": 789,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24584,8 +24671,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "939410fbb5",
-   "last_date": "2026-12-01",
+   "last_commit": "0b9cdc1b27",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Master switch of the HIP R9700 kernels (gfx1201, Radeon AI PRO R9700 32 GB; any other GPU refuses cleanly). Unset: the 0.2.23 set (FP8 prompt rows, fused RelPos attention, candidate rows from 2 slots up, prefill step 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and 512 at one slot when free VRAM after start-up is short). =1 written out: the whole fast kernel set, the older name of STRATA_INK_FAST_KERNELS=1. =0: every R9700 kernel off.",
@@ -24633,7 +24720,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6583,
+     "line": 6589,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24647,11 +24734,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -24666,7 +24753,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6579,
+     "line": 6585,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24680,11 +24767,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -24732,7 +24819,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 6587,
+     "line": 6593,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24746,11 +24833,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -24790,8 +24877,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "7f7055c96d",
-   "last_date": "2026-12-01",
+   "last_commit": "23aaa0fdc1",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -24837,8 +24924,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "939410fbb5",
-   "last_date": "2026-12-01",
+   "last_commit": "23aaa0fdc1",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Prefill chunk of the R9700 kernels. Default set (as 0.2.23): 8192 for one slot, 2048 for 2 to 15, 512 for 16 and more, and at one slot 512 when the free VRAM after start-up is under the big step's extra scratch (5.7 GiB) plus 2 GiB; the engine logs the choice once. Fast kernel set: 16384 for one slot, 2048 for 2 and more. A value written out always wins, up to 16384.",
@@ -24867,11 +24954,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -24886,7 +24973,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4782,
+     "line": 4788,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24900,11 +24987,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -24933,11 +25020,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -24952,7 +25039,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4745,
+     "line": 4751,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24966,11 +25053,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -24985,7 +25072,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4749,
+     "line": 4755,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -24999,11 +25086,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25018,7 +25105,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4790,
+     "line": 4796,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25032,11 +25119,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25051,7 +25138,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4842,
+     "line": 4848,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25065,11 +25152,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25084,7 +25171,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4786,
+     "line": 4792,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25098,11 +25185,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25117,7 +25204,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 4838,
+     "line": 4844,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25131,11 +25218,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25169,8 +25256,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "1ec1a4124c",
-   "last_date": "2026-11-30",
+   "last_commit": "0b9cdc1b27",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25214,8 +25301,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "79c7bbb4a0",
-   "last_date": "2026-11-30",
+   "last_commit": "23aaa0fdc1",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25259,8 +25346,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "556bbf938b",
-   "last_date": "2026-11-30",
+   "last_commit": "ee31112947",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25374,7 +25461,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3500,
+     "line": 3506,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25391,8 +25478,8 @@
    "first_commit": "8999231052",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "939410fbb5",
-   "last_date": "2026-12-01",
+   "last_commit": "8999231052",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25407,13 +25494,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14397,
+     "line": 14403,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14403,
+     "line": 14409,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25430,8 +25517,8 @@
    "first_commit": "19ee92a519",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "82bb6a65cd",
+   "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25463,8 +25550,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "1ec1a4124c",
-   "last_date": "2026-11-30",
+   "last_commit": "23aaa0fdc1",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25479,7 +25566,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 8961,
+     "line": 8967,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -25493,11 +25580,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25559,11 +25646,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -25578,7 +25665,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 7937,
+     "line": 7943,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -25592,11 +25679,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
@@ -25611,7 +25698,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 2528,
+     "line": 2534,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -25628,8 +25715,8 @@
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": "23aaa0fdc1",
+   "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "On-GPU top-128 candidate rows of the HIP R9700 (gfx1201). Off in the default (0.2.23) set, where it cost 1.6 percent of DFlash 2 decode with identical tokens; on in the fast kernel set (--fast-kernels); =1 or =0 written out wins. The master switch also checks the real card and refuses cleanly on any other GPU.",
@@ -25658,11 +25745,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -25691,11 +25778,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25743,7 +25830,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 3870,
+     "line": 3876,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -25757,11 +25844,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
@@ -25790,11 +25877,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25823,11 +25910,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25856,11 +25943,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -25889,11 +25976,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25922,11 +26009,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25955,11 +26042,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -25988,11 +26075,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -26021,11 +26108,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "318ff6b8b0",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "Part of the R9700 fast kernel set (HIP, gfx1201): off in the default set, on with --fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1; =1 turns just this part on (it then also lets the new fast code paths run); off with STRATA_INK_R9700_EXACT=1.",
@@ -26054,11 +26141,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -26106,7 +26193,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 11377,
+     "line": 11383,
      "backend": "hip",
      "fn": "parse_env_int"
     }
@@ -26120,11 +26207,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 fast form (HIP, gfx1201): on by default once STRATA_INK_R9700=1 on a verified Radeon AI PRO R9700 32 GB, off with STRATA_INK_R9700_EXACT=1; every other GPU refuses cleanly (r9700_ == nullptr).",
@@ -26172,7 +26259,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9866,
+     "line": 9872,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -26186,11 +26273,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "63cf9f9f38",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 fast kernel set: the 128-CTA MoE w2 kernel for 1..2 rows. Off by default (the 256-CTA kernel runs); W2_128CTA=1 with W2_256CTA=0 turns it on. Not faster than the 256-CTA kernel at one user and it changes answers slightly.",
@@ -26219,11 +26306,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "15955de8c7",
-   "last_date": "2026-11-28",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 SQ-20 research or tuning knob (HIP, gfx1201): off by default, only read on a verified Radeon AI PRO R9700 32 GB with STRATA_INK_R9700=1; for A/B testing.",
@@ -26238,13 +26325,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 9867,
+     "line": 9873,
      "backend": "hip",
      "fn": "parse_env_truthy"
     },
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 12403,
+     "line": 12409,
      "backend": "hip",
      "fn": "parse_env_truthy"
     }
@@ -26258,11 +26345,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "15955de8c7",
-   "first_date": "2026-11-28",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "63cf9f9f38",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "owner-hip",
    "note": "R9700 fast kernel set: the 256-CTA MoE w2 kernel for 1..2 rows. Default on in the fast kernel set; =0 turns it off.",
@@ -26524,7 +26611,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2432,
+     "line": 2453,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26590,7 +26677,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2559,
+     "line": 2580,
      "backend": "cuda-hip",
      "fn": "env2"
     }
@@ -26623,13 +26710,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1816,
+     "line": 1837,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2180,
+     "line": 2201,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26662,7 +26749,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2184,
+     "line": 2205,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27107,13 +27194,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1812,
+     "line": 1833,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2028,
+     "line": 2049,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27359,7 +27446,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2218,
+     "line": 2239,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27404,7 +27491,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2220,
+     "line": 2241,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27482,7 +27569,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 2221,
+     "line": 2242,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27548,7 +27635,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 1253,
+     "line": 1274,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28154,7 +28241,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 14387,
+     "line": 14393,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -28660,7 +28747,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
-     "line": 747,
+     "line": 768,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28872,11 +28959,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "252324e322",
-   "first_date": "2026-11-24",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "252324e322",
-   "last_date": "2026-11-24",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2",
    "note": "[reviewed] #7009: the largest prefill chunk (rows, default 256, at least 64) that STRATA_INK_TOPUP_MOE=1 sends to the 8-wave int8 grouped-MoE kernels; no effect while TOPUP_MOE is off",
@@ -28905,11 +28992,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "252324e322",
-   "first_date": "2026-11-24",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "252324e322",
-   "last_date": "2026-11-24",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "inkling2",
    "note": "[reviewed] #7009: 1 = prefill chunks of 64..TOPUP_MAXB rows use the 8-wave int8 grouped-MoE kernels (author: bit-identical to the BM=128 kernels); default off",
@@ -29761,8 +29848,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] off unless set, not documented for users",
@@ -29796,8 +29883,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "[reviewed] Listed among speed opt-in switches in 0.1.40 notes. [release-v0.1.40.md:64]",
@@ -30085,8 +30172,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "rollback",
    "owner": "kernels/native_expert_parity.cpp",
    "note": "[reviewed] PR #1818 \"makes STRATA_IQ_MT_MIN=1 behaviour the DEFAULT\"; variable keeps old rounding. [sweep-1011.md:59]",
@@ -30538,8 +30625,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[reviewed] \"Opt-in ... measured no faster in the engine\"; still listed in docs/QUANTS.md table, so kept as research. [src/kernels/cpu/native_expert.cpp:552]",
@@ -31300,7 +31387,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4285,
+     "line": 4585,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31342,7 +31429,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6799,
+     "line": 7139,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31415,7 +31502,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4297,
+     "line": 4597,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31455,7 +31542,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6797,
+     "line": 7137,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31514,7 +31601,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3602,
+     "line": 3739,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31639,7 +31726,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2710,
+     "line": 2750,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31765,13 +31852,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2537,
+     "line": 2837,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8190,
+     "line": 8530,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -31815,7 +31902,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 911,
+     "line": 947,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32202,7 +32289,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5454,
+     "line": 5788,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32219,7 +32306,7 @@
     "docs/INTEL.md:224",
     "docs/INTEL.md:435",
     "docs/INTEL.md:456",
-    "docs/INTEL_ARC.md:192"
+    "docs/INTEL_ARC.md:196"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -32489,7 +32576,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2962,
+     "line": 2966,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32552,13 +32639,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11280,
+     "line": 11620,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11308,
+     "line": 11648,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32607,7 +32694,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11312,
+     "line": 11652,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32647,7 +32734,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3141,
+     "line": 3145,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32694,7 +32781,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5792,
+     "line": 6132,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32740,7 +32827,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5806,
+     "line": 6146,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -32825,13 +32912,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11722,
+     "line": 12064,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14083,
+     "line": 14426,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -33032,6 +33119,54 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MEM_TRACE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 3501,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 5670,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 1419,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:404",
+    "docs/INTEL_ARC.md:412"
+   ],
+   "first_commit": "2ad30a8d7d",
+   "first_date": "2026-11-19",
+   "since": null,
+   "last_commit": "2ad30a8d7d",
+   "last_date": "2026-11-19",
+   "status": "research",
+   "owner": "",
+   "note": "phase/heap probe for the Windows host-leak investigation (#6162)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ALLOC_LOG",
    "backends": [
     "metal"
@@ -33089,8 +33224,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -33133,8 +33268,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:67), 1 more",
@@ -33166,8 +33301,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -33238,8 +33373,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "metal/engine",
    "note": "[auto] tunable with a built-in default 0.15 (metal/src/engine/stream.cpp:129)",
@@ -33402,8 +33537,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
@@ -33476,8 +33611,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "metal/engine",
    "note": "on by default for a resident IQ3_S or Q2_0 pack (found from the GGUF file name; metal window.cpp f16_auto_for; owner yes 2026-11-07; M5 Max decode +9..15%, KL 0.009/0.016); STRATA_METAL_F16=0 turns it off, =1 turns it on for any pack; a streaming pack never",
@@ -33655,8 +33790,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] NR=2 pays only at exactly two rows; tuning experiment, no ship/not-ship verdict. [_issues_dump/2323.md:242]",
@@ -33765,11 +33900,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "c25128eeaa",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -34212,8 +34347,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -34343,7 +34478,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8167,
+     "line": 8507,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -34559,8 +34694,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "metal/engine",
    "note": "[auto] tunable with a built-in default big ? 6 : 10 (metal/src/engine/stream.cpp:159)",
@@ -34592,8 +34727,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -35132,11 +35267,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "106c49a18d",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35165,11 +35300,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "106c49a18d",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35198,11 +35333,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "106c49a18d",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35231,11 +35366,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "106c49a18d",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35273,8 +35408,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] Leave-one-class-out profiling switch on Metal. [phaseA-tests/notes-mac-ssd.md:61]",
@@ -35512,7 +35647,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 11709,
+     "line": 11743,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -35562,8 +35697,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "c25128eeaa",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] \"timing only (WRONG answers): every missing expert is pointed at slot 0\"; benchmark diagnostic. [src/metal (code comment)]",
@@ -35678,8 +35813,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:66), 1 more",
@@ -35708,11 +35843,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "106c49a18d",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "106c49a18d",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35838,13 +35973,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5211,
+     "line": 5540,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5475,
+     "line": 5815,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -35861,9 +35996,11 @@
     "docs/INTEL.md:134",
     "docs/INTEL.md:444",
     "docs/INTEL.md:456",
-    "docs/INTEL_ARC.md:64",
-    "docs/INTEL_ARC.md:147",
-    "docs/INTEL_ARC.md:192",
+    "docs/INTEL_ARC.md:65",
+    "docs/INTEL_ARC.md:148",
+    "docs/INTEL_ARC.md:196",
+    "docs/INTEL_ARC.md:492",
+    "docs/INTEL_ARC.md:573",
     "docs/bench-results/2026-10-04-community-2x-arc-pro-b60/README.md:52",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:89"
@@ -35901,11 +36038,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "59af1c1f06",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "59af1c1f06",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -35934,11 +36071,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b9447e7cab",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b9447e7cab",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -36041,8 +36178,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "dad6ae9ae6",
-   "last_date": "2026-11-30",
+   "last_commit": "240aeb9858",
+   "last_date": "2026-11-19",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/BATCHING.md:127)",
@@ -36140,8 +36277,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "644d3ee1a0",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (NVIDIA cc>=8 src/core/nv_defaults.cpp:124=1); opt-in elsewhere; the variable overrides it",
@@ -37283,7 +37420,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1861,
+     "line": 1901,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37323,7 +37460,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1902,
+     "line": 1942,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37363,7 +37500,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1866,
+     "line": 1906,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38406,8 +38543,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:479)",
@@ -38442,7 +38579,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2907,
+     "line": 3207,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38461,8 +38598,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[reviewed] Turns off the IQ256 gather path that is used by default. [code comment (IQ3_S AVX-2 gather)]",
@@ -38494,8 +38631,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:640)",
@@ -38560,8 +38697,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "rollback",
    "owner": "kernels/cpu",
    "note": "[reviewed] Kill-switch for the AVX-512 IQ multi-token kernels that are on by default. [src/kernels/cpu/native_expert.cpp]",
@@ -38593,8 +38730,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:500)",
@@ -38823,8 +38960,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "5d151d3a26",
-   "last_date": "2026-11-30",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[checked] per-card rule picks one or two rows; =1 forces one row everywhere, =0 two everywhere (src/kernels/cuda/native_mmvq.cu:1346); tunable override of a built-in choice, identical text per notes-quants.md:219.",
@@ -38980,8 +39117,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:615)",
@@ -39021,8 +39158,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:608)",
@@ -39087,8 +39224,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:322)",
@@ -39120,8 +39257,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] on unless set to 0 (src/kernels/cpu/native_expert.cpp:316)",
@@ -39195,8 +39332,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "30f5457cc7",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "[auto] documented for users (docs/GYRO.md:274)",
@@ -39460,8 +39597,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "9c862f9822",
+   "last_date": "2026-11-21",
    "status": "rollback",
    "owner": "kernels/cpu",
    "note": "[reviewed] NUMA split turned on by default in 0.2.2; =0 turns it off. [phaseA-tests/_issues_dump/3667.md:51]",
@@ -39572,8 +39709,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "rollback",
    "owner": "kernels/cpu",
    "note": "[reviewed] 0.2.2 auto-splits the CPU pool per NUMA node; variables turn it off. [docs/release-notes-0.2.2.md:11]",
@@ -39683,7 +39820,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9210
+     "line": 9224
     }
    ],
    "doc_mentions": [
@@ -39952,7 +40089,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4844,
+     "line": 5165,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40919,7 +41056,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2853,
+     "line": 3153,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41138,11 +41275,11 @@
     "docs/SECOND_GPU.md:114",
     "docs/SECOND_GPU.md:119"
    ],
-   "first_commit": "4cde5a650a",
-   "first_date": "2026-11-27",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0962a447f2",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in (PR #7310): a whole decode window with no host in it, the second card polls the doorbell. Exact only when every expert is on one of the two cards (else off, one log line) and only with an sm_120 main card (STRATA_PEER_AUTONOMOUS_FORCE=1 overrides); never with STRATA_ADAPT_OVERLAP=1. See docs/SECOND_GPU.md.",
@@ -41174,11 +41311,11 @@
     "docs/SECOND_GPU.md:116",
     "docs/SECOND_GPU.md:119"
    ],
-   "first_commit": "e915403ad6",
-   "first_date": "2026-12-01",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0962a447f2",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in, for testers: runs the autonomous window on a main card that is not sm_120 (it did not start on 2x RTX 4090). See docs/SECOND_GPU.md.",
@@ -41209,11 +41346,11 @@
    "doc_mentions": [
     "docs/SECOND_GPU.md:115"
    ],
-   "first_commit": "2d2263fe86",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0962a447f2",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in, changes answers: keeps STRATA_PEER_AUTONOMOUS on when experts are on neither card; their share is left out of the window. See docs/SECOND_GPU.md.",
@@ -41291,11 +41428,11 @@
    "doc_mentions": [
     "docs/SECOND_GPU.md:113"
    ],
-   "first_commit": "7e1f6a04fa",
-   "first_date": "2026-11-27",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e915403ad6",
-   "last_date": "2026-12-01",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in (PR #7310, reviewed 2026-12-01): with --peer-device, the peer card raises a layer's flag itself through a mapped host word when the host has nothing left to do for the layer. Exact: the same tokens as without it. See docs/SECOND_GPU.md.",
@@ -41353,7 +41490,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3797,
+     "line": 4097,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41378,8 +41515,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "06fd2f0700",
-   "last_date": "2026-11-30",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "default",
    "owner": "program",
    "note": "[auto] tunable with a built-in default 0.45 (src/program/generate.cpp:5879)",
@@ -41401,7 +41538,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3799,
+     "line": 4099,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41472,8 +41609,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "06fd2f0700",
-   "last_date": "2026-11-30",
+   "last_commit": "cc62949293",
+   "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Workaround for opt-in peer mode first-request fault (26/26 clean); hardware workaround. [rel212/BODY-FULL.md:259]",
@@ -41507,7 +41644,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11590,
+     "line": 11930,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41600,6 +41737,41 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/DETAILS.md:1629), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_BATCH_COPY",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 212,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:404"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "folds up to N consecutive experts of one layer into one 2D staging copy; off by default, the mitigation for the Windows queue::memcpy host leak (#6162)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41717,7 +41889,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 153,
+     "line": 161,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41752,7 +41924,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5168,
+     "line": 5305,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -42945,7 +43117,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 409,
+     "line": 427,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43077,7 +43249,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 186,
+     "line": 194,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43117,7 +43289,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 388,
+     "line": 406,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43185,7 +43357,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 335,
+     "line": 353,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43697,7 +43869,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 409,
+     "line": 427,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43759,7 +43931,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2307,
+     "line": 2347,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43931,7 +44103,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2274,
+     "line": 2314,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43971,7 +44143,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2326,
+     "line": 2366,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44011,7 +44183,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2322,
+     "line": 2362,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44325,7 +44497,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3337,
+     "line": 3468,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44398,7 +44570,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 374,
+     "line": 392,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44759,7 +44931,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5038,
+     "line": 5175,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44806,11 +44978,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "109e89c297",
-   "first_date": "2026-11-30",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "109e89c297",
-   "last_date": "2026-11-30",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -45372,7 +45544,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12129,
+     "line": 12471,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45412,7 +45584,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3595,
+     "line": 3895,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -45487,7 +45659,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 338,
+     "line": 520,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -45529,7 +45701,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11920,
+     "line": 12262,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45562,19 +45734,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 4498,
+     "line": 4502,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12439,
+     "line": 12781,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12821,
+     "line": 13163,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -45614,7 +45786,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11160,
+     "line": 11500,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45720,7 +45892,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11817,
+     "line": 12159,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45760,7 +45932,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12078,
+     "line": 12420,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45833,7 +46005,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12125,
+     "line": 12467,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45873,7 +46045,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8009,
+     "line": 8349,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45946,7 +46118,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11163,
+     "line": 11503,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -45986,7 +46158,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11156,
+     "line": 11496,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -46026,7 +46198,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11904,
+     "line": 12246,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -46184,7 +46356,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3386,
+     "line": 3686,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46292,7 +46464,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2776,
+     "line": 2816,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46561,7 +46733,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3375,
+     "line": 3675,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46644,11 +46816,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e8d364141b",
-   "first_date": "2026-11-25",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": null,
+   "last_date": null,
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
@@ -46676,7 +46848,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2242,
+     "line": 2542,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46696,8 +46868,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "program",
    "note": "[reviewed] Experimental, off by default --pool-cores option, documented. [notes-022-cores.md:33]",
@@ -46780,8 +46952,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -46894,8 +47066,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] off unless set, not documented for users",
@@ -46933,8 +47105,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -46972,8 +47144,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -47028,7 +47200,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2022,
+     "line": 2298,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47071,7 +47243,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 364,
+     "line": 382,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47549,13 +47721,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5572,
+     "line": 5713,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5847,
+     "line": 5988,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47601,13 +47773,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5587,
+     "line": 5728,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5847,
+     "line": 5988,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47659,7 +47831,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6654,
+     "line": 6994,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47697,13 +47869,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2792,
+     "line": 2832,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5846,
+     "line": 5987,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47764,7 +47936,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4707,
+     "line": 4844,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47812,7 +47984,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2064,
+     "line": 2104,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47892,7 +48064,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2076,
+     "line": 2116,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47971,7 +48143,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3246,
+     "line": 3365,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48083,7 +48255,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6675,
+     "line": 7015,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48339,13 +48511,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 334,
+     "line": 352,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1259,
+     "line": 1299,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48457,8 +48629,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "dad6ae9ae6",
-   "last_date": "2026-11-30",
+   "last_commit": "7aaa789a94",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (sm_121 src/core/nv_defaults.cpp:67=w4a4); opt-in elsewhere; the variable overrides it",
@@ -48614,7 +48786,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 292,
+     "line": 310,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48761,7 +48933,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 319,
+     "line": 337,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48803,7 +48975,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 216,
+     "line": 234,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48843,7 +49015,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2568,
+     "line": 2608,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48922,13 +49094,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2561,
+     "line": 2601,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2621,
+     "line": 2661,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49789,7 +49961,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12134,
+     "line": 12476,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49822,7 +49994,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12265,
+     "line": 12607,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49855,7 +50027,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12552,
+     "line": 12894,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49894,13 +50066,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4594,
+     "line": 4894,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8053,
+     "line": 8393,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49933,7 +50105,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9358,
+     "line": 9698,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49979,7 +50151,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:350",
+    "docs/INTEL_ARC.md:354",
+    "docs/INTEL_ARC.md:356"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -50048,7 +50224,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3853,
+     "line": 3990,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50199,23 +50375,43 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/kernels/kv_hybrid_parity.cpp",
+     "line": 91,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp",
+     "line": 457,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp",
      "line": 372,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [
     {
      "file": "engine/sycl/src/kernels/kv_hybrid_parity.cpp",
-     "line": 90
+     "line": 91
+    },
+    {
+     "file": "engine/sycl/src/kernels/kv_hybrid_parity.cpp",
+     "line": 93
     },
     {
      "file": "engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp",
-     "line": 456
+     "line": 457
+    },
+    {
+     "file": "engine/sycl/src/kernels/qsa_prompt_attn_parity.cpp",
+     "line": 459
     }
    ],
    "engine_defaults": [],
@@ -52081,6 +52277,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/INTEL_ARC.md:288",
     "docs/RADEON_780M.md:87",
     "docs/release-notes-0.2.7.md:52",
     "docs/STRIX_HALO.md:117",
@@ -52338,7 +52535,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3823,
+     "line": 3960,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52384,13 +52581,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3824,
+     "line": 3961,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3825,
+     "line": 3962,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53391,7 +53588,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 319,
+     "line": 501,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53467,7 +53664,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11376,
+     "line": 11716,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53612,13 +53809,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2191,
+     "line": 2467,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2202,
+     "line": 2478,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53635,7 +53832,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9185,
+     "line": 9199,
      "value": "6"
     },
     {
@@ -53697,13 +53894,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2189,
+     "line": 2465,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2200,
+     "line": 2476,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53757,7 +53954,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 282,
+     "line": 300,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54441,8 +54638,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "7e1f6a04fa",
-   "last_date": "2026-11-27",
+   "last_commit": "d993447388",
+   "last_date": "2026-11-21",
    "status": "default",
    "owner": "core",
    "note": "[auto] on unless set to 0 (src/core/expert_source.cpp:4878)",
@@ -54596,7 +54793,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 305,
+     "line": 487,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55016,7 +55213,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3685,
+     "line": 3822,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55049,7 +55246,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3686,
+     "line": 3823,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55175,7 +55372,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3675,
+     "line": 3812,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55289,7 +55486,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5960,
+     "line": 6101,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55516,7 +55713,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3723,
+     "line": 3860,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56757,7 +56954,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11022,
+     "line": 11362,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56818,13 +57015,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8633,
+     "line": 8973,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10995,
+     "line": 11335,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57809,19 +58006,19 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3973,
+     "line": 4273,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3973,
+     "line": 4273,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3979,
+     "line": 4279,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57955,7 +58152,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4033,
+     "line": 4333,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57969,7 +58166,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL_ARC.md:135"
+    "docs/INTEL_ARC.md:136"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -57990,13 +58187,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4037,
+     "line": 4337,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4037,
+     "line": 4337,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58010,7 +58207,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL_ARC.md:135"
+    "docs/INTEL_ARC.md:136"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -58147,13 +58344,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3947,
+     "line": 4247,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3947,
+     "line": 4247,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58321,7 +58518,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2380,
+     "line": 2680,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58374,7 +58571,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7409,
+     "line": 7749,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58414,7 +58611,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3893,
+     "line": 4193,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58454,7 +58651,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7235,
+     "line": 7575,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58498,7 +58695,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7639,
+     "line": 7979,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58538,7 +58735,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7637,
+     "line": 7977,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58611,7 +58808,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13238,
+     "line": 13581,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58760,7 +58957,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3363,
+     "line": 3663,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58800,7 +58997,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3364,
+     "line": 3664,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58914,13 +59111,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 503,
+     "line": 523,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1502,
+     "line": 1542,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59038,7 +59235,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1494,
+     "line": 1534,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59148,7 +59345,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3093,
+     "line": 3393,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59163,6 +59360,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:116",
+    "docs/INTEL_ARC.md:585",
     "docs/MULTI_GPU.md:170",
     "docs/MULTI_GPU.md:224",
     "docs/MULTI_GPU.md:296",
@@ -59264,7 +59462,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2421,
+     "line": 2425,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59304,7 +59502,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12983,
+     "line": 13325,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59385,13 +59583,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5773,
+     "line": 5914,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13037,
+     "line": 13379,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59525,7 +59723,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2792,
+     "line": 2796,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59551,6 +59749,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_ALLOW_NO_GRAPH_ASPECT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2513,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:395",
+    "docs/INTEL_ARC.md:510"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Arc A-series on Windows does not advertise ext_oneapi_graph; setup writes it for an Alchemist",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_BF16_DET",
    "backends": [
     "sycl"
@@ -59571,7 +59805,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:393"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -59925,13 +60161,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1330,
+     "line": 1370,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4627,
+     "line": 4764,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60032,7 +60268,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2233,
+     "line": 2237,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60443,7 +60679,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 154,
+     "line": 336,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60557,7 +60793,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1471,
+     "line": 1511,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60734,7 +60970,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3878,
+     "line": 4015,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60955,13 +61191,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5123,
+     "line": 5444,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5123,
+     "line": 5444,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61106,7 +61342,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 207,
+     "line": 225,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61340,8 +61576,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "e8d364141b",
-   "last_date": "2026-11-25",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -62192,37 +62428,37 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2828,
+     "line": 2868,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4935,
+     "line": 5072,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5891,
+     "line": 6032,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5945,
+     "line": 6086,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1365,
+     "line": 1613,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9462,
+     "line": 9802,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62240,6 +62476,7 @@
     "docs/DETAILS.md:1346",
     "docs/DETAILS.md:1823",
     "docs/INTEL.md:429",
+    "docs/INTEL_ARC.md:393",
     "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/README.md:14",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:109"
    ],
@@ -62275,13 +62512,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13826,
+     "line": 14169,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13864,
+     "line": 14207,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62463,7 +62700,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:445",
-    "docs/INTEL_ARC.md:197"
+    "docs/INTEL_ARC.md:201"
    ],
    "first_commit": "e7391915eb",
    "first_date": "2026-11-22",
@@ -62578,7 +62815,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:446",
-    "docs/INTEL_ARC.md:188",
+    "docs/INTEL_ARC.md:192",
     "docs/STRIX_HALO.md:31"
    ],
    "first_commit": "4058aa782b",
@@ -62750,13 +62987,13 @@
     },
     {
      "file": "engine/sycl/src/core/pinned.dp.cpp",
-     "line": 685,
+     "line": 713,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4753,
+     "line": 5053,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62810,7 +63047,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13748,
+     "line": 14091,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62885,7 +63122,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5326,
+     "line": 5655,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63108,13 +63345,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2758,
+     "line": 2762,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2843,
+     "line": 2847,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63213,8 +63450,8 @@
    "first_commit": "a14c910fe6",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
-   "last_commit": "7e1f6a04fa",
-   "last_date": "2026-11-27",
+   "last_commit": "53f59c0640",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "core",
    "note": "enabled by default on sm_86, gfx12, sm_121 via engine/src/core/nv_defaults.cpp:74,103,135,217 (read in verify.cpp:1419,1426)",
@@ -63260,13 +63497,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1850,
+     "line": 2126,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4593,
+     "line": 4893,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63277,11 +63514,11 @@
    "engine_sets": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1852
+     "line": 2128
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1854
+     "line": 2130
     }
    ],
    "engine_defaults": [],
@@ -63292,7 +63529,7 @@
     "docs/INTEL.md:45",
     "docs/INTEL.md:102",
     "docs/INTEL.md:111",
-    "docs/INTEL_ARC.md:151",
+    "docs/INTEL_ARC.md:152",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:54",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:89"
@@ -63300,8 +63537,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "7e1f6a04fa",
-   "last_date": "2026-11-27",
+   "last_commit": "a2ca43e53b",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "core",
    "note": "[reviewed] strata-sycl.sh sets it =1 for Intel users; launch-script set. [docs/INTEL.md:45]",
@@ -63316,7 +63553,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5357,
+     "line": 5691,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63355,37 +63592,37 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2101,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/core/verify.cpp",
      "line": 2105,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2328,
+     "line": 2109,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2479,
+     "line": 2332,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2588,
+     "line": 2483,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2921,
+     "line": 2592,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2925,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63403,6 +63640,7 @@
     "docs/A770_SPEED_SPEC.md:655",
     "docs/A770_SPEED_SPEC.md:717",
     "docs/A770_SPEED_SPEC.md:736",
+    "docs/INTEL_ARC.md:511",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:95",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:92"
    ],
@@ -63460,7 +63698,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5344,
+     "line": 5673,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63588,13 +63826,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2089,
+     "line": 2093,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2136,
+     "line": 2140,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63645,43 +63883,49 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2620,
+     "line": 2624,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1850,
+     "line": 2126,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4592,
+     "line": 4892,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5196,
+     "line": 5089,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5210,
+     "line": 5525,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5510,
+     "line": 5539,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5641,
+     "line": 5850,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 5981,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63708,10 +63952,20 @@
     "docs/INTEL.md:260",
     "docs/INTEL.md:270",
     "docs/INTEL.md:443",
-    "docs/INTEL_ARC.md:63",
-    "docs/INTEL_ARC.md:153",
-    "docs/INTEL_ARC.md:191",
-    "docs/INTEL_ARC.md:194",
+    "docs/INTEL_ARC.md:64",
+    "docs/INTEL_ARC.md:154",
+    "docs/INTEL_ARC.md:195",
+    "docs/INTEL_ARC.md:198",
+    "docs/INTEL_ARC.md:448",
+    "docs/INTEL_ARC.md:476",
+    "docs/INTEL_ARC.md:477",
+    "docs/INTEL_ARC.md:491",
+    "docs/INTEL_ARC.md:533",
+    "docs/INTEL_ARC.md:540",
+    "docs/INTEL_ARC.md:584",
+    "docs/INTEL_ARC.md:774",
+    "docs/INTEL_ARC.md:777",
+    "docs/INTEL_ARC.md:778",
     "docs/bench-results/2026-10-04-community-2x-arc-pro-b60/README.md:34",
     "docs/bench-results/2026-10-04-community-2x-arc-pro-b60/README.md:66",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
@@ -63738,7 +63992,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2527,
+     "line": 2531,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63823,13 +64077,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2339,
+     "line": 2343,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2928,
+     "line": 2932,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63902,7 +64156,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2076,
+     "line": 2080,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63915,7 +64169,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:533",
+    "docs/INTEL_ARC.md:550",
+    "docs/INTEL_ARC.md:552"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -63948,7 +64206,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL_ARC.md:533",
+    "docs/INTEL_ARC.md:545",
+    "docs/INTEL_ARC.md:550",
+    "docs/INTEL_ARC.md:586"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -64211,7 +64474,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13964,
+     "line": 14307,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -64288,7 +64551,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9548,
+     "line": 9888,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -64431,7 +64694,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2470,
+     "line": 2474,
      "backend": "sycl",
      "fn": "getenv"
     }

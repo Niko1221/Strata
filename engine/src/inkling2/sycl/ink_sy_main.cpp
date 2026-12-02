@@ -12,6 +12,10 @@
 #include <vector>
 
 #define INK_DEFINE_STBI 1
+// The standalone CLI loads .strata, .gguf and HF safetensors through InkModelFile, as the backend plugin does; the
+// unified loader (and its GGUF transcode path) is compiled only when this is defined, which is why the CLI used to be
+// .strata-only.
+#define INK_SYCL_WITH_MODEL_FILE 1
 #include "ink_sy_runner.h"
 
 using namespace ink_sycl;
@@ -191,17 +195,33 @@ int main(int argc, char** argv) {
 
     InkSyModel mod;
     std::string err;
+    // The file's kind decides the loader: .strata v1.1 through the header parser, GGUF and HF safetensors through the
+    // unified InkModelFile path (the plugin's dispatch, ink_sycl_backend.cpp).
+    ink2::InkModelFile mf;
+    if (!mf.open(model_path, err)) { fprintf(stderr, "[ERROR] %s\n", err.c_str()); return 1; }
+    const bool is_strata_file = mf.kind == ink2::ModelSourceKind::Strata;
     if (show_info) {
-        if (!mod.probe_only(model_path, err)) { fprintf(stderr, "[ERROR] %s\n", err.c_str()); return 1; }
+        if (is_strata_file) {
+            if (!mod.probe_only(model_path, err)) { fprintf(stderr, "[ERROR] %s\n", err.c_str()); return 1; }
+        } else {
+            mod.man.c = mf.m.c;
+            mod.man.build = mf.m.build;
+            mod.man.chat_template = mf.m.chat_template;
+        }
         printf("strata-inkling 0.1.67\n");
-        printf("arch=inkling2_loop layers=%d visits=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d image_pad=%d parallel=64 backend=sycl build=%s\n",
+        printf("arch=inkling2_loop layers=%d visits=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d image_pad=%d parallel=64 backend=sycl source=%s build=%s\n",
                mod.man.c.n_phys, mod.man.c.n_visits, mod.man.c.hidden, mod.man.c.vocab_unpadded,
                mod.man.c.n_experts, mod.man.c.eos_id, mod.man.c.has_dspark ? "dspark" : "none",
-               vision_path.empty() ? 0 : 1, mod.man.c.image_pad_id, mod.man.build.c_str());
+               vision_path.empty() ? 0 : 1, mod.man.c.image_pad_id, ink2::source_kind_name(mf.kind), mod.man.build.c_str());
         return 0;
     }
 
-    if (!mod.load(model_path, vram_gb, err, 0, req_gpus, req_gpu_ids, ep_split)) { fprintf(stderr, "[ERROR] %s\n", err.c_str()); return 1; }
+    if (is_strata_file) {
+        if (!mod.load(model_path, vram_gb, err, 0, req_gpus, req_gpu_ids, ep_split)) { fprintf(stderr, "[ERROR] %s\n", err.c_str()); return 1; }
+    } else if (!mod.load_from_model_file(mf, vram_gb, err, 0)) {
+        fprintf(stderr, "[ERROR] %s\n", err.c_str());
+        return 1;
+    }
 
     // Optional Vision test
     if (!vision_path.empty() && !image_path.empty()) {
