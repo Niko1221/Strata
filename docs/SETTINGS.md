@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (456)
+## Switches you can turn on (455)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -263,7 +263,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KV_ROT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md) |
 | `STRATA_L32_MTP_ONLINE` | on / off | NVIDIA and AMD | - |
 | `STRATA_L32_SEGMENTED` | on / off | NVIDIA and AMD | - |
-| `STRATA_L32_TIER_GROUPED` | on / off | NVIDIA and AMD | - |
 | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_L3_PF_TOP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
@@ -473,7 +472,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (153)
+## Switches that go back to earlier behaviour (154)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -555,6 +554,7 @@ version made it the default.
 | `STRATA_L32_MTP_POOL` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_PRELOAD` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_L32_SPAN_HINT` | number | NVIDIA and AMD | - | - |
+| `STRATA_L32_TIER_GROUPED_OFF` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |

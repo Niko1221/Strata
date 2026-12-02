@@ -32310,7 +32310,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1057,
+     "line": 1061,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_kernels.cu",
-     "line": 579,
+     "line": 581,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32508,7 +32508,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1593,
+     "line": 1602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32541,7 +32541,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1620,
+     "line": 1626,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32607,7 +32607,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1363,
+     "line": 1369,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32640,7 +32640,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1364,
+     "line": 1370,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,13 +32673,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 322,
+     "line": 325,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 696,
+     "line": 700,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32712,7 +32712,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1455,
+     "line": 1461,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33338,20 +33338,20 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_L32_TIER_GROUPED",
+   "name": "STRATA_L32_TIER_GROUPED_OFF",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 746,
+     "line": 750,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -33359,14 +33359,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b17847cd0b",
-   "first_date": "2026-12-01",
+   "first_commit": "d0f600ed16",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "b17847cd0b",
-   "last_date": "2026-12-01",
-   "status": "opt-in",
+   "last_commit": "d0f600ed16",
+   "last_date": "2026-12-02",
+   "status": "rollback",
    "owner": "L32",
-   "note": "grouped tensor-core experts also in tier B and C (the same as --tier-tc-moe)",
+   "note": "set (any value): the tiers use the per-pair routed-expert kernels again (the grouped tensor-core experts are the tier default since 0.2.25; --no-tier-tc-moe does the same)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33433,6 +33433,72 @@
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_W2_ETN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.cu",
+     "line": 20,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2); 0 / unset = by the device (2 on gfx12)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_W2_NT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_kernels.cu",
+     "line": 19,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "AMD WMMA (gfx11 / gfx12) trunk GEMM: tokens per block = 16 x this (2 or 4); 0 / unset = by the device (4 on gfx12)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36976,7 +37042,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12097,
+     "line": 12099,
      "value": "\"1\" if stream else \"0\""
     }
    ],
