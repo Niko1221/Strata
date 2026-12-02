@@ -557,7 +557,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // STRATA_INK_PIC_REUSE=0: a prompt with pictures is read whole every turn (before 0.2.25). Default on: the prefix of the last prompt, its prompt-end checkpoint and the
     // encoded pictures are kept for a chat with pictures too, keyed by a SHA-256 of the exact pixels (ink_pic_reuse.h). STRATA_INK_PIC_CACHE_MB: cap of the encoded
     // pictures kept (default 256; 0 = none kept, the prefix is still reused).
-    const bool pic_reuse = !(std::getenv("STRATA_INK_PIC_REUSE") && std::getenv("STRATA_INK_PIC_REUSE")[0] == '0');
+    // The default (owner / coordinator decision 12-02: ON, because a resumed picture turn differs from a cold one exactly where a resumed text turn already does, see
+    // phaseA-tests/notes-ink-025.md): kPicReuseDefault is the one line that flips it to opt-in (the variable then needs 1).
+    constexpr bool kPicReuseDefault = true;
+    const char* pic_reuse_env = std::getenv("STRATA_INK_PIC_REUSE");
+    const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
