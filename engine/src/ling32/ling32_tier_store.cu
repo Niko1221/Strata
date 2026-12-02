@@ -407,6 +407,7 @@ struct ExpertStore::Impl {
         if (const char* e = std::getenv("STRATA_L32_PF_SSDONLY")) pf_ssdonly = e[0] == '1';
         if (const char* e = std::getenv("STRATA_L32_SPLIT")) io_split = std::max(1, std::min(std::atoi(e), 8));
         if (const char* e = std::getenv("STRATA_L32_PF_COV")) pf_cov = e[0] == '1';
+        if (const char* e = std::getenv("STRATA_L32_PF_K")) { const int k = std::atoi(e); if (k == 0 || k == 1 || k == 2 || k == 4) pf_k = k; }   // which predictor drives the prefetch in a genjobs run (0: the mode's own; 2 / 4: the loaded lookahead lists; measurement)
         if (const char* e = std::getenv("STRATA_L32_PF_NOPROMOTE")) pf_nopromote = e[0] == '1';
         cudaEventCreateWithFlags(&route_ev, cudaEventDisableTiming);
         if (const char* ck = std::getenv("STRATA_L32_TIER_CHECK")) if (ck[0] == '1') load_mirror();
