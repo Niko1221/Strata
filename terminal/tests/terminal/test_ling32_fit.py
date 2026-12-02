@@ -288,14 +288,15 @@ def test_engine_chunk_rule_and_the_launchers_use_of_it():
 
 def test_the_launcher_chunk_by_card_size():
     # L32-CUDA, RTX 5090 tier B: --chunk 256 made a 4062-token prefill 33 % slower and a 32K one 115 % slower than the engine's default; the small chunk stays where memory is the limit
-    assert [F.chunk_for(g) for g in (8, 11.6, 12, 13.9, 14, 15.0, 15.5, 15.9, 16, 23.3, 24, 26.9, 27, 29.9, 30, 31.4, 32, 39.5, 43.9, 44, 47.5, 47.9, 48, 96)] == [
-        256, 256, 256, 256, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 1024, 1024, 1024, 1024, 1024]
+    assert [F.chunk_for(g) for g in (8, 11.6, 12, 13.9, 14, 15.0, 15.5, 15.9, 16, 19.9, 20, 22.4, 23.3, 24, 26.9, 27, 29.9, 30, 31.4, 32, 39.5, 43.9, 44, 47.5, 47.9, 48, 96)] == [
+        256, 256, 256, 256, 1024, 1024, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 1024, 1024, 1024, 1024, 1024]
     # the nominal classes: a 16 GB card reports 15.9 GiB (an RTX 5070 Ti), a 24 GB card 23.x, a 32 GB card 31.4, a 48 GB card 47.5; the free memory after the desktop is a little less still
-    for reported, nominal in ((15.9, 16), (15.5, 16), (14.4, 16), (23.5, 24), (22.4, 24), (31.4, 32), (29.0, 32), (47.5, 48), (45.0, 48)):
+    for reported, nominal in ((15.9, 16), (15.5, 16), (14.4, 16), (23.5, 24), (22.4, 24), (20.5, 24), (31.4, 32), (29.0, 32), (47.5, 48), (45.0, 48)):
         assert F.chunk_for(reported) == F.chunk_for(nominal), (reported, nominal)
-    assert F.chunk_for(15.9) == 1024 and F.chunk_for(12) == 256                        # MID2: the 16 GB class reads prompts at 1024, not 256
+    assert F.chunk_for(23.5) == 2048 and F.chunk_for(15.9) == 1024 and F.chunk_for(12) == 256   # 24 GB: L32-CUDA's 3090 / 4090 sweep; 16 GB: MID2 (1024 now, 2048 with the pool regrow)
+    
     assert F.chunk_for(None) == 1024 and F.chunk_for(0) == 1024 and F.chunk_for(96, unified=True) == 1024
-    assert p(32, 128)["chunk"] == 2048 and p(24, 128)["chunk"] == 1024 and p(12, 128)["chunk"] == 256
+    assert p(32, 128)["chunk"] == 2048 and p(24, 128)["chunk"] == 2048 and p(12, 128)["chunk"] == 256
     # the bigger chunk costs pool slots (its activation buffers), a few percent on a 24 GB card
     small, big = F.plan(24, 128, chunk=256, ctx=32768), F.plan(24, 128, chunk=1024, ctx=32768)
     assert 0 < small["dyn_slots"] - big["dyn_slots"] < 0.1 * small["dyn_slots"]
