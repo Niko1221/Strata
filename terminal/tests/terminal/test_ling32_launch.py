@@ -630,7 +630,7 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.urls_for("Ling-3.2-Air-SQ-96.strata", got[0]), ["https://example.invalid/m/Ling-3.2-Air-SQ-96.strata"])
         self.assertEqual(ling32_family.sources(env={}, cfg={"ling32_source": "ftp://x"}), [])
         shipped = (Path(__file__).resolve().parents[2] / "data" / "ling32-sources.json").read_text(encoding="utf-8")
-        self.assertIn('"sources": []', shipped)
+        self.assertIn('"released": false', shipped)                                        # the release switch: not released, so the prepared sources are ignored
         for secret in ("http", "key", "token", "secret"):
             self.assertNotIn(f'"{secret}', shipped.lower().replace('"note"', ""))
 
