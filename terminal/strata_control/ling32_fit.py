@@ -319,12 +319,6 @@ CLASS_32_GIB = 27.0
 CLASS_48_GIB = 44.0
 
 
-def _sycl_shipped() -> bool:
-    """The Intel switch (ling32_family.SYCL_ENGINE_SHIPPED): when on, a sycl backend is a normal one and the plan says nothing against it."""
-    from strata_control import ling32_family
-    return bool(ling32_family.SYCL_ENGINE_SHIPPED)
-
-
 def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None = None) -> int:
     """The prompt chunk the launcher starts the engine with, by the card's nominal class.  The activation buffers scale with it (0.6 GiB at 256, about 2 GiB at 2048), and on a card that runs the pool
     layout every byte of them is a pool slot, so a card with little memory takes a small chunk: the 8 and 12 GB classes 256.  But the layer-major span prefill runs sub-chunks of `--chunk` rows, so a
@@ -336,6 +330,8 @@ def chunk_for(vram_gib: float | None, unified: bool = False, backend: str | None
     after the prefill lands), the 24 GB class and up the engine's own default 2048, from the 48 GB class the static layout keeps 1024 (a bigger chunk takes hot ranks)."""
     if unified or not vram_gib:
         return 1024
+    if str(backend or "").lower() == "hip" and vram_gib < CLASS_32_GIB:                     # AMD: the pool regrow (it gives the bigger chunk's scratch back after the prefill) is NVIDIA-only until it has run on a Radeon (L32-CUDA): the 16 and 24 GB classes keep 1024 (the 32 GB class is the engine's own default, the R9700 measurement)
+        return 256 if vram_gib < CLASS_16_GIB else 1024
     if str(backend or "").lower() == "sycl" and vram_gib < CLASS_24_GIB:         # Intel Arc (L32-SYCL): 1024 on the 8 to 16 GiB cards (A750, B580); the 20 to 44 GiB class takes 2048 like everywhere
         return 1024
     if vram_gib < CLASS_16_GIB:
@@ -570,7 +566,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
-    if backend not in ("cuda", "hip", "metal") and not (backend == "sycl" and _sycl_shipped()):
+    if backend not in ("cuda", "hip", "metal", "sycl"):
         warns.append("Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon in this version; this backend has no engine yet")
     if not unified and not vram_gib:
         warns.append("no graphics card was found: the experts would all come through the SSD ring and the trunk would not fit")
