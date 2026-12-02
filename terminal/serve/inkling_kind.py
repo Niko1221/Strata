@@ -323,7 +323,29 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
+    args = slot_cache_args(args, cfg, exe, announce)
     return args
+
+
+def slot_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True) -> list:
+    """#7620: the run config's "slot_cache_mib" (host RAM for conversations the engine parks instead of overwriting, MiB; 0 / absent = off, the default) as
+    `--slot-cache-mib N`, only for an engine that has the option (an older one refuses an option it does not know): the flag's name is looked for in the
+    program, as effort_end_args does for --tail-role-token.  An option already in the arguments (the person's own) wins."""
+    mib = cfg.get("slot_cache_mib")
+    if isinstance(mib, bool) or not isinstance(mib, int) or mib <= 0 or "--slot-cache-mib" in args:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--slot-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        if announce:
+            print('[strata] "slot_cache_mib" is set, but this engine has no --slot-cache-mib: conversations are not parked (update Strata)', flush=True)
+        return args
+    if announce:
+        print(f"[strata] slot cache: up to {mib} MiB of RAM keep a conversation the engine would overwrite (a title, a summary, a helper), and put it back", flush=True)
+    return args + ["--slot-cache-mib", str(mib)]
 
 
 def detected_reader(cfg: dict) -> tuple[str | None, float]:
