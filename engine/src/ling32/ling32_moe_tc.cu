@@ -294,7 +294,7 @@ void moe_tc_route(const MoeTcWork& w, const int* idx, int P, cudaStream_t s) {
 }
 
 template <bool DN, int MODE>
-static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s) {
+static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s, bool low_codes) {
 #if defined(STRATA_USE_HIP)
     {
         size_t dl, dm;
@@ -302,11 +302,19 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
 #define L32_W2_LAUNCH(C, E) moe_w2_kernel<DN, MODE, C, E><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
         if (g_w2_etn >= 2) {   // tiles of 32 pairs: an expert slab is decoded once per 32 pairs instead of once per 16
+            if (low_codes) {   // the MTP layer: its 2 / 3-bit experts (the blocks of the other codes leave at once)
+                L32_W2_LAUNCH(2, 2);
+                L32_W2_LAUNCH(3, 2);
+            }
             L32_W2_LAUNCH(4, 2);
             L32_W2_LAUNCH(5, 2);
             L32_W2_LAUNCH(6, 2);
             L32_W2_LAUNCH(8, 2);
         } else {
+            if (low_codes) {
+                L32_W2_LAUNCH(2, 1);
+                L32_W2_LAUNCH(3, 1);
+            }
             L32_W2_LAUNCH(4, 1);
             L32_W2_LAUNCH(5, 1);
             L32_W2_LAUNCH(6, 1);
@@ -347,21 +355,21 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
 }
 
 template <bool DN>
-static void launch_moe_mode(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s) {
+static void launch_moe_mode(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, const float* x, float* out, cudaStream_t s, bool low_codes) {
     switch (g_tc_mode & 3) {
-    case 1: launch_moe_tc<DN, 1>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s); break;
-    case 2: launch_moe_tc<DN, 2>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s); break;
-    case 3: launch_moe_tc<DN, 3>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s); break;
-    default: launch_moe_tc<DN, 0>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s); break;
+    case 1: launch_moe_tc<DN, 1>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s, low_codes); break;
+    case 2: launch_moe_tc<DN, 2>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s, low_codes); break;
+    case 3: launch_moe_tc<DN, 3>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s, low_codes); break;
+    default: launch_moe_tc<DN, 0>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, x, out, s, low_codes); break;
     }
 }
 
-void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s) {
-    launch_moe_mode<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s);
+void moe_tc_gu(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, cudaStream_t s, bool low_codes) {
+    launch_moe_mode<false>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I, D, x, gu, s, low_codes);
 }
 
-void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s) {
-    launch_moe_mode<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s);
+void moe_tc_dn(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, cudaStream_t s, bool low_codes) {
+    launch_moe_mode<true>(w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, s, low_codes);
 }
 
 }  // namespace strata::ling32::gpu

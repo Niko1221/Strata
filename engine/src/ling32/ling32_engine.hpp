@@ -32,7 +32,9 @@ struct EngineOptions {
     int age_recent = 0;            // study (--age-mix N): the newest N positions of every query read the exact fp32 cache, older ones a copy rounded by emul_lat / emul_pe (a second fp32 cache)
     bool rope_fp32 = false;        // RoPE angles in float32 like a float32 framework (ablation; double by default)
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
+    int kv_init_ctx = 0;           // lazy latent KV (tier B / C): the cache starts with this many rows per MLA layer (the planner counted only these) and doubles when the position gets close; the tier store gives pool slots back when the card has no room.  0 = max_ctx rows up front
     int max_tokens = 256;          // tokens per forward() call
+    int logits_rows = 0;           // rows of the logits buffer (V floats each): 0 = max_tokens (every row of a chunk can be asked for); a chat / serve run asks for at most the verify rows of a speculative cycle, so the engine sets 32 there and the 0.6 GiB of a 1024-token chunk stay free for expert slots
     int tc_min_n = 0;              // trunk projections with float activations and at least this many tokens: tensor-core GEMM (fp16 tiles, fp32 accumulate); 0 = always the float GEMV
     int tc_moe_min_n = 0;          // routed experts of batches with at least this many tokens (float activations): grouped by expert, tensor-core tiles; 0 = per-pair kernels
     bool cuda_graph = false;       // batches of 1..graph_max_n tokens run as one captured CUDA graph per (N, n_logits) (not with lookahead, capture, profile or an ExpertProvider)
@@ -102,6 +104,7 @@ public:
     // chunks of the span before layer il + 1 starts, so a tier store streams the experts of a layer once per span instead of once per chunk.  Logits of the last n_logits (<= max_tokens) tokens.
     // Falls back to the chunk loop for what it does not carry (speculative / MTP runs, capture).
     bool forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);
+    bool ensure_kv(int rows, std::string& err);   // lazy latent KV: capacity for at least this many positions (+ the over-read margin), clamped to max_ctx
     bool forward_mm(const int* ids, int N, int n_logits, std::vector<float>* logits, const MmChunk& mm, std::string& err);
     // Text tokens after a prompt that carried pictures sit at angle position (cache row + delta); delta = max T position + 1 - prompt length (vision_mrope_positions().delta).  reset() clears it.
     void set_rope_delta(int delta);
@@ -155,6 +158,7 @@ public:
         virtual int passes() { return 1; }
         // the store also serves the MTP layer's experts (the sidecar's Section 4 in pinned RAM, GpuModel::mtp_pool): the engine then calls prepare() for il = n_layers as for a trunk layer
         virtual bool serves_mtp() { return false; }
+        virtual size_t release_bytes(size_t /*need*/) { return 0; }   // lazy KV: free at least this many bytes of the provider's card memory (dynamic expert slots, whole chunks); returns the bytes freed (0: nothing left to give)
         // called right before prepare(): the device routing weights [N * top_k] and the pair rows of ye [N * top_k, D] of this layer (--turbo-ssd renormalises the weights and clears skipped rows)
         virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
         virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }

@@ -56,13 +56,14 @@ bool la_inline() {
     }();
     return v;
 }
+constexpr int kKvMargin = 512;   // lazy latent KV: rows kept free above the position (the attention kernels may read a tile past it)
 bool mtp_grouped_on() {   // the MTP layer's 2 / 3-bit experts on the grouped tensor-core tiles in prefill chunks (the drafter only: the verify stays exact); STRATA_L32_MTP_GROUPED=0 restores the per-pair kernels
-#if defined(STRATA_USE_HIP)
-    return false;   // the AMD grouped kernel (ling32_wmma2.inc) has no 2 / 3-bit decode: the layer stays on the per-pair kernels there
-#else
-    static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();
+    static const bool v = [] { const char* e = std::getenv("STRATA_L32_MTP_GROUPED"); return !(e && e[0] == '0'); }();   // AMD too: the wmma2 expert tiles decode the 2 / 3-bit codes
     return v;
-#endif
+}
+bool mtp_tc_check() {   // STRATA_L32_MTP_TC_CHECK=1: compare the MTP layer's grouped experts with the per-pair kernels (measurement only)
+    static const bool v = std::getenv("STRATA_L32_MTP_TC_CHECK") != nullptr;
+    return v;
 }
 int la_dbg() {   // STRATA_L32_LA_DBG (measurements only; predictions become garbage / absent): bit 0 no host callback, bit 1 no predictor kernels
     static const int v = [] { const char* e = std::getenv("STRATA_L32_LA_DBG"); return e ? std::atoi(e) : 0; }();
@@ -92,6 +93,7 @@ struct Ling32Engine::StageCtx {
     float *q = nullptr, *ckv = nullptr, *qabs = nullptr, *ctx = nullptr, *av = nullptr, *gate = nullptr;
     float *g = nullptr, *u = nullptr, *a = nullptr;
     float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
+    int lrows = 0;                                // rows of `logits` (EngineOptions::logits_rows)
     int* ridx = nullptr;
     bool h_ready = false;           // the previous MoE layer's combine kernel already wrote this layer's input rmsnorm into h
     float* kscr = nullptr;          // chunk-parallel KDA: the state-independent per-chunk tiles (kda_chunk_scratch_floats(Nmax))
@@ -108,6 +110,8 @@ struct Ling32Engine::StageCtx {
     size_t S_sz = 0, hist_sz = 0;
     int n_kda = 0;
     std::vector<void*> cache;                   // per layer fp16 [max_ctx, 576] (null for KDA layers)
+    std::vector<int> kv_cap_l;                  // rows allocated per cache (lazy KV: E.opt.kv_init_ctx at the start, grown by grow_kv; max_ctx otherwise)
+    int kv_cap = 0;                             // the smallest of them
     std::vector<void*> cache2;                  // study (opt.age_recent > 0): the older, rounded copy of every latent cache (fp32)
     // lookahead
     static constexpr int kRing = 6;
@@ -415,12 +419,13 @@ struct Ling32Engine::StageCtx {
         C = c.kda_channels();
         Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
         const size_t N = Nmax;
+        lrows = o.logits_rows > 0 ? std::min<int>(o.logits_rows, static_cast<int>(N)) : static_cast<int>(N);
         bool ok = alloc(x, N * D, err) && alloc(h, N * D, err) && alloc(cur, N * D, err) && alloc(proj, N * 5 * C, err) && alloc(qn, N * C, err) && alloc(kn, N * C, err) &&
                   alloc(vc, N * C, err) && alloc(ko, N * C, err) && alloc(beta, N * c.H, err) && alloc(q, N * c.mla_q_dim(), err) && alloc(ckv, N * c.mla_latent_vals(), err) &&
                   alloc(qabs, N * c.H * c.kv_lora, err) && alloc(ctx, N * c.H * c.kv_lora, err) && alloc(av, N * c.H * c.vhead, err) && alloc(gate, N * c.H, err) &&
                   alloc(g, N * std::max(c.I_dense, c.I_shared), err) && alloc(u, N * std::max(c.I_dense, c.I_shared), err) && alloc(a, N * std::max(c.I_dense, c.I_shared), err) &&
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
-                  alloc(ye, N * c.top_k * D, err) && alloc(logits, N * c.V, err) && alloc(ids, N, err);
+                  alloc(ye, N * c.top_k * D, err) && alloc(logits, static_cast<size_t>(lrows) * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
         if (E.opt.kda_par && E.opt.kda_chunked && Nmax > E.opt.kda_seq_max_n) {
@@ -475,10 +480,13 @@ struct Ling32Engine::StageCtx {
         cache.assign(c.n_layers, nullptr);
         for (int il = layer_first; il < layer_last; ++il) n_kda += c.is_mla(il) ? 0 : 1;
         if (!alloc(S_pool, S_sz * n_kda, err) || !alloc(hist_pool, hist_sz * n_kda, err)) return false;
+        const int kv0 = (o.kv_init_ctx > 0 && o.kv_init_ctx < o.max_ctx && o.age_recent == 0) ? o.kv_init_ctx : o.max_ctx;   // lazy latent KV (tier B / C): the initial rows
+        kv_cap_l.assign(c.n_layers + 1, 0);
         int k = 0;
         for (int il = layer_first; il < layer_last; ++il) {
             if (c.is_mla(il)) {
-                if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
+                if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
+                kv_cap_l[il] = kv0;
             } else {
                 S[il] = S_pool + S_sz * k;
                 hist[il] = hist_pool + hist_sz * k;
@@ -487,8 +495,11 @@ struct Ling32Engine::StageCtx {
         }
         if (m.mtp.loaded && layer_last == c.n_layers) {   // the MTP layer's own latent cache (cache[n_layers]); its buffers come with spec_init(mtp)
             cache.resize(c.n_layers + 1, nullptr);
-            if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, o.max_ctx, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
+            if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
+            kv_cap_l[c.n_layers] = kv0;
         }
+        kv_cap = o.max_ctx;
+        for (size_t il = 0; il < cache.size(); ++il) if (cache[il] && kv_cap_l[il] < kv_cap) kv_cap = kv_cap_l[il];
         if (o.age_recent > 0) {   // study: the second (rounded) cache of every MLA layer
             if (o.latent != LatentFmt::F32) { err = "--age-mix needs the fp32 latent cache (the older copy is an emulation)"; return false; }
             cache2.assign(cache.size(), nullptr);
@@ -552,8 +563,51 @@ struct Ling32Engine::StageCtx {
     }
 
     void zero_cache() {   // L32-LONG: every latent cache zeroed (fake_context)
-        for (auto* p : cache) if (p) cudaMemset(p, 0, latent_layer_bytes(E.opt.latent, E.opt.max_ctx, c.kv_lora, c.rope));
+        for (size_t il = 0; il < cache.size(); ++il) if (cache[il]) cudaMemset(cache[il], 0, latent_layer_bytes(E.opt.latent, kv_cap_l[il], c.kv_lora, c.rope));
         cudaDeviceSynchronize();
+    }
+
+    // lazy latent KV: capacity for NEED rows.  Per cache: a new buffer of the doubled size (the pool slots of the tier store are given back when the card has no room), the old rows copied, the old buffer freed.
+    // The kernels keep getting max_ctx as their plan bound (the split plan, hence the bits, do not depend on the capacity); they read only rows below the position (+ at most one tile, inside the margin the caller adds).
+    bool grow_kv(int need, std::string& err) {
+        need = std::min(need, E.opt.max_ctx);
+        if (need <= kv_cap) return true;
+        int ncap = kv_cap;
+        while (ncap < need) ncap = ncap > E.opt.max_ctx / 2 ? E.opt.max_ctx : ncap * 2;
+        cudaStreamSynchronize(st);
+        for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);   // captured steps hold the old cache pointers: captured again at their next use
+        graphs.clear();
+        const size_t nbytes = latent_layer_bytes(E.opt.latent, ncap, c.kv_lora, c.rope);
+        static const bool force_release = [] { const char* f = std::getenv("STRATA_L32_KV_FORCE_RELEASE"); return f && f[0] == '1'; }();   // tests: give one chunk of pool slots back at every growth step even when the card has room
+        if (force_release && E.provider_) E.provider_->release_bytes(1);
+        for (size_t il = 0; il < cache.size(); ++il) {
+            if (!cache[il] || kv_cap_l[il] >= ncap) continue;
+            void* nb = nullptr;
+            cudaError_t e = cudaMalloc(&nb, nbytes);
+            for (int t = 0; e != cudaSuccess && E.provider_ && t < 64; ++t) {
+                (void)cudaGetLastError();
+                if (E.provider_->release_bytes(nbytes) == 0) break;
+                e = cudaMalloc(&nb, nbytes);
+            }
+            if (e != cudaSuccess) {
+                (void)cudaGetLastError();
+                err = "context needs " + std::to_string(ncap) + " positions of latent cache and the card has no more memory for it (" + cudaGetErrorString(e) + ")";
+                kv_cap = E.opt.max_ctx;
+                for (size_t j = 0; j < cache.size(); ++j) if (cache[j] && kv_cap_l[j] < kv_cap) kv_cap = kv_cap_l[j];
+                return false;
+            }
+            const size_t old = latent_layer_bytes(E.opt.latent, kv_cap_l[il], c.kv_lora, c.rope);
+            cudaMemcpyAsync(nb, cache[il], old, cudaMemcpyDeviceToDevice, st);
+            cudaMemsetAsync(static_cast<char*>(nb) + old, 0, nbytes - old, st);
+            cudaStreamSynchronize(st);
+            cudaFree(cache[il]);
+            cache[il] = nb;
+            kv_cap_l[il] = ncap;
+        }
+        kv_cap = E.opt.max_ctx;
+        for (size_t j = 0; j < cache.size(); ++j) if (cache[j] && kv_cap_l[j] < kv_cap) kv_cap = kv_cap_l[j];
+        std::printf("latent KV cache: %d of %d rows (lazy: grown with the conversation)\n", kv_cap, E.opt.max_ctx);
+        return true;
     }
 
     void destroy() {
@@ -710,6 +764,7 @@ struct Ling32Engine::StageCtx {
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
         const bool grouped = o.tc_moe_min_n > 0 && N >= o.tc_moe_min_n && !o.act_q8 && (!E.provider_ || o.tier_grouped) && !(il >= c.n_layers && m.mtp.min_code < 4 && !mtp_grouped_on());   // the grouped kernels skip a null table entry, so the tiers' passes work with them (o.tier_grouped); not the 2 / 3-bit codes
+        const bool low_experts = il >= c.n_layers && m.mtp.min_code < 4;   // the MTP layer with 2 / 3-bit experts (AMD: launches the two extra expert decoders)
         const bool rq8 = o.act_q8 || (o.moe_q8 && !grouped);
         Act ah{};
         if (fr) gpu::router_fused(x, LY(il).post_ln, c.eps, cur, M.gate_w, M.gate_bias, rlog, rcnt, c.topk_group, c.routed_scale, ridx, rw, N, st);   // rmsnorm + gate + routing, one launch
@@ -772,13 +827,51 @@ struct Ling32Engine::StageCtx {
             mark(L_MOE_GU);
         }
         // tiering: a layer whose experts do not all fit the card / ring at once runs in several passes (null table entries are skipped by the kernels)
+        // STRATA_L32_MTP_TC_CHECK=1 (measurement only): the grouped tensor-core result of the MTP layer against the per-pair kernels on the same inputs; prints max |diff| / rms of the first calls
+        auto tc_report = [&](const char* what, const float* got, const float* ref, size_t n) {
+            static int calls = 0;
+            if (calls >= 12) return;
+            ++calls;
+            std::vector<float> a(n), b(n);
+            cudaMemcpy(a.data(), got, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), ref, n * 4, cudaMemcpyDeviceToHost);
+            double e = 0, r = 0;
+            size_t bad = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (a[i] != a[i] || b[i] != b[i]) { ++bad; continue; }
+                e = std::fmax(e, std::fabs(double(a[i]) - b[i]));
+                r += double(b[i]) * b[i];
+            }
+            std::fprintf(stderr, "ling32 MTP tc check: %s N=%d n=%zu max|diff|=%.4g rms(ref)=%.4g rel=%.3g nan=%zu\n", what, N, n, e, std::sqrt(r / double(n) + 1e-30), e / std::sqrt(r / double(n) + 1e-30), bad);
+        };
+        auto tc_check_gu = [&](const uint8_t* s4, const ExpertDesc* ed, int bs, const uint8_t* const* sl, const Act& act, int P, int Nn, const float* got) {
+            static float* ref = nullptr;
+            static size_t cap = 0;
+            const size_t need = size_t(P) * 2 * c.I_moe;
+            if (need > cap) { if (ref) cudaFree(ref); cudaMalloc(reinterpret_cast<void**>(&ref), need * 4); cap = need; }
+            cudaStreamSynchronize(st);
+            gpu::moe_gu(s4, ed, bs, ridx, Nn, c.top_k, c.n_exp, D, c.I_moe, act.p, act.q8, ref, st, sl);
+            cudaStreamSynchronize(st);
+            tc_report("gate/up", got, ref, need);
+        };
+        auto tc_check_dn = [&](const uint8_t* s4, const ExpertDesc* ed, int bs, const uint8_t* const* sl, const void* act, int Nn, const float* got) {
+            static float* ref = nullptr;
+            static size_t cap = 0;
+            const size_t need = size_t(Nn) * c.top_k * D;
+            if (need > cap) { if (ref) cudaFree(ref); cudaMalloc(reinterpret_cast<void**>(&ref), need * 4); cap = need; }
+            cudaStreamSynchronize(st);
+            gpu::moe_dn(s4, ed, bs, ridx, Nn, c.top_k, c.n_exp, D, c.I_moe, act, false, ref, st, sl);
+            cudaStreamSynchronize(st);
+            tc_report("down", got, ref, need);
+        };
         const int passes = fused_exp ? 0 : ((E.provider_ && (!mt || mtp_pool)) ? E.provider_->passes() : 1);
         for (int pj = 0; pj < passes; ++pj) {
             if (pj) slabs = E.provider_->next_pass(pj, st);
             if (grouped) {
                 const int P = N * c.top_k;
                 gpu::moe_tc_route(tcw, ridx, P, st);
-                gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st);
+                gpu::moe_tc_gu(tcw, sec4p, edesc, base, slabs, P, c.top_k, D, c.I_moe, static_cast<const float*>(ah.p), gu, st, low_experts);
+                if (low_experts && pj == 0 && mtp_tc_check()) tc_check_gu(sec4p, edesc, base, slabs, ah, P, N, gu);
             } else {
                 gpu::moe_gu(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, ah.p, ah.q8, gu, st, slabs);
             }
@@ -786,8 +879,10 @@ struct Ling32Engine::StageCtx {
             if (cpux && pj == 0) E.provider_->cpu_after_gu(st);
             gpu::moe_act(sec4p, edesc, base, ridx, gu, N, c.top_k, c.I_moe, c.routed_limit(il), o.clamp_after_silu, actp, rq8, st, slabs);
             if (cpux && pj == 0) E.provider_->cpu_after_act(st);
-            if (grouped) gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st);
-            else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
+            if (grouped) {
+                gpu::moe_tc_dn(tcw, sec4p, edesc, base, slabs, N * c.top_k, c.top_k, D, c.I_moe, static_cast<const float*>(actp), ye, st, low_experts);
+                if (low_experts && pj == 0 && mtp_tc_check()) tc_check_dn(sec4p, edesc, base, slabs, actp, N, ye);
+            } else gpu::moe_dn(sec4p, edesc, base, ridx, N, c.top_k, c.n_exp, D, c.I_moe, actp, rq8, ye, st, slabs);
         }
         if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
@@ -1087,8 +1182,18 @@ void Ling32Engine::destroy() {
 
 // Decode-cost studies at a context nobody wants to prefill (256K on a 100 tok/s prefill box): an empty KDA state, all-zero latent caches and the position set to n.  The attention reads
 // the same bytes and runs the same kernels as at a real position n; the values are zeros (uniform softmax), so this measures cost, never quality.
+bool Ling32Engine::ensure_kv(int rows, std::string& err) {
+    if (!p_) return true;
+    for (auto& sp : p_->stages) {
+        gpu::DeviceGuard dg(sp->device);
+        if (!sp->grow_kv(rows, err)) return false;
+    }
+    return true;
+}
+
 void Ling32Engine::fake_context(int n) {
     reset();
+    { std::string e; ensure_kv(n + kKvMargin, e); }
     if (p_)
         for (auto& sp : p_->stages) {
             gpu::DeviceGuard dg(sp->device);
@@ -1124,7 +1229,9 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
     const Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
+    if (pos_ + N + kKvMargin > I.kv_cap && !I.grow_kv(pos_ + N + kKvMargin, err)) return false;   // lazy latent KV
     if (n_logits > N) n_logits = N;
+    if (n_logits > I.lrows) { err = "forward: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(I.lrows) + " (EngineOptions::logits_rows)"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = true;
@@ -1193,6 +1300,7 @@ bool Ling32Engine::forward_mm(const int* ids, int N, int n_logits, std::vector<f
 bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
+    if (n_logits > p_->stages.front()->lrows) { err = "forward_span: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(p_->stages.front()->lrows) + " (EngineOptions::logits_rows)"; return false; }
     const int sub = opt.max_tokens;
     const bool carry = (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
@@ -1208,6 +1316,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     gpu::DeviceGuard dg(I.device);
     const Cfg& c = m_->cfg;
     if (pos_ + N > opt.max_ctx) { err = "context full: position " + std::to_string(pos_ + N) + " > max_ctx " + std::to_string(opt.max_ctx); return false; }
+    if (pos_ + N + kKvMargin > I.kv_cap && !I.grow_kv(pos_ + N + kKvMargin, err)) return false;   // lazy latent KV
     const auto t0c = std::chrono::steady_clock::now();
     if (provider_) provider_->begin_forward(N);
     I.la_enabled = false;   // no lookahead predictions in a span: they are made per sub-chunk for later layers of the same sub-chunk, and the span runs layer-major
@@ -1364,6 +1473,7 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.sp = p;
         I.sB = std::max(1, std::min(p.block, 8));
         if (I.Nmax < I.sB + 1) { err = "--chunk must be at least block + 1 for speculative decoding"; return false; }
+        if (I.lrows < I.sB + 1) { err = "the logits buffer (" + std::to_string(I.lrows) + " rows) is smaller than a verify batch (block + 1)"; return false; }
         if (opt.capture) { err = "speculative decoding is not combined with layer capture"; return false; }
         I.snap_slots = I.sB;
         I.ext_len = 3 + I.sB + 1;
@@ -1546,6 +1656,7 @@ bool Ling32Engine::spec_cycle(std::vector<int>& committed, std::string& err) {
     int N = std::min(I.h_dnext + 1, I.sB + 1);
     N = std::min(N, opt.max_ctx - pos_);
     if (N < 1) { err = "context full"; return false; }
+    if (pos_ + N + kKvMargin > I.kv_cap && !I.grow_kv(pos_ + N + kKvMargin, err)) return false;   // lazy latent KV
     const int Knext = I.mtp_select_k();    // slots the end of this cycle rolls out for the next one
     const auto t0 = std::chrono::steady_clock::now();
     if (spec_inject && N > 1) {
