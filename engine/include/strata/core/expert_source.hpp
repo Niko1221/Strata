@@ -425,6 +425,8 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
+    bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -955,11 +957,15 @@ public:
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
     /// RAM copy, and on a PC short of RAM that pages other memory out.  The bytes and their places are the same.
-    /// end_startup_unbuffered maps the view again and closes the unbuffered handles and the stage buffers, as before
-    /// the startup.  STRATA_STARTUP_UNBUFFERED=0: the mapped copy (A/B).  False (and `why`) when it does not apply.
+    /// end_startup_unbuffered maps the view again and closes the unbuffered handles and (experts.bin only) the stage
+    /// buffers, as before the startup.  Since 0.1.67 it also covers the GGUF shards in place.  STRATA_STARTUP_UNBUFFERED=0:
+    /// the mapped copy (A/B).  False (and `why`) when it does not apply.
     bool begin_startup_unbuffered(std::string& why);
     /// False when the view could not be mapped again: then the file tier stays unbuffered, `why` says so.
     bool end_startup_unbuffered(std::string& why);
+    /// The stage-pool step of end_startup_unbuffered (public so a test runs it on any platform): experts.bin lets go of the
+    /// startup's stage buffers; the GGUF in place keeps its pool, because blob() assembles into it for the rest of the run.
+    void release_startup_stage();
     bool startup_unbuffered() const { return startup_ub_; }
     /// Every expert's bytes (n_layers x n_expert blobs).
     uint64_t expert_bytes() const;
