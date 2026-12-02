@@ -12574,6 +12574,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_DOWN_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1484,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "off unless 2 or 3 (LEADS.md Part X X19, Xananthium 88f62d4cf5 via havok2-htwo, MIT): the staged hyper-connection down projection keeps 2 or 3 weight tiles in flight (1..6-token launches without token groups); bitwise. [engine/src/kernels/cuda/fused_gr.cu]",
+   "retire_after": "",
+   "retired_in": "",
+   "since": null
+  },
+  {
    "name": "STRATA_GR_DOWN_SLICED",
    "backends": [
     "sycl"

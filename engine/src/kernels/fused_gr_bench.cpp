@@ -4,6 +4,8 @@
 //     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
+// The read is the plain one unless STRATA_HC_SPLIT=1 / 2 names split / staged; the staged read's opt-in switches
+// (STRATA_GR_NORM_FAST, STRATA_GR_DOWN_PF) are read once, so compare a switch by the printed hashes of two runs.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
