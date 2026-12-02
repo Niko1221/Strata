@@ -147,6 +147,27 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include <string>
 #include <set>
 #include <vector>
+#ifdef _WIN32
+// windows.h (pulled in by the SYCL headers) defines these as macros; the engine uses them as names
+#ifdef small
+#undef small
+#endif
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef IN
+#undef IN
+#endif
+// memmem is a GNU extension
+static const void* memmem(const void* h, size_t hn, const void* n, size_t nn) {
+    if (nn == 0) return h;
+    const unsigned char* hp = static_cast<const unsigned char*>(h);
+    const unsigned char* np = static_cast<const unsigned char*>(n);
+    for (size_t i = 0; i + nn <= hn; ++i)
+        if (hp[i] == np[0] && std::memcmp(hp + i, np, nn) == 0) return hp + i;
+    return nullptr;
+}
+#endif
 
 namespace {
 bool sycl_mirror_adapt() {
