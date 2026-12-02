@@ -288,8 +288,7 @@ void test_pool_is_for_one_slot_only() {
     CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(2));
     CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(16));
     CHECK(!strata::ink::InkElasticSec4Pool::slots_allowed(64));
-    std::printf("[PASS] InkElasticSec4Pool: several slots keep the old placement
-");
+    std::printf("[PASS] InkElasticSec4Pool: several slots keep the old placement\n");
 }
 
 void test_tail_moves_for_a_caller_managed_pool() {
