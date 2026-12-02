@@ -162,14 +162,15 @@ void Gguf::convert_small_tensors() {
 #if FNX_SM75_COMPUTE
     const char* native = std::getenv("FNX_NATIVE_Q2_0");
     const bool native_q2 = native && std::strcmp(native, "1") == 0;
+#else
+    constexpr bool native_q2 = false;
 #endif
     std::vector<Job> jobs;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-#if FNX_SM75_COMPUTE
-        if (native_q2 && t.type == T_Q2_0 && conv::wanted_type(t.name) == 0xFFFFFFFFu) continue;
-#endif
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        // In native mode the name decides placement: preserve routed Q2_0 and
+        // convert shared expert matrices to the Q8_0 layout their kernel reads.
+        if (t.type == T_Q2_0 && !native_q2) {
             owned_.emplace_back();
             jobs.push_back({&t, 0, true, &owned_.back()});
             continue;
