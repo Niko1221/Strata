@@ -636,7 +636,18 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+#if FNX_SM75_COMPUTE
+        // Callers express column boundaries in groups of 32 values. A native
+        // Q2_0 block stores 64 values under one scale and must stay intact.
+        const TypeInfo ti = t.type == T_Q2_0 ? type_info(t.type) : block32(t);
+        if (t.type == T_Q2_0) {
+            if ((b0 | b1) & 1) throw std::runtime_error(t.name + ": expert slice splits a Q2_0 block");
+            b0 /= 2;
+            b1 /= 2;
+        }
+#else
         const TypeInfo ti = block32(t);
+#endif
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
