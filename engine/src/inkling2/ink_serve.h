@@ -522,6 +522,10 @@ struct ServeConfig {
     // short turn of that role (the thinking-effort turn Control puts at the END of the prompt, effort_position "end") has its prompt checkpoint one
     // token in front of that turn instead of at the end of the prompt, so a request that changes only the level reads only the tail.
     int64_t tail_role_token = -1;
+    // --slot-cache-mib N (#7620, opt-in, 0 = off): host RAM for conversations parked when another request is about to overwrite their slot, and put back when
+    // a later request continues one (a title, a summary request, a helper agent between two steps of a chat; the app puts a 12 GB card on one slot).
+    int64_t slot_cache_bytes = 0;
+    int park_min_tokens = 512;       // the shortest conversation worth parking (a shorter one is read again faster than it is moved); tests lower it
     std::string version = "0.1.72";
 };
 
@@ -639,18 +643,68 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s",
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off");
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, cfg.slot_cache_bytes) / 1048576));
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
     std::unordered_map<std::string, int> req_id_to_slot;
     ServeInput in;
     in.start();
+
+    // #7620: conversations parked in host RAM (--slot-cache-mib). A slot holds one conversation; a request that continues nothing of it used to wipe it
+    // (a title between two steps of an agent: the next step read the whole prompt again, 30 to 46 s at 11 to 16K tokens on a 12 GB card). With a budget the
+    // slot's conversation (its prompt-end checkpoint and the global K/V up to it) is parked before it is overwritten and put back when a later prompt
+    // starts with it. Least recently used goes first when the budget is full.
+    struct ParkedConv {
+        std::vector<int32_t> prefix;                       // the tokens the parked state covers (the checkpoint's prefix)
+        std::vector<PicSpan> pics;                         // the pictures inside it (SHA-256 of their pixels): the same ids behind another picture are another conversation
+        std::unique_ptr<InkBackend::ParkedState> st;
+        size_t bytes = 0;
+        double used = 0.0;
+    };
+    std::vector<ParkedConv> parked;
+    size_t parked_bytes = 0;
+    const size_t park_budget = static_cast<size_t>(std::max<int64_t>(0, cfg.slot_cache_bytes));
+    const int kParkMinTokens = std::max(1, cfg.park_min_tokens);   // a conversation shorter than this is cheaper to read again than to move
+    auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
+    auto park_make_room = [&](size_t need) {
+        while (!parked.empty() && parked_bytes + need > park_budget) {
+            size_t lru = 0;
+            for (size_t i = 1; i < parked.size(); ++i) if (parked[i].used < parked[lru].used) lru = i;
+            std::fprintf(stderr, "[ink-serve] parked conversation of %zu tokens dropped (the budget is full)\n", parked[lru].prefix.size());
+            park_forget(lru);
+        }
+    };
+    // the slot's conversation (rq.prompt_ckpt_prefix is what its checkpoint covers) goes to host RAM; false: nothing parked (too short, off, no room, the backend cannot)
+    auto park_current = [&](ActiveReq& rq) -> bool {
+        const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
+        if (park_budget == 0 || n < kParkMinTokens) return false;
+        for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
+        auto st = backend.park_slot(rq.slot, n);
+        if (!st) return false;
+        const size_t b = st->bytes();
+        if (b > park_budget) {
+            std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
+            return false;
+        }
+        park_make_room(b);
+        ParkedConv pc;
+        pc.prefix = rq.prompt_ckpt_prefix;
+        pc.pics = rq.ckpt_pics;
+        pc.st = std::move(st);
+        pc.bytes = b;
+        pc.used = now_s();
+        parked.push_back(std::move(pc));
+        parked_bytes += b;
+        std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens parked in host RAM (%.0f MiB; %zu parked, %.0f of %.0f MiB)\n", rq.slot, n, b / 1048576.0,
+                     parked.size(), parked_bytes / 1048576.0, park_budget / 1048576.0);
+        return true;
+    };
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
         return tok == c.eos_token_id || tok == c.eot_token_id;
@@ -795,7 +849,44 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
                 shared_match = pg.pin;
             }
-            if (shared_match > full_match && shared_match > ckpt_match &&
+            // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
+            // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
+            bool parked_done = false;
+            if (park_budget > 0) {
+                const int best_here = std::max({full_match, ckpt_match, shared_match});
+                int pi = -1, pl = 0;
+                for (size_t i = 0; i < parked.size(); ++i) {
+                    const int n = static_cast<int>(parked[i].prefix.size());
+                    if (n > pl && n > best_here && n < rq.prompt_len &&
+                        std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
+                        pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+                }
+                if (pi >= 0) {
+                    ParkedConv taken = std::move(parked[static_cast<size_t>(pi)]);
+                    park_forget(static_cast<size_t>(pi));
+                    park_current(rq);                                  // the slot's own conversation changes places with the parked one
+                    parked_done = true;
+                    if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
+                        reuse = pl;
+                        rq.cached_prefix = taken.prefix;
+                        rq.prompt_ckpt_prefix = taken.prefix;          // the checkpoint came back with it: the next request can use it again
+                        rq.ckpt_pics = taken.pics;
+                        rq.shared_prefix.clear();                      // the K/V it pinned was rewritten
+                        std::fprintf(stderr, "[ink-serve] slot %d: parked conversation of %d tokens put back (%zu parked, %.0f MiB)\n", rq.slot, pl, parked.size(), parked_bytes / 1048576.0);
+                    } else {
+                        backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
+                        rq.cached_prefix.clear();
+                        rq.prompt_ckpt_prefix.clear();
+                        rq.shared_prefix.clear();
+                        std::fprintf(stderr, "[ink-serve] slot %d: the parked conversation of %d tokens could not be put back\n", rq.slot, pl);
+                    }
+                } else if (full_match == 0 && ckpt_match == 0) {
+                    park_current(rq);
+                }
+            }
+            if (parked_done) {
+                // decided above
+            } else if (shared_match > full_match && shared_match > ckpt_match &&
                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
                 rq.cached_prefix = rq.shared_prefix;

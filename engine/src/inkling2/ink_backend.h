@@ -120,6 +120,26 @@ public:
         return false;
     }
 
+    // #7620 (opt-in, --slot-cache-mib): park a slot's conversation in host RAM before another request overwrites it, and put it back later.
+    // park_slot(slot, seq_len) takes the slot's valid prompt-end checkpoint at `seq_len` (the one save_prompt_checkpoint made: ShortConv, SWA rings,
+    // drafter state) and COPIES the global K/V of positions [0, seq_len) out; the slot's own checkpoint is gone afterwards. It returns null when the
+    // backend cannot (no checkpoint at seq_len, layer split, no host memory). unpark_slot(slot, seq_len, st) writes the K/V back into the slot's
+    // global K/V and restores the checkpoint, exactly what restore_prompt_checkpoint does for a slot whose K/V is intact; the slot then holds the
+    // conversation as it was at seq_len, and the checkpoint stays valid for the next request. false: nothing was changed that matters (the caller
+    // reads the prompt from the start).
+    struct ParkedState {
+        virtual ~ParkedState() = default;
+        virtual size_t bytes() const = 0;
+    };
+    virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
+        (void)slot; (void)seq_len;
+        return nullptr;
+    }
+    virtual bool unpark_slot(int slot, int seq_len, ParkedState& st) {
+        (void)slot; (void)seq_len; (void)st;
+        return false;
+    }
+
     // Separate shared-prefix snapshot; valid only while this slot's global KV prefix is intact.
     virtual bool supports_shared_checkpoint() const { return false; }
     virtual bool save_shared_checkpoint(int slot, int seq_len) {

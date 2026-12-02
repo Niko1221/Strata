@@ -1025,6 +1025,7 @@ int main(int argc, char** argv) {
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
+    bool slot_cache_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
@@ -1103,6 +1104,10 @@ int main(int argc, char** argv) {
         } else if (a == "--tail-role-token") {
             // #7241 (opt-in): the id of <|message_system|>; with --serve, the prompt checkpoint goes in front of a trailing level turn (ink_serve.h)
             cfg.tail_role_token = std::atoll(next().c_str());
+        } else if (a == "--slot-cache-mib") {
+            // #7620 (opt-in): host RAM for conversations parked when another request is about to overwrite their slot (with --serve; 0 = off, the default)
+            cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
+            slot_cache_given = true;
         } else if (a == "--chunk") {
             cfg.bopts.chunk = std::max(1, std::atoi(next().c_str()));
             cfg.bopts.chunk_auto = false;
@@ -1283,6 +1288,10 @@ int main(int argc, char** argv) {
     }
     if (cfg.bopts.vision_idle_s < 0) {
         if (const char* e = std::getenv("STRATA_INK_VISION_IDLE_S"); e && *e) cfg.bopts.vision_idle_s = std::max(0, std::atoi(e));
+    }
+    // #7620: --slot-cache-mib wins over STRATA_INK_SLOT_CACHE_MIB (host RAM, MiB, for conversations parked instead of overwritten; 0 / unset = off)
+    if (!slot_cache_given) {
+        if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
 
     if (mode_serve) {
