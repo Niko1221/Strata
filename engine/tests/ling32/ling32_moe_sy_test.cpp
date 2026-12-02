@@ -592,6 +592,44 @@ void run_swiglu_and_combine() {
 
 }  // namespace
 
+// L32MOE_BENCH=decode: the decode path (1 and 4 tokens, top_k 8): moe_gu / moe_act / moe_dn with float and Q8 activations, rotating expert sets (weights from DRAM), GB/s of weights read.
+void bench_decode() {
+    const int D = 2560, I = 768, E = 64, top_k = 8, nsets = 8;
+    for (int code : {5, 4, 6, 8}) {
+        const Slabs S = make_slabs(E, D, I, 0, {code});
+        uint8_t* dsec = dev(S.buf);
+        ExpertDesc* ddesc = dev(S.desc);
+        const double gu_bytes = double(2) * I * (D / 256) * sbb(code), dn_bytes = double(D) * (I / 256) * sbb(code);
+        for (int N : {1, 2, 4}) {
+            const int P = N * top_k;
+            std::vector<int> idx(size_t(nsets) * P);
+            for (int s = 0; s < nsets; ++s)
+                for (int p = 0; p < P; ++p) idx[size_t(s) * P + p] = (s * 8 + p) % E;   /* distinct experts within a set, the sets cover all 64 */
+            int* didx = dev(idx);
+            const std::vector<float> x = make_act(size_t(N) * D), a2 = make_act(size_t(P) * I);
+            float *dx = dev(x), *da2 = dev(a2), *gu = dev_alloc<float>(size_t(P) * 2 * I), *ye = dev_alloc<float>(size_t(P) * D);
+            Q8Blk *dxq = dev(quant_cpu(x.data(), N * D)), *da2q = dev(quant_cpu(a2.data(), P * I));
+            auto time_ms = [&](auto&& fn) {
+                for (int s = 0; s < nsets; ++s) fn(s);
+                cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                const int reps = 4;
+                for (int i = 0; i < reps * nsets; ++i) fn(i % nsets);
+                cudaDeviceSynchronize();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps * nsets);
+            };
+            const double t_gu = time_ms([&](int s) { moe_gu(dsec, ddesc, 0, didx + size_t(s) * P, N, top_k, E, D, I, dx, false, gu, 0, nullptr); });
+            const double t_dn = time_ms([&](int s) { moe_dn(dsec, ddesc, 0, didx + size_t(s) * P, N, top_k, E, D, I, da2, false, ye, 0, nullptr); });
+            const double t_guq = time_ms([&](int s) { moe_gu(dsec, ddesc, 0, didx + size_t(s) * P, N, top_k, E, D, I, dxq, true, gu, 0, nullptr); });
+            const double t_dnq = time_ms([&](int s) { moe_dn(dsec, ddesc, 0, didx + size_t(s) * P, N, top_k, E, D, I, da2q, true, ye, 0, nullptr); });
+            std::printf("  S%d N=%d (P=%2d): gate/up float %7.3f ms = %6.1f GB/s, down float %7.3f ms = %6.1f GB/s | Q8 acts: gate/up %7.3f ms = %6.1f GB/s, down %7.3f ms = %6.1f GB/s\n", code, N, P, t_gu, P * gu_bytes / (t_gu * 1e6), t_dn,
+                        P * dn_bytes / (t_dn * 1e6), t_guq, P * gu_bytes / (t_guq * 1e6), t_dnq, P * dn_bytes / (t_dnq * 1e6));
+            for (void* p : std::initializer_list<void*>{didx, dx, da2, gu, ye, dxq, da2q}) cudaFree(p);
+        }
+        cudaFree(dsec); cudaFree(ddesc);
+    }
+}
+
 // L32MOE_BENCH=1: timing of the batch paths at the real shape (not part of the pass / fail run).  Slabs of one code, pairs spread evenly over E experts.
 void bench_batches() {
     const int D = 2560, I = 768, E = 64, top_k = 8;
@@ -639,7 +677,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     std::printf("device 0: %s\n", prop.name);
-    if (std::getenv("L32MOE_BENCH")) { bench_batches(); return 0; }
+    if (const char* bm = std::getenv("L32MOE_BENCH")) { if (std::strcmp(bm, "decode") == 0) bench_decode(); else bench_batches(); return 0; }
     for (int code : {4, 5, 6, 8})
         if (!slurp(std::string(argv[1]) + "/pack_s" + std::to_string(code) + ".bin", g_pack[code])) { std::printf("pack_s%d.bin missing\n", code); return 2; }
 

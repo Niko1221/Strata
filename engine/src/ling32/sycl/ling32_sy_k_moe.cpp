@@ -21,6 +21,81 @@ inline float swiglu1(float g, float u, float lim, int post_silu) {
     return siluf(g) * u;
 }
 
+// ---- float-activation row dots for the decode path: the arithmetic of sy::row_dot<CODE, 1, false> (same lane ownership, same fma chain: bit for bit the same results), with the memory traffic
+// reorganised: 16-bit loads of exactly the words a lane needs (header word, the word with its scale byte, 1 .. 4 payload words) and the activations as two float4 per superblock, loaded once for R
+// consecutive weight rows of the same slab (the activation row is re-read by every row of the matrix otherwise: 6 times the bytes of the weights).  A SIMD32 work-item has room for about 32 live
+// values, so more than one superblock in flight spills (measured on the A750: 2 superblocks 1.6x slower, 4 superblocks 3.5x slower).
+template <int CODE, int R>
+inline void rowdot_f_fast(const uint8_t* rowp, size_t row_bytes, int nr, int nsb, const float* act, int lane, float acc[R]) {
+    constexpr int SBB = sy::Sk<CODE>::kBytes;
+    const int g = lane >> 3, idx0 = lane * 8;
+    auto rd16 = [](const uint8_t* p) -> uint32_t { return *reinterpret_cast<const uint16_t*>(p); };
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const sycl::float4* xp = reinterpret_cast<const sycl::float4*>(act + static_cast<size_t>(sb) * 256 + idx0);
+        const sycl::float4 xa = xp[0], xb = xp[1];
+        uint32_t hd[R], hs[R], raw0[R], raw1[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* blk = rowp + static_cast<size_t>(r < nr ? r : 0) * row_bytes + static_cast<size_t>(sb) * SBB;
+            const uint8_t* pl = blk + 6;
+            hd[r] = rd16(blk);
+            hs[r] = rd16(blk + ((2 + g) & ~1));
+            raw0[r] = raw1[r] = 0;
+            if (CODE == 8) {
+                raw0[r] = rd16(pl + idx0) | (rd16(pl + idx0 + 2) << 16);
+                raw1[r] = rd16(pl + idx0 + 4) | (rd16(pl + idx0 + 6) << 16);
+            } else if (CODE == 2 || CODE == 3) {
+                raw0[r] = rd16(pl + 2 * lane);
+                if (CODE == 3) raw1[r] = rd16(pl + ((64 + lane) & ~1));
+            } else {
+                raw0[r] = rd16(pl + 4 * lane) | (rd16(pl + 4 * lane + 2) << 16);
+                if (CODE == 5) raw1[r] = rd16(pl + ((128 + lane) & ~1));
+                else if (CODE == 6) raw1[r] = rd16(pl + 128 + 2 * lane);
+            }
+        }
+        const float xv[8] = {xa.x(), xa.y(), xa.z(), xa.w(), xb.x(), xb.y(), xb.z(), xb.w()};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float D = sy::h2f(static_cast<uint16_t>(hd[r] & 0xFFFFu));
+            const float eff = D * (static_cast<float>((hs[r] >> (8 * (g & 1))) & 0xFFu) / 255.0f);
+            float s = 0.0f;
+            if (CODE == 8) {
+                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>(((j < 4 ? raw0[r] : raw1[r]) >> (8 * (j & 3))) & 0xFFu)) * xv[j];
+            } else if (CODE == 2 || CODE == 3) {
+                const uint32_t hb = CODE == 3 ? ((raw1[r] >> (8 * (lane & 1))) & 0xFFu) : 0u;
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t v = (raw0[r] >> (2 * j)) & 3u;
+                    if (CODE == 3) v |= ((hb >> j) & 1u) << 2;
+                    s += (static_cast<float>(v) - sy::Sk<CODE>::kHalf) * xv[j];
+                }
+            } else {
+                const uint32_t hb = CODE == 5 ? ((raw1[r] >> (8 * (lane & 1))) & 0xFFu) : 0u;
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t v = (raw0[r] >> (4 * j)) & 15u;
+                    if (CODE == 5) v |= ((hb >> j) & 1u) << 4;
+                    else if (CODE == 6) v |= ((raw1[r] >> (2 * j)) & 3u) << 4;
+                    s += (static_cast<float>(v) - sy::Sk<CODE>::kHalf) * xv[j];
+                }
+            }
+            acc[r] += eff * s;
+        }
+    }
+}
+
+// R rows of one slab matrix against one float activation row; acc[r] = the lane partial sums (not yet reduced)
+template <int R>
+inline void rowdot_fast_rows(int code, const uint8_t* rowp, size_t row_bytes, int nr, int K, const float* act, int lane, float acc[R]) {
+    switch (code) {
+    case 2: rowdot_f_fast<2, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    case 3: rowdot_f_fast<3, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    case 4: rowdot_f_fast<4, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    case 5: rowdot_f_fast<5, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    case 6: rowdot_f_fast<6, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    default: rowdot_f_fast<8, R>(rowp, row_bytes, nr, K >> 8, act, lane, acc); break;
+    }
+}
+
 // one weight row of an S_K slab against ONE activation (a Q8Blk row or a float row): the 32 lane partial sums are NOT yet reduced
 template <bool Q8>
 inline float rowdot_code(int code, const uint8_t* rowp, int K, const void* act, int lane) {
@@ -34,6 +109,36 @@ inline float rowdot_code(int code, const uint8_t* rowp, int K, const void* act, 
     default: sy::row_dot<8, 1, Q8>(rowp, K >> 8, act, K, 1, 0, lane, a); break;
     }
     return a[0];
+}
+
+// the float-activation decode path: R consecutive weight rows per warp share one read of the activation row (STRATA_L32_MOE_DEC = 1 / 2 / 4 rows per warp, 0 = launch_moe_gemv below)
+template <bool DN, int R>
+void launch_moe_gemv_f(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,
+                       const uint8_t* const* slab_ptrs, cudaStream_t s) {
+    const int gx = (rows + 4 * R - 1) / (4 * R);
+    sy::launch(s, gx * P, 128, 0, [=](sy::Blk b, char*) {
+        const int bx = b.bid() % gx, p = b.bid() / gx;
+        const int row0 = (bx * 4 + b.warp()) * R;
+        if (row0 >= rows) return;   // uniform over the warp
+        const int lane = b.lane();
+        const int token = p / top_k;
+        const int e = layer_base + idx[p];
+        const ExpertDesc d = desc[e];
+        const uint8_t* slab = slab_ptrs ? slab_ptrs[e] : sec4 + d.off;
+        if (!slab) return;   // a null entry of the table: this expert belongs to another pass of the layer (tiering)
+        const int code = DN ? d.dn_code : d.gu_code;
+        const size_t row_bytes = static_cast<size_t>(K >> 8) * sy::sk_sb_bytes(code);
+        const uint8_t* rowp = slab + (DN ? d.dn_off : rows) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row0) * row_bytes;
+        const float* a = act + static_cast<size_t>(DN ? p : token) * K;
+        const int nr = rows - row0 < R ? rows - row0 : R;
+        float acc[R];
+        rowdot_fast_rows<R>(code, rowp, row_bytes, nr, K, a, lane, acc);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float v = sy::warp_sum_xor(b, acc[r]);
+            if (lane == 0 && r < nr) out[static_cast<size_t>(p) * rows + row0 + r] = v;
+        }
+    });
 }
 
 // pair p = token * top_k + slot; DN = false: gu[p][r] = W_gu(row r) . act[token] (rows 2I, K = D);  DN = true: ye[p][r] = W_dn(row r) . act2[p] (rows D, K = I)
@@ -58,6 +163,17 @@ void launch_moe_gemv(const uint8_t* sec4, const ExpertDesc* desc, int layer_base
         const float acc = sy::warp_sum_xor(b, rowdot_code<Q8>(code, rowp, K, a, lane));
         if (lane == 0) out[static_cast<size_t>(p) * rows + row] = acc;
     });
+}
+
+// float activations: STRATA_L32_MOE_DEC = 0 the generic row dot, 1 / 2 / 4 weight rows per warp with the reorganised loads (default 1: on the A750 more rows per warp spill registers, 2 rows 15% slower, 4 rows 50% slower)template <bool DN>void launch_moe_gemv_float(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,                           const uint8_t* const* slab_ptrs, cudaStream_t s) {    static const int mode = std::getenv("STRATA_L32_MOE_DEC") ? std::atoi(std::getenv("STRATA_L32_MOE_DEC")) : 1;    if (mode >= 4) launch_moe_gemv_f<DN, 4>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else if (mode >= 2) launch_moe_gemv_f<DN, 2>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else if (mode == 1) launch_moe_gemv_f<DN, 1>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);    else launch_moe_gemv<DN, false>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);}
+template <bool DN>
+void launch_moe_gemv_float(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int P, int top_k, int rows, int K, const float* act, float* out,
+                           const uint8_t* const* slab_ptrs, cudaStream_t s) {
+    static const int mode = std::getenv("STRATA_L32_MOE_DEC") ? std::atoi(std::getenv("STRATA_L32_MOE_DEC")) : 1;
+    if (mode >= 4) launch_moe_gemv_f<DN, 4>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
+    else if (mode >= 2) launch_moe_gemv_f<DN, 2>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
+    else if (mode == 1) launch_moe_gemv_f<DN, 1>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
+    else launch_moe_gemv<DN, false>(sec4, desc, layer_base, idx, P, top_k, rows, K, act, out, slab_ptrs, s);
 }
 
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  one block per pair, one warp per 128 features
@@ -209,7 +325,7 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     if (act_q8) launch_moe_gemv<false, true>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, act, gu, slab_ptrs, s);
-    else launch_moe_gemv<false, false>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, act, gu, slab_ptrs, s);
+    else launch_moe_gemv_float<false>(sec4, desc, layer_base, idx, N * top_k, top_k, 2 * I, D, static_cast<const float*>(act), gu, slab_ptrs, s);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
@@ -222,7 +338,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     if (act_q8) launch_moe_gemv<true, true>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, act, ye, slab_ptrs, s);
-    else launch_moe_gemv<true, false>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, act, ye, slab_ptrs, s);
+    else launch_moe_gemv_float<true>(sec4, desc, layer_base, idx, N * top_k, top_k, D, I, static_cast<const float*>(act), ye, slab_ptrs, s);
 }
 
 // x[t] = (x[t] + ysh[t]) + sum_k w[t][k] * ye[t * top_k + k]
