@@ -32409,7 +32409,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 60,
+     "line": 68,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32508,7 +32508,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1612,
+     "line": 1620,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32534,6 +32534,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_MTP_GROUPED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 63,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a3af2b86f0",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "a3af2b86f0",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the MTP layer's 2 / 3-bit experts use the per-pair kernels in prefill chunks again (default: grouped tensor-core tiles on CUDA; HIP always per-pair); the drafter only, the verify stays exact",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_MTP_ONLINE",
    "backends": [
     "cuda-hip"
@@ -32541,7 +32574,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1355,
+     "line": 1363,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32574,7 +32607,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1356,
+     "line": 1364,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32646,7 +32679,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1447,
+     "line": 1455,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33345,7 +33378,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 377,
+     "line": 385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
