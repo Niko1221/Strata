@@ -145,6 +145,8 @@ if(LING32_SYCL)
   add_executable(ling32_moe_sy_test ${_tests_dir}/ling32_moe_sy_test.cpp)   # L32-SY-MOE: routed experts, router, swiglu, combine against their CPU models
   target_link_libraries(ling32_moe_sy_test PRIVATE ling32_gpu)
   add_test(NAME ling32_moe_sy_test COMMAND ling32_moe_sy_test ${_tests_dir}/data)
+  add_executable(ling32_sy_bench ${_tests_dir}/ling32_sy_bench.cpp)   # decode-step kernel cost model at the real shapes (not a ctest entry)
+  target_link_libraries(ling32_sy_bench PRIVATE ling32_gpu)
   if(Python3_FOUND)
     set(_ids "5,17,100,42,7,300,12,9,33,2,64,201")
     add_test(NAME ling32_make_ref COMMAND ${Python3_EXECUTABLE} -I ${_tests_dir}/ling32_pyref.py ref ${_fixture} --ids ${_ids} --out ${CMAKE_BINARY_DIR}/ref)
