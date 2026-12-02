@@ -1,15 +1,18 @@
 // src/ling32/sycl/ling32_sy_k_moe_xmx.cpp - the grouped-by-expert routed-expert GEMMs (moe_tc_gu / moe_tc_dn) on the XMX engines of Intel GPUs (joint_matrix, fp16 operands, fp32 accumulation).
 //
 // Same arithmetic idea as the CUDA kernels of ling32_moe_tc.cu (exact weights, hi + lo activations, group scale on the fp32 sums):
-//   * a tile is up to 16 (token, expert) pairs of ONE expert against 128 weight rows; the work-group walks the K dimension in groups of 64 weights (a quarter of an S_K superblock);
-//   * the weights of the group are decoded to fp16 integers (q - kHalf for S2..S6, int8 for S8: exact), in the VNNI-2 packed layout of the B operand, in shared memory;
+//   * a tile is up to 16 (token, expert) pairs of ONE expert against 128 weight rows per work-group; the work-group walks the K dimension superblock by superblock;
+//   * the weights of each 64-group of a superblock are decoded (16-bit loads) to fp16 integers (2q - (2^b - 1) for S2..S6, int8
+//     for S8: exact) in the VNNI-2 packed layout of the B operand (the group scale carries the factor 1/2 of the S2..S6 codes);
 //   * the activations of the group are scaled per pair by a power of two that brings the group maximum to [2^10, 2^11), split into fp16 hi + lo (so x = (hi + lo) * 2^-e to ~22 bits) and stored row-major as the A operand;
-//   * per group a fresh fp32 accumulator gets  sum_k q[row][k] * (hi + lo)[pair][k]  from 2 x 4 DPAS steps (K = 16 each); the epilogue multiplies it by eff[row] * 2^-e[pair] and adds it to the
-//     fp32 running total of the lane that owns the row (one lane per weight row, 16 totals, one per pair).
+//   * per group a fresh fp32 accumulator gets  sum_k q[row][k] * (hi + lo)[pair][k]  from 2 x 4 DPAS steps (K = 16 each) and is merged into the fp32 running total with the factor eff[row] * 2^-e[pair].
 // Shapes: Battlemage (and PVC / Lunar Lake / Panther Lake) run joint_matrix with 16-wide sub-groups, A 8x16, B 16x16, C 8x16; Alchemist (acm_g10 / g11 / g12) with 8-wide sub-groups, B 16x8, C 8x8.
 // The joint_matrix code exists only in the device passes of those targets (the __SYCL_TARGET_INTEL_GPU_*__ macros, like the owner's ink_sy_intelarc_xmx.h); in every other pass (spir64 JIT) the same
 // kernel runs a plain fp32 loop over the same shared-memory tiles, so results do not depend on the device, only the speed does.  moe_xmx_try() tells the caller whether it ran.
 // Never an 8-wide sub-group in a pass for a Battlemage target (IGC ICE on bmg_g31): the 8-wide kernel declares 16 there and is never launched on such a device.
+//
+// Layout assumption of the merge: a work-item of an 8 x N accumulator holds one column (N index = its lane) and the 8 rows as its elements (element i = row i); here rows are the pairs and the
+// columns the weight rows, so lane = weight row and element i = pair (i, or 8 + i for the second accumulator).  ling32_moe_sy_test checks it against the per-pair kernels.
 #include "ling32_sy.hpp"
 
 #include <algorithm>
@@ -62,18 +65,18 @@ struct Smem {
     uint16_t* sB;     // [32][kLdb] halves: VNNI-2 packed weights of the group, element (k, row) at (k >> 1) * kLdb + row * 2 + (k & 1)
     uint16_t* sXh;    // [16][kXld] halves
     uint16_t* sXl;    // [16][kXld]
-    float* sC;        // [nsg][16][JN]
+    float* sC;        // [nsg][16][JN] floats, aliases sB (used after the last group)
     float* sIsc;      // [16]
     float* sEff;      // [kBmr]
     int* sPairs;      // [16]
     static constexpr size_t bytes(int jn) {
-        return size_t(32) * kLdb * 2 + size_t(2) * 16 * kXld * 2 + size_t(kWg / jn) * 16 * jn * 4 + 16 * 4 + kBmr * 4 + 16 * 4 + 64;
+        return size_t(32) * kLdb * 2 + size_t(2) * 16 * kXld * 2 + 16 * 4 + kBmr * 4 + 16 * 4 + 64;
     }
     explicit Smem(char* p, int jn) {
         sB = reinterpret_cast<uint16_t*>(p); p += size_t(32) * kLdb * 2;
         sXh = reinterpret_cast<uint16_t*>(p); p += size_t(16) * kXld * 2;
         sXl = reinterpret_cast<uint16_t*>(p); p += size_t(16) * kXld * 2;
-        sC = reinterpret_cast<float*>(p); p += size_t(kWg / jn) * 16 * jn * 4;
+        sC = reinterpret_cast<float*>(sB);   // the result tiles reuse the weight tile after the last group
         sIsc = reinterpret_cast<float*>(p); p += 16 * 4;
         sEff = reinterpret_cast<float*>(p); p += kBmr * 4;
         sPairs = reinterpret_cast<int*>(p);
@@ -82,25 +85,95 @@ struct Smem {
 
 inline uint32_t pack2(uint16_t lo, uint16_t hi) { return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16); }
 
-// 8 weights idx0 .. idx0 + 7 of a superblock payload as 4 packed fp16 pairs (exact: q - kHalf, or int8)
+// 8 weights idx0 .. idx0 + 7 (idx0 % 8 == 0) of a superblock payload (pl even-aligned: 16-bit loads from global memory, the rows stay in cache) as 4 packed fp16 pairs: 2q - (2^b - 1) for S2..S6, int8 for S8 (exact in fp16)
 template <int CODE>
-inline void decode8_half(const uint8_t* pl, int idx0, uint32_t out[4]) {
-    uint32_t w[2];
-    sy::load_w8<CODE>(pl, idx0, w);
-    uint16_t h[8];
-    for (int j = 0; j < 8; ++j) {
-        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
-        const float q = (CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : static_cast<float>(byte) - sy::Sk<CODE>::kHalf;
-        h[j] = sy::f2h(q);
+inline void decode8(const uint8_t* pl, int idx0, uint32_t out[4]) {
+    auto rd16 = [&](int off) -> uint32_t { return *reinterpret_cast<const uint16_t*>(pl + off); };
+    int q[8];
+    if (CODE == 8) {
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = rd16(idx0 + 2 * i);
+            q[2 * i] = static_cast<int8_t>(v & 0xFFu);
+            q[2 * i + 1] = static_cast<int8_t>(v >> 8);
+        }
+    } else if (CODE == 2 || CODE == 3) {
+        const uint32_t v = rd16(idx0 >> 2);
+        for (int j = 0; j < 8; ++j) q[j] = (v >> (2 * j)) & 3u;
+        if (CODE == 3) {
+            const uint32_t hb = pl[64 + (idx0 >> 3)];
+            for (int j = 0; j < 8; ++j) q[j] |= ((hb >> j) & 1u) << 2;
+        }
+    } else {
+        const uint32_t v0 = rd16(idx0 >> 1), v1 = rd16((idx0 >> 1) + 2);
+        for (int j = 0; j < 4; ++j) {
+            q[j] = (v0 >> (4 * j)) & 15u;
+            q[4 + j] = (v1 >> (4 * j)) & 15u;
+        }
+        if (CODE == 5) {
+            const uint32_t hb = pl[128 + (idx0 >> 3)];
+            for (int j = 0; j < 8; ++j) q[j] |= ((hb >> j) & 1u) << 4;
+        } else if (CODE == 6) {
+            const uint32_t h = rd16(128 + (idx0 >> 2));
+            for (int j = 0; j < 8; ++j) q[j] |= ((h >> (2 * j)) & 3u) << 4;
+        }
     }
+    constexpr int kC = CODE == 2 ? 3 : CODE == 3 ? 7 : CODE == 4 ? 15 : CODE == 5 ? 31 : 63;
+    uint16_t h[8];
+    for (int j = 0; j < 8; ++j) h[j] = sy::f2h(static_cast<float>(CODE == 8 ? q[j] : 2 * q[j] - kC));
     for (int j = 0; j < 4; ++j) out[j] = pack2(h[2 * j], h[2 * j + 1]);
+}
+
+
+// phase A of one 64-group: weights of the 128 rows into sB, per-row scale into sEff, the activations of the pairs split into sXh / sXl and the pair scales into sIsc
+template <int CODE>
+inline void phase_a(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, int nsb, int row0, int sb, int g, int dbg, const float* xp_row, bool x_ok, int pr, int kk8) {
+    constexpr int SBB = sy::Sk<CODE>::kBytes;
+    const int tid = b.tid();
+    const uintptr_t base = reinterpret_cast<uintptr_t>(wbase);
+    if (!(dbg & 1)) {
+        for (int c = 0; c < kBmr * 8 / kWg; ++c) {
+            const int chunk = tid + c * kWg, r = chunk >> 3, q8 = chunk & 7;
+            const int grow = row0 + r < rows ? row0 + r : row0;
+            const uint8_t* pl = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB + 6;
+            uint32_t wq[4];
+            decode8<CODE>(pl, g * 64 + q8 * 8, wq);
+            uint32_t* sB32 = reinterpret_cast<uint32_t*>(sm.sB);
+            for (int j = 0; j < 4; ++j) sB32[(q8 * 4 + j) * (kLdb / 2) + r] = wq[j];
+        }
+    }
+    if (tid < kBmr) {
+        const int grow = row0 + tid < rows ? row0 + tid : row0;
+        const uint8_t* rb = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB;
+        const float Dh = sy::h2f(static_cast<uint16_t>(*reinterpret_cast<const uint16_t*>(rb)));
+        sm.sEff[tid] = (row0 + tid < rows) ? Dh * (static_cast<float>(rb[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f) : 0.0f;
+    }
+    if (!(dbg & 2)) {
+        float v[8];
+        const float* xp = xp_row + (sb * 4 + g) * 64 + kk8;
+        float am = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            v[i] = x_ok ? xp[i] : 0.0f;
+            am = sycl::fmax(am, sycl::fabs(v[i]));
+        }
+        for (int m = 4; m >= 1; m >>= 1) am = sycl::fmax(am, b.shfl_xor(am, m));
+        int e = static_cast<int>((sycl::bit_cast<uint32_t>(am) >> 23) & 255u) - 127;
+        e = sycl::max(e, -100);
+        const float sc = sycl::bit_cast<float>(static_cast<uint32_t>(127 + 10 - e) << 23);
+        const float isc = sycl::bit_cast<float>(static_cast<uint32_t>(127 + e - 10) << 23);
+        if ((tid & 7) == 0) sm.sIsc[pr] = isc;
+        for (int i = 0; i < 8; ++i) {
+            const float s = v[i] * sc;
+            const uint16_t hi = sy::f2h(s);
+            const uint16_t lo = sy::f2h(s - sy::h2f(hi));
+            sm.sXh[pr * kXld + kk8 + i] = hi;
+            sm.sXl[pr * kXld + kk8 + i] = lo;
+        }
+    }
 }
 
 // the body of one tile for one weight code
 template <int CODE, bool DN, int JN>
-inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out, const int* pairs, int nt, int top_k, int row0) {
-    constexpr int SBB = sy::Sk<CODE>::kBytes;
-    constexpr int NSG = kWg / JN;
+inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, int K, const float* x, float* out, const int* pairs, int nt, int top_k, int row0, int dbg) {
     constexpr bool kJm = (JN == 16 && L32_PASS_JM16) || (JN == 8 && L32_PASS_JM8);
     const int tid = b.tid(), nsb = K >> 8;
     const int sgi = tid / JN, lane = tid % JN;
@@ -110,97 +183,79 @@ inline void tile_body(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows
     const int pr = tid >> 3, kk8 = (tid & 7) * 8;
     const size_t xrow = static_cast<size_t>(DN ? sm.sPairs[pr] : sm.sPairs[pr] / top_k);
     const bool x_ok = pr < nt;
-    float tot[kTn];
-    for (int m = 0; m < kTn; ++m) tot[m] = 0.0f;
-    for (int sb = 0; sb < nsb; ++sb) {
-        for (int g = 0; g < 4; ++g) {
-            // ---- phase A: decode the weights of the group, split the activations, per-row scale
-            for (int c = 0; c < kBmr * 8 / kWg; ++c) {
-                const int chunk = tid + c * kWg, r = chunk >> 3, q8 = chunk & 7;
-                const int grow = row0 + r < rows ? row0 + r : row0;
-                const uint8_t* blk = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB;
-                uint32_t wq[4];
-                decode8_half<CODE>(blk + 6, g * 64 + q8 * 8, wq);
-                uint32_t* sB32 = reinterpret_cast<uint32_t*>(sm.sB);
-                for (int j = 0; j < 4; ++j) sB32[(q8 * 4 + j) * (kLdb / 2) + r] = wq[j];
-            }
-            if (tid < kBmr) {
-                const int grow = row0 + tid < rows ? row0 + tid : row0;
-                const uint8_t* blk = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB;
-                const float Dh = sy::h2f(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-                sm.sEff[tid] = (row0 + tid < rows) ? Dh * (static_cast<float>(blk[2 + g]) / 255.0f) : 0.0f;
-            }
-            {
-                float v[8];
-                const float* xp = x + xrow * K + (sb * 4 + g) * 64 + kk8;
-                float am = 0.0f;
-                for (int i = 0; i < 8; ++i) {
-                    v[i] = x_ok ? xp[i] : 0.0f;
-                    am = sycl::fmax(am, sycl::fabs(v[i]));
-                }
-                for (int m = 4; m >= 1; m >>= 1) am = sycl::fmax(am, b.shfl_xor(am, m));
-                int e = static_cast<int>((sycl::bit_cast<uint32_t>(am) >> 23) & 255u) - 127;
-                e = sycl::max(e, -100);
-                const float sc = sycl::bit_cast<float>(static_cast<uint32_t>(127 + 10 - e) << 23);
-                const float isc = sycl::bit_cast<float>(static_cast<uint32_t>(127 + e - 10) << 23);
-                if ((tid & 7) == 0) sm.sIsc[pr] = isc;
-                for (int i = 0; i < 8; ++i) {
-                    const float s = v[i] * sc;
-                    const uint16_t hi = sy::f2h(s);
-                    const uint16_t lo = sy::f2h(s - sy::h2f(hi));
-                    sm.sXh[pr * kXld + kk8 + i] = hi;
-                    sm.sXl[pr * kXld + kk8 + i] = lo;
-                }
-            }
-            b.sync();
-            // ---- phase B: the DPAS steps of this sub-group's rows, then the scaled merge into the totals
-            const int rbase = sgi * JN;
-            float cg[kTn];
-            float* sCs = sm.sC + sgi * 16 * JN;
-            if constexpr (kJm) {
-                namespace jm = sycl::ext::oneapi::experimental::matrix;
-                auto sg = b.it.get_sub_group();
-                jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, JN> c0, c1;
-                jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major> a0, a1;
-                jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::b, 16, JN, jm::layout::ext_intel_packed> bm;
+    const float* xp_row = x + xrow * K;
+    const int rbase = sgi * JN;
+    float* sCs = sm.sC + sgi * 16 * JN;
+    if constexpr (kJm) {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        auto sg = b.it.get_sub_group();
+        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, JN> t0, t1, c0, c1;
+        jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major> a0, a1;
+        jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::b, 16, JN, jm::layout::ext_intel_packed> bm;
+        jm::joint_matrix_fill(sg, t0, 0.0f);
+        jm::joint_matrix_fill(sg, t1, 0.0f);
+        auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sB));
+        auto pH = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sXh));
+        auto pL = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sXl));
+        for (int sb = 0; sb < nsb; ++sb) {
+            for (int g = 0; g < 4; ++g) {
+                phase_a<CODE>(b, sm, wbase, rows, nsb, row0, sb, g, dbg, xp_row, x_ok, pr, kk8);
+                b.sync();
                 jm::joint_matrix_fill(sg, c0, 0.0f);
                 jm::joint_matrix_fill(sg, c1, 0.0f);
-                auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sB));
-                auto pH = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sXh));
-                auto pL = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<sycl::half*>(sm.sXl));
-                for (int ks = 0; ks < 4; ++ks) {
-                    jm::joint_matrix_load(sg, bm, pB + ks * 8 * kLdb + rbase * 2, kLdb);
-                    jm::joint_matrix_load(sg, a0, pH + ks * 16, kXld);
-                    jm::joint_matrix_load(sg, a1, pH + 8 * kXld + ks * 16, kXld);
-                    jm::joint_matrix_mad(sg, c0, a0, bm, c0);
-                    jm::joint_matrix_mad(sg, c1, a1, bm, c1);
-                    jm::joint_matrix_load(sg, a0, pL + ks * 16, kXld);
-                    jm::joint_matrix_load(sg, a1, pL + 8 * kXld + ks * 16, kXld);
-                    jm::joint_matrix_mad(sg, c0, a0, bm, c0);
-                    jm::joint_matrix_mad(sg, c1, a1, bm, c1);
+                if (!(dbg & 4)) {
+                    for (int ks = 0; ks < 4; ++ks) {
+                        jm::joint_matrix_load(sg, bm, pB + ks * 8 * kLdb + rbase * 2, kLdb);
+                        jm::joint_matrix_load(sg, a0, pH + ks * 16, kXld);
+                        jm::joint_matrix_load(sg, a1, pH + 8 * kXld + ks * 16, kXld);
+                        jm::joint_matrix_mad(sg, c0, a0, bm, c0);
+                        jm::joint_matrix_mad(sg, c1, a1, bm, c1);
+                        jm::joint_matrix_load(sg, a0, pL + ks * 16, kXld);
+                        jm::joint_matrix_load(sg, a1, pL + 8 * kXld + ks * 16, kXld);
+                        jm::joint_matrix_mad(sg, c0, a0, bm, c0);
+                        jm::joint_matrix_mad(sg, c1, a1, bm, c1);
+                    }
                 }
-                auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCs);
-                jm::joint_matrix_store(sg, c0, pC, JN, jm::layout::row_major);
-                jm::joint_matrix_store(sg, c1, pC + 8 * JN, JN, jm::layout::row_major);
-                sycl::group_barrier(sg);
-                for (int m = 0; m < kTn; ++m) cg[m] = sCs[m * JN + lane];
-            } else {
+                const float eff = sm.sEff[rbase + lane];
+                int ia = 0;
+                jm::joint_matrix_apply(sg, t0, c0, [&](float& t, float& c) { t += (eff * sm.sIsc[ia]) * c; ++ia; });
+                ia = 8;
+                jm::joint_matrix_apply(sg, t1, c1, [&](float& t, float& c) { t += (eff * sm.sIsc[ia]) * c; ++ia; });
+                b.sync();
+            }
+        }
+        auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCs);
+        jm::joint_matrix_store(sg, t0, pC, JN, jm::layout::row_major);
+        jm::joint_matrix_store(sg, t1, pC + 8 * JN, JN, jm::layout::row_major);
+        sycl::group_barrier(sg);
+        const int row = row0 + rbase + lane;
+        if (row < rows)
+            for (int m = 0; m < kTn; ++m)
+                if (m < nt) out[static_cast<size_t>(pairs[m]) * rows + row] = sCs[m * JN + lane];
+    } else {
+        float tot[kTn];
+        for (int m = 0; m < kTn; ++m) tot[m] = 0.0f;
+        for (int sb = 0; sb < nsb; ++sb) {
+            for (int g = 0; g < 4; ++g) {
+                phase_a<CODE>(b, sm, wbase, rows, nsb, row0, sb, g, dbg, xp_row, x_ok, pr, kk8);
+                b.sync();
+                float cg[kTn];
                 for (int m = 0; m < kTn; ++m) cg[m] = 0.0f;
                 for (int k = 0; k < 64; ++k) {
                     const float w = sy::h2f(sm.sB[(k >> 1) * kLdb + (rbase + lane) * 2 + (k & 1)]);
                     for (int m = 0; m < kTn; ++m) cg[m] += w * sy::h2f(sm.sXh[m * kXld + k]) + w * sy::h2f(sm.sXl[m * kXld + k]);
                 }
+                const float eff = sm.sEff[rbase + lane];
+                for (int m = 0; m < kTn; ++m) tot[m] += (eff * sm.sIsc[m]) * cg[m];
+                b.sync();
             }
-            const float eff = sm.sEff[rbase + lane];
-            for (int m = 0; m < kTn; ++m) tot[m] += (eff * sm.sIsc[m]) * cg[m];
-            b.sync();
         }
+        const int row = row0 + rbase + lane;
+        if (row < rows)
+            for (int m = 0; m < kTn; ++m)
+                if (m < nt) out[static_cast<size_t>(pairs[m]) * rows + row] = tot[m];
     }
-    const int row = row0 + sgi * JN + lane;
-    if (row < rows)
-        for (int m = 0; m < kTn; ++m)
-            if (m < nt) out[static_cast<size_t>(pairs[m]) * rows + row] = tot[m];
-    (void)NSG;
+    (void)sCs;
 }
 
 template <bool DN, int JN>
@@ -212,6 +267,8 @@ void launch_xmx(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     const int *exp_start = w.exp_start, *exp_cnt = w.exp_cnt, *tile_e = w.tile_e, *tile_j = w.tile_j, *ntiles = w.ntiles;
     auto& q = strata::sy::queue_of(s);
     const size_t smem = Smem::bytes(JN);
+    static const int dbg_env = std::getenv("L32MOE_XDBG") ? std::atoi(std::getenv("L32MOE_XDBG")) : 0;   // timing experiments: 1 no weight decode, 2 no activation split, 4 no DPAS
+    const int dbg = dbg_env;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<char, 1> lm(sycl::range<1>(smem), h);
         auto body = [=](sycl::nd_item<1> it) {
@@ -228,12 +285,12 @@ void launch_xmx(const MoeTcWork& w, const uint8_t* sec4, const ExpertDesc* desc,
             Smem sm(lm.get_multi_ptr<sycl::access::decorated::no>().get(), JN);
             const int row0 = bx * kBmr;
             switch (code) {
-            case 2: tile_body<2, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
-            case 3: tile_body<3, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
-            case 4: tile_body<4, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
-            case 5: tile_body<5, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
-            case 6: tile_body<6, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
-            default: tile_body<8, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0); break;
+            case 2: tile_body<2, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            case 3: tile_body<3, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            case 4: tile_body<4, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            case 5: tile_body<5, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            case 6: tile_body<6, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
+            default: tile_body<8, DN, JN>(b, sm, wbase, rows, K, x, out, perm + first, nt, top_k, row0, dbg); break;
             }
         };
         if constexpr (JN == 16) {
