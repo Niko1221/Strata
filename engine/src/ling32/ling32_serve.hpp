@@ -430,13 +430,17 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
             done = T0;   // the plain loop below is skipped
         }
         while (done < T0) {
-            const int n = std::min(cfg.chunk, T0 - done);
+            int n = std::min(cfg.chunk, T0 - done);
+            if (E.tiered() && T0 - done > cfg.chunk) {   // tiers: layer-major spans of up to 4 chunks (each layer's experts stream once per span); the last chunk stays alone, behind the checkpoint
+                const int rest = T0 - done, lastc = (rest - 1) % cfg.chunk + 1;
+                n = std::min(4 * cfg.chunk, rest - lastc);
+            }
             const bool last = done + n >= T0;
             if (last) {
                 E.checkpoint();
                 ck_pos = done;
             }
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
+            if (!(E.tiered() ? E.forward_span(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err) : E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err))) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }

@@ -1171,7 +1171,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
     const int sub = opt.max_tokens;
-    const bool carry = N > sub && !spec_on_ && !opt.capture && n_logits <= sub;
+    const bool carry = !spec_on_ && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
         for (int t0 = 0; t0 < N; t0 += sub) {
             const int n = std::min(sub, N - t0);
