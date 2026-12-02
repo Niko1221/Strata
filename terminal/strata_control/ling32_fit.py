@@ -391,7 +391,8 @@ def mtp_mode(word: str | None, *, default_on: bool = False, vram_gib: float | No
 
 
 MTP_AUTO_NOTE = ("MTP: auto. The engine decides at start whether the sidecar pays here: it is loaded when the whole model is in video memory (or in one memory pool), never in tier C, and in "
-                 "tier B only when the card's link to the system memory is fast (32 GB/s or more); the status line says which it chose. --mtp on forces it, --mtp off leaves it out.")
+                 "tier B only when the card holds a big pool of experts (4500 or more) over a link of 16 GB/s or more (or, with no pool figure, a link of 32 GB/s or more); the status line says which it chose. "
+                 "--mtp on forces it, --mtp off leaves it out.")
 
 
 def mtp_status_line(spec: str | None, h2d_gbps: float | None, mode: str | None = "auto") -> str:
@@ -402,7 +403,7 @@ def mtp_status_line(spec: str | None, h2d_gbps: float | None, mode: str | None =
         return "MTP: on (forced)" if on else "MTP: off"
     if on:
         return f"MTP: on (auto: {link})" if link else "MTP: on (auto)"
-    return f"MTP: off (auto: {h2d_gbps:.0f} GB/s link: no gain)" if h2d_gbps else "MTP: off (auto)"
+    return f"MTP: off (auto: it does not pay on this card, link {h2d_gbps:.0f} GB/s)" if h2d_gbps else "MTP: off (auto)"
 
 
 def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier: str = "auto", vram_budget_gib: float = 0.0, ram_budget_gib: float = 0.0,
@@ -415,7 +416,7 @@ def plan(vram_gib: float | None, ram_gib: float, *, unified: bool = False, tier:
     pool (what the GPU can map) and `vram_gib` is ignored.  `tier` is the person's word: auto, A, B, C (or the engine's vram / hybrid / nvme).  Returns plan_tier()'s dict plus
     `tier` (the mode letter), `vram_gb` / `ram_gb` / `ssd_gb` (GB placed in each, the Hy4 table's words), `unified`, `chunk`, `ctx`."""
     if mtp == "auto":
-        # `--mtp auto`: the engine loads the sidecar in tier A and in one memory pool, never in tier C, and in tier B only over a fast link it measures at start (32 GB/s and more).  The plan
+        # `--mtp auto`: the engine loads the sidecar in tier A and in one memory pool, never in tier C, and in tier B only with a big card pool (4500 experts and more) over a link it measures at start (16 GB/s and more).  The plan
         # counts it where it is certain (A, unified) and leaves it out otherwise (the common PCIe 4.0 card does not load it), with one note.
         args = dict(unified=unified, tier=tier, vram_budget_gib=vram_budget_gib, ram_budget_gib=ram_budget_gib, turbo_ssd=turbo_ssd, ctx=ctx, chunk=chunk, prefetch=prefetch,
                     vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, ram_floor_gib=ram_floor_gib, spec_block=spec_block)

@@ -44,9 +44,11 @@ DEFAULT_THINKING = "off"
 #: sidecar's memory whenever it is on.  No speed figure is written into any text of the launcher: the measurements are still moving.
 MTP_FILE = "Ling-3.2-Air-MTP.strata"            # the default: S2 experts + S6 non-expert + a 110 MB S2 draft head, 0.99 GB
 DEFAULT_MTP = True                              # the family default: nothing said = ON in every tier except a discrete card of 12 GB or less (ling32_fit.mtp_wanted); `--mtp off` always turns it off
-MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B only over a link of 32 GB/s or more); `on` forces it, `off` leaves it out
+MTP_MODES = ("auto", "on", "off")                # `--mtp auto` (the default): the ENGINE decides at start (`--mtp-auto FILE`: tier A or unified memory loads the sidecar, tier C never, tier B when the card holds 4500 experts or more and the link is 16 GB/s or more, else only over 32 GB/s); `on` forces it, `off` leaves it out
 DEFAULT_MTP_MODE = "auto"
-MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp): between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
+MTP_AUTO_MIN_LINK_GBPS = 32.0                    # the engine's kMtpAutoMinLinkGbps (ling32_tier_planner.hpp), the rule when the card's pool size is not known: between PCIe 4.0 x16 (24.4 GB/s measured) and PCIe 5.0 x16 (45 GB/s and more)
+MTP_AUTO_MIN_LINK_WITH_POOL_GBPS = 16.0          # kMtpAutoMinLinkWithPoolGbps (f-ling32-int 81e5e72729): with the pool size known only a floor (PCIe 3.0 x16 measures about 12 GB/s)
+MTP_AUTO_MIN_CARD_EXPERTS = 4500                 # kMtpAutoMinCardExperts: experts on the card (pool slots + card prefix x 40) from which a 2-token verify pays in tier B (22 % of the 20480 routed experts; R9700 5958 slots on, 3090 / 4090 about 4000 off)
 MTP_MODE_KEY = "ling32_mtp_mode"                 # the run config's word next to the path: "auto" (also when the key is absent) or "on"; no path = off
 PLAN_TIER_KEY = "ling32_plan_tier"               # the tier the launcher's plan gave ("A" / "B" / "C"): what `auto` does with an engine that cannot decide by itself (no `mtp_auto=1` in its --info line)
 #: What a run config says: "ling32_mtp": the sidecar's path.  The engine flags (`--mtp FILE --spec mtp --spec-adaptive`) are made from it at the start (serve/ling32_kind.py), NOT kept in the
