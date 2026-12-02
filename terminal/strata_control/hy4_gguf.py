@@ -1,4 +1,4 @@
-"""The Hy4-Flash GGUF builds of AngelSlim (huggingface.co/AngelSlim/Hy4-flash-GGUF): their files (exact sizes and SHA-256), where they come from, and how much RAM a build wants.
+"""The Hy4-Flash GGUF builds of AngelSlim (Hugging Face, AngelSlim/Hy4-flash-GGUF): their files (exact sizes and SHA-256), where they come from, and how much RAM a build wants.
 Pure data and small helpers.  The engine side is strata_control/hy4_flash.py (the Strata engine's Hy4-Flash GGUF engine, NVIDIA CUDA builds only); the Strata-quantized `.strata` builds
 of the same model are another family of files and another engine program (hy4_family.py).
 

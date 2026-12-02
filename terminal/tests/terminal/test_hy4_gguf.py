@@ -178,6 +178,36 @@ class Plan(unittest.TestCase):
         self.assertEqual(out[0]["bytes"], 101_480_367_104)
 
 
+class MtpSwitch(unittest.TestCase):
+    """A Hy4-Flash GGUF config has `--mtp --draft-tokens 3`: --mtp is a switch there, not a folder (found by the real-model run, 2026-12-02: models list said a part named
+    "--draft-tokens" was missing)."""
+
+    CFG = {"arch": "hy4-flash", "exe": "component:strata-engine",
+           "args": ["--native", "/nowhere/m-00001-of-00002.gguf", "--pack", "/nowhere/pack", "--context", "131072", "--mtp", "--draft-tokens", "3"]}
+
+    def test_the_footprint_names_no_draft_folder(self):
+        from strata_control import discovery
+        fp = discovery.footprint(self.CFG)
+        self.assertIsNone(fp.mtp)
+        self.assertEqual(discovery.footprint({"args": ["--pack", "p", "--mtp", "/m/mtp"]}).mtp, Path("/m/mtp"))       # a Flash-Next --mtp folder is still one
+        self.assertIsNone(discovery.footprint({"args": ["--mtp", "2"]}).mtp)                                           # Qwen3.6's draft depth, as before
+
+    def test_the_doctor_checks_no_draft_folder(self):
+        from strata_control import doctor
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-x.json"
+            cfg.write_text(__import__("json").dumps({**self.CFG, "tokenizer": str(Path(d) / "tok")}), encoding="utf-8")
+            found = doctor.inspect(cfg)
+        names = [c.get("name") for c in found.get("components", [])]
+        self.assertNotIn("mtp", names)
+
+    def test_the_models_paths_name_no_draft_folder(self):
+        s = M.Strata(HERE)
+        files, dirs = s.model_paths(self.CFG)
+        self.assertEqual([p.name for p in dirs], ["pack"])
+        self.assertEqual(s.model_paths({"args": ["--mtp", "/m/mtp"]})[1], [Path("/m/mtp")])
+
+
 class AppConfig(unittest.TestCase):
     def test_effort_position_end_is_not_sent_to_the_hy4_gguf_engine(self):
         """The app's Load writes effort_position "end" for every model; the Strata engine knows --tail-role-token, but its Hy4-Flash GGUF engine has no trailing effort turn."""
