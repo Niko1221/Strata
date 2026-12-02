@@ -20177,8 +20177,13 @@ int main(int argc, char** argv) {
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
-                             (long long) resume, from_live ? "live" : "checkpoint",
+                // #7648: name what the restore did - the depth it mounted, the prefix the image matched at, and the
+                // tail the request reads on from there.  Without them a restore that lands shallower than the match
+                // (a fork reading a prefix of a longer live state) looks the same in the log as a full hit.
+                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s, depth=%lld prefix=%lld tail=%lld) "
+                                     "in %.1f ms; parked=%zu bytes=%zu\n",
+                             (long long) resume, from_live ? "live" : "checkpoint", (long long) resume,
+                             (long long) taken.tokens, (long long) (n - resume),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
