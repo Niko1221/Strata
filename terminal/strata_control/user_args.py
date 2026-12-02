@@ -28,7 +28,8 @@ WRITTEN_KEY = "args_written"
 #: (the control vector options of the experimental speed projection and the person's own vectors, #3216)
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
                              "--cvec-dir", "--cache-type-k", "--cache-type-v", "--spin8-mode",
-                             "--spin8-native-config", "--spin8-native-sha256"})
+                             "--spin8-native-config", "--spin8-native-sha256",
+                             "--loop-adapter", "--loop-passes", "--loop-cd-omega"})
 
 
 #: options that take more than one value, and how many (``--control-vector-layer-range 4 44``): written as separate argv

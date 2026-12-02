@@ -1,5 +1,6 @@
 /** Ordinary serving contracts. Weight names, compiler/GPU features and capsules are not capabilities. */
 import { capture, merge, setFlag, USER_KEY } from './native-user-args.mjs';
+import { LOOP_ADAPTER_SPEC, loopAdapterPaths } from './loop-adapter.mjs';
 import { q36KvFields, parseQ36KvCapabilities, verifiedQ36MemoryCapability } from './q36-kv-capabilities.mjs';
 import { q36MemoryRequest } from './q36-run-contract.mjs';
 
@@ -93,6 +94,7 @@ export function servingSettingsView(config, policy, fields) {
     fields: projected.map(field => {
       if(['output_language','dense_kv'].includes(field.id))return {...field,supported:policy.id==='q38dense',...(policy.id!=='q38dense'?{choices:[],unavailableReason:policy.note}:{})};
       if(['inkling_loop_guard','inkling_output_ortho'].includes(field.id))return {...field,supported:policy.id==='inkling2_loop',...(policy.id!=='inkling2_loop'?{choices:[],unavailableReason:policy.note}:{})};
+      if(['qwen38_loop_passes','qwen38_loop_cuda_profile'].includes(field.id))return {...field,supported:policy.id==='q38',...(policy.id!=='q38'?{choices:[],unavailableReason:policy.note}:{})};
       if(policy.id==='q38dense'&&['mtp','drafting','batchMtp','parallel','ds_experts','refusal_direction_removal','vram_reserve_mib','gpu_layers','kv_resident'].includes(field.id))return {...field,supported:false,choices:[],unavailableReason:policy.note};
       const blocked = field.id in SERVING_FLAGS && (policy.id !== 'q36' || field.id.startsWith('spin8_')) ||
         policy.id === 'deepseek41' && ['mtp', 'batchMtp', 'drafting'].includes(field.id) || field.id === 'ds_experts' && policy.id !== 'deepseek41';
@@ -129,6 +131,36 @@ export function applyServingPatch(config, patch) {
     const val = patch[fieldId];
     if (!val || val === 'off') delete nextEnv[envKey];
     else nextEnv[envKey] = String(val);
+    if (Object.keys(nextEnv).length) next.env = nextEnv;
+    else delete next.env;
+  }
+  if ('qwen38_loop_passes' in patch) {
+    const passes = patch.qwen38_loop_passes;
+    const paths = loopAdapterPaths();
+    for (const list of ['args', USER_KEY, 'args_written']) {
+      if (Array.isArray(next[list])) {
+        next[list] = removeFlags(next[list], ['--loop-adapter', '--loop-passes']);
+      }
+    }
+    if (passes && passes !== 'off' && paths?.safetensors) {
+      next.args = setFlag(setFlag(next.args ?? [], '--loop-adapter', paths.safetensors), '--loop-passes', String(passes));
+      if (Array.isArray(next[USER_KEY])) {
+        next[USER_KEY] = setFlag(setFlag(next[USER_KEY], '--loop-adapter', paths.safetensors), '--loop-passes', String(passes));
+      }
+    } else {
+      delete next.qwen38_loop_passes;
+    }
+  }
+  if ('qwen38_loop_cuda_profile' in patch) {
+    const nextEnv = { ...(next.env && typeof next.env === 'object' ? next.env : {}) };
+    const prof = patch.qwen38_loop_cuda_profile;
+    if (!prof || prof === 'rh_evolved') {
+      nextEnv.STRATA_LOOP_CUDA_CFG = LOOP_ADAPTER_SPEC.defaultCudaCfg;
+    } else if (prof === 'baseline') {
+      nextEnv.STRATA_LOOP_CUDA_CFG = 'baseline';
+    } else {
+      delete nextEnv.STRATA_LOOP_CUDA_CFG;
+    }
     if (Object.keys(nextEnv).length) next.env = nextEnv;
     else delete next.env;
   }

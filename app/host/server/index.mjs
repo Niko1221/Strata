@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { localBackendChoice } from './local-backends.mjs';
+import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
@@ -1586,6 +1587,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
   if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
+  if(path==='/api/native/loop-adapter'&&method==='GET')return json(res,200,loopAdapterStatus(dataDir));
+  if(path==='/api/native/loop-adapter/download'&&method==='POST')return json(res,200,await downloadLoopAdapter(dataDir));
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
   if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));

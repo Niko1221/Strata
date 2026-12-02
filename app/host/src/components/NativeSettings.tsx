@@ -55,6 +55,26 @@ export function NativeSettings({ model }: {
     const [dsExperts, setDsExperts] = useState(false);      // the installed DeepSeek engine knows --experts (0.1.50 or newer)
     const [tuned, setTuned] = useState<{ preset: { name: string } | null; changed: TunedChange[] } | null>(null);
     const [values, setValues] = useState<Record<string, any>>({}), [mcp, setMcp] = useState('{}'), [original, setOriginal] = useState(''), [text, setText] = useState(''), [tab, setTab] = useState('fields'), [pending, setPending] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState(''), [query, setQuery] = useState('');
+    const [loopAdapter, setLoopAdapter] = useState<{ installed: boolean; downloading: boolean; progressPct: number; path: string | null; error: string } | null>(null);
+    const [loopDownloading, setLoopDownloading] = useState(false);
+    useEffect(() => {
+        let alive = true;
+        fetch('/api/native/loop-adapter').then(r => r.ok ? r.json() : null).then(d => { if (alive && d) setLoopAdapter(d); }).catch(() => {});
+        return () => { alive = false; };
+    }, []);
+    async function downloadLoopedAdapter() {
+        setLoopDownloading(true);
+        try {
+            const r = await fetch('/api/native/loop-adapter/download', { method: 'POST' });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d?.error ?? 'Download failed');
+            setLoopAdapter(d);
+        } catch (e) {
+            setLoopAdapter(prev => ({ installed: false, downloading: false, progressPct: 0, path: prev?.path ?? null, error: e instanceof Error ? e.message : String(e) }));
+        } finally {
+            setLoopDownloading(false);
+        }
+    }
     // Keep native user toggles across loading/editor renders; only a new error opens the panel.
     useEffect(() => {
         if (error && details.current) details.current.open = true;
@@ -187,6 +207,13 @@ export function NativeSettings({ model }: {
     {projection?.reason ? <p className="small muted">{tr(projection.reason)}</p> : null}
     <RefusalProjectionStatus instance={native?.instances.find(i => i.model === model)}/>
   </section>
+  {!isHy4 && !isInkling && modelFields?.some(f => f.id === 'qwen38_loop_passes' && f.supported !== false) ? <section className="native-settings-group" aria-label={tr('Looped Qwen3.8-Flash-Next Adapter')}>
+    <div className="native-setting-row"><span><strong>{tr('Looped Qwen3.8-Flash-Next Adapter (alesha-pro)')}</strong><small>{tr('Recommended by Tamanekokko/Strata-AMD-Maxxing. Downloads ckpt_final.safetensors (268 MB, SHA-256 verified) from Hugging Face to enable --loop-adapter recurrent passes on Qwen3.8-Flash-Next.')}</small></span>
+      <Btn size="sm" variant={loopAdapter?.installed ? 'secondary' : 'primary'} disabled={loopDownloading || !!loopAdapter?.installed} onClick={() => void downloadLoopedAdapter()}>{tr(loopAdapter?.installed ? 'Installed (SHA-256 OK)' : loopDownloading ? 'Downloading 268 MB…' : 'Download adapter (268 MB)')}</Btn>
+    </div>
+    {loopAdapter?.installed && loopAdapter.path ? <p className="xs muted">{tr('Ready at {0}. Set “Looped Qwen3.8-Flash-Next passes” under Serving below and reload the model.', [loopAdapter.path])}</p> : null}
+    {loopAdapter?.error ? <p className="xs muted">{loopAdapter.error}</p> : null}
+  </section> : null}
   {memoryOffered ? <p className="small muted" data-q36-memory-observed={memory?.mode}>{memory
     ? tr('Actual expert storage: {0}. CPU staging {1} bytes; H2D staging {2} bytes; I/O scratch {3} bytes. Expert working storage only; total process memory is not bounded.', [memory.mode, String(memory.cpuStageBytes), String(memory.h2dStageBytes), String(memory.ioScratchBytes)])
     : tr('Actual expert storage is not reported yet.')}</p> : null}
