@@ -427,6 +427,13 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    /// pancake STRATA_VERIFY_ECAP=<n> (verify.cpp, opt-in, changes the output; core/verify_ecap.hpp): >= 0 when this call is one
+    /// token group of a decode window whose rows from `ecap_first` on are drafts.  Each draft row then reads at most `ecap`
+    /// missed experts that the committed row and the earlier rows do not read anyway; the others are skipped like a tail
+    /// expert (kind -2).  `ecap_first` is 1 when the group holds the window's row 0, else 0.  -1 (the default, and every
+    /// prompt, batch and pipelined window): off.  Verifier::run sets it around its own pool call only.
+    int ecap = -1;
+    int ecap_first = 1;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -651,6 +658,10 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    /// pancake STRATA_VERIFY_ECAP=<n>: entries skipped because only draft rows over the cap named their expert, and the
+    /// distinct experts behind them (neither copied nor computed; not in tail_skipped / tail_experts)
+    int64_t ecap_entries = 0;
+    int64_t ecap_experts = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     /// 149-cold STRATA_COLD_OVERLAP: 0 off (the CPU starts once every blob of the layer is read), 1 the blobs that
     /// must be read are read in the background while the pool computes the ready experts, each landed one computed

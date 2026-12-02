@@ -3916,7 +3916,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1547,
+     "line": 1589,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54212,7 +54212,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2646,
+     "line": 2714,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63525,6 +63525,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_ECAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1046,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY: =n (0..k-1) caps the CPU experts each draft row of a decode verify window may add (rows 1..T-1, never row 0; core/verify_ecap.hpp); the rest are skipped like a tail expert (zero row, no renormalisation); TEST_LEDGER.md T-588 (ECAP=0 from 9-row windows: edit +41.7%), T-589 (token forcing PASS), T-591 (tool-call gate PASS, run with the grammar guard exempting tool calls: that guard is not ported yet), T-270, T-310; after jmnargi/Strata-V100 24894e676b / 7c5041c358 / 376355453f (upstream PR 3545); not with --remote-expert-opt or STRATA_ROUTE_TAIL_RENORM; never in a prompt read, merged first window, batch or pipelined window",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_ECAP_MIN_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3904,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, LOSSY (with STRATA_VERIFY_ECAP): the cap acts only in windows of N rows or more (default 2); the preset's 9 keeps short windows exact (TEST_LEDGER.md T-588); with --lookup-max-t unset a --spec 4 window never reaches 9 rows, so it acts only where windows of 9+ rows run (inventory C headline 5, read from code)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_FIND",
    "backends": [
     "sycl"
@@ -64283,7 +64349,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1552,
+     "line": 1580,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

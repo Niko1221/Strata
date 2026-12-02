@@ -204,6 +204,15 @@ public:
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
 
+    /// pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp): the NEXT run's rows 1..T-1 are drafts,
+    /// so the expert pool may skip the CPU experts that only those rows name past the cap.  The decode loop says so per
+    /// window: not for a merged first window (its rows are prompt tokens), nor (grammar wave, not ported yet) while a grammar
+    /// guard enforces.  A borrow for that run only: run clears it on every path, so a window whose caller says nothing (a
+    /// prompt read, a batch or pipelined window) is never capped.
+    void set_ecap_window(bool drafts) { ecap_next_ = drafts; if (next_) next_->set_ecap_window(drafts); }
+    /// STRATA_VERIFY_ECAP as init took it: the cap per draft row, -1 off.
+    int ecap() const { return ecap_; }
+
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
     /// does not end at the last layer writes its residual to `handoff_out` and has no head.  The hand-off holds,
@@ -594,6 +603,10 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
+    // pancake STRATA_VERIFY_ECAP=<n> (opt-in, changes the output): host side only (sink_.ecap around run's pool call); the
+    // captured graphs do not change, so it costs no new capture
+    int ecap_ = -1;                        ///< init: the cap per draft row, -1 off
+    bool ecap_next_ = false;               ///< set_ecap_window: the next run's draft rows may be capped
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
