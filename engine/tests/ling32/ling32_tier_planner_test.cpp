@@ -188,6 +188,10 @@ int main(int argc, char** argv) {
         CHECK(!mtp_auto_pays(TierMode::B, false, 39.0, &why, 2413) && !why.empty());   // RTX 5070 Ti 16 GB on PCIe 5.0: 2413 slots, -0.7 %
         CHECK(!mtp_auto_pays(TierMode::B, false, 46.0, &why, 1485));                   // 12 GB emulation: -2.4 %
         CHECK(mtp_auto_pays(TierMode::B, false, 46.0, &why, kMtpAutoMinCardExperts));  // the cut itself
+        CHECK(mtp_auto_pays(TierMode::B, false, 25.0, &why, 5958) && !why.empty());    // AMD R9700 (PCIe 4.0, 24-26 GB/s, 5958 slots): MTP +11..14 % measured, the pool size decides, not the link
+        CHECK(!mtp_auto_pays(TierMode::B, false, 21.5, &why, 4076));                   // RTX 3090 / 4090: 4076 slots, forced MTP never gains
+        CHECK(!mtp_auto_pays(TierMode::B, false, 12.0, &why, 6000) && !why.empty());   // PCIe 3.0 x16 with a big pool: not measured, below the floor
+        CHECK(!mtp_auto_pays(TierMode::B, false, 0.0, &why, 6000));                    // link not measured: not loaded whatever the pool
         CHECK(mtp_auto_pays(TierMode::B, true, 0.0, &why, 100));                       // unified memory ignores the pool size
         CHECK(mtp_auto_pays(TierMode::A, false, 0.0, &why, 100));                      // tier A: everything is resident
         CHECK(!mtp_auto_pays(TierMode::B, false, 24.4, &why) && !why.empty());         // RTX 3090 / 4090, PCIe 4.0 x16: 1.00 tokens per verify
