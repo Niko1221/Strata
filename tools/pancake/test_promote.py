@@ -648,7 +648,7 @@ def test_the_abtest_spec_rule_skips_other_runners_and_arms_less_plans():
 
 
 def test_every_spec_is_valid_json_in_the_abtest_format():
-    keys = {"env", "args", "drafting", "config", "exe", "request"}
+    keys = {"env", "args", "drafting", "config", "exe", "request", "request_overrides"}
     for f in sorted((P.ROOT / "bench/specs").glob("*.json")):
         s = json.loads(f.read_text(encoding="utf-8"))
         if not is_abtest_spec(s):
