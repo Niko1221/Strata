@@ -109,6 +109,27 @@ def test_shared_system_prompt_is_cut_for_short_prompts():
         RT.SHARED_SYSTEM = 0
 
 
+def test_followups_plan_shape():
+    """Spec 752: one conversation, a 9,000-token start and follow-ups whose prompt grows by the controlled read size plus the fixed overhead."""
+    plan = RT.plan_followups()
+    assert [e["i"] for e in plan] == list(range(len(plan))) and all(e["conv"] == "S" and e["kind"] == "agent" for e in plan)
+    assert plan[0]["target"] == 9000 and plan[0]["first"] and not any(e["first"] for e in plan[1:])
+    grow = [b["target"] - a["target"] for a, b in zip(plan, plan[1:])]
+    assert grow == [s + RT.FOLLOWUP_OVERHEAD for s in RT.FOLLOWUP_SIZES]
+    assert sorted(RT.FOLLOWUP_SIZES) == [64, 128, 256, 512, 1024, 1536, 3000] and plan[-1]["target"] < 20000
+    assert RT.PLANS["followups"] is RT.plan_followups
+    C = RT.Counter("/nonexistent")
+    convs = RT.Conversations(C, RT.Corpus(RT.ROOT))
+    prev = None
+    for e in plan[:3]:
+        msgs, n = convs.build(e)
+        if prev is not None:
+            assert msgs[:len(prev)] == prev and abs(n - e["target"]) <= RT.TOL + 40     # extends the history, lands near its target
+        prev = [dict(m) for m in msgs]
+        convs.placeholder_reply(e)
+        prev = prev + [dict(role="assistant", content=convs.msgs["S"][-1]["content"])] if convs.msgs["S"][-1]["role"] == "assistant" else prev
+
+
 def test_multiturn_plan_shape():
     """The multi-turn cache plan (specs 440b / 402b): S is reused turn by turn with a transient last message, the dead family
     repeats, the twin T leaves S's first message, and the transient message is not in the history the next turn builds on."""

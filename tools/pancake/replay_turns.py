@@ -49,6 +49,7 @@ request's window (parked / skip parking (why) / restored / evicted).  Per arm ru
 turn > 8K tokens with reuse < 50%) and their seconds, total prompt time, total turn time, peak RSS of the server tree,
 lowest MemAvailable.  Verdict vs the first arm on total prompt time: paired 95% interval over --reps, else deltas.
 
+--synthetic followups (spec 752) is one growing conversation whose follow-up turns read controlled numbers of tokens (64 ... 3000), nothing between them.
 --synthetic multiturn (or the spec's "replay": {"synthetic": "multiturn"}) is the small multi-turn plan for the conversation-cache
 and park switches (specs 440b, 402b).  A spec's "replay": {"proof": {"<arm>": ["<regex>", ...]}} names the engine-log lines that show an
 arm's switch ran; each arm run prints `PROOF arm: N line(s)` and `<-- 0 ... INERT` when none matched (stored in runs.jsonl as "proof").
@@ -272,7 +273,25 @@ def plan_multiturn(gap_s=0.5):
     return plan
 
 
-PLANS = {"4.0.1": plan_synthetic, "multiturn": plan_multiturn}
+FOLLOWUP_SIZES = (1536, 64, 512, 3000, 128, 1024, 256)   # read tokens of the follow-up turns, mixed so no size rides on a trend of the box
+FOLLOWUP_OVERHEAD = 38                                    # the reply (32 tokens) and the template's role markers that sit between two user messages
+
+
+def plan_followups(gap_s=2.0, sizes=FOLLOWUP_SIZES):
+    """`--synthetic followups` (spec 752): ONE agent conversation S, a 9,000-token first turn and then one follow-up turn per entry of `sizes`, each growing
+    the prompt by that many fresh tokens (plus the reply and the role markers, FOLLOWUP_OVERHEAD), no side request between, so every follow-up continues
+    the live conversation and the only thing that changes from turn to turn is how many tokens the engine READS.  The metric is ttft_s per read size
+    (replay.jsonl `read` is what the engine really read).  Thinking off, 32 new tokens."""
+    plan = []
+    target = 9000
+    plan.append(dict(i=0, kind="agent", conv="S", turn=0, first=True, target=target, max_new=32, thinking=False, transient=False, gap_s=gap_s, rec=None))
+    for k, size in enumerate(sizes, 1):
+        target += size + FOLLOWUP_OVERHEAD
+        plan.append(dict(i=k, kind="agent", conv="S", turn=k, first=False, target=target, max_new=32, thinking=False, transient=False, gap_s=gap_s, rec=None))
+    return plan
+
+
+PLANS = {"4.0.1": plan_synthetic, "multiturn": plan_multiturn, "followups": plan_followups}
 
 
 # ------------------------------------------------------------------------------------------------ text and tokens

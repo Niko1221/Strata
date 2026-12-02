@@ -129,6 +129,8 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/prompt_tail.hpp"   // STRATA_PROMPT_TAIL (LEADS.md Part Q2)
 #include "strata/program/swap_budget.hpp"   // STRATA_ADAPT_SWAPS_AUTO (MOD_PLAN item 53)
+#include "strata/program/req_timeline.hpp"   // STRATA_REQ_TIMELINE (request-path timeline, log only)
+#include "strata/program/idle_drain.hpp"   // STRATA_IDLE_ADAPT_DRAIN (the adaptive round in flight lands while idle)
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -703,6 +705,7 @@ bool refill_blocking() {
 }
 
 using Clock = std::chrono::steady_clock;
+namespace rtl = strata::program::req_timeline;   // STRATA_REQ_TIMELINE: rtl::on() is false (and no stamp below runs) unless it is 1
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
@@ -14492,6 +14495,15 @@ int main(int argc, char** argv) {
                 ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
                 ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
             } park_stage;
+            struct ParkTimeline {   // STRATA_REQ_TIMELINE: the park's time, summed over the request's parks (a skip counts too: it ran the checks)
+                double t0 = rtl::on() ? rtl::mono_ms() : -1.0;
+                ~ParkTimeline() {
+                    if (t0 < 0.0) return;
+                    rtl::Req& q = rtl::state().q;
+                    q.park_ms = (q.park_ms < 0.0 ? 0.0 : q.park_ms) + (rtl::mono_ms() - t0);
+                    ++q.parks;
+                }
+            } park_timeline;
             // --conversation-cache-min-tokens: a short conversation is not worth one of the slots.  Parking is a
             // switch-time decision, so a client's small side requests would otherwise park themselves and, once the
             // cache is full, evict the long conversation they were interleaved with (oldest first) - the reuse it
@@ -15044,6 +15056,7 @@ int main(int argc, char** argv) {
             const int64_t done = p0 + T;
             pp_reached = done;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+            rtl::mark_pp1();   // STRATA_REQ_TIMELINE
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                         ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
@@ -16302,6 +16315,7 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                if (rtl::on() && (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0)) rtl::state().arrive.store(rtl::mono_ms());   // STRATA_REQ_TIMELINE
                 std::lock_guard<std::mutex> lk(st->mu);
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
@@ -18703,6 +18717,23 @@ int main(int argc, char** argv) {
                 pool_topup();
                 segpool_kick();
             }
+            // STRATA_IDLE_ADAPT_DRAIN=1: the adaptive round the last decode window left in flight lands now, while nothing else runs, instead of
+            // at the next request's start (the same adapt_tick(true) that request makes first: it finishes the round and starts none)
+            if (strata::program::idle_drain_now(strata::program::idle_drain_env(), (bool) ajob, batch_on() || piped,
+                                                strata::core::progress().busy.load(), [&] {
+                                                    std::lock_guard<std::mutex> lk(in_mu);
+                                                    return !in_lines.empty();
+                                                }()) &&
+                astate != AState::Idle) {   // (a tier with no round in flight has nothing to land: no line, no clock read)
+                const auto idt0 = Clock::now();
+                if (!adapt_tick(true)) {
+                    std::printf("ERR an adaptive refill failed\n");
+                    return 1;
+                }
+                std::fprintf(stderr, "strata serve: STRATA_IDLE_ADAPT_DRAIN: the adaptive tier's round in flight landed while idle in %.1f ms\n",
+                             std::chrono::duration<double, std::milli>(Clock::now() - idt0).count());
+            }
+            if (rtl::on()) rtl::state().q.idle0 = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the loop goes back to waiting for a line
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
@@ -18730,6 +18761,7 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            if (rtl::on()) rtl::state().q.line = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the serve loop took the line
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -19451,6 +19483,16 @@ int main(int argc, char** argv) {
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE: this request's marks start over (the loop's idle0 / line and the stdin thread's arrive are kept)
+                rtl::State& tls = rtl::state();
+                const double idle0 = tls.q.idle0, line_at = tls.q.line;
+                tls.q = rtl::Req{};
+                tls.q.idle0 = idle0;
+                tls.q.line = line_at;
+                tls.q.arrive = tls.arrive.load();
+                tls.q.r0 = rtl::mono_ms();
+                ++tls.seq;
+            }
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
@@ -20080,8 +20122,18 @@ int main(int argc, char** argv) {
                 stages.empty() && o.batch == 0 && !kvg.on) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
+                    double t0 = rtl::on() ? rtl::mono_ms() : -1.0;   // STRATA_REQ_TIMELINE: the exchange is the park and the restore in one
                     SwapStage() { strata::core::progress_at("request: parking the previous conversation"); }
-                    ~SwapStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
+                    ~SwapStage() {
+                        strata::core::progress_at("request");
+                        strata::core::progress_beat();
+                        if (t0 >= 0.0) {
+                            rtl::Req& q = rtl::state().q;
+                            q.park_ms = (q.park_ms < 0.0 ? 0.0 : q.park_ms) + (rtl::mono_ms() - t0);
+                            ++q.parks;
+                            q.swapped = true;
+                        }
+                    }
                 } swap_stage;
                 try {
                     const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
@@ -20358,6 +20410,7 @@ int main(int argc, char** argv) {
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                if (rtl::on()) rtl::state().q.restore_ms = restore_ms;   // STRATA_REQ_TIMELINE
                 std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu%s\n",
                              (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                              conversations.size(), conversations.bytes(), cache_stats_text(restore_bytes, restore_ms).c_str());
@@ -20488,7 +20541,9 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
+                const double df2_t0 = rtl::on() ? rtl::mono_ms() : -1.0;   // STRATA_REQ_TIMELINE: the drafter's ring rebuild
                 df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                if (df2_t0 >= 0.0) rtl::state().q.df2_ms = rtl::mono_ms() - df2_t0;
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -20534,6 +20589,7 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+            if (rtl::on()) rtl::state().q.resume = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the park, the restore and the set-up are over
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
@@ -20722,6 +20778,7 @@ int main(int argc, char** argv) {
                 pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
@@ -20796,6 +20853,7 @@ int main(int argc, char** argv) {
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!ver.wait_commit(e)) return false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
@@ -21785,6 +21843,13 @@ int main(int argc, char** argv) {
             bool cancelled = false;
             if (prompt_tail) prompt_tail->reset();   // STRATA_PROMPT_TAIL: this request's prompt starts a new tail
             tr("prompt start", n - 1);
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE
+                rtl::Req& q = rtl::state().q;
+                q.prompt0 = rtl::mono_ms();
+                q.adapt_ms = serve_adapt_drain_ms;
+                q.floor = (long long) strata::prefill::Prefill::stream_all_min_tokens();   // (the rule's answer; it also prints its own line once)
+                q.short_read = (long long) req_short_read;
+            }
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
             // chat renders the same history - but not always the same header or the thinking of this reply - so that
@@ -21920,6 +21985,7 @@ int main(int argc, char** argv) {
                 }
                 if (sp_ok && merge_at >= 0) {   // the server's progress reaches the prompt's end, as after its last window
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                    rtl::mark_pp1();   // STRATA_REQ_TIMELINE
                     std::printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
                                 ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
                     std::fflush(stdout);
@@ -21991,6 +22057,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     apply_pending(true);   // the copies land and the tables follow (the first window plans from them)
+                    if (rtl::on()) rtl::state().q.ptail_ms = std::chrono::duration<double, std::milli>(Clock::now() - ptw0).count();   // STRATA_REQ_TIMELINE
                     std::fprintf(stderr, "strata serve: STRATA_PROMPT_TAIL: %lld-token prompt, %lld layers, %.1f usage added, %lld "
                                          "swaps into the decode tier in %.1f ms\n", (long long) (n - resume),
                                  (long long) prompt_tail->layers_seen(), mass, (long long) nsw,
@@ -22010,6 +22077,7 @@ int main(int argc, char** argv) {
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
+            if (rtl::on()) rtl::state().q.pdone = rtl::mono_ms();   // STRATA_REQ_TIMELINE
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -22143,6 +22211,7 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+            if (rtl::on()) rtl::state().q.win0 = rtl::mono_ms();   // STRATA_REQ_TIMELINE: the first decode window is about to start
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -22792,6 +22861,7 @@ int main(int argc, char** argv) {
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
+                    if (rtl::on() && produced_n > 0 && rtl::state().q.first_t < 0.0) rtl::state().q.first_t = rtl::mono_ms();   // STRATA_REQ_TIMELINE
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -23538,6 +23608,7 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                if (rtl::on() && produced_n > 0 && rtl::state().q.first_t < 0.0) rtl::state().q.first_t = rtl::mono_ms();   // STRATA_REQ_TIMELINE
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -23642,6 +23713,7 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            if (rtl::on()) rtl::state().q.dec_end = rtl::mono_ms();   // STRATA_REQ_TIMELINE
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
@@ -24004,6 +24076,12 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            if (rtl::on()) {   // STRATA_REQ_TIMELINE: one line per request, the engine's half (tools/pancake/req_timeline.py joins it with the server's)
+                rtl::State& tls = rtl::state();
+                tls.q.done = rtl::mono_ms();
+                std::fprintf(stderr, "%s\n", rtl::format(tls.q, tls.prev_done, tls.seq, (long long) n, (long long) resume, (long long) produced_n).c_str());
+                tls.prev_done = tls.q.done;
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
