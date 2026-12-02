@@ -496,6 +496,94 @@ void run_router(int E, int n_group, int topk_group, int top_n, int N, bool weigh
 }
 
 // ---------------------------------------------------------------------------------------------- swiglu / shared expert / combine
+// ---------------------------------------------------------------------------------------------- route + grouped experts at the real batch sizes
+// moe_tc_route counts and permutes the pairs by expert with work-group atomics in shared memory; this checks it (and the grouped kernels behind it) at the sizes of real prefill chunks: P = N * 8 pairs
+// over E = 512 experts with uneven routing (a hot expert with 100+ pairs, a few experts without any, the last expert used), against a host histogram / permutation check and against the per-pair kernels.
+struct BigRoute {
+    Slabs S;
+    uint8_t* dsec = nullptr;
+    ExpertDesc* ddesc = nullptr;
+};
+void run_big_route(BigRoute& B, int N, int top_k, int hot_pct, const char* tag) {
+    const Slabs& S = B.S;
+    const int D = S.D, I = S.I, P = N * top_k, E = S.E;
+    std::vector<int> idx(P), hist(E, 0);
+    for (int p = 0; p < P; ++p) {
+        const int r = rint_(100);
+        int e = rint_(E);
+        if (r < hot_pct) e = 3;                // one hot expert
+        else if (r < hot_pct + 2) e = E - 1;   // the last expert
+        else if (e >= 40 && e < 60) e += 20;   // experts 40 .. 59 stay unused
+        idx[p] = e;
+        ++hist[e];
+    }
+    int* didx = dev(idx);
+    const std::vector<float> x = make_act(size_t(N) * D), a2 = make_act(size_t(P) * I);
+    float *dx = dev(x), *da2 = dev(a2);
+    MoeTcWork w;
+    const bool ok = moe_tc_alloc(w, P, E);
+    moe_tc_route(w, didx, P, 0);
+    cudaDeviceSynchronize();
+    // the route tables
+    const auto perm = host(w.perm, P), est = host(w.exp_start, E), ecnt = host(w.exp_cnt, E), tile_e = host(w.tile_e, w.max_tiles), tile_j = host(w.tile_j, w.max_tiles);
+    const int ntiles = host(w.ntiles, 1)[0];
+    bool tabs = ok;
+    std::vector<char> seen(P, 0);
+    int start_expect = 0, mx = 0;
+    for (int e = 0; e < E && tabs; ++e) {
+        tabs = ecnt[e] == hist[e] && est[e] == start_expect;
+        start_expect += hist[e];
+        mx = std::max(mx, hist[e]);
+        for (int i = 0; tabs && i < ecnt[e]; ++i) {
+            const int p = perm[est[e] + i];
+            tabs = p >= 0 && p < P && !seen[p] && idx[p] == e;
+            if (tabs) seen[p] = 1;
+        }
+    }
+    for (int p = 0; tabs && p < P; ++p) tabs = seen[p] != 0;
+    // tile list: every expert with pairs has tiles j = 0 .. ceil(cnt / tn) - 1 for one tile width tn (16 or 32), in expert order
+    int tn_found = 0;
+    for (int tn : {16, 32}) {
+        int expect = 0;
+        for (int e = 0; e < E; ++e) expect += (hist[e] + tn - 1) / tn;
+        if (expect != ntiles) continue;
+        bool good = true;
+        int t = 0;
+        for (int e = 0; e < E && good; ++e)
+            for (int j = 0; j < (hist[e] + tn - 1) / tn && good; ++j, ++t) good = t < w.max_tiles && tile_e[t] == e && tile_j[t] == j;
+        if (good) { tn_found = tn; break; }
+    }
+    check(tabs && tn_found != 0, std::string("moe_tc_route ") + tag + " P=" + std::to_string(P) + " E=" + std::to_string(E) + ": counts, starts and the permutation by expert exact (largest expert " + std::to_string(mx) + " pairs), " +
+                                     std::to_string(ntiles) + " tiles of " + std::to_string(tn_found) + " pairs");
+    // the grouped GEMMs against the per-pair kernels
+    const float sentinel = 12345.0f;
+    std::vector<float> gfill(size_t(P) * 2 * I, sentinel), yfill(size_t(P) * D, sentinel);
+    float *tgu = dev(gfill), *tye = dev(yfill), *gref = dev(gfill), *yref = dev(yfill);
+    moe_tc_gu(w, B.dsec, B.ddesc, S.layer_base, nullptr, P, top_k, D, I, dx, tgu, 0);
+    moe_tc_dn(w, B.dsec, B.ddesc, S.layer_base, nullptr, P, top_k, D, I, da2, tye, 0);
+    moe_gu(B.dsec, B.ddesc, S.layer_base, didx, N, top_k, E, D, I, dx, false, gref, 0, nullptr);
+    moe_dn(B.dsec, B.ddesc, S.layer_base, didx, N, top_k, E, D, I, da2, false, yref, 0, nullptr);
+    cudaDeviceSynchronize();
+    const auto a = host(tgu, gfill.size()), b = host(gref, gfill.size()), c = host(tye, yfill.size()), d = host(yref, yfill.size());
+    auto rel = [&](const std::vector<float>& u, const std::vector<float>& v) {
+        double e = 0, r = 0;
+        size_t unwritten = 0;
+        for (size_t i = 0; i < u.size(); ++i) {
+            unwritten += u[i] == sentinel;
+            e = std::fmax(e, std::fabs(double(u[i]) - v[i]));
+            r += double(v[i]) * v[i];
+        }
+        return std::make_pair(e / std::sqrt(r / u.size() + 1e-30), unwritten);
+    };
+    const auto rg = rel(a, b), rd = rel(c, d);
+    const bool same = std::memcmp(a.data(), b.data(), a.size() * 4) == 0 && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
+    check(rg.second == 0 && rd.second == 0 && (same || (rg.first < 4e-5 && rd.first < 4e-5)),   // the max over millions of outputs: 2.0e-5 at every size (the CUDA model test allows 5e-5)
+          std::string("grouped gate/up + down ") + tag + " P=" + std::to_string(P) + " vs the per-pair kernels: " + (same ? "bit for bit" : "max error " + std::to_string(rg.first) + " / " + std::to_string(rd.first) + " of the rms") + ", unwritten pairs " +
+              std::to_string(rg.second + rd.second));
+    moe_tc_free(w);
+    for (void* q : std::initializer_list<void*>{didx, dx, da2, tgu, tye, gref, yref}) cudaFree(q);
+}
+
 void run_swiglu_and_combine() {
     {   // swiglu with strides
         const int N = 5, I = 700, gs = 1400, us = 1000, os = 800;
@@ -776,6 +864,20 @@ int main(int argc, char** argv) {
     std::printf("[trunk GEMM: gemm_sk_tc (XMX tiles where the device has them) against the float GEMV, row counts that are no multiple of the 128-row tile, token counts around the tile widths]\n");
     for (int code : {8, 5, 4, 6, 2, 3})
         for (int N : {1, 31, 33, 40, 100, 129}) run_trunk(code, code == 8 ? 200 : 392, code == 8 ? 768 : 512, N, N % 2 == 0);
+    std::printf("[route + grouped experts at the real batch sizes: P = 1024 .. 16384 pairs, E = 512 experts, a hot expert with 100+ pairs, unused experts]\n");
+    {
+        BigRoute B;
+        B.S = make_slabs(512, 512, 256, 0, {4, 5, 6, 8});
+        B.dsec = dev(B.S.buf);
+        B.ddesc = dev(B.S.desc);
+        run_big_route(B, 128, 8, 25, "hot 25 percent");
+        run_big_route(B, 512, 8, 12, "hot 12 percent");
+        run_big_route(B, 512, 8, 0, "uniform");
+        run_big_route(B, 64, 8, 60, "hot 60 percent");
+        run_big_route(B, 2048, 8, 5, "chunk of 2048 tokens");
+        cudaFree(B.dsec);
+        cudaFree(B.ddesc);
+    }
     std::printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
