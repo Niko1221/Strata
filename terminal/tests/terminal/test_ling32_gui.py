@@ -160,6 +160,37 @@ class ControlModeTokenizer(unittest.TestCase):
         self.assertLess(body.index('sys.path.insert(0, str(ROOT / "tools"))'), body.index("import ling32_tokenizer"))
 
 
+class OnAMac(unittest.TestCase):
+    """Found by the real run on the Mac (m1002): the Mac model table had no Ling row, and the Mac's setup paths (the app's Control mode, `strata setup`) sent it to the Qwen installer or to the NVIDIA check."""
+
+    def _mac_hw(self, ram_gib: float) -> dict:
+        return {"ram_gb": ram_gib, "cpu": {"name": "Apple M5 Max", "cores": 18, "avx2": None, "avx512": None},
+                "gpus": [{"index": 0, "name": "Apple M5 Max", "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram_gib, "arch": "apple-gpu", "problem": None, "usable": True}],
+                "mac": {"chip": "Apple M5 Max", "macos": "27.2", "unified_gb": ram_gib}, "nvidia_smi": False}
+
+    def test_the_mac_model_table_lists_ling_with_the_whole_model_in_memory_and_no_pictures(self):
+        from tools import strata_mcp as M
+        with mock.patch.dict(os.environ, {"STRATA_LING32_SHOW": "1"}):
+            s = M.Strata(ROOT)
+            fam = next(f for f in s.model_table(self._mac_hw(128.0)) if f["family"] == "ling-3.2-air")
+            size = fam["sizes"][0]
+            self.assertEqual((size["model"], size["id"], size["images"], fam["images"]), ("SQ-96", "ling-3.2-air-sq-96", False, False))
+            row = size["ling32"]
+            self.assertEqual((row["backend"], row["mac"], row["engine_exists"], row["tier"]), ("metal", True, True, "A"))
+            self.assertFalse(row["notes"][0]["below"])
+            small = next(f for f in s.model_table(self._mac_hw(64.0)) if f["family"] == "ling-3.2-air")["sizes"][0]["ling32"]
+            self.assertTrue(small["notes"][0]["below"])                      # a smaller Mac is warned, never refused
+
+    def test_the_mac_paths_of_setup_go_to_the_ling_installer(self):
+        text = (ROOT / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("def mac_ling32_setup(a)", text)
+        self.assertIn("return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)", text)
+        at = text.index("if sys.platform == \"darwin\":\n        if a.family in HY4_FAMILIES")
+        block = text[at:at + 900]
+        self.assertLess(block.index("return mac_ling32_setup(a)"), block.index("return mac_control_setup(a)"), "Ling goes before the Qwen-only Control path")
+        self.assertIn("and not _ling_ask:", text, "`strata setup` on a Mac does not send Ling to metal/setup_mac.py")
+
+
 class ContextOfTheInstalledModel(unittest.TestCase):
     def test_the_context_comes_from_ling32s_own_flag(self):
         from strata_control import models
