@@ -79,7 +79,7 @@ inline bool b70_turbo_env_requested() noexcept {
 }
 
 inline bool intelarc_env_requested() noexcept {
-    return env_truthy_arc("STRATA_INK_INTELARC") || b70_turbo_env_requested();
+    return env_truthy_arc("STRATA_INK_INTELARC");
 }
 
 inline bool intelarc_exact_env_requested() noexcept {
@@ -120,6 +120,8 @@ inline std::string to_lower_ascii(const std::string& s) {
 inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
     IntelArcCfg cfg;
     cfg.requested = intelarc_env_requested();
+    // --turbo (STRATA_INK_TAIL_SKIP=turbo) and STRATA_INK_B70_TURBO=1 switch the Arc fast set on for Battlemage only; other Arc cards keep their old behaviour
+    if (!cfg.requested && b70_turbo_env_requested()) cfg.requested = (intelarc_arch_is_battlemage(dev) == 1);
     cfg.dev_name = dev.get_info<sycl::info::device::name>();
     cfg.vram_bytes = dev.get_info<sycl::info::device::global_mem_size>();
     cfg.eu_count = dev.get_info<sycl::info::device::max_compute_units>();

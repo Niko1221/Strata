@@ -22,11 +22,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <map>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dxgi.h>   // intel_battlemage_pci_present(): adapter list before the SYCL runtime starts (loaded through LoadLibrary, nothing to link)
+#endif
 
 #include "../ink_json.h"
 #include "../cuda/ink_tail_skip.cuh"
@@ -82,13 +95,57 @@ inline bool bmg_defaults_disabled() noexcept {
     return env_truthy_arc("STRATA_INK_NO_B70_DEFAULTS") || env_truthy_arc("STRATA_INK_B70_OFF");
 }
 
+// Is an Intel Battlemage GPU (PCI vendor 0x8086, device 0xE2xx) installed? Asked before the SYCL runtime starts: the Level Zero adapter version (V1 or V2)
+// is fixed when the runtime first starts, so the SYCL device query cannot be used for it. Linux reads the PCI list in sysfs, Windows asks DXGI.
+// Any failure answers "no" (the V1 adapter, the earlier behaviour).
+inline bool intel_battlemage_pci_present() {
+    static const bool v = [] {
+        auto is_bmg_id = [](unsigned vendor, unsigned device) { return vendor == 0x8086u && (device & 0xFF00u) == 0xE200u; };
+#ifdef _WIN32
+        bool found = false;
+        HMODULE dx = LoadLibraryA("dxgi.dll");
+        if (!dx) return false;
+        using CreateFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+        auto create = reinterpret_cast<CreateFactory1Fn>(reinterpret_cast<void*>(GetProcAddress(dx, "CreateDXGIFactory1")));
+        IDXGIFactory1* fac = nullptr;
+        if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac) {
+            IDXGIAdapter1* ad = nullptr;
+            for (UINT i = 0; !found && fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 d;
+                if (ad && SUCCEEDED(ad->GetDesc1(&d)) && is_bmg_id(d.VendorId, d.DeviceId)) found = true;
+                if (ad) ad->Release();
+                ad = nullptr;
+            }
+            fac->Release();
+        }
+        FreeLibrary(dx);
+        return found;
+#else
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/sys/bus/pci/devices", ec)) {
+            auto rd = [&](const char* name) -> unsigned {
+                FILE* f = std::fopen((e.path() / name).string().c_str(), "r");
+                if (!f) return 0;
+                unsigned x = 0;
+                if (std::fscanf(f, "%x", &x) != 1) x = 0;
+                std::fclose(f);
+                return x;
+            };
+            if (is_bmg_id(rd("vendor"), rd("device"))) return true;
+        }
+        return false;
+#endif
+    }();
+    return v;
+}
+
 // Work around oneAPI 2026.1.1 Level Zero V2 + legacy oneMKL GEMM SIGSEGV (exit 139) on Battlemage when oneMKL is linked.
-// In zero-oneMKL builds (Windows default and STRATA_SYCL_NO_ONEMKL=ON), opt into Level Zero V2 + immediate command lists by default!
-// Preserves any explicit user override of UR_LOADER_USE_LEVEL_ZERO_V2.
+// In zero-oneMKL builds (Windows default and STRATA_SYCL_NO_ONEMKL=ON) on a machine with a Battlemage GPU, opt into Level Zero V2 + immediate
+// command lists by default. Other Intel GPUs keep V1. Preserves any explicit user override of UR_LOADER_USE_LEVEL_ZERO_V2.
 inline void ensure_l0_v1_default() {
     if (!std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
 #ifndef INK_SYCL_USE_ONEMKL
-        if (!bmg_defaults_disabled()) {
+        if (!bmg_defaults_disabled() && intel_battlemage_pci_present()) {
             sy_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
             if (!std::getenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")) {
                 sy_setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);

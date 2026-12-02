@@ -339,6 +339,10 @@ public:
     void rollback_slot(int slot, int keep_len) override { runner_.rollback_slot(slot, keep_len); }
 
     bool set_tail_skip(const std::string& spec, std::string& err) override {
+        if (!ink_sycl::is_bmg_gpu()) {   // the tail skip kernels are the Battlemage ones; other Arc cards keep the exact answers
+            err = "tail skip is available on Intel Arc Battlemage only";
+            return false;
+        }
         strata::ink::InkTailCfg cfg;
         if (!strata::ink::ink_tail_parse(spec, cfg, err)) return false;
         strata::ink::ink_tail_cfg() = cfg;
@@ -626,6 +630,11 @@ std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts) {
         b->pending_gpus_ = opts->gpus;
     }
     return b;
+}
+
+bool ink_sycl_is_battlemage(int gpu_index) {
+    ink_sycl::apply_gpu_index(gpu_index, 1);
+    return ink_sycl::is_bmg_gpu();
 }
 
 }  // namespace ink2
