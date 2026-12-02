@@ -272,6 +272,52 @@ test('packaged: custom builds keep their identity, size and exact source through
   } finally { await f.native.close(); f.cleanup(); }
 });
 
+test('packaged: a ready Swift IQ3_S custom build appears without saved identity metadata', async () => {
+  const id = 'swift-custom-gsq-rco-iq3-s';
+  const officialId = 'swift-iq3-s';
+  const displayName = 'Swift GSQ-RCO IQ3_S';
+  const f = packagedFixture({
+    ids: [officialId, id],
+    inventory: { [id]: {
+      custom: true, display_name: displayName, base_family: 'swift', base_model: 'IQ3_S',
+      context_tokens: 131072,
+    } },
+  });
+  try {
+    const path = join(f.install, `strata-${id}.json`);
+    const config = { ...JSON.parse(readFileSync(path, 'utf8')), args: ['--max-context', '131072'] };
+    for (const key of ['custom', 'display_name', 'base_family', 'base_model']) assert.equal(config[key], undefined);
+    const savedConfig = JSON.stringify(config);
+    writeFileSync(path, savedConfig);
+    f.catalog.families.push({ family: 'swift', title: 'Swift 1.5', about: '', images: false, experimental: false, sizes: [
+      { id: officialId, model: 'IQ3_S', download_gb: 20, ram_needed_gb: 22, about: '', on_this_pc: 'fits', installed: true },
+    ] });
+
+    const state = await f.native.refresh(true);
+    assert.equal(state.available, true, state.error);
+    const row = state.installed.models.find(m => m.model === id);
+    assert.ok(row, 'Control inventory row survives the packaged host mapping');
+    assert.equal(row.ready, true);
+    assert.equal(row.context, 131072);
+    assert.equal(row.custom, true);
+    assert.equal(row.base_family, 'swift');
+    assert.equal(row.base_model, 'IQ3_S');
+    assert.equal(row.display_name, displayName);
+
+    const built = await build({ entryPoints: [fileURLToPath(new URL('../src/lib/native-catalog.ts', import.meta.url))], bundle: true, write: false, platform: 'node', format: 'esm' });
+    const { nativeCatalogModels, catalogVersionLabel } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
+    const swift = nativeCatalogModels(state.catalog.families, state.installed.models)
+      .find(g => g.family === 'qwen3.8').sizes.filter(s => s.sourceFamily === 'swift');
+    assert.deepEqual(swift.map(s => [s.id, s.model, !!s.custom]), [
+      [officialId, 'IQ3_S', false], [id, 'IQ3_S', true],
+    ]);
+    assert.equal(swift[1].installed, true);
+    assert.equal(swift[1].edition, 'Custom');
+    assert.equal(catalogVersionLabel(swift[1]), displayName);
+    assert.equal(readFileSync(path, 'utf8'), savedConfig);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 test('packaged: load = saved profile + runtime start under Control; unload = runtime stop; two models get two profiles', async () => {
   const f = packagedFixture();
   try {
