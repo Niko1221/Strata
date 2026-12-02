@@ -28,6 +28,9 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 #include "moe_w.cuh"
 #include "moe_mma.cuh"
 #include "moe_mma_iq.cuh"
+#if FNX_SM75_COMPUTE
+#include "cuda/native_mma.cuh"
+#endif
 
 template <int TYPE>
 __global__ void __launch_bounds__(MM_THREADS) k_tiles(const char* __restrict__ we, size_t row_a, int nrows, int ncols, __half* __restrict__ out) {
@@ -101,6 +104,11 @@ int main(int argc, char** argv) {
                 cudaMemcpy(d_we, we, row_a * nrows, cudaMemcpyHostToDevice);
                 cudaMemset(d_out, 0xFF, (size_t) nrows * ncols * 2);
                 switch (t.type) {
+#if FNX_SM75_COMPUTE
+                    case T_Q2_0: run<T_Q2_0>(d_we, row_a, nrows, ncols, d_out); break;
+                    case T_IQ2_XS: run<T_IQ2_XS>(d_we, row_a, nrows, ncols, d_out); break;
+                    case T_IQ2_XXS: run<T_IQ2_XXS>(d_we, row_a, nrows, ncols, d_out); break;
+#endif
                     case T_Q4_0: run<T_Q4_0>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_IQ4_NL: run<T_IQ4_NL>(d_we, row_a, nrows, ncols, d_out); break;
                     case T_IQ4_XS: run<T_IQ4_XS>(d_we, row_a, nrows, ncols, d_out); break;

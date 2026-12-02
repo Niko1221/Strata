@@ -971,7 +971,16 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     }
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+#if FNX_SM75_COMPUTE
+    static const bool tc_down = env_int("FNX_TC_DOWN", 0) != 0;
+    // Repeated tile reads are profitable for weights in device memory. With
+    // a live cache, the current window's experts have all been staged above.
+    if (tc_down && (!L.down_e.ep || live) && L.down_e.n_in % 64 == 0 &&
+        (L.down_e.type == T_Q2_0 || L.down_e.type == T_IQ4_NL))
+        moe_down_tc_sm75(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    else
+#endif
+        moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;
     m.part = b.part;
