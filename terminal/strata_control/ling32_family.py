@@ -82,6 +82,24 @@ SYCL_ENGINE_SHIPPED = False
 
 def sycl_available() -> bool:
     return bool(SYCL_ENGINE_SHIPPED)
+
+
+#: What L32-SYCL ran the real model on (2026-12-02): the Arc Pro B70 (Windows: golden gate, speed).  The Arc A750 ran the kernels and the memory tier on fixtures only; the engine is built for
+#: Battlemage (bmg_g31 ahead of time) and Alchemist (acm_g10) and carries SPIR-V that any Intel GPU compiles at the first start (the first start is slower).  Anything else: "unverified".
+SYCL_TESTED = ("b70",)
+SYCL_BUILT_FOR = ("a750", "a770", "a580", "a380", "b580", "b570", "b60", "b50")
+#: MTP on the Intel engine: ported, its accept kernel passes, the real sidecar was not run there yet.  False: an Intel card starts without MTP unless `--mtp on` is given.
+SYCL_MTP_VERIFIED = False
+
+
+def sycl_support(name) -> tuple[str, str]:
+    """(level, words) of an Intel Arc card by its name: "tested" (the model ran on it), "built" (the engine has code for the family, never run with this model) or "unverified"."""
+    low = str(name or "").lower().replace(" ", "")
+    if any(f"{t}" in low for t in SYCL_TESTED):
+        return "tested", f"{name}: tested with this model"
+    if any(t in low for t in SYCL_BUILT_FOR):
+        return "built", f"{name}: the engine is built for this card family but was not run on it with this model yet"
+    return "unverified", f"{name or 'this Intel card'}: not tested with this model; the engine compiles its kernels for it at the first start"
 #: The fast-path arguments of each engine program (the launcher writes them into the run config).  CUDA: the tuned set of the P1 / P2 measurements.  HIP: the CUDA-tuned `--tc` / `--tc-moe` /
 #: `--mla-kernel` are not repeated (the engine's own choice for AMD is the measured one: P4 ran its goldens with no flags); `--graph` is the one that was checked on HIP.  Metal (`ling32-metal`):
 #: no tiers, no tuning flags, no pictures.

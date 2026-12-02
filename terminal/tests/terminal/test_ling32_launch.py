@@ -585,6 +585,15 @@ class FamilyData(unittest.TestCase):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             self.assertTrue(ling32_family.sycl_available())
             self.assertNotIn("no Intel engine yet", intel_notes())
+            def notes(name, mtp=None):
+                return S.check_ling32(S.LaunchSettings(family="ling-3.2-air", mtp=mtp), vram_gb=16.0, ram_gb=64.0, vendor="intel", cards=[{"vendor": "intel", "name": name}])
+            b70 = notes("Intel Arc Pro B70 Graphics")
+            self.assertEqual([n for n in b70 if "on Intel Arc:" in n.text], [])                   # the tested card: no card line
+            self.assertEqual(len([n for n in b70 if "without MTP" in n.text]), 1)                  # MTP is not verified on Intel: said once
+            self.assertEqual([n for n in notes("Intel Arc Pro B70 Graphics", mtp="on") if "without MTP" in n.text], [])
+            a750 = notes("Intel Arc A750 Graphics")
+            self.assertEqual(len([n for n in a750 if "on Intel Arc:" in n.text]), 1)
+            self.assertIn("not run on it", " ".join(n.text for n in a750))
         self.assertIn("sycl", ling32_family.ENGINE_FLAGS)
         self.assertIn("sycl", ling32_family.MTP_ENGINE_FLAGS)
         self.assertEqual(ling32_family.backend_of(sycl=True), "sycl")

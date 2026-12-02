@@ -1480,7 +1480,7 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and not WINDOWS and sys.platform != "darwin":
+        if self.is_native_strata_family() and (not WINDOWS or self.is_ling32()) and sys.platform != "darwin":      # (Windows: Ling-3.2-Air only; the Inkling / Hy4 Intel engines are Linux packages)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
