@@ -80,13 +80,12 @@ class Offered(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.dict(os.environ, {ling32_family.SOURCE_ENV: "https://example.invalid/x"}):
                 self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+        blob = b"x" * 4096                                 # the check is by size: pin a small size, never write a file of the real 87 GB (on Windows truncate() fills it with zeros)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: (len(blob), hashlib.sha256(blob).hexdigest())}):
             os.environ.pop(ling32_family.SOURCE_ENV, None)
             folder = Path(d) / "ling-3.2-air"
             folder.mkdir()
-            f = folder / ling32_family.MODEL_FILE
-            with open(f, "wb") as fh:                      # a sparse file of the pinned size: the check is by size
-                fh.truncate(ling32_family.size_of(ling32_family.MODEL_FILE))
+            (folder / ling32_family.MODEL_FILE).write_bytes(blob)
             self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
 
 
