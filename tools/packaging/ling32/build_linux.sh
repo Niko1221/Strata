@@ -40,7 +40,7 @@ case "$backend" in
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-}
-    label="$variant"; tag_id="cuda"; libsearch=${CUDA_HOME:-/usr/local/cuda}/lib64
+    label="$variant"; tag_id="cuda"; libsearch=${LIBSEARCH:-${CUDA_HOME:-/usr/local/cuda}/lib64}
     arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
     arch_args="$arch_args --arch compute_$last"
     driver_args="--min-driver nvidia=$mindriver"
@@ -50,7 +50,7 @@ case "$backend" in
     variant=""
     hip_archs=${HIP_ARCHS:-gfx1151;gfx1201}
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_HIP_ARCH=$hip_archs" ${STRATA_CMAKE_EXTRA:-}
-    libsearch=${ROCM_PATH:-/opt/rocm}/lib
+    libsearch=${LIBSEARCH:-${ROCM_PATH:-/opt/rocm}/lib}
     arch_args=""; for a in $(echo "$hip_archs" | tr ';,' '  '); do arch_args="$arch_args --arch $a"; done
     driver_args=""
     build_id="release-${ver}-ling32-hip"
@@ -70,7 +70,9 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/ling32/build_linux.s
 mkdir -p "$stage/licenses"
 cp "$repo/LICENSE" "$stage/licenses/LICENSE-strata.txt" 2>/dev/null || true
 cp "$repo/tools/packaging/ling32/NOTICE-ling32.txt" "$stage/licenses/NOTICE-ling32.txt"
-"$py" "$repo/tools/packaging/collect_libs.py" --binary "$exe" --search "$libsearch" --out "$stage"
+search_args=""; for d in $libsearch; do search_args="$search_args --search $d"; done          # LIBSEARCH (space separated) names more folders than the toolkit default
+# shellcheck disable=SC2086
+"$py" "$repo/tools/packaging/collect_libs.py" --binary "$exe" $search_args --out "$stage"
 # the program must name itself before anything is packaged (the engine installer probes this): "strata-ling32 <version>"
 first=$(env LD_LIBRARY_PATH="$stage" "$stage/strata-ling32" --version 2>/dev/null | head -n 1)
 case "$first" in
