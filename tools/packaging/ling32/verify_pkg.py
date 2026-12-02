@@ -2,6 +2,7 @@
 """Check a finished strata-ling32 package folder (the output of build_linux.sh / build_windows.py), before anything is signed or uploaded.
 
     python tools/packaging/ling32/verify_pkg.py <package folder> [--no-run] [--fixture MODEL.strata]
+    python tools/packaging/ling32/verify_pkg.py --archive <strata-ling32-....tar.gz>      # the archive as it would be uploaded: the program must be executable (0755) in the tar header
 
 What it checks (exit 0 when all pass, 1 with the reasons):
   1. the manifest and every file's size and sha256 (package_engine.py --verify) and that no import is missing (binary_deps);
@@ -113,10 +114,21 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("folder", type=Path)
+    ap.add_argument("folder", type=Path, nargs="?")
+    ap.add_argument("--archive", type=Path, default=None, help="check the tar headers of an archive (a Linux / macOS program must be executable) instead of a folder")
     ap.add_argument("--no-run", action="store_true", help="do not start the program (a package of another platform or backend)")
     ap.add_argument("--fixture", type=Path, default=None, help="a small .strata model: `--info MODEL --kv` must say arch=ling32 mtp=1")
     a = ap.parse_args(argv)
+    if a.archive is not None:
+        exe = "strata-ling32.exe" if "windows" in a.archive.name else "strata-ling32"
+        bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        for p in bad:
+            print(f"{a.archive.name}: REFUSED: {p}")
+        if not bad:
+            print(f"{a.archive.name}: archive modes ok" + (" (a Windows archive: no execute bit needed)" if "windows" in a.archive.name else ""))
+        return 1 if bad else 0
+    if a.folder is None:
+        ap.error("a package folder or --archive FILE is required")
     notes: list[str] = []
     problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes)
     for n in notes:
