@@ -36,7 +36,7 @@ for f in common/debug common/entropy_common common/error_private common/fse_deco
 done
 "$py" "$M/embed_metal.py" "$O/gen/l32_embedded.inc" "$M/ling32_core.metal" "$M/ling32_decode.metal" "$M/ling32_attn.metal" "$M/ling32_mtp.metal" "$M/ling32_mpp.metal"
 clang++ $CXXF $INC -DL32_EMBED -I"$O/gen" -DLING32_VERSION="\"$ver\"" -DL32_BUILD_ID="\"$id\"" \
-    "$M/ling32_metal_main.cpp" "$S/src/ling32/ling32_file.cpp" "$S/src/artifact/strata_reader.cpp" "$O"/zstd/*.o "$O/mtl_rt.o" \
+    "$M/ling32_metal_main.cpp" "$S/src/ling32/ling32_file.cpp" "$S/src/ling32/ling32_vision.cpp" "$S/src/artifact/strata_reader.cpp" "$O"/zstd/*.o "$O/mtl_rt.o" \
     -framework Metal -framework Foundation -lpthread -o "$O/strata-ling32"
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-ling32-stage.XXXXXX")
