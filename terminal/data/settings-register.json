@@ -3903,6 +3903,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COMBINE_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 395,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1547,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake: in a verify window with CPU experts (host-plan path, 2..8 rows, top-10) the combine reads the CPU rows from the mapped buffer and the GPU's hit rows itself (native_moe_combine_multi_cpu: no copy_rows_from_mapped / moe_hit_add launches) and applies the shared-expert gate, which rides in the router GEMV (upstream's rows kernel under STRATA_MMVF_ROWS=1, else the multi kernel's aux block); TEST_LEDGER.md T-009, T-378 (Strata-rdna3 2745ea818, nicejunjie); bitwise the launches it replaces by construction (no parity ctest); not with a device plan, --remote-expert-opt; refused with STRATA_VERIFY_DEVICE_HITS and STRATA_PCIE_BALANCE (untested)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COMMIT_BATCH",
    "backends": [
     "cuda-hip"
