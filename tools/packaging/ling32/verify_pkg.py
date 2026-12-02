@@ -2,6 +2,7 @@
 """Check a finished strata-ling32 package folder (the output of build_linux.sh / build_windows.py), before anything is signed or uploaded.
 
     python tools/packaging/ling32/verify_pkg.py <package folder> [--no-run] [--fixture MODEL.strata]
+    python tools/packaging/ling32/verify_pkg.py --archive <strata-ling32-....tar.gz>      # the archive as it would be uploaded: the program must be executable (0755) in the tar header
 
 What it checks (exit 0 when all pass, 1 with the reasons):
   1. the manifest and every file's size and sha256 (package_engine.py --verify) and that no import is missing (binary_deps);
@@ -16,6 +17,7 @@ What it checks (exit 0 when all pass, 1 with the reasons):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -30,6 +32,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 import binary_deps  # noqa: E402
 import lib_notices  # noqa: E402
 import elf_check  # noqa: E402
+import engine_version  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
 GGML_MARKERS = (b"ggml_", b"GGML_ASSERT", b"ggml-cpu", b"llama_model_load")
@@ -51,6 +54,37 @@ def ggml_in(path: Path, chunk: int = 1 << 24) -> list[str]:
                     found.add(m.decode())
             tail = data[-keep:]
     return sorted(found)
+
+
+def version_problems(folder: Path, component, version_line: str | None = None, repo_version: str | None = None) -> list[str]:
+    """One version everywhere: the manifest, the folder name (<version>-<platform>-<backend>), BUILD.json, the program's `--version` line (when it was run) and the engine version of the
+    source tree (engine/CMakeLists.txt, tools/packaging/ling32/engine_version.py) must all say the same."""
+    out: list[str] = []
+    v = component.version
+    if not folder.name.startswith(v + "-"):
+        out.append(f"the folder is named {folder.name!r}, the manifest says version {v}")
+    build = folder / "BUILD.json"
+    if build.is_file():
+        try:
+            bv = json.loads(build.read_text(encoding="utf-8")).get("version")
+            if bv is not None and bv != v:
+                out.append(f"BUILD.json says version {bv}, the manifest says {v}")
+        except ValueError:
+            pass
+    if repo_version is not None and repo_version != v:
+        out.append(f"the manifest says version {v}, the source tree's engine version is {repo_version} (engine/CMakeLists.txt)")
+    if version_line is not None:
+        words = version_line.split()
+        if len(words) < 2 or words[0] != "strata-ling32" or words[1] != v:
+            out.append(f"the program says {version_line!r}, the manifest says version {v}")
+    return out
+
+
+def source_version() -> str | None:
+    try:
+        return engine_version.engine_version()
+    except (OSError, SystemExit):
+        return None
 
 
 def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None) -> list[str]:
@@ -86,6 +120,8 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             if p.is_file():
                 problems += elf_check.problems(p)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
+    if not run:
+        problems += version_problems(folder, component, None, source_version())
     if run and exe.is_file():
         env = dict(os.environ)
         if os.name != "nt":
@@ -96,6 +132,8 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             notes.append(f"--version: {first}")
             if not first.startswith("strata-ling32"):
                 problems.append(f"--version said {first!r} (exit {out.returncode}), not 'strata-ling32 <version>'")
+            else:
+                problems += version_problems(folder, component, first, source_version())
         except (OSError, subprocess.TimeoutExpired) as exc:
             problems.append(f"--version did not run: {exc}")
         if fixture is not None:
@@ -113,10 +151,24 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("folder", type=Path)
+    ap.add_argument("folder", type=Path, nargs="?")
+    ap.add_argument("--archive", type=Path, default=None, help="check the tar headers of an archive (a Linux / macOS program must be executable) instead of a folder")
     ap.add_argument("--no-run", action="store_true", help="do not start the program (a package of another platform or backend)")
     ap.add_argument("--fixture", type=Path, default=None, help="a small .strata model: `--info MODEL --kv` must say arch=ling32 mtp=1")
     a = ap.parse_args(argv)
+    if a.archive is not None:
+        exe = "strata-ling32.exe" if "windows" in a.archive.name else "strata-ling32"
+        bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        sv = source_version()
+        if sv is not None and not a.archive.name.startswith(f"strata-ling32-{sv}-"):
+            bad.append(f"the archive is named {a.archive.name!r}, the engine version is {sv} (strata-ling32-{sv}-<platform>-<backend>.tar.gz)")
+        for p in bad:
+            print(f"{a.archive.name}: REFUSED: {p}")
+        if not bad:
+            print(f"{a.archive.name}: archive modes ok" + (" (a Windows archive: no execute bit needed)" if "windows" in a.archive.name else ""))
+        return 1 if bad else 0
+    if a.folder is None:
+        ap.error("a package folder or --archive FILE is required")
     notes: list[str] = []
     problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes)
     for n in notes:

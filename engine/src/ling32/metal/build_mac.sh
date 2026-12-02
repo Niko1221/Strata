@@ -22,5 +22,6 @@ M=$S/src/ling32/metal
 mkdir -p $O/gen
 python3 $M/embed_metal.py $O/gen/l32_embedded.inc $M/ling32_core.metal $M/ling32_decode.metal $M/ling32_attn.metal $M/ling32_mtp.metal $M/ling32_mpp.metal
 INC="$INC -DL32_EMBED -I$O/gen"
-clang++ $CXXF $INC -I$Z $M/ling32_metal_main.cpp $S/src/ling32/ling32_file.cpp $S/src/artifact/strata_reader.cpp $O/zstd/*.o $O/mtl_rt.o $FW -lpthread -o $O/ling32-metal
+LV=$(python3 "$S/../tools/packaging/ling32/engine_version.py") || exit 1     # the shared engine version: no literal in the sources
+clang++ $CXXF $INC -DLING32_VERSION="\"$LV\"" -I$Z $M/ling32_metal_main.cpp $S/src/ling32/ling32_file.cpp $S/src/artifact/strata_reader.cpp $O/zstd/*.o $O/mtl_rt.o $FW -lpthread -o $O/ling32-metal
 echo build done

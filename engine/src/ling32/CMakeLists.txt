@@ -8,6 +8,19 @@
 cmake_minimum_required(VERSION 3.24)
 project(strata_ling32 LANGUAGES C CXX)
 
+# The ONE version: the shared engine project version (`project(strata VERSION x.y.z` in engine/CMakeLists.txt, the line strata-engine, Inkling and Hy4 take theirs from).  The program prints it
+# (`strata-ling32 --version`) through the define LING32_VERSION; nothing in the sources carries a literal, and the packaging scripts read the same line (tools/packaging/ling32/engine_version.py).
+set(LING32_VERSION "" CACHE STRING "override of the engine version (empty: read engine/CMakeLists.txt)")
+if(NOT LING32_VERSION)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../CMakeLists.txt" _shared_cmake)
+  string(REGEX MATCH "project\\(strata VERSION ([0-9]+(\\.[0-9]+)*)" _ "${_shared_cmake}")
+  set(LING32_VERSION "${CMAKE_MATCH_1}")
+endif()
+if(NOT LING32_VERSION)
+  message(FATAL_ERROR "strata-ling32: no engine version found in engine/CMakeLists.txt (project(strata VERSION x.y.z ...))")
+endif()
+message(STATUS "strata-ling32 version ${LING32_VERSION}")
+
 option(LING32_CUDA "Build the CUDA engine and its kernel tests" OFF)
 set(LING32_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
 option(LING32_HIP "Build the engine and its kernel tests for AMD (HIP, wave32 RDNA: gfx1100 / gfx1151 / gfx1201); the same sources as CUDA through the hip_compat shim" OFF)
@@ -59,6 +72,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
 endif()
 
 add_executable(strata-ling32 ling32_main.cpp)
+target_compile_definitions(strata-ling32 PRIVATE LING32_VERSION="${LING32_VERSION}")
 target_link_libraries(strata-ling32 PRIVATE ling32_core)
 
 enable_testing()

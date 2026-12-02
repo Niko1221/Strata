@@ -15,9 +15,11 @@ PACK = ROOT.parent / "tools" / "packaging"
 sys.path.insert(0, str(PACK))
 sys.path.insert(0, str(PACK / "ling32"))
 import package_engine  # noqa: E402
+import engine_version  # noqa: E402
 import verify_pkg  # noqa: E402
 
 WINDOWS = os.name == "nt"
+V = engine_version.engine_version()                 # the ONE version (engine/CMakeLists.txt): packages here are built with it
 PC = components.host_platform()
 EXE = "strata-ling32.exe" if WINDOWS else "strata-ling32"
 
@@ -25,7 +27,7 @@ EXE = "strata-ling32.exe" if WINDOWS else "strata-ling32"
 def stage(folder: Path, binary: bytes = b"ling32-program-" * 50, notice: bool = True) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / EXE).write_bytes(binary)
-    (folder / "BUILD.json").write_text(json.dumps({"version": "9.9.9", "shape": "ling32"}))
+    (folder / "BUILD.json").write_text(json.dumps({"version": V, "shape": "ling32"}))
     if notice:
         (folder / "licenses").mkdir()
         shutil_copy(PACK / "ling32" / "NOTICE-ling32.txt", folder / "licenses" / "NOTICE-ling32.txt")
@@ -36,10 +38,15 @@ def shutil_copy(src: Path, dst: Path) -> None:
     dst.write_bytes(src.read_bytes())
 
 
+def ec_read(folder: Path):
+    from strata_control import engine_component as ec
+    return ec.read_manifest_any(folder)
+
+
 class Package(unittest.TestCase):
     def build(self, td, **kw):
         src = stage(Path(td) / "stage", **{k: kw.pop(k) for k in ("binary", "notice") if k in kw})
-        args = dict(backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_80", "sm_86", "compute_86"), min_driver={"nvidia": "580.65"},
+        args = dict(backend="cuda", version=V, target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_80", "sm_86", "compute_86"), min_driver={"nvidia": "580.65"},
                     variant="cuda13", shape="ling32", include=["licenses/*"])
         args.update(kw)
         (Path(td) / "out").mkdir(exist_ok=True)
@@ -62,7 +69,7 @@ class Package(unittest.TestCase):
             src.mkdir()
             (src / ("strata.exe" if WINDOWS else "strata")).write_bytes(b"qwen" * 50)
             with self.assertRaises(SystemExit) as caught:
-                package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "o", archs=("sm_80", "sm_86"), variant="cuda12")
+                package_engine.build(src, backend="cuda", version=V, target=PC, out=Path(td) / "o", archs=("sm_80", "sm_86"), variant="cuda12")
             self.assertIn("without sm_60", str(caught.exception))
 
     def test_a_ggml_symbol_or_a_missing_notice_is_refused(self):
@@ -73,7 +80,7 @@ class Package(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             src = stage(Path(td) / "stage", notice=False)
             (Path(td) / "out").mkdir()
-            folder = package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32")
+            folder = package_engine.build(src, backend="cuda", version=V, target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32")
             self.assertTrue(any("NOTICE-ling32" in p for p in verify_pkg.check(folder, run=False)))
 
     def test_the_wrong_component_is_refused(self):
@@ -82,7 +89,7 @@ class Package(unittest.TestCase):
             src.mkdir()
             (src / ("strata-inkling.exe" if WINDOWS else "strata-inkling")).write_bytes(b"ink" * 50)
             (Path(td) / "o").mkdir()
-            folder = package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "o", entry="strata-inkling.exe" if WINDOWS else "strata-inkling",
+            folder = package_engine.build(src, backend="cuda", version=V, target=PC, out=Path(td) / "o", entry="strata-inkling.exe" if WINDOWS else "strata-inkling",
                                           archs=("sm_86",), variant="cuda13", shape="inkling2")
             problems = verify_pkg.check(folder, run=False)
             self.assertTrue(any("not the Ling engine" in p for p in problems), problems)
@@ -90,7 +97,7 @@ class Package(unittest.TestCase):
     @unittest.skipIf(WINDOWS, "the stub program is a shell script")
     def test_the_version_check_runs_the_program(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            good = self.build(td, binary=b"#!/bin/sh\necho 'strata-ling32 9.9.9'\n")
+            good = self.build(td, binary=("#!/bin/sh\necho 'strata-ling32 " + V + "'\n").encode())
             self.assertEqual(verify_pkg.check(good, run=True), [])
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             bad = self.build(td, binary=b"#!/bin/sh\necho 'strata 0.1.70'\n")
@@ -103,7 +110,7 @@ class Package(unittest.TestCase):
             for name in ("libamdhip64.so.7", "libamd_comgr.so.3", "libLLVM.so.23.0git", "libhsa-runtime64.so.1", "librocm_sysdeps_z.so.1"):
                 (src / name).write_bytes(b"lib" * 40)
             (Path(td) / "out").mkdir()
-            folder = package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
+            folder = package_engine.build(src, backend="cuda", version=V, target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
             names = {f["path"] for f in json.loads((folder / "engine-component.json").read_text())["files"]}
             for n in ("rocm-hip.txt", "rocm-comgr-llvm.txt", "rocm-rocr.txt", "rocm-sysdeps.txt", "strata-static-components.txt", "NOTICE-ling32.txt"):
                 self.assertIn(f"licenses/{n}", names)
@@ -117,7 +124,7 @@ class Package(unittest.TestCase):
             (src / "libmystery.so.1").write_bytes(b"x" * 20)
             (Path(td) / "out").mkdir()
             with self.assertRaises(SystemExit) as caught:
-                package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
+                package_engine.build(src, backend="cuda", version=V, target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
             self.assertIn("libmystery.so.1", str(caught.exception))
 
     def test_a_linux_package_with_a_build_machine_runpath_fails_verify_pkg(self):
@@ -132,6 +139,57 @@ class Package(unittest.TestCase):
             self.assertEqual(len(verify_pkg.elf_check.problems(folder / "strata-ling32")), 1)
             (folder / "strata-ling32").write_bytes(elf_with(["$ORIGIN"]))
             self.assertEqual(verify_pkg.elf_check.problems(folder / "strata-ling32"), [])
+
+    # ---- one version everywhere (coordinator, 2026-12-02: Ling follows the engine scheme 0.1.x, one source)
+    def test_the_version_has_one_source_and_no_program_carries_a_literal(self):
+        repo = PACK.parent.parent
+        cmake = (repo / "engine" / "src" / "ling32" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("project\\(strata VERSION", cmake)                                    # reads the shared engine project line
+        self.assertIn("LING32_VERSION=", cmake)                                             # and passes it to the program as a define
+        self.assertEqual(engine_version.engine_version(), engine_version.PATTERN.search((repo / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")).group(1))
+        for rel in ("engine/src/ling32/ling32_main.cpp", "engine/src/ling32/metal/ling32_metal_main.cpp"):
+            text = (repo / rel).read_text(encoding="utf-8")
+            self.assertIn("#error", text, rel)                                              # no define, no build
+            self.assertNotRegex(text, r'"strata-ling32 \d', rel)                            # no literal version string
+            self.assertNotRegex(text, r'#define\s+(L32|LING32)_VERSION\s+"', rel)           # no default one either
+            self.assertIn("LING32_VERSION", text, rel)
+        for rel in ("tools/packaging/ling32/build_linux.sh", "tools/packaging/ling32/build_mac.sh", "engine/src/ling32/metal/build_mac.sh"):
+            self.assertIn("engine_version.py", (repo / rel).read_text(encoding="utf-8"), rel)
+        win = (repo / "tools" / "packaging" / "ling32" / "build_windows.py").read_text(encoding="utf-8")
+        self.assertIn("engine_version", win)
+        self.assertNotIn("required=True", win.split('"--version"')[1].split("\n")[0])      # the Windows script does not ask for a version by hand
+
+    def test_a_package_whose_manifest_folder_program_or_build_file_disagree_fails(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.build(td)
+            self.assertEqual(verify_pkg.check(folder, run=False), [])                       # agrees with the source tree's version
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.build(td, version="0.9.9")                                        # a version that is not the source tree's
+            self.assertTrue(any("engine version is " + V in p for p in verify_pkg.check(folder, run=False)), verify_pkg.check(folder, run=False))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.build(td)
+            moved = folder.with_name("0.0.1-" + folder.name.split("-", 1)[1])
+            folder.rename(moved)                                                            # the folder name says another version
+            self.assertTrue(any("is named" in p for p in verify_pkg.check(moved, run=False)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.build(td)
+            (folder / "BUILD.json").write_text(json.dumps({"version": "0.0.1"}))            # BUILD.json says another (it is not a manifest file: the hash check is the packager's)
+            self.assertTrue(any("BUILD.json says version" in p for p in verify_pkg.version_problems(folder, ec_read(folder))))
+
+    def test_the_program_line_and_the_archive_name_must_carry_the_version(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.build(td)
+            comp = ec_read(folder)
+            self.assertEqual(verify_pkg.version_problems(folder, comp, f"strata-ling32 {V}", V), [])
+            self.assertEqual(verify_pkg.version_problems(folder, comp, f"strata-ling32 {V} (metal, build x)", V), [])      # the Mac program adds its build id
+            self.assertTrue(any("the program says" in p for p in verify_pkg.version_problems(folder, comp, "strata-ling32 0.2.24", V)))
+            self.assertTrue(any("the program says" in p for p in verify_pkg.version_problems(folder, comp, "strata 0.1.72", V)))
+            import feed_tool
+            arch = Path(td) / "arch"
+            arch.mkdir()
+            entry = feed_tool.pack_engine(folder, arch)
+            name = Path(entry["url"]).name
+            self.assertTrue(name.startswith(f"strata-ling32-{V}-"), name)                  # package_engine / feed_tool name it from the manifest version
 
     def test_the_scripts_exist_and_name_the_ling_shape(self):
         sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")

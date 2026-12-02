@@ -1,9 +1,9 @@
 #!/bin/sh
 # Build the Linux package of the Ling-3.2-Air engine (strata-ling32), the way tools/packaging/build_cuda_linux.sh builds the Qwen one.  Local only: nothing is uploaded.
 #
-#   VERSION=0.2.25 tools/packaging/ling32/build_linux.sh                       # NVIDIA, CUDA 13 (VARIANT=cuda13, the default)
-#   VERSION=0.2.25 VARIANT=cuda12 tools/packaging/ling32/build_linux.sh        # NVIDIA, CUDA 12.9
-#   VERSION=0.2.25 BACKEND=hip HIP_ARCHS="gfx1151;gfx1201" tools/packaging/ling32/build_linux.sh
+#   tools/packaging/ling32/build_linux.sh                       # NVIDIA, CUDA 13 (VARIANT=cuda13, the default)
+#   VARIANT=cuda12 tools/packaging/ling32/build_linux.sh        # NVIDIA, CUDA 12.9
+#   BACKEND=hip HIP_ARCHS="gfx1151;gfx1201" tools/packaging/ling32/build_linux.sh
 #
 # Run it on a Linux box with the toolkit on PATH (nvcc, or hipcc and ROCm) and Python 3.  x86_64 and aarch64 (DGX Spark) are told apart by `uname -m`.
 # VERSION is required: it is the package version (the feed's engine version), not read from the program (`strata-ling32 --version` prints its own).
@@ -15,9 +15,11 @@
 set -eu
 backend=${BACKEND:-cuda}
 variant=${VARIANT:-cuda13}
-ver=${VERSION:?VERSION is required (the package version, for example 0.2.25)}
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 py=${PYTHON:-python3}
+# the ONE version: the shared engine version (engine/CMakeLists.txt); the program prints it, the package folder, manifest and archive carry it (a VERSION in the environment must equal it)
+ver=$("$py" "$repo/tools/packaging/ling32/engine_version.py") || exit 1
+[ -z "${VERSION:-}" ] || [ "$VERSION" = "$ver" ] || { echo "build_linux.sh: VERSION=$VERSION is not the engine version $ver (engine/CMakeLists.txt): the version is not taken by hand" >&2; exit 2; }
 machine=$(uname -m)
 case "$machine" in
   x86_64) platform=linux-x86_64 ;;
@@ -78,8 +80,8 @@ search_args=""; for d in $libsearch; do search_args="$search_args --search $d"; 
 # the program must name itself before anything is packaged (the engine installer probes this): "strata-ling32 <version>"
 first=$(env LD_LIBRARY_PATH="$stage" "$stage/strata-ling32" --version 2>/dev/null | head -n 1)
 case "$first" in
-  strata-ling32*) echo "build_linux.sh: $first" ;;
-  *) echo "build_linux.sh: '$stage/strata-ling32 --version' said '$first', not 'strata-ling32 <version>'" >&2; exit 1 ;;
+  "strata-ling32 $ver") echo "build_linux.sh: $first" ;;
+  *) echo "build_linux.sh: '$stage/strata-ling32 --version' said '$first', not 'strata-ling32 $ver'" >&2; exit 1 ;;
 esac
 mkdir -p "$out"
 # shellcheck disable=SC2086
