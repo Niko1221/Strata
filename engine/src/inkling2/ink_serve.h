@@ -516,7 +516,7 @@ struct ServeConfig {
     // short turn of that role (the thinking-effort turn Control puts at the END of the prompt, effort_position "end") has its prompt checkpoint one
     // token in front of that turn instead of at the end of the prompt, so a request that changes only the level reads only the tail.
     int64_t tail_role_token = -1;
-    std::string version = "0.1.71";
+    std::string version = "0.1.72";
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -720,6 +720,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.prompt_len = static_cast<int>(rq.prompt_ids.size());
         if (rq.prompt_len <= 0 || rq.prompt_len >= eff_max_ctx) {
             err = "prompt length out of range (1.." + std::to_string(eff_max_ctx - 1) + ")";
+            rq.active = false;
+            return false;
+        }
+        if (const int reach = backend.kv_reachable_tokens(); reach > 0 && rq.prompt_len >= reach) {
+            err = "prompt of " + std::to_string(rq.prompt_len) + " tokens does not fit: this card holds " + std::to_string(reach) + " tokens of context right now (the video memory that is free "
+                  "has shrunk since the start; close the other program that uses the card, use --kv-offload auto to keep the rest in host RAM, or start with a smaller --max-context)";
             rq.active = false;
             return false;
         }
@@ -1322,6 +1328,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
         for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        // A backend whose candidate rows come from an approximate screen (HIP R9700 FAST) must take the exact full-vocabulary rows when any wanted row samples.
+        batch.sampled_rows = false;
+        for (int wi = 0; wi < n_want; ++wi) if (!reqs[logit_slots[wi]].s.greedy()) { batch.sampled_rows = true; break; }
         std::string ferr;
         CandRows cand;
         bool fwd_ok = true;
