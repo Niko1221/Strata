@@ -615,9 +615,9 @@
    "since": "",
    "last_commit": "",
    "last_date": "2026-12-01",
-   "status": "research",
+   "status": "opt-in",
    "owner": "program/adapt",
-   "note": "k,W: the adaptive tier admits an expert after k misses in the last W rounds (W <= 8), evicts the least recently routed; placement only (exact); ported from the old line (b5f1842f0, a12ccb425); spec 537",
+   "note": "k,W: the adaptive tier admits an expert after k misses in the last W rounds (W <= 8), evicts the least recently routed; placement only (exact text); off unless set (use with --adapt-every 1 --adapt-swaps 32; 2,4 is the tested setting); ported from the old line (b5f1842f0, a12ccb425); box screens 2026-12-02 on v0.2.23 (spec 537 arm plus-kmiss-2-4, TEST_LEDGER.md T-1925..): recovered fast-regime start edit +7 % / -2 %, longdec32k +11.7 %; confirm run edit +4.1 %, longdec32k +2.3 % (two sign-consistent runs, same text) [engine/include/strata/program/kmiss_tier.hpp]",
    "retire_after": "",
    "retired_in": ""
   },
