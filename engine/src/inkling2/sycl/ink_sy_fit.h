@@ -43,10 +43,12 @@ inline size_t ink_sy_runner_reserve(const InkSyFitGeom& g, int par, int ctx, int
     const size_t p = (size_t)std::max(1, par);
     const int batch_cap = std::max(256, std::max(chunk, par));
     size_t kv = 0;
+    const size_t swa_alloc = (p <= 4) ? std::max<size_t>(g.swa_win, 2048) : (size_t)g.swa_win;
     for (uint8_t swa : g.visit_is_swa) {
-        const size_t stride = swa ? (size_t)g.swa_win : (size_t)ctx;
-        kv += 2ull * p * stride * (size_t)g.n_kv * (size_t)g.head_dim * (size_t)g.kv_elem_bytes;
-        if (g.kv_elem_bytes == 1) {
+        const size_t stride = swa ? swa_alloc : (size_t)ctx;
+        const size_t elem_b = swa ? 2ull : (size_t)g.kv_elem_bytes;  // SWA visits stay lossless FP16; only global visits use FP8!
+        kv += 2ull * p * stride * (size_t)g.n_kv * (size_t)g.head_dim * elem_b;
+        if (elem_b == 1) {
             kv += 2ull * p * stride * (size_t)g.n_kv * 2ull;  // FP16 per-head scales for FP8 KV
         }
     }

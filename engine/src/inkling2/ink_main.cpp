@@ -164,8 +164,44 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             fprintf(stderr, "alloc_slot %d: %s\n", s, err.c_str());
             return 1;
         }
+        backend->hint_prompt_len(s, prompt_len);
     }
-    // Synthetic prompt per slot
+    // Optional real-token corpus prompt (STRATA_INK_BENCH_CORPUS=<int32_tok_bin_or_space_sep_txt>)
+    std::vector<int32_t> corpus_toks;
+    if (const char* cp = std::getenv("STRATA_INK_BENCH_CORPUS"); cp && cp[0]) {
+        std::ifstream cf(cp, std::ios::binary);
+        if (cf.good()) {
+            std::string raw((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            bool looks_ascii = !raw.empty();
+            for (size_t i = 0; i < std::min<size_t>(raw.size(), 64); ++i) {
+                const unsigned char ch = (unsigned char)raw[i];
+                if (!((ch >= '0' && ch <= '9') || ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' || ch == ',')) {
+                    looks_ascii = false; break;
+                }
+            }
+            if (looks_ascii) {
+                size_t pos_c = 0;
+                while (pos_c < raw.size()) {
+                    while (pos_c < raw.size() && (raw[pos_c] == ' ' || raw[pos_c] == '\n' || raw[pos_c] == '\r' || raw[pos_c] == '\t' || raw[pos_c] == ',')) ++pos_c;
+                    if (pos_c >= raw.size()) break;
+                    char* endp = nullptr;
+                    long v = std::strtol(raw.c_str() + pos_c, &endp, 10);
+                    if (endp == raw.c_str() + pos_c) break;
+                    if (v >= 0 && v < V) corpus_toks.push_back((int32_t)v);
+                    pos_c = (size_t)(endp - raw.c_str());
+                }
+            } else if (raw.size() >= 4) {
+                const size_t nt = raw.size() / 4;
+                corpus_toks.resize(nt);
+                std::memcpy(corpus_toks.data(), raw.data(), nt * 4);
+                for (auto& t : corpus_toks) if (t < 0 || t >= V) t = 100 + (std::abs(t) % 1000);
+            }
+            if (!corpus_toks.empty()) {
+                fprintf(stderr, "[bench] loaded %zu real corpus tokens from %s\n", corpus_toks.size(), cp);
+            }
+        }
+    }
+    // Synthetic or corpus prompt per slot
     std::vector<int32_t> next_tok(P, 100);
     std::vector<float> logits(static_cast<size_t>(P) * V);
     StepBatch batch;
@@ -178,7 +214,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         for (int s = 0; s < P; ++s) {
             for (int k = 0; k < len; ++k) {
                 bool is_last = (p0 + k == prompt_len - 1);
-                batch.push(s, p0 + k, 100 + ((s * 31 + p0 + k) % 1000), is_last);
+                const int32_t tid = !corpus_toks.empty()
+                    ? corpus_toks[(size_t)(s * 997 + p0 + k) % corpus_toks.size()]
+                    : (100 + ((s * 31 + p0 + k) % 1000));
+                batch.push(s, p0 + k, tid, is_last);
             }
         }
         if (!backend->forward_batch(batch, (p0 + len == prompt_len) ? logits.data() : nullptr, nullptr, err)) {
@@ -1320,6 +1359,19 @@ int main(int argc, char** argv) {
     // One HIP GPU: a GSQ-RCO file may compact its trunk (Q8_ROW unembed, embedding in pinned host RAM; the loader decides per file, STRATA_INK_GGUF_COMPACT=0 / 1 overrides)
     if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty()) {
         ink2::gguf_detail::compact_trunk_allowed() = true;
+    }
+#endif
+#if defined(INKLING_ENABLE_SYCL) && !defined(INKLING_ENABLE_CUDA) && !defined(INKLING_ENABLE_HIP)
+    // One Intel Arc SYCL GPU: enable Q8_ROW GGUF trunk compaction in optional --turbo / STRATA_INK_B70_TURBO=1 / STRATA_INK_GGUF_COMPACT=1 mode
+    if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty()) {
+        const char* gc = std::getenv("STRATA_INK_GGUF_COMPACT");
+        const char* bt = std::getenv("STRATA_INK_B70_TURBO");
+        const char* ts = std::getenv("STRATA_INK_TAIL_SKIP");
+        const bool want_turbo = (bt && (bt[0] == '1' || bt[0] == 'y' || bt[0] == 'Y' || bt[0] == 't' || bt[0] == 'T')) ||
+                                (ts && (std::strcmp(ts, "turbo") == 0 || std::strcmp(ts, "turbo-max") == 0 || std::strcmp(ts, "turbo_max") == 0));
+        if ((gc && gc[0] == '1') || (want_turbo && !(gc && gc[0] == '0'))) {
+            ink2::gguf_detail::compact_trunk_allowed() = true;
+        }
     }
 #endif
 
