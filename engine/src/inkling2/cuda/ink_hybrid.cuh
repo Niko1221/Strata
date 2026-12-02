@@ -2724,10 +2724,10 @@ struct InkHybridEngine {
     }
     // The K/V gave chunks back: they map behind the pool again and the slots they hold come back empty; the next rounds fill them with the experts
     // the router asks for. Returns the chunks mapped.
-    int64_t tier_regrow(cudaStream_t st) {
-        if (!tier_on || !tier_vmm || !tier_vmm->active() || tier_vmm->donated_chunk_count() == 0) return 0;
+    int64_t tier_regrow(cudaStream_t st, int64_t max_chunks, bool allow_os_alloc) {
+        if (!tier_on || !tier_vmm || !tier_vmm->active() || max_chunks <= 0 || (!allow_os_alloc && tier_vmm->donated_chunk_count() == 0)) return 0;
         INK_CK(cudaStreamSynchronize(st));
-        const int64_t got = tier_vmm->map_tail((int64_t)tier_vmm->donated_chunk_count(), /*allow_os_alloc=*/false);
+        const int64_t got = tier_vmm->map_tail(max_chunks, allow_os_alloc);
         const uint64_t bytes = tier_vmm->mapped_bytes();
         for (auto& tc : tclass)
             for (int s = 0; s < tc.n_slots; ++s)

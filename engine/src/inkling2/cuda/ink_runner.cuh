@@ -29,6 +29,8 @@
 #include "strata/core/ink_kv_grow.hpp"
 #include "strata/core/ink_kv_reserve.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/platform/vram_guard.hpp"
+#include "strata/platform/vram_guard_driver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2630,7 +2632,8 @@ struct InkCudaModel {
             std::fprintf(stderr, "[InkElastic] cannot allocate the prefill staging buffers: no expert leaves the card\n");
             return false;
         }
-        const uint64_t arena_bytes = std::max<uint64_t>(elastic_arena_plan, (uint64_t)elastic_max_body * 64ull);
+        // the K/V's plan, and at least what the guard may need when other programs take memory (1 GiB of the pool at most)
+        const uint64_t arena_bytes = std::max<uint64_t>(std::max<uint64_t>(elastic_arena_plan, std::min<uint64_t>(elastic_sec4.reclaimable_bytes(), 1ull << 30)), (uint64_t)elastic_max_body * 64ull);
         uint8_t* arena = hybrid.alloc_host_arena((size_t)arena_bytes);
         if (!arena) {
             std::fprintf(stderr, "[InkElastic] cannot allocate the host copy (%.2f GiB): no expert leaves the card\n", (double)arena_bytes / 1073741824.0);
@@ -2725,8 +2728,12 @@ struct InkCudaModel {
 
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
     int64_t regrow_experts_from_donated(cudaStream_t sync_st) {
-        if (elastic_tier) return hybrid.tier_regrow(sync_st);
-        if (!elastic_sec4.active() || !elastic_armed || elastic_sec4.donated_chunk_count() == 0 || h_exp_shadow.empty()) return 0;
+        return regrow_experts((int64_t)elastic_sec4.donated_chunk_count(), /*allow_os=*/false, sync_st);
+    }
+    // `max_chunks` chunks behind the experts that left: the donated ones first and, when allow_os, new ones from the OS (the guard: other programs gave memory back).
+    int64_t regrow_experts(int64_t max_chunks, bool allow_os, cudaStream_t sync_st) {
+        if (elastic_tier) return hybrid.tier_regrow(sync_st, max_chunks, allow_os);
+        if (!elastic_sec4.active() || !elastic_armed || max_chunks <= 0 || (!allow_os && elastic_sec4.donated_chunk_count() == 0) || h_exp_shadow.empty()) return 0;
         const int E = man.c.n_experts;
         auto h2d_reload = [&](int key, uint64_t dst_off, uint32_t bytes) -> bool {
             if ((size_t)key >= hybrid.host_meta.size() || !hybrid.host_meta[(size_t)key].body) return false;
@@ -2759,7 +2766,7 @@ struct InkCudaModel {
             }
             cudaStreamSynchronize(sync_st);
         };
-        return elastic_sec4.regrow_chunks((int64_t)elastic_sec4.donated_chunk_count(), /*allow_os_alloc=*/false, h2d_reload, sync_fn, restore_pub);
+        return elastic_sec4.regrow_chunks(max_chunks, allow_os, h2d_reload, sync_fn, restore_pub);
     }
 
     void free_all() {
@@ -3964,8 +3971,13 @@ struct InkCudaRunner {
         if (g == 0) return false;
         int64_t need = kv_vmm_missing_chunks(pos) - (int64_t)m.elastic_sec4.donated_chunk_count();
         if (need <= 0) return true;
-        size_t vf = 0, vt = 0;
-        if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > kElasticGrowFloor) need -= (int64_t)((vf - kElasticGrowFloor) / g);
+        // what the card has free above the headroom the guard keeps (on Windows it sees the other programs' memory, the driver's number does not)
+        if (vram_guard.enabled()) {
+            need -= (int64_t)(vram_guard.spare_for_growth() / g);
+        } else {
+            size_t vf = 0, vt = 0;
+            if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > kElasticGrowFloor) need -= (int64_t)((vf - kElasticGrowFloor) / g);
+        }
         if (need <= 0) return true;
         const int64_t got = m.reclaim_experts_for_kv(need, st);
         if (got > 0) {
@@ -3975,6 +3987,50 @@ struct InkCudaRunner {
         }
         return got >= need;
     }
+    // ---- live VRAM pressure (strata/platform/vram_guard.hpp): another program took memory, or gave it back ----
+    // Shed: idle chunks of the pool first, then the coldest experts, and the chunks go back to the OS. MayReclaim (only for what was shed): the experts come
+    // back into chunks taken from the OS again. Polled on every request for K/V capacity, which the decode loop makes before each step.
+    strata::platform::VramGuard vram_guard;
+    uint64_t elastic_shed_bytes = 0;
+    bool elastic_guard_started = false;
+    void elastic_guard_init() {
+        if (!m.elastic_sec4.active()) return;
+        strata::platform::VramGuardConfig c = strata::platform::make_cuda_config(m.primary_gpu);
+        c.chunk_bytes = strata::core::vmm_granularity();
+        if (vram_guard.init(c)) std::fprintf(stderr, "[InkElastic] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard.status(),
+                                              (unsigned long long)(vram_guard.low_bytes() >> 20), (unsigned long long)(vram_guard.target_bytes() >> 20), (unsigned long long)(vram_guard.high_bytes() >> 20));
+    }
+    void elastic_guard_poll() {
+        if (!elastic_guard_started) { elastic_guard_started = true; elastic_guard_init(); }
+        if (!vram_guard.enabled() || !m.elastic_sec4.active()) return;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return;
+        const strata::platform::VramAdvice adv = vram_guard.poll(elastic_shed_bytes);
+        if (adv.kind == strata::platform::VramAdvice::Shed) {
+            const int64_t want = (int64_t)(adv.bytes / g);
+            int64_t done = 0;
+            while (done < want && m.elastic_sec4.donated_chunk_count() > 0) { strata::core::vmm_chunk_free(m.elastic_sec4.take_donated_chunk()); ++done; }   // idle chunks first
+            if (done < want) {
+                const int64_t got = m.reclaim_experts_for_kv(want - done, st);
+                for (int64_t i = 0; i < got; ++i) strata::core::vmm_chunk_free(m.elastic_sec4.take_donated_chunk());
+                if (got > 0) drop_all_graphs();
+                done += got;
+            }
+            elastic_shed_bytes += (uint64_t)done * g;
+            vram_guard.report_applied((uint64_t)done * g, 0);
+            std::fprintf(stderr, "[InkElastic] VRAM pressure (headroom %.0f MiB): %.0f MiB of experts / idle chunks went back to the OS (%.0f MiB shed in all)\n",
+                         (double)adv.snap.headroom_bytes / 1048576.0, (double)(done * (int64_t)g) / 1048576.0, (double)elastic_shed_bytes / 1048576.0);
+        } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && elastic_shed_bytes > 0) {
+            const int64_t want = (int64_t)(std::min<uint64_t>(adv.bytes, elastic_shed_bytes) / g);
+            const int64_t got = m.regrow_experts(want, /*allow_os=*/true, st);
+            if (got > 0) drop_all_graphs();
+            elastic_shed_bytes -= std::min<uint64_t>(elastic_shed_bytes, (uint64_t)got * g);
+            vram_guard.report_applied(0, (uint64_t)got * g);
+            if (got > 0) std::fprintf(stderr, "[InkElastic] memory is free again (headroom %.0f MiB): %.0f MiB of experts are back on the card (%.0f MiB still shed)\n",
+                                      (double)adv.snap.headroom_bytes / 1048576.0, (double)(got * (int64_t)g) / 1048576.0, (double)elastic_shed_bytes / 1048576.0);
+        }
+    }
+
     // growth without a copy: map more physical memory behind the same addresses. When even the request itself does not fit the tail goes to host RAM (kv_spill_tail), as before.
     bool kv_vmm_grow(int old_cap, int new_cap, int needed_pos) {
         int target = new_cap;
@@ -4091,6 +4147,7 @@ struct InkCudaRunner {
     }
 
     bool ensure_global_kv_cap(int needed_pos) {
+        if (m.elastic_sec4.active() && max_slots == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (cheap: one clock read between samples)
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
         if (needed_pos <= kv_alloc_ctx) return true;
         if (needed_pos > max_ctx) return false;
