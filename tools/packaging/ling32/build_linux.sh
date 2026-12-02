@@ -9,7 +9,7 @@
 # VERSION is required: it is the package version (the feed's engine version), not read from the program (`strata-ling32 --version` prints its own).
 # The package lands in $OUT (default ./out-ling32-<variant>) as <version>-<platform>-<backend>[-<variant>]; the engine is the shape `ling32` (its own component strata-ling32).
 #
-# ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
+# JOBS limits the parallel compile jobs (default: all cores).  ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
 # only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to "gfx1151;gfx1201", the two the model ran on; gfx1100 .. gfx1103 compile but were not run.
 set -eu
 backend=${BACKEND:-cuda}
@@ -59,7 +59,7 @@ case "$backend" in
 esac
 out=${OUT:-$repo/out-ling32-${variant:-$backend}}
 
-cmake --build "$build" --target strata-ling32 -j "$(nproc)"
+cmake --build "$build" --target strata-ling32 -j "${JOBS:-$(nproc)}"
 exe=$(find "$build" -maxdepth 2 -name strata-ling32 -type f | head -1)
 [ -n "$exe" ] || { echo "build_linux.sh: strata-ling32 was not built in $build" >&2; exit 1; }
 
