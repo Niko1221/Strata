@@ -31980,7 +31980,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 380,
+     "line": 385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32013,7 +32013,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 381,
+     "line": 386,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32046,7 +32046,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 382,
+     "line": 387,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32079,7 +32079,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 383,
+     "line": 388,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32112,7 +32112,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 384,
+     "line": 389,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32145,7 +32145,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 386,
+     "line": 391,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32178,7 +32178,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 385,
+     "line": 390,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32390,11 +32390,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "fe96b81b73",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "fe96b81b73",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
@@ -32910,7 +32910,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 404,
+     "line": 409,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32943,7 +32943,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 395,
+     "line": 400,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32976,7 +32976,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 405,
+     "line": 410,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33009,7 +33009,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 401,
+     "line": 406,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33042,7 +33042,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 397,
+     "line": 402,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33075,7 +33075,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 402,
+     "line": 407,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33108,7 +33108,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 399,
+     "line": 404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33141,7 +33141,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 398,
+     "line": 403,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33174,7 +33174,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 400,
+     "line": 405,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33193,9 +33193,9 @@
    "since": null,
    "last_commit": "ff4b0431b0",
    "last_date": "2026-12-01",
-   "status": "research",
+   "status": "rollback",
    "owner": "L32",
-   "note": "experts per layer prefetched for a speculative verify batch, default 0 (off), up to 64",
+   "note": "experts per layer prefetched for a speculative (MTP) verify batch of 2..16 tokens, up to 64; default 4 on CUDA (RTX 5090: 116.8 -> 121.4 tok/s with MTP, exact), 0 on HIP (not measured); =0 switches it off",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33207,7 +33207,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 604,
+     "line": 609,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33240,7 +33240,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 605,
+     "line": 610,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33273,7 +33273,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 389,
+     "line": 394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33306,7 +33306,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 416,
+     "line": 421,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33411,7 +33411,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 396,
+     "line": 401,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33477,7 +33477,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 403,
+     "line": 408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33543,7 +33543,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 407,
+     "line": 412,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33576,7 +33576,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 408,
+     "line": 413,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33642,7 +33642,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 394,
+     "line": 399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

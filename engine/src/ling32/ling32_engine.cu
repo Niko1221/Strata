@@ -331,18 +331,25 @@ struct Ling32Engine::StageCtx {
     double m_slope[10] = {};
     int m_cal_ctx = 64;
     int m_force_k = -1;   // calibration: the K every cycle uses
+    // Tier store (decode over the host-to-device link): a verify row touches more distinct experts and every one is a demand miss, so the verify cost grows steeply with K (RTX 5090 + PF_VERIFY 4, real text,
+    // fixed K: 1 -> 121.3, 2 -> 115.3, 3 -> 96, 4 -> 81 tok/s) while the start-up calibration (a 40-token synthetic request that mostly hits the pool) prices the 3..5-row verifies far too low and the adaptive
+    // controller then picks K = 3..4 (112 tok/s at --chunk 256, below plain decode).  The adaptive controller therefore chooses between plain decode and K = 1 only there (STRATA_L32_MTP_TIER_KMAX=N raises the cap).
+    int k_cap() const {
+        static const int v = [] { const char* e = std::getenv("STRATA_L32_MTP_TIER_KMAX"); return e && e[0] ? std::max(1, std::atoi(e)) : 1; }();
+        return tier_store ? std::min(sB, v) : sB;
+    }
     int mtp_select_k() {
         if (m_force_k >= 0) return std::min(m_force_k, sB);
         if (!sp.adaptive) return sB;
         if (sp.mtp_calibrate)
-            for (int K = 0; K <= sB; ++K)
+            for (int K = 0; K <= k_cap(); ++K)
                 if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
         const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
         const double dctx = std::max(0, E.pos_ - m_cal_ctx);   // positions beyond the calibration context
         const double base1 = cal ? plain_cost_ms() + m_slope[1] * dctx : 1.0;   // what K = 0 really costs: a plain step (with prefetch) when it was measured, never more than the 1-row cycle
         double best = 1.0, prod = 1.0, toks = 1.0, cost1 = 1.0;
         int bk = 0;
-        for (int K = 1; K <= sB; ++K) {
+        for (int K = 1; K <= k_cap(); ++K) {
             prod *= m_alpha[K - 1];
             toks += prod;
             const double cost = cal && msv(K + 1) > 0 ? (msv(K + 1) + m_slope[K + 1] * dctx) / base1 : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
@@ -362,7 +369,7 @@ struct Ling32Engine::StageCtx {
         if (!(sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0)) return false;
         double prod = 1.0, toks = 1.0;
         const float prior[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.30f, 0.30f, 0.30f, 0.30f, 0.30f};
-        for (int K = 1; K <= sB; ++K) {
+        for (int K = 1; K <= k_cap(); ++K) {
             prod *= prior[K - 1];
             toks += prod;
             if (msv(K + 1) > 0 && toks / (msv(K + 1) / plain_cost_ms()) > 1.0) return false;
@@ -463,14 +470,19 @@ struct Ling32Engine::StageCtx {
         if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
             hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
             if (!cu(cudaMalloc(&hx_ws, hx_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
-            hx_wk.assign(c.n_layers, nullptr);
-            hx_wv.assign(c.n_layers, nullptr);
+            hx_wk.assign(c.n_layers + 1, nullptr);   // + the MTP layer (index n_layers): its prefill chunks take the expanded form too (the NVIDIA build_mla_expanded does the same)
+            hx_wv.assign(c.n_layers + 1, nullptr);
             const size_t nw = static_cast<size_t>(c.H) * c.nope * c.kv_lora, nv = static_cast<size_t>(c.H) * c.vhead * c.kv_lora;
             for (int il = layer_first; il < layer_last; ++il) {
                 if (!c.is_mla(il)) continue;
                 if (!cu(cudaMalloc(reinterpret_cast<void**>(&hx_wk[il]), nw * 2), "cudaMalloc (wk16)", err) || !cu(cudaMalloc(reinterpret_cast<void**>(&hx_wv[il]), nv * 2), "cudaMalloc (wv16)", err)) return false;
                 gpu::mla_exph_convert_weights(m.layers[il].mla.wk_b, nw, hx_wk[il], st);
                 gpu::mla_exph_convert_weights(m.layers[il].mla.wv_b, nv, hx_wv[il], st);
+            }
+            if (m.mtp.loaded && layer_last == c.n_layers) {
+                if (!cu(cudaMalloc(reinterpret_cast<void**>(&hx_wk[c.n_layers]), nw * 2), "cudaMalloc (wk16, MTP)", err) || !cu(cudaMalloc(reinterpret_cast<void**>(&hx_wv[c.n_layers]), nv * 2), "cudaMalloc (wv16, MTP)", err)) return false;
+                gpu::mla_exph_convert_weights(m.mtp.layer.mla.wk_b, nw, hx_wk[c.n_layers], st);
+                gpu::mla_exph_convert_weights(m.mtp.layer.mla.wv_b, nv, hx_wv[c.n_layers], st);
             }
             cudaStreamSynchronize(st);
         }
@@ -721,7 +733,7 @@ struct Ling32Engine::StageCtx {
         if (E.opt.age_recent > 0)
             gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
 #if defined(STRATA_USE_HIP)
-        if (hx_ws && N > E.opt.kda_seq_max_n && il < c.n_layers && hx_wk[il] && (E.opt.latent == LatentFmt::F32 || E.opt.latent == LatentFmt::F16X2) && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
+        if (hx_ws && N > E.opt.kda_seq_max_n && il <= c.n_layers && hx_wk[il] && (E.opt.latent == LatentFmt::F32 || E.opt.latent == LatentFmt::F16X2) && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
             gpu::mla_exph_prefill(q, cache[il], E.opt.latent == LatentFmt::F16X2 ? 2 * W : W, E.opt.latent == LatentFmt::F16X2 ? 3 : 0, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
             mark(L_MLA_ATT);
             Act o = make_act(av, N, H * c.vhead, false, 0);
@@ -1770,7 +1782,7 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + static_cast<int>((i * 2654435761u) % 20000u);
     const int chunk = std::min<int>(I.Nmax, 64);
     std::vector<int> com;
-    for (int K = 0; K <= I.sB; ++K) {
+    for (int K = 0; K <= I.k_cap(); ++K) {   // (a tier store only ever runs K <= 1: the other verify lengths are not calibrated)
         I.m_force_k = K;
         int first = 0;
         bool ok = spec_start(prompt.data(), static_cast<int>(prompt.size()), chunk, first, err);

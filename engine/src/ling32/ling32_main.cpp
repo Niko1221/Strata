@@ -253,7 +253,12 @@ int default_prefill_chunk(int device) {
     cudaGetLastError();
     int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
 #if defined(STRATA_USE_HIP)
-    chunk = std::min(chunk, 1024);   // AMD: 1024 (the gfx12 2048 default is its own commit, pending the decode A/B)
+    // gfx12 (R9700): 2048 (the wide expert tiles of the WMMA kernels fill from about 32 pairs per expert, i.e. from 2048 tokens: 4K prefill 918 -> 1,084 tok/s, 16K 918 -> 1,095, bit-identical; the
+    // planner takes the 1.8 GiB of activations from the expert pool: decode -4 % in a short measurement, --chunk 1024 gives it back).  Other AMD cards (gfx11 iGPUs) stay at 1024: not measured.
+    {
+        const bool g12 = std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+        chunk = std::min(chunk, g12 ? 2048 : 1024);
+    }
 #endif
     return chunk;
 }
@@ -1711,7 +1716,12 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.chunk == 0) {
+        o.chunk = default_prefill_chunk(o.device);
+        // a card budget below 30 GiB (--vram-budget-gib) is a small card for the planner: the 2048 chunk would take its activations out of an already small pool (R9700 capped to 10 GiB, tier C: 4K prefill
+        // 121 -> 84 tok/s with chunk 2048), so the chunk follows the budget as it follows the memory of a real small card
+        if (o.vram_budget_gib > 0 && o.vram_budget_gib < 30.0 && o.chunk > 1024) o.chunk = 1024;
+    }
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (!o.mla_prefill_set && o.mla_prefill_kernel == 2 && !o.mla_expanded) {   // NVIDIA sm_80+ (the tensor-core MLA is the default there): the expanded-form MLA for prefill chunks of 1024+ tokens (3.4x fewer flop; not bit-identical to the absorbed form, inside the golden bands)
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild

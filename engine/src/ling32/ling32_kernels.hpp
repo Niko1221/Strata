@@ -207,6 +207,7 @@ bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group);
 void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
                   float* out_w, int N, cudaStream_t s);   // N <= 16 tokens: token t uses row t of x / cur / the outputs; the counter array needs N entries
 extern int g_alflb_ref;   // 1: use the one-warp reference routing kernel (tests); 0 (default): the one-block-per-token kernel with the same results
+extern int g_alflb_look;   // 1: the lookahead lists (top_n > 8) also use the parallel kernel (default: HIP 1, CUDA 0; STRATA_L32_ALFLB_LOOKAHEAD)
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s);
 
