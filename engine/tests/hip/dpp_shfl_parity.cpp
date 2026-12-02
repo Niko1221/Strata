@@ -188,9 +188,11 @@ int main() {
                 diff += dpp != plain;
                 diff_sync += sync != plain;
                 ++checked;
-                // the plain shuffle itself must read lane ^ mask inside the width (else its own lane): the oracle
+                // the oracle for the plain shuffle, CUDA's rule: lane ^ mask, unless that lane is in a LATER group of
+                // `width` lanes (then its own); an EARLIER group can be read (mask >= width, e.g. 16 / 16 and 8 / 8)
                 if (kind == 1) {
-                    const int src = (m < w && w <= kLanes) ? (lane ^ m) : lane;
+                    const int group_end = (lane / w + 1) * w;
+                    const int src = ((lane ^ m) < group_end && (lane ^ m) < kLanes) ? (lane ^ m) : lane;
                     if ((uint32_t) plain != in32[(size_t) (kCases + c) * kLanes + src]) ++partner_bad;
                 }
             }
