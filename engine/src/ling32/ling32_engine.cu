@@ -928,7 +928,12 @@ struct Ling32Engine::StageCtx {
         }
         mark(L_ROUTER);
         if (dual) cudaStreamWaitEvent(st, ev_join, 0);
-        else { shared_part(); fwht_part(); }
+        else {
+            // single stream: the store may start the host's planning and the demand copies of this layer while the shared expert runs (it has nothing to do with the routed experts)
+            if (E.provider_ && (il < c.n_layers || E.provider_->serves_mtp())) E.provider_->route_begin(il, N, ridx, c.top_k, st);
+            shared_part();
+            fwht_part();
+        }
         // routed experts: FWHT-128 on the input (done above), W_gu, swiglu (clamp where the layer says), / S_xd, FWHT-128, W_dn
         const bool mt = il >= c.n_layers;   // the MTP layer: its experts are resident in the sidecar block, never through the tier store
         const bool mtp_pool = mt && E.provider_ && E.provider_->serves_mtp();   // the sidecar's experts are LRU slots of the tier store (pinned RAM -> card), not a resident block

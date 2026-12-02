@@ -187,6 +187,9 @@ struct ExpertStore::Impl {
     // prefetch
     struct Req { int fwd, il, k, n; std::vector<int> ranked; bool full = false; int evict_below = 0; };   // full: a layer-major span hint (layer_hint): every non-resident expert of layer il
     bool spin_sync = false;                          // STRATA_L32_TIER_SPIN=1: the per-layer wait spins
+    bool early_route = false;                        // STRATA_L32_ROUTE_EARLY=1: route_begin() enqueues the routing copy + event before the shared expert (decode layers, single stream)
+    bool route_pre = false;                          // a route_begin() copy of layer route_pre_il is in flight
+    int route_pre_il = -1;
     cudaEvent_t route_ev = nullptr;
     int pf_lead = 2;                                // prefetch is issued when the compute is at most this many layers before the target layer (0: as soon as the prediction arrives)
     int pf_k = 0;                                   // which predictor drives prefetching and hints (0: the mode own: B k = 2, C k = 4); 1 / 2 / 4 for the measurements
@@ -397,6 +400,7 @@ struct ExpertStore::Impl {
         S.load_s = now_s() - t0;
         if (so.verify && !verify(err)) return false;
         if (const char* sp = std::getenv("STRATA_L32_TIER_SPIN")) if (sp[0] == '1') spin_sync = true;
+        if (const char* re = std::getenv("STRATA_L32_ROUTE_EARLY")) early_route = re[0] == '1';
         if (const char* e = std::getenv("STRATA_L32_PF_LEAD")) pf_lead = std::max(0, std::atoi(e));
         if (const char* e = std::getenv("STRATA_L32_SPAN_HINT")) span_hint_off = std::atoi(e) == 0;
         if (const char* e = std::getenv("STRATA_L32_PF_SCAN")) pf_scan = std::max(1, std::min(std::atoi(e), 32));
@@ -967,15 +971,29 @@ struct ExpertStore::Impl {
     }
 
     // ------------------------------------------------------------------ the compute thread
+    void route_begin(int il, int n_tokens, const int* d_ridx, int top_k_, void* stream_v) {
+        route_pre = false;
+        if (!early_route || n_tokens > 16) return;
+        cudaStream_t st = static_cast<cudaStream_t>(stream_v);
+        cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(n_tokens * top_k_) * sizeof(int), cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(route_ev, st);
+        route_pre = true;
+        route_pre_il = il;
+    }
     const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k_, void* stream_v) {
         cudaStream_t st = static_cast<cudaStream_t>(stream_v);
         const int np = n_tokens * top_k_;
         const double t0 = now_s();
-        cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
+        const bool pre = route_pre && route_pre_il == il;   // route_begin() has already enqueued the routing copy and its event for this layer
+        route_pre = false;
+        if (!pre) cudaMemcpyAsync(h_ridx, d_ridx, static_cast<size_t>(np) * sizeof(int), cudaMemcpyDeviceToHost, st);
         const bool mtl = il >= first_k + n_moe;   // the MTP layer (served from the pool): none of the trunk-only measurement / opt-in paths applies
         const bool turbo_here = turbo_on && n_tokens == 1 && d_rw_route && d_ye_route && !mtl;
         if (turbo_here) cudaMemcpyAsync(h_rwt, d_rw_route, static_cast<size_t>(np) * sizeof(float), cudaMemcpyDeviceToHost, st);
-        if (spin_sync) {   // spin on an event instead of cudaStreamSynchronize: no thread wake-up latency per layer (40 syncs per token)
+        if (pre && !turbo_here) {   // the copy is behind the router only: the host wakes while the shared expert is still running on the card
+            if (spin_sync) { while (cudaEventQuery(route_ev) == cudaErrorNotReady) { } }
+            else cudaEventSynchronize(route_ev);
+        } else if (spin_sync) {   // spin on an event instead of cudaStreamSynchronize: no thread wake-up latency per layer (40 syncs per token)
             cudaEventRecord(route_ev, st);
             while (cudaEventQuery(route_ev) == cudaErrorNotReady) { }
         } else {
@@ -1872,6 +1890,7 @@ std::unique_ptr<ExpertStore> ExpertStore::create(const Ling32File& file, const G
     return s;
 }
 ExpertStore::~ExpertStore() { delete p_; }
+void ExpertStore::route_begin(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { p_->route_begin(il, n_tokens, d_ridx, top_k, stream); }
 const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { return p_->prepare(il, n_tokens, d_ridx, top_k, stream); }
 int ExpertStore::passes() { return p_->passes(); }
 bool ExpertStore::serves_mtp() { return p_->serves_mtp(); }

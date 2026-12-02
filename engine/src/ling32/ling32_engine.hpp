@@ -155,6 +155,9 @@ public:
     struct ExpertProvider {
         virtual ~ExpertProvider() = default;
         virtual const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) = 0;  // stream = the cudaStream_t of the compute stream
+        // Optional (single-stream decode layers): the routing of layer il is on the card (d_ridx).  The store may enqueue its copy to the host and an event on `stream` now, so that the work the engine
+        // enqueues before prepare() (the shared expert, the FWHT) overlaps the host's planning and the demand copies of the layer; prepare() then waits for that event instead of copying and synchronizing.
+        virtual void route_begin(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { (void)il; (void)n_tokens; (void)d_ridx; (void)top_k; (void)stream; }
         // Multi-pass layers (L32-TIER): after prepare(), passes() >= 1 says how many times the engine runs gu / act / dn for this layer; pass j >= 1 uses next_pass(j, stream), a table
         // whose non-null entries are the experts of that pass.  A kernel skips a null entry, and the results of the other passes' pairs stay as they are.
         virtual int passes() { return 1; }
