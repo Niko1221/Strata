@@ -32343,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1180,
+     "line": 1190,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32409,7 +32409,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 638,
+     "line": 647,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32475,7 +32475,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 608,
+     "line": 464,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32492,7 +32498,7 @@
    "first_commit": "1ad43851dd",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "1ad43851dd",
+   "last_commit": "418f142af4",
    "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
@@ -32508,7 +32514,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 213,
+     "line": 221,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32541,7 +32547,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 413,
+     "line": 489,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,7 +32679,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1730,
+     "line": 1742,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32706,7 +32712,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1794,
+     "line": 1899,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32772,7 +32778,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1522,
+     "line": 1627,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32805,7 +32811,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1523,
+     "line": 1628,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32838,13 +32844,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 343,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 807,
+     "line": 816,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32877,7 +32883,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1628,
+     "line": 1733,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33365,6 +33371,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_REGROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 217,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "418f142af4",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "=1: scratch regrow (tier B / C with lazy KV): the activation scratch of a chunk exists only while a prompt is prefilled; the memory goes back to the expert pool for decode (--regrow on|off, --decode-rows N). Default off until the default chunk decision (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_REGROW_RESERVE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 744,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "418f142af4",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "MiB of the card the pool regrow leaves free (default 192); measurement knob of the scratch regrow (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_TRACE",
    "backends": [
     "cuda-hip"
@@ -33510,7 +33582,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1562,
+     "line": 1667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33576,7 +33648,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 875,
+     "line": 885,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33708,7 +33780,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 866,
+     "line": 876,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33774,7 +33846,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 412,
+     "line": 488,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33791,8 +33863,8 @@
    "first_commit": "6f0121af24",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "6f0121af24",
-   "last_date": "2026-12-01",
+   "last_commit": "418f142af4",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
