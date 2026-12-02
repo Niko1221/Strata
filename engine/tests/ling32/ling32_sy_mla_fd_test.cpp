@@ -1,5 +1,5 @@
 // tests/ling32/ling32_sy_mla_fd_test.cpp - the flash-decoding MLA attention (sycl/ling32_sy_k_mla_fd.cpp) against the original per-head kernel (mla_attn_orig, ling32_sy_k_mla.cpp).
-// Real geometry (32 heads, nope 128, rope 64, kv_lora 512), fp32 latent cache.  Contexts 1, 2, 31, 32, 33, 64, 257, 1024, 8192 with N = 1, and spans of N = 3 and 16 tokens (each token sees its own prefix);
+// Real geometry (32 heads, nope 128, rope 64, kv_lora 512), fp32 latent cache.  Contexts 1, 2, 31, 32, 33, 64, 257, 1024, 8192, 32768, 131072 with N = 1, and spans of N = 3 and 16 tokens (each token sees its own prefix);
 // three score regimes (flat, normal, peaked) so that the softmax merge across slices is exercised with very different maxima.
 // The summation order changes, so the result is not bit-exact: it must stay within 1e-5 absolute and relative (relative against max(|ref|, 0.1)).  Prints the timing of both kernels as well.
 // usage: ling32_sy_mla_fd_test            exit 0 = pass
@@ -39,7 +39,7 @@ int main() {
     struct Case { int ctx, N; float qs; const char* what; };
     const Case cases[] = {{1, 1, 0.1f, "flat"},     {2, 1, 0.1f, "flat"},    {31, 1, 0.3f, "normal"}, {32, 1, 0.3f, "normal"}, {33, 1, 0.3f, "normal"}, {64, 1, 0.3f, "normal"},
                           {257, 1, 0.1f, "flat"},   {1024, 1, 0.3f, "normal"}, {1024, 1, 1.5f, "peaked"}, {8192, 1, 0.1f, "flat"}, {8192, 1, 0.3f, "normal"}, {8192, 1, 1.5f, "peaked"},
-                          {3000, 3, 0.3f, "normal"}, {1000, 16, 0.3f, "normal"}, {97, 16, 1.5f, "peaked"}};
+                          {32768, 1, 0.3f, "normal"}, {131072, 1, 0.3f, "normal"}, {3000, 3, 0.3f, "normal"}, {1000, 16, 0.3f, "normal"}, {97, 16, 1.5f, "peaked"}};
     for (const Case& c : cases) {
         const int ctx = c.ctx, N = c.N, rows = ctx + 8;
         std::vector<float> cache(static_cast<size_t>(rows) * W), qabs(static_cast<size_t>(N) * H * kvl), q(static_cast<size_t>(N) * H * (nope + rope));
@@ -71,7 +71,7 @@ int main() {
         // timing (N = 1 cases only)
         double t_ref = 0, t_fd = 0, t_s1 = 0;
         if (N == 1) {
-            const int reps = ctx >= 1024 ? 20 : 50;
+            const int reps = ctx >= 32768 ? 5 : (ctx >= 1024 ? 20 : 50);
             double t0 = now_ms();
             for (int i = 0; i < reps; ++i) mla_attn_orig(dqa, dq, dc, dp, o_ref, N, H, nope, rope, kvl, scale, true, 0);
             cudaDeviceSynchronize();
