@@ -16,12 +16,43 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from serve import loop_guard
 from serve.frontend import CALL_END
 from serve.server_parts.core import Detokenizer
 
 LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
+# Project Maya #613 (soft thinking budget): a reasoning block that reaches its budget (#123) is closed at the end of its
+# sentence or line, not mid-sentence (an agent's turn closed in the middle of a formula, and the answer after it was
+# garbled).  The wrap-up waits for the first boundary past the budget, at most that many tokens (and at most half the
+# room max_tokens leaves after the budget, so the answer keeps the rest).  Opt-in: the config's
+# "reasoning_budget_grace" sets the most it waits (Maya's value is THINK_GRACE, 512); the default 0 closes at the budget
+# itself.
+THINK_GRACE = 512
+_THINK_BOUNDARY = re.compile(r"(?:\n|(?<![\d.])[.!?][\"')\]]*|[\u3002\uff01\uff1f])[ \t]*$")
+
+
+def think_boundary(text: str) -> bool:
+    """The reasoning so far (its last characters will do) ends a line or a sentence: a newline, or . ! ? after
+    something other than a digit or another dot (not "3." of "3.0", not "..."), closing quotes or brackets allowed
+    after it.  (Project Maya, serve/server.py.)"""
+    return bool(_THINK_BOUNDARY.search(text))
+
+
+def budget_grace_setting(cfg: dict) -> int:
+    """The config's "reasoning_budget_grace": a whole number >= 0 (0, the default: close at the budget itself)."""
+    grace = cfg.get("reasoning_budget_grace", 0)
+    if isinstance(grace, bool) or not isinstance(grace, int) or grace < 0:
+        raise SystemExit(f"[strata] config \"reasoning_budget_grace\" must be a whole number >= 0 (0 = off), not {grace!r}")
+    return grace
+
+
+def budget_grace(most: int, budget: int | None, max_new: int | None) -> int:
+    """How many tokens past `budget` this request's thinking may wait for a boundary (0: none)."""
+    if not budget or most <= 0:
+        return 0
+    return max(0, min(most, (max_new - budget - 1) // 2 if max_new else most))
 
 
 def loop_guard_setting(cfg: dict | None, env=None) -> bool:

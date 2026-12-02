@@ -359,6 +359,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import loop_guard  # noqa: E402  (ported from Project Maya, MIT)
 from serve.server_parts.loop_guard_api import LOOP_STOP_NOTE, LoopGuardService, loop_guard_setting  # noqa: E402,F401
+from serve.server_parts.loop_guard_api import THINK_GRACE, budget_grace, budget_grace_setting, think_boundary  # noqa: E402,F401
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -4491,6 +4492,7 @@ class Service(LoopGuardService):
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.reasoning_budget_grace = 0                  # Maya #613 (opt-in): the budget closes at a sentence's or line's end, this many tokens at most later
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.init_loop_guard(THINK_END)                  # serve/loop_guard.py (server_parts/loop_guard_api.py)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
@@ -6473,6 +6475,10 @@ class Service(LoopGuardService):
                     kept_n, called, sent_call = 0, False, False
                     server_next = None                  # (ids, thinks): the server's own words that follow this pass
                     server_words = 0                    # the server's own tokens in the prompt (not counted in n)
+                    # Maya #613 (opt-in): past the budget the thinking closes at its first sentence or line end
+                    # (think_tail: the reasoning's last characters), at most `grace` tokens later
+                    grace = budget_grace(self.reasoning_budget_grace, budget, max_new)
+                    think_tail = ""
 
                     def server_turn():
                         """At the model's end of turn: the server's own continuation, or None (the turn ends).  A
@@ -6547,7 +6553,7 @@ class Service(LoopGuardService):
                         discards the rest)."""
                         nonlocal thinking_n, run_len, run_tok, repeated, tail, answered, reasoning_text, last_out
                         nonlocal last_print, finish, looped, next_loop_check, repeat_coverage, recover_prompt
-                        nonlocal thought, wrap, force, opens, called
+                        nonlocal thought, wrap, force, opens, called, think_tail
                         for i, t in enumerate(toks):
                             thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                             run_len = run_len + 1 if t == run_tok else 1
@@ -6566,6 +6572,8 @@ class Service(LoopGuardService):
                             for ev in evs:
                                 if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                     reasoning_text += ev.text or ""
+                                if ev.kind == "reasoning" and grace:
+                                    think_tail = (think_tail + (ev.text or ""))[-16:]
                                 if ev.kind == "content":
                                     said.append(ev.text or "")
                                 elif ev.kind == "tool_call":
@@ -6601,8 +6609,9 @@ class Service(LoopGuardService):
                             if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                 thought += 1
                                 # at a clean point: no tag held back, no character split across tokens
-                                if thought >= budget and parser.clean and not detok.pending():
-                                    wrap = True
+                                if thought >= budget and parser.clean and not detok.pending() and (
+                                        not grace or thought >= budget + grace or think_boundary(think_tail)):
+                                    wrap = True             # (with grace: at a sentence's or line's end, Maya #613)
                                     return i + 1
                             if force:
                                 if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
@@ -6635,7 +6644,8 @@ class Service(LoopGuardService):
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            # (with grace the engine holds at the end of the grace, so the boundary can be waited for)
+                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + grace - thought), int(hold_end))
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
@@ -6987,6 +6997,7 @@ class Service(LoopGuardService):
                         if wrap:
                             wraps += 1
                             reached, opener = thought, ""
+                            past = max(0, thought - (budget or thought)) if grace else 0
                             if self.inkling and INKLING_REWRAP_BUDGET > 0 and budget:
                                 # #7084: the model may open a second thinking turn after the wrap-up; with the budget cleared nothing capped it (32,000 hidden
                                 # tokens, an empty reply).  Keep it armed for such a turn, shorter; the second wrap-up also opens the text turn so the model answers.
@@ -7008,7 +7019,9 @@ class Service(LoopGuardService):
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+                            print(f"[strata] thinking budget reached ({reached} tokens"
+                                  + (f", {past} past it to a sentence or line end" if past else "")
+                                  + "): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
                         for t in extra:
@@ -10394,6 +10407,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
+    svc.reasoning_budget_grace = budget_grace_setting(cfg)   # Maya #613 (opt-in; Maya uses 512)
+    if svc.reasoning_budget_grace:
+        print(f"[strata] thinking budget: closed at a sentence or line end, at most {svc.reasoning_budget_grace} tokens "
+              "past it (reasoning_budget_grace)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (STRATA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[strata] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
