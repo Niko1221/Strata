@@ -1270,6 +1270,7 @@ class Runner:
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
         said: list[str] = []
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
+                                  progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
         if exe is None:
             self.no_engine(said[-1] if said else shape_engine.WORDS["fetch_failed"].format(model=name, why="nothing was fetched"))

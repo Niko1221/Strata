@@ -1340,7 +1340,9 @@ class DraftingScreen(Base):
 
     def explain(self) -> Text:
         if self.ctx.settings.family == "inkling-2-mini":
-            return Text("DFlash 2 is the one drafter of every Inkling-2-Mini build: a 1 GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
+            from strata_control import inkling_fit
+            size = f"{inkling_fit.DFLASH2_GB:.2f}".rstrip("0").rstrip(".")                # the file's real size (0.55 GB), not a rounded 1: LIVE-TEST-0171
+            return Text(f"DFlash 2 is the one drafter of every Inkling-2-Mini build: a {size} GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
         return Text("")
 
     def commit(self) -> None:
