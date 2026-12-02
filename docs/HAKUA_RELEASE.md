@@ -1,5 +1,11 @@
 # Hakua Windows release qualification
 
+## 0.10.1 Windows release
+
+Hakua 0.10.1 adds opt-in **Looped `Qwen3.8-Flash-Next` CUDA (`--loop-adapter`)** ported from `Tamanekokko/Strata-AMD-Maxxing` (`6ae861e` / `alesha-pro/Strata`, MIT), **RH-conditional SakanaAI ShinkaEvolve SM-aware CUDA kernel optimization** (measured on real 268 MB `alesha-pro/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors`: **1.23×** decode speedup on RTX 5060 Ti `SM 12.0` and **1.31×** on RTX 3080 `SM 8.6`, FP32 parity verified), and **1-click GUI download & serving controls** in **Models → Native engine settings** (`POST /api/native/loop-adapter/download`, SHA-256 verified).
+
+The desktop and Terminal product version is `0.10.1`, Control is `0.7.2`, the CUDA engine remains `0.9.0`, and RustXNG remains `0.40.1`. The Windows x64 NSIS installer (`Strata-0.10.1-windows-x64-setup.exe`, SHA-256 `0a85c3931f04559aac182aaccd123a87ddcc2ac193f9e15840010f216910a923`) and offline bundle (`Strata-0.10.1-windows-x64.tar.7z`, SHA-256 `800a99904ec2cec4bc107b26133a00f57b6796f46492da922d0520a3ffa69e3c`) passed `verify-release.mjs` (`Hakua 0.10.1, engine 0.9.0, Control 0.7.2`), `7z t`, TypeScript typecheck (`0` errors), and `33/33` unit tests. Silent per-user overwrite install updated `%LOCALAPPDATA%\Programs\Strata` to `0.10.1` (Control `0.7.2`), preserved `app-settings.json` and `shell-prefs.json` byte-for-byte, and passed all `13/13` isolated self-test steps. The installer and CUDA components remain unsigned (`releaseQualified=false`). See [the 0.10.1 release log](../_docs/2026-12-03_hakua-v0101-release_Antigravity.md).
+
 ## 0.10.0 Windows release
 
 Hakua 0.10.0 adds a Settings editor for private `SOUL.md` and `MEMORY.md` profile documents. Hakua's in-app memory chat can opt in to read notes from one selected Agent memory workspace for a single turn. Saving the Hakua summary remains a separate choice. Existing Strata model, chat and local memory paths continue from 0.9.0.

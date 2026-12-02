@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0" width="900">
+  <img src="docs/media/hakua-v0101-release-cute.jpg" alt="Hakua / Strata v0.10.1" width="900">
 </p>
 
-# Hakua / Strata 0.10.0
+# Hakua / Strata 0.10.1
 
 [English](README.md) · [日本語](README.ja.md) · **简体中文** · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**0.10.0 新功能**：在 **设置 → 上下文与记忆 → 记忆文档** 中管理私有的 `SOUL.md` 与 `MEMORY.md`（支持拖放预览、保存、编辑与删除，每个文件最高 64 KiB UTF-8，本地聊天与本地原生智能体各读取前 4,000 字符）；并在 Hakua 记忆聊天中支持按轮次选择工作区读取 Agent memory（与 Hakua 摘要保存独立管理）。
+**0.10.1 新功能**：在 **设置 → 上下文与记忆 → 记忆文档** 中管理私有的 `SOUL.md` 与 `MEMORY.md`（支持拖放预览、保存、编辑与删除，每个文件最高 64 KiB UTF-8，本地聊天与本地原生智能体各读取前 4,000 字符）；并在 Hakua 记忆聊天中支持按轮次选择工作区读取 Agent memory（与 Hakua 摘要保存独立管理）。
 
 此版本同时承接官方 Strata 0.2.24（工作区搜索、本地 SQLite 记忆、可视化浏览器、默认保留归档对话）与 CUDA 0.9.0 引擎（Hy4-Flash GGUF 与 Inkling KV 缓存扩展）。
 
@@ -14,11 +14,11 @@ Hakua / Strata 是 [Niko1221/Strata](https://github.com/Niko1221/Strata) 面向 
 
 ## 向 RustXNG 致敬与致谢
 
-我们向由 **sahenjp** 开发的开源 Rust 元搜索引擎 **[RustXNG](https://github.com/RustXNG/RustXNG)**（及 GitLab 镜像 **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**，AGPL-3.0-or-later）致以最诚挚的敬意与感谢。凭借 40 个搜索引擎支持、按引擎熔断器、跨引擎排序以及本地 Content/MCP API，RustXNG 让本地 AI 智能体无需外部 API 密钥或追踪即可完成高速网页搜索。Hakua 0.10.0 内置从 GitLab 镜像构建并经 SHA-256 校验的 **RustXNG v0.40.1**（随附完整 AGPL 对应源码），直接为 Strata 智能体提供搜索能力。
+我们向由 **sahenjp** 开发的开源 Rust 元搜索引擎 **[RustXNG](https://github.com/RustXNG/RustXNG)**（及 GitLab 镜像 **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**，AGPL-3.0-or-later）致以最诚挚的敬意与感谢。凭借 40 个搜索引擎支持、按引擎熔断器、跨引擎排序以及本地 Content/MCP API，RustXNG 让本地 AI 智能体无需外部 API 密钥或追踪即可完成高速网页搜索。Hakua 0.10.1 内置从 GitLab 镜像构建并经 SHA-256 校验的 **RustXNG v0.40.1**（随附完整 AGPL 对应源码），直接为 Strata 智能体提供搜索能力。
 
-## 开始使用（v0.10.0）
+## 开始使用（v0.10.1）
 
-[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.0) · [Windows](docs/HAKUA_INSTALL.md)
+[Windows x64](https://github.com/zapabob/Strata/releases/download/v0.10.1/Strata-0.10.1-windows-x64-setup.exe) · [SHA-256](https://github.com/zapabob/Strata/releases/tag/v0.10.1) · [Windows](docs/HAKUA_INSTALL.md)
 
 ## 复用智能体工作流程
 
