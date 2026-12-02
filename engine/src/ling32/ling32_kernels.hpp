@@ -71,6 +71,25 @@ inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const ch
     }
     check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
 }
+// One weight stage or two (the tensor-core prefill GEMMs, L32-SPARK): true when the single-stage variant keeps MORE blocks resident per SM than the double-buffered one (measured with the occupancy API),
+// i.e. on an SM with ~100 KB of shared memory (sm_86 / sm_89 / sm_120 / sm_121) for the S6 / S8 trunk blocks, never on an SM that already fits two double-buffered blocks (sm_80 / sm_90: 164 / 228 KB).
+// STRATA_L32_TC_STAGES=1 / 2 forces one / two stages (A/B).  A variant whose shared memory exceeds the device's per-block limit is never chosen.
+template <class F2, class F1>
+inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int threads) {
+    if (const char* e = std::getenv("STRATA_L32_TC_STAGES")) {
+        if (e[0] == '1') return true;
+        if (e[0] == '2') return false;
+    }
+    const size_t lim = static_cast<size_t>(device_smem_optin());
+    if (smem2 > lim) return true;
+    if (smem1 > lim) return false;
+    cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
+    cudaFuncSetAttribute(kern1, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem1));
+    int o2 = 0, o1 = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, kern2, threads, smem2);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1);
+    return o1 > o2;
+}
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
 // Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).

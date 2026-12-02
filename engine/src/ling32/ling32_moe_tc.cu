@@ -32,13 +32,9 @@ static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the sta
 // shared memory of a tile: two weight stages of the LARGEST code the model's routed experts use (g_moe_max_code, 8 until the model says otherwise: Stage<4..8>), the fp16 weight tile and two activation terms (hi, lo; the 3-term mode a third);
 // the epilogue tile [TN][kCl] floats reuses the beginning of it.  With codes up to 6 a TN = 16 / 32 tile needs ~40 / 44 KiB, so two blocks share an SM.
 static std::atomic<int> g_moe_max_code{8};
-#ifndef L32_MOE_ONE
-#define L32_MOE_ONE 1   // 0: two (double-buffered) weight stages as before
-#endif
-constexpr bool moe_one_stage() { return L32_MOE_ONE != 0; }
 static size_t moe_stage_bytes(int code) { return code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
-static size_t moe_smem_bytes(int code, int mode) { return (moe_one_stage() ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
+static size_t moe_smem_bytes(int code, int mode, bool one) { return (one ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
@@ -85,10 +81,10 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
 }
 
 #if !defined(STRATA_USE_HIP)   // the CUDA kernels (PTX mma); AMD uses ling32_wmma2.inc
-template <int CODE, bool DN, int MODE, int TN>
+template <int CODE, bool DN, int MODE, int TN, bool ONE>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
     constexpr int SB = Stage<CODE>::kBytes;
-    constexpr bool kOne = moe_one_stage();   // one weight stage: three blocks of a TN = 32 tile fit the 100 KB of an SM (two stages: two), the other blocks hide the wait for the next superblock
+    constexpr bool kOne = ONE;   // one weight stage: three blocks of a TN = 32 tile fit the 100 KB of an SM (two stages: two); the launcher picks by the measured occupancy (prefer_one_stage)
     constexpr int NST = kOne ? 1 : Stage<CODE>::kStages;
     uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
     __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
@@ -240,7 +236,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     }
 }
 
-template <bool DN, int MODE, int TN>
+template <bool DN, int MODE, int TN, bool ONE>
 __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                      const int* __restrict__ perm, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, const int* __restrict__ tile_e,
                                                      const int* __restrict__ tile_j, const int* __restrict__ ntiles, int top_k, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int cls) {
@@ -257,10 +253,10 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
     const int row0 = blockIdx.x * kTm;
     extern __shared__ __align__(128) uint8_t smem[];
     switch (code) {
-    case 4: tile_body<4, DN, MODE, TN>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
-    case 5: tile_body<5, DN, MODE, TN>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
-    case 6: tile_body<6, DN, MODE, TN>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
-    default: tile_body<8, DN, MODE, TN>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
+    case 4: tile_body<4, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
+    case 5: tile_body<5, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
+    case 6: tile_body<6, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
+    default: tile_body<8, DN, MODE, TN, ONE>(wbase, rows, K, x, out, perm + first, nt, top_k, row0, smem); break;
     }
 }
 
@@ -311,24 +307,33 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
         return;
     }
 #else
-    static std::atomic<unsigned> attr_done[3] = {{0}, {0}, {0}};   // one bit per device and tile width: the attribute is per device
+    static std::atomic<unsigned> attr_done[3][2] = {{{0}, {0}}, {{0}, {0}}, {{0}, {0}}};   // one bit per device, tile width and stage variant: the attribute is per device
+    static std::atomic<int> pick[3][16] = {};   // per tile width and device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
     int dev = 0;
     cudaGetDevice(&dev);
+    dev &= 15;
     const int tn = tn_for(P, w.n_exp), ti = tn == 64 ? 2 : tn == 32 ? 1 : 0;
     const int mc = g_moe_max_code.load();
-    // the few S8_K experts (1 % of the matrices of SQ-96) would force the large stages on every block: two passes, the S4..S6 experts with the small shared memory (two blocks per SM), then the S8 ones
-    auto go = [&](auto kern, auto smem_of) {
-        if (!(attr_done[ti].load() & (1u << dev))) { set_dyn_smem(kern, smem_of(8), 0, "moe_tc_kernel"); attr_done[ti].fetch_or(1u << dev); }
+    // the few S8_K experts (1 % of the matrices of SQ-96) would force the large stages on every block: two passes, the S4..S6 experts with the small shared memory (more blocks per SM), then the S8 ones
+    auto go = [&](auto kern2, auto kern1, auto smem_of) {
+        const int pc = mc >= 8 ? 6 : mc;   // the stage choice is made for the bulk class
+        if (!pick[ti][dev].load()) pick[ti][dev].store(prefer_one_stage(kern2, smem_of(pc, false), kern1, smem_of(pc, true), 128) ? 2 : 1);
+        const bool one = pick[ti][dev].load() == 2;
+        if (!(attr_done[ti][one ? 1 : 0].load() & (1u << dev))) {
+            if (one) set_dyn_smem(kern1, smem_of(8, true), 0, "moe_tc_kernel"); else set_dyn_smem(kern2, smem_of(8, false), 0, "moe_tc_kernel");
+            attr_done[ti][one ? 1 : 0].fetch_or(1u << dev);
+        }
         const dim3 grid((rows + kTm - 1) / kTm, tiles_for(w, P));
         auto run = [&](int cls, int code) {
-            kern<<<grid, 128, smem_of(code), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
+            if (one) kern1<<<grid, 128, smem_of(code, true), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
+            else kern2<<<grid, 128, smem_of(code, false), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
         };
         if (mc >= 8) { run(0, 6); run(1, 8); }
         else run(2, mc);
     };
-    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64>, [](int code) { return moe_smem_bytes<64>(code, MODE); });
-    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32>, [](int code) { return moe_smem_bytes<32>(code, MODE); });
-    else go(moe_tc_kernel<DN, MODE, 16>, [](int code) { return moe_smem_bytes<16>(code, MODE); });
+    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64, false>, moe_tc_kernel<DN, MODE, 64, true>, [](int code, bool one) { return moe_smem_bytes<64>(code, MODE, one); });
+    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32, false>, moe_tc_kernel<DN, MODE, 32, true>, [](int code, bool one) { return moe_smem_bytes<32>(code, MODE, one); });
+    else go(moe_tc_kernel<DN, MODE, 16, false>, moe_tc_kernel<DN, MODE, 16, true>, [](int code, bool one) { return moe_smem_bytes<16>(code, MODE, one); });
 #endif
 }
 
