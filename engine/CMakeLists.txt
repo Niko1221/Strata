@@ -730,6 +730,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(io_priority_test PRIVATE include)
   add_test(NAME io_priority_test COMMAND io_priority_test)
   set_tests_properties(io_priority_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the live VRAM pressure guard of the elastic expert / K/V pool: the policy (shed, reclaim, hysteresis) and the throttle with a made-up card and clock (no GPU)
+  add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
+  target_include_directories(vram_guard_test PRIVATE include)
+  add_test(NAME vram_guard_test COMMAND vram_guard_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------

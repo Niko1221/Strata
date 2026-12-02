@@ -11503,6 +11503,11 @@ def inkling_plan_extra(gpu) -> dict:
             out["sm"] = int(g["arch"])
     except Exception:                                  # noqa: BLE001
         pass
+    try:                                                # an engine that says "elastic_experts": true in its BUILD.json is planned with the elastic pool; any other as before
+        if inkling_fit.engine_elastic_experts(engine_dir()):
+            out["elastic_experts"] = True
+    except Exception:                                  # noqa: BLE001
+        pass
     return out
 
 
