@@ -1,9 +1,14 @@
 """Real native-protocol scheduler regressions; mock backend checks KV integrity on restore."""
+import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+import zlib
 
 ENGINE = sys.argv.pop(1)
 PREFIX = list(range(1, 21))
@@ -12,8 +17,10 @@ B = PREFIX + [31, 32, 33, 34]
 
 
 class Engine:
-    def __init__(self, no_checkpoint=False, tail_role=None):
+    def __init__(self, no_checkpoint=False, tail_role=None, extra_env=None):
         env = dict(os.environ)
+        if extra_env:
+            env.update(extra_env)
         if no_checkpoint:
             env["INK_TEST_NO_CHECKPOINT"] = "1"
         if tail_role is not None:
@@ -30,13 +37,15 @@ class Engine:
             if line.startswith("READY "):
                 break
 
-    def request(self, ids, pin=20, slot=None, ckpt=None):
+    def request(self, ids, pin=20, slot=None, ckpt=None, images=()):
         self.prefill_progress = []
         cmd = "GEN 3" if slot is None else f"BGEN {slot} 0"
         if pin is not None:
             cmd += f" pin={pin}"
         if ckpt is not None:
             cmd += f" ckpt={ckpt}"
+        for im in images:
+            cmd += " image=" + im.replace("%", "%25").replace(" ", "%20")
         self.p.stdin.write(cmd + " " + ",".join(map(str, ids)) + "\n")
         self.p.stdin.flush()
         tokens, reuse = [], 0
@@ -316,6 +325,141 @@ class QuitShutdown(unittest.TestCase):
     def test_stdin_left_open(self):
         for _ in range(5):
             self.run_once(50, None)
+
+
+def write_png(path, w, h, seed):
+    raw = b""
+    for y in range(h):
+        raw += b"\x00" + bytes(((x * 7 + y * 13 + seed * 29) % 256) for x in range(w) for _ in range(3))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def write_vision_folder(d):
+    """A Vision folder the serve loop accepts (config.json + one safetensors with the required tensor names); the mock backend reads the pictures."""
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"vision_config": {"hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2, "native_patch_size": 20,
+                                    "spatial_merge_size": 2, "posemb_grid_size": 4, "projection_hidden_dim": 16, "text_hidden_size": 8}}, f)
+    names = ["model.visual.backbone.embeddings.patch_embedding.weight", "model.visual.backbone.embeddings.position_embedding",
+             "model.visual.backbone.embeddings.class_embedding", "model.visual.backbone.embeddings.cls_position_embedding",
+             "model.visual.backbone.ln_pre.weight", "model.visual.proj_in.weight", "model.visual.proj_out.weight"]
+    hdr = {n: {"dtype": "F32", "shape": [1], "data_offsets": [4 * i, 4 * i + 4]} for i, n in enumerate(names)}
+    raw = json.dumps(hdr).encode()
+    raw += b" " * ((8 - len(raw) % 8) % 8)
+    with open(os.path.join(d, "model.safetensors"), "wb") as f:
+        f.write(struct.pack("<Q", len(raw)) + raw + b"\x00" * (4 * len(names)))
+
+
+TEXT = list(range(1, 21))
+Q1 = [31, 32, 33, 34, 35]
+P1 = TEXT + [60] + Q1                 # one picture (placeholder 60): 6 pad rows after expansion (80 x 120 picture), 31 positions
+PIC_ROWS = 6
+
+
+class PictureReuse(unittest.TestCase):
+    """0.2.25 item 2: a chat with pictures reuses its prefix; a different picture behind the same ids never does (SHA-256 of the pixels)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="inkpic")
+        cls.vision = os.path.join(cls.dir, "vision")
+        os.mkdir(cls.vision)
+        write_vision_folder(cls.vision)
+        cls.pic = {}
+        for name, seed in (("a", 1), ("b", 2), ("a_again", 1)):
+            cls.pic[name] = os.path.join(cls.dir, name + ".png")
+            write_png(cls.pic[name], 80, 120, seed)
+        cls.n = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def engine(self, **env):
+        type(self).n += 1
+        e = Engine(extra_env=dict(INK_TEST_VISION=self.vision, INK_TEST_ENCODE_LOG=os.path.join(self.dir, "enc%d.log" % self.n), **env))
+        e.log = os.path.join(self.dir, "enc%d.log" % self.n)
+        self.addCleanup(e.close)
+        return e
+
+    def encodes(self, e):
+        return len(open(e.log).read().split("\n")) - 1 if os.path.exists(e.log) else 0
+
+    def cold(self, ids, images):
+        e = self.engine()
+        return e.request(ids, pin=None, images=images)[0]
+
+    def test_the_same_picture_next_turn_is_reused_and_matches_cold(self):
+        e = self.engine()
+        t1, r1 = e.request(P1, pin=None, images=[self.pic["a"]])
+        self.assertEqual(r1, 0)
+        followup = P1 + t1 + [41, 42]
+        tokens, reuse = e.request(followup, pin=None, images=[self.pic["a_again"]])    # another file with the same pixels
+        self.assertGreaterEqual(reuse, len(TEXT) + PIC_ROWS + len(Q1))
+        self.assertEqual(tokens, self.cold(followup, [self.pic["a"]]))
+        self.assertEqual(self.encodes(e), 1)                 # the second turn's picture came from the cache
+
+    def test_another_picture_behind_the_same_ids_is_never_reused(self):
+        e = self.engine()
+        ta, _ = e.request(P1, pin=None, images=[self.pic["a"]])
+        tb, reuse = e.request(P1, pin=None, images=[self.pic["b"]])
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tb, self.cold(P1, [self.pic["b"]]))
+        self.assertNotEqual(ta, tb)
+        # and back to the first picture: the slot now holds picture b
+        ta2, reuse = e.request(P1, pin=None, images=[self.pic["a"]])
+        self.assertEqual(reuse, 0)
+        self.assertEqual(ta2, ta)
+
+    def test_the_prompt_end_checkpoint_serves_a_picture_prompt(self):
+        e = self.engine()
+        e.request(P1, pin=None, images=[self.pic["a"]])
+        changed = P1 + [51, 52, 53]                          # the client's next turn does not carry what the model wrote
+        tokens, reuse = e.request(changed, pin=None, images=[self.pic["a"]])
+        self.assertEqual(reuse, len(TEXT) + PIC_ROWS + len(Q1) - 1)
+        self.assertEqual(tokens, self.cold(changed, [self.pic["a"]]))
+        # the same ids with the other picture: the checkpoint must not be restored
+        tokens, reuse = e.request(changed, pin=None, images=[self.pic["b"]])
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(changed, [self.pic["b"]]))
+
+    def test_two_pictures_the_second_one_changed(self):
+        ids = TEXT + [60, 36, 37, 60] + Q1
+        e = self.engine()
+        e.request(ids, pin=None, images=[self.pic["a"], self.pic["b"]])
+        tokens, reuse = e.request(ids, pin=None, images=[self.pic["a"], self.pic["a"]])
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(ids, [self.pic["a"], self.pic["a"]]))
+
+    def test_a_text_turn_after_a_picture_turn_reads_cold(self):
+        e = self.engine()
+        t1, _ = e.request(P1, pin=None, images=[self.pic["a"]])
+        text_only = TEXT + [31, 32, 33]
+        tokens, reuse = e.request(text_only, pin=None)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(text_only, []))
+
+    def test_off_switch_reads_the_whole_prompt_every_turn(self):
+        on = self.engine()
+        t1, _ = on.request(P1, pin=None, images=[self.pic["a"]])
+        followup = P1 + t1 + [41, 42]
+        tokens_on, _ = on.request(followup, pin=None, images=[self.pic["a"]])
+        off = self.engine(STRATA_INK_PIC_REUSE="0")
+        t1_off, r1 = off.request(P1, pin=None, images=[self.pic["a"]])
+        tokens_off, reuse = off.request(followup, pin=None, images=[self.pic["a"]])
+        self.assertEqual((t1_off, r1, reuse), (t1, 0, 0))
+        self.assertEqual(tokens_off, tokens_on)               # greedy tokens identical, reuse on or off
+        self.assertEqual(self.encodes(off), 2)                # no picture cache either
+
+    def test_the_picture_cache_cap_keeps_nothing_at_zero_but_the_prefix_is_still_reused(self):
+        e = self.engine(STRATA_INK_PIC_CACHE_MB="0")
+        t1, _ = e.request(P1, pin=None, images=[self.pic["a"]])
+        _, reuse = e.request(P1 + t1 + [41, 42], pin=None, images=[self.pic["a"]])
+        self.assertGreaterEqual(reuse, len(TEXT) + PIC_ROWS + len(Q1))
+        self.assertEqual(self.encodes(e), 2)
 
 
 if __name__ == "__main__":

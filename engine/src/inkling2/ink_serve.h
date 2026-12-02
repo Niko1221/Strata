@@ -27,6 +27,7 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "ink_pic_reuse.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
 
@@ -483,6 +484,9 @@ struct ActiveReq {
     std::vector<int32_t> gen_ids;
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
+    // Pictures (0.2.25, ink_pic_reuse.h): the pad runs of this request's prompt with a SHA-256 of their pixels, those of the prompt the slot's cached_prefix
+    // started from, and those inside prompt_ckpt_prefix. A resident prefix is reused only when the pictures inside it are the same pictures.
+    std::vector<PicSpan> prompt_pics, cached_pics, ckpt_pics;
     int reused_tokens = 0;                    // prefix tokens reused for this request
     std::vector<int32_t> shared_prefix;
     int pin = 0;
@@ -550,6 +554,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // splitting the step's budget over all of them (default: the backend's own number, 0 on every backend except CUDA; 0 = the old split).
     int min_slot_chunk = backend.min_prefill_tokens_per_slot();
     if (const char* e = std::getenv("STRATA_INK_PREFILL_MIN_SLOT"); e && *e) min_slot_chunk = std::max(0, std::atoi(e));
+    // STRATA_INK_PIC_REUSE=0: a prompt with pictures is read whole every turn (before 0.2.25). Default on: the prefix of the last prompt, its prompt-end checkpoint and the
+    // encoded pictures are kept for a chat with pictures too, keyed by a SHA-256 of the exact pixels (ink_pic_reuse.h). STRATA_INK_PIC_CACHE_MB: cap of the encoded
+    // pictures kept (default 256; 0 = none kept, the prefix is still reused).
+    const bool pic_reuse = !(std::getenv("STRATA_INK_PIC_REUSE") && std::getenv("STRATA_INK_PIC_REUSE")[0] == '0');
+    PicCache pic_cache(256ull << 20);
+    if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -680,6 +690,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.gen_ids.clear();
         rq.img_embeds.clear();
         rq.prompt_img_idx.clear();
+        rq.prompt_pics.clear();
 
         if (!pg.images.empty()) {
             if (!images_ok) {
@@ -697,21 +708,31 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.active = false;
                 return false;
             }
-            // Encode images (try GPU backend first, fallback to CPU ViT)
+            // The digest of each picture's exact encoder input (ink_pic_reuse.h): the key of the encoded-picture cache and of the prefix test
+            std::vector<PicDigest> digs;
+            if (pic_reuse) for (const auto& rc : recs) digs.push_back(picture_digest(rc));
+            // Encode images (try GPU backend first, fallback to CPU ViT); a picture seen lately comes from the cache
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
                 std::string verr;
-                if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
-                    if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
-                        vision_gpu_failed_noted = true;
-                        fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
+                const std::vector<float>* hit = pic_reuse ? pic_cache.find(digs[k]) : nullptr;
+                if (hit) {
+                    emb = *hit;
+                } else {
+                    if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
+                        if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
+                            vision_gpu_failed_noted = true;
+                            fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
+                        }
+                        if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
+                        if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
                     }
-                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                    if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
+                    if (pic_reuse) pic_cache.put(digs[k], emb);
                 }
                 rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
+            if (pic_reuse) rq.prompt_pics = picture_spans(rq.prompt_img_idx, recs, digs);
         } else {
             rq.prompt_ids = pg.ids;
             rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
@@ -737,24 +758,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+        // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
+        // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
         int reuse = 0;
-        if (pg.images.empty()) {
+        if (pg.images.empty() || pic_reuse) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
                 int m = 0;
                 while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == clen) full_match = clen;
+                if (m == clen && pics_match(rq.cached_pics, clen, rq.prompt_pics)) full_match = clen;
             }
             int ckpt_match = 0;
             if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
                 const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
                 int m = 0;
                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == plen) ckpt_match = plen;
+                if (m == plen && pics_match(rq.ckpt_pics, plen, rq.prompt_pics)) ckpt_match = plen;
             }
             int shared_match = 0;
-            if (pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
+            if (pg.images.empty() && pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
                 shared_match = pg.pin;
             }
@@ -782,18 +805,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             backend.reset_slot(rq.slot);
             rq.cached_prefix.clear();
             rq.prompt_ckpt_prefix.clear();
+            rq.ckpt_pics.clear();
             rq.shared_prefix.clear();
         } else {
             proto("RESUME %d", reuse);
         }
+        // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
+        rq.cached_pics = rq.prompt_pics;
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
         rq.pin = pg.images.empty() ? pg.pin : 0;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
+        // A prompt with pictures (pic_reuse) takes the checkpoint at its end too (or at the tail-role position when that is not inside a picture).
+        const bool ckpt_ok = pg.images.empty() || pic_reuse;
         rq.ckpt_at = pg.images.empty() ? prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token) : rq.prompt_len - 1;
-        rq.ckpt_pending = (pg.images.empty() && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
+        if (!pg.images.empty() && pic_reuse && cfg.tail_role_token >= 0) {
+            const int at = prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token);
+            if (!inside_picture(rq.prompt_pics, at)) rq.ckpt_at = at;
+        }
+        rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
@@ -852,6 +884,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
+                    reqs[s].cached_pics.clear();
+                    reqs[s].ckpt_pics.clear();
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
                         std::string berr;
                         if (backend.bco_prewarm(s, cids.data(), static_cast<int>(cids.size()), berr)) {
@@ -1388,6 +1422,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const double admit_c0 = now_s();
                     if (backend.save_prompt_checkpoint(rq.slot, ckpt_pos)) {
                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + ckpt_pos);
+                        rq.ckpt_pics = rq.prompt_pics;      // pics_match() looks only at the pictures that start inside the checkpoint prefix
                     }
                     admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
                 }

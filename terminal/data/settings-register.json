@@ -24302,6 +24302,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PIC_CACHE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 562,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2",
+   "note": "[reviewed] 0.2.25 item 2: cap in MiB of the encoded pictures kept for reuse (default 256, least recently used out first; 0 = none kept, the prefix is still reused)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_PIC_REUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 560,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 560,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "inkling2",
+   "note": "[reviewed] 0.2.25 item 2: 0 = a prompt with pictures is read whole every turn (before 0.2.25); default on: the last prompt's prefix, its prompt-end checkpoint and the encoded pictures are kept for a chat with pictures, keyed by a SHA-256 of the exact encoder pixels (ink_pic_reuse.h); rollback switch",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PIN_GB",
    "backends": [
     "cuda-hip"

@@ -1,12 +1,15 @@
 // Exercise the real serve scheduler with recurrent state and append-only global KV, without a GPU.
 #include "ink_serve.h"
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 void require(bool ok) { if (!ok) std::abort(); }
 class MockBackend final : public ink2::InkBackend {
-    struct Checkpoint { std::vector<int32_t> prefix; uint64_t recurrent = 0; };
-    std::vector<int32_t> global[2];
+    struct Checkpoint { std::vector<int64_t> prefix; uint64_t recurrent = 0; };
+    std::vector<int64_t> global[2];   // a token id, or for a picture row 1<<40 | a hash of its embedding row (so a restore after a DIFFERENT picture is caught)
+    int hidden = 8;
     uint64_t recurrent[2] = {};
     int position[2] = {};
     Checkpoint prompt[2], shared[2];
@@ -47,10 +50,11 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
         }
     }
-    const char* backend_name() const noexcept override { return "prefix-test"; }
+    // with a Vision folder the backend answers to a GPU name, or the picture-reader rule would send pictures to the CPU encoder (which needs real weights)
+    const char* backend_name() const noexcept override { return std::getenv("INK_TEST_VISION") ? "cuda-mock" : "prefix-test"; }
     std::string device_info() const override { return "mock"; }
     ink2::BackendStats stats() const override { return {}; }
-    bool init(const ink2::InkModelFile&, const ink2::BackendOpts&, std::string&) override { return true; }
+    bool init(const ink2::InkModelFile& m, const ink2::BackendOpts&, std::string&) override { hidden = m.m.c.hidden; return true; }
     bool alloc_slot(int s, int, ink2::KvDtype, std::string&) override { reset_slot(s); return true; }
     void free_slot(int s) override { reset_slot(s); }
     void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
@@ -62,14 +66,33 @@ public:
     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
+    // the picture reader of the test: rows = the grid, every value a function of the pixels (so two pictures differ, the same picture gives the same rows);
+    // one line per call into INK_TEST_ENCODE_LOG (the test counts them: a picture served from the cache does not come here)
+    bool encode_image(const ink2::ImageRec& img, std::vector<float>& out, std::string&) override {
+        uint64_t h = 1469598103934665603ull;
+        for (float f : img.pixel_values) { uint32_t u; std::memcpy(&u, &f, 4); h = (h ^ u) * 1099511628211ull; }
+        const int rows = img.num_lm_tokens();
+        out.resize(static_cast<size_t>(rows) * hidden);
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < hidden; ++c) out[static_cast<size_t>(r) * hidden + c] = static_cast<float>((h >> ((r + c) % 40)) & 0xff) / 255.0f + r;
+        if (const char* lf = std::getenv("INK_TEST_ENCODE_LOG")) { if (FILE* f = std::fopen(lf, "a")) { std::fprintf(f, "encode %dx%d\n", img.grid_h, img.grid_w); std::fclose(f); } }
+        return true;
+    }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
         for (int i = 0; i < b.n_tokens; ++i) {
             int s = b.slot_ids[i], p = b.pos[i];
             require(position[s] == p);
+            int64_t v = b.token_ids[i];
+            if (b.img_embed_idx[i] >= 0) {      // a picture row: its embedding stands for the token, as in a real backend
+                const float* row = b.img_embeds + static_cast<size_t>(b.img_embed_idx[i]) * hidden;
+                uint64_t h = 1469598103934665603ull;
+                for (size_t k = 0; k < static_cast<size_t>(hidden) * sizeof(float); ++k) h = (h ^ reinterpret_cast<const unsigned char*>(row)[k]) * 1099511628211ull;
+                v = (1ll << 40) | static_cast<int64_t>(h & 0xffffffffffull);
+            }
             global[s].resize(p + 1);
-            global[s][p] = b.token_ids[i];
-            recurrent[s] = recurrent[s] * 131 + b.token_ids[i];
+            global[s][p] = v;
+            recurrent[s] = recurrent[s] * 131 + static_cast<uint64_t>(v);
             ++position[s];
             if (b.want_logits[i]) {
                 std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
@@ -92,6 +115,12 @@ int main() {
     cfg.bopts.max_ctx = 32768;
     cfg.draft_mode = "off";
     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
+    if (const char* v = std::getenv("INK_TEST_VISION")) {   // a folder with config.json + a tiny safetensors of the required tensor names (the test writes it)
+        cfg.vision_path = v;
+        cfg.bopts.vision_reader = "gpu";                     // read pictures through MockBackend::encode_image
+        model.m.c.hidden = 8;
+        model.m.c.image_token_id = 60;
+    }
     int rc;
     {
         MockBackend backend;
