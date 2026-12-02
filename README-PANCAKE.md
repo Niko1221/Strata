@@ -85,7 +85,7 @@ Base: preset `configs/pancake/flashnext-iq2_xs-v0223-stock-hip.json` (upstream's
 
 | opt-in | effect (fast-regime rows, box) | class | confidence |
 |---|---|---|---|
-| `STRATA_VERIFY_ECAP=0 STRATA_VERIFY_ECAP_MIN_ROWS=5` | edit cold about +100%, warm +33..+41%, longdec32k +19..+22%, short +10..+13% (T-1962, T-1963 stack arms; T-1927 alone: edit +45%, longdec32k +5.9%, short +8.3%). In the DFlash2 stack longdec64k was -9% (T-1963). | lossy; token-forcing and task gates PASS (T-1889, T-1896, earlier build) | single runs, reproducible edit gain; the gates were run on the consolidated build, not yet on `positives` |
+| `STRATA_VERIFY_ECAP=0 STRATA_VERIFY_ECAP_MIN_ROWS=5` | edit cold about +100%, warm +33..+41%, longdec32k +19..+22%, short +10..+13% (T-1962, T-1963 stack arms; T-1927 alone: edit +45%, longdec32k +5.9%, short +8.3%). Long decode at 64K: no loss; the single -9% of T-1963 (dev ledger, n=1) was not reproduced (T-1975..T-1977, dev ledger): the base at 64K ranges 63.3..83.1 tok/s across sessions, the stack 71.1..78.5; same-session pairs give the stack about +6% (attrib64) and about +13% mean (attrib64b, n=2 pairs), so no loss at 64K, within +3..+24% of same-session base, n=2. | lossy; token-forcing and task gates PASS (T-1889, T-1896, earlier build) | single runs, reproducible edit gain; the gates were run on the consolidated build, not yet on `positives` |
 | `STRATA_PROMPT_TAIL=1 STRATA_PROMPT_TAIL_W=64` | edit +4.2 +-3.6% (T-1746) | exact | one final comparison |
 | `STRATA_GR_DOWN_PF=2` | no gain above noise in the final comparison (T-1746); +3..+6% longdec64k in screens (T-1702) | exact | low |
 | `STRATA_ADAPT_KMISS=2,4 --adapt-every 1 --adapt-swaps 32` | +2..+5% edit/longdec32k over two runs (T-1950, T-1951); the adapt arguments alone were edit +14%/+9.5% (T-1962, control) | exact | exact members add +2..7% at most, single runs |
@@ -113,9 +113,41 @@ Start: `run-pancake-v0223.sh` renders the stock preset (`STRATA_DATA`, `MODELS` 
 
 **Measurement rules (AGENTS.md):** paired A/B, never one run; judge **fast-regime rows only** (cold 32K prefill >= 1780 tok/s); harness verdict lines are untrusted when a base start was slow; text identity cannot judge exactness on this model (two starts of one build differ in 13..16 of 29 replies, T-1750), so exactness rests on parity ctests and the token-forcing / task gates; base drift up to 15% between sessions; every lossy arm needs a passing gate.
 
+## 4b Compared with stock Strata v0.2.23
+
+Source: bench specs 1010 / 1011, stages cmp1 and cmp2, box 2026-12-02 (raw in `bench/results/2026-12-02-box` after the dev-verify merge). The ledger rows for cmp1 / cmp2 do not exist yet (ledger row pending). The raw stdout of cmp1 / cmp2 is NOT in the repo (box only); the numbers below are copied from the box run.
+
+Setup: stock = the v0.2.23 tree (tree hash `4fb29329`, `build-stock`, binary sha256 `414d633c...`; the stock binary prints `strata 0.1.70`, the upstream version string, not updated at the tag); pancake = the `positives` build. Same box (RX 7900 XT, Ryzen 9 5950X, PCIe 4.0), same preset, decode tok/s, fast-regime starts only (cold prefill about 990 tok/s on this short workload; slow-disk starts were retried by the harness), 1 run per arm plus a late repeat. Cases: short (2 turns), edit (cold / warm), long3k. Cells are cold / warm where two numbers are given.
+
+**Table A, cmp1** (pancake with the lowered ECAP gate, PROMPT_TAIL etc.; lossy):
+
+| arm | short | edit | long3k decode |
+|---|---|---|---|
+| stock | 90.9 / 97.5 | 72.6 / 122.7 | 47.5 |
+| pancake | 104.8 / 106.0 | 141.2 / 163.4 | 62.3 |
+| pancake-late | 110.0 / 103.3 | 138.3 / 166.3 | 55.9 |
+| stock-late, start 1 | 96.4 / 99.4 | 67.1 / 110.0 | 45.5 (slow) |
+| stock-late, start 2 | 80.2 / 99.1 | 72.3 / 82.3 | 46.7 |
+| stock-late, start 3 | 96.5 / 99.2 | 73.7 / 121.0 | 46.6 |
+
+Prefill 993 (stock) vs 994 (pancake) tok/s: unchanged.
+
+**Table B, cmp2** (pancake exact members only, ECAP off):
+
+| arm | short | edit | long3k decode |
+|---|---|---|---|
+| stock | 95.8 / 82.6 | 69.8 / 110.3 | 49.9 |
+| stock-late (outlier start) | 60.9 / 96.5 | 62.4 / 117.5 | 52.8 |
+| pancake-exact | 98.9 / 95.7 | 75.5 / 124.7 | 47.4 |
+| pancake-exact-late | 97.9 / 99.8 | 77.6 / 127.2 | 48.5 |
+
+Prefill 993 (stock) vs 992 (pancake-exact) tok/s.
+
+Reading: with ECAP, edit +33..+95% and short +6..+21%; exact only, edit about +6..+24% and short about +3..+20%; long3k decode flat (-5%..-0%, within noise); prefill unchanged. Stock warm edit swings 82..123 between starts (the least settled number), and one stock-late start is an outlier. Single runs, not repeated paired sessions.
+
 ## 5. Validation status of this build
 
-- Box (RX 7900 XT, ROCm 10.0): HIP gfx1100 build rc=0 and `ctest` 402 of 404 on `origin/positives` (`b22caf3a4`; no ledger row on `positives` yet);
+- Box (RX 7900 XT, ROCm 10.0): HIP gfx1100 build rc=0 and `ctest` 402 of 404 on `origin/positives` (`b22caf3a4`; dev ledger T-1973);
   the two failures are known: `native_grouped_parity` (T-1185) and `ple_parity` (environment). The earlier tree `30d3de431` gave 399 of 403 with four failures that also fail on plain v0.2.23 (T-1945, dev ledger).
 - Never run on a GPU on this base: the "Doubtful" switches above; loop guard and grammar beyond host tests; the `positives` build against stock v0.2.23 (cmp1/cmp2 pending); the ECAP gates on `positives` itself (they ran on the consolidated build `1d6c0aeec`).
 

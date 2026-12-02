@@ -239,7 +239,7 @@ All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 
 This repository is the pancake-strata fork: Strata v0.2.23 plus measured additions for single-user agent serving on an RX 7900 XT (gfx1100, Linux/ROCm); CUDA stays buildable.
 `main` is the validated positives build. Every addition is a switch that is off unless you set it; the few unconditional fixes are listed in
-[README-PANCAKE.md](README-PANCAKE.md), which also holds the table of every switch with its measured effect (and its test id), the recommended daily settings, the findings, the validation status and the full credits.
+[README-PANCAKE.md](README-PANCAKE.md), which also holds the table of every switch with its measured effect (and its test id), the recommended daily settings, the findings, the validation status and the full credits. Measured comparison against stock v0.2.23: section 4b of README-PANCAKE.md.
 
 ## pancake-strata credits
 
