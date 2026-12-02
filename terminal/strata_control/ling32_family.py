@@ -191,6 +191,8 @@ def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | No
 
 def _normalise(item) -> list[dict]:
     if isinstance(item, str):
+        if item.startswith("parts+") and item[6:].startswith(("http://", "https://", "file://")):          # "parts+<base>": a source that holds the model as parts (the Hugging Face repo)
+            return [{"kind": "http-parts", "base": item[6:].rstrip("/"), "files": {}}]
         return [{"kind": "http", "base": item.rstrip("/"), "files": {}}] if item.startswith(("http://", "https://")) else []
     if isinstance(item, dict):
         base = str(item.get("base") or "").rstrip("/")
@@ -226,6 +228,52 @@ def urls_for(name: str, source: dict) -> list[str]:
     if source.get("kind") == "http-parts" and part_count(name) > 1:
         return [f"{base}/{name}.part-{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(part_count(name))]
     return [f"{base}/{name}"]
+
+
+def part_sizes(total: int, part_bytes: int | None = None) -> list[int]:
+    """The sizes of the parts of a file of `total` bytes (`split -b`: every part `part_bytes` long, the last one the rest)."""
+    pb = int(part_bytes or PART_BYTES)
+    n = max(1, -(-int(total) // pb))
+    return [min(pb, int(total) - i * pb) for i in range(n)]
+
+
+def join_resume(joining, sizes: list[int]) -> int:
+    """How many parts a half-made `joining` file already holds, for a run that was stopped: parts are appended whole, so the file is cut back to the end of the last whole part (a part that was
+    being appended when the stop came is dropped and fetched again).  A file longer than all the parts is not ours: it is removed.  Returns the number of whole parts in it (0 when there is no file)."""
+    joining = Path(joining)
+    if not joining.is_file():
+        return 0
+    have = joining.stat().st_size
+    if have > sum(sizes):
+        joining.unlink()
+        return 0
+    n, end = 0, 0
+    for s in sizes:
+        if end + s > have:
+            break
+        end += s
+        n += 1
+    if have != end:
+        with open(joining, "r+b") as f:
+            f.truncate(end)
+    if n == 0:
+        joining.unlink(missing_ok=True)
+    return n
+
+
+def append_part(joining, part, *, chunk: int = 16 << 20) -> int:
+    """Append one whole part to `joining` and flush it to disk; returns the bytes appended.  The caller removes the part afterwards, so the disk holds the joined file plus one part."""
+    n = 0
+    with open(part, "rb") as src, open(joining, "ab") as out:
+        while True:
+            block = src.read(chunk)
+            if not block:
+                break
+            out.write(block)
+            n += len(block)
+        out.flush()
+        os.fsync(out.fileno())
+    return n
 
 
 def join_parts(parts, dst, *, keep_parts: bool = False, chunk: int = 16 << 20) -> Path:

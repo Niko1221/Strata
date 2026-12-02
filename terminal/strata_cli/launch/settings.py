@@ -404,7 +404,21 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     return out
 
 
-def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None) -> list[Notice]:
+def old_nvidia_cards(cards) -> list[dict]:
+    """The NVIDIA cards in `cards` with a compute capability from 6.0 to 7.0 (GTX 10, Titan Xp, P100, V100): a card dict's `arch` / `cc` as 61, "sm_70" or "6.1"."""
+    import re
+    out = []
+    for c in cards or []:
+        if str(c.get("vendor") or "nvidia").lower() not in ("nvidia", "cuda"):
+            continue
+        m = re.search(r"(\d)\.?(\d)\b", str(c.get("arch") or c.get("cc") or "").replace("sm_", ""))
+        if m and 60 <= int(m.group(1)) * 10 + int(m.group(2)) < 75:
+            out.append(c)
+    return out
+
+
+def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
+                 cards=None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
     speed as one warning when the model is not all in video memory, the --turbo-ssd note (faster, may change answers), and a plain line for a Ling-only flag given to another
     model.  Never an error: recommend, never force."""
@@ -436,6 +450,9 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
                           (f"This Mac has {float(ram_gb):.0f} GB of memory: it is started anyway." if low else "")))
     elif v and v not in ("nvidia", "cuda"):
         out.append(Notice("warn", "Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon computers; this one is none of them.", "It will not start on this computer."))
+    if v in ("nvidia", "cuda", "") and (old := old_nvidia_cards(cards)):                     # the owner (2026-12-02): V100 and GTX 10 are supported, with their honest speed
+        out.append(Notice("warn", f"{', '.join(str(c.get('name') or 'This card') for c in old)}: no tensor cores for this engine, so Ling-3.2-Air runs on it with plain kernels (its CUDA 12 package), slower than on an RTX 20 series or newer.",
+                          "It starts without any switch; the memory plan says how much of the model sits on the card."))
     if not adv["plan"]["ok"] and v != "apple":
         out.append(Notice("warn", adv["plan"]["error"], "The engine would stop at the start with this choice. Take --tier away to let Strata choose."))
     elif adv["tier"] not in (None, "A") and v != "apple":              # a Mac has no tiers (its own notice above)

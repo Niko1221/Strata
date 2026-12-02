@@ -2133,14 +2133,20 @@ def maxwell_note(found) -> str:
             "caveats: docs/OLDER_GPUS.md. A card of the RTX 20 series or newer runs the ready-made engine")
 
 
-def old_gpus_opt_in(found, named=(), cuda=None, other=False):
+LING_OLD_GPUS = "Ling-3.2-Air runs on them through its CUDA 12 package"
+
+
+def old_gpus_opt_in(found, named=(), cuda=None, other=False, ling=False):
     """Why this run may use Pascal / Volta cards (the experimental CUDA 12 engine), or None.  The cards are an opt-in:
     the user named one (`named`: --gpu / --gpus), asked for --cuda 12, set STRATA_EXPERIMENTAL_SM60=1, or the PC has
     no card the ready-made engine runs on and no supported AMD card (`other`; it used to stop there).  A PC with a
-    newer card keeps recommending it."""
+    newer card keeps recommending it.  `ling`: the run is Ling-3.2-Air, whose CUDA 12 package holds code for sm_61 and sm_70 (real runs on a GTX 1070 Ti and a V100):
+    there is no opt-in for it (the owner, 2026-12-02: V100 and RTX 10 / 20 support); the other families keep the rule above."""
     old = [g for g in found if sm60_card(g["arch"])]
     if not old:
         return None
+    if ling:
+        return LING_OLD_GPUS
     if os.environ.get("STRATA_EXPERIMENTAL_SM60", "").strip() == "1":
         return "STRATA_EXPERIMENTAL_SM60=1"
     if str(cuda) == "12":
@@ -2192,7 +2198,7 @@ def cuda12_min_driver(feed: bool = False) -> tuple[int, str, str]:
     return got
 
 
-def cuda_choice(archs, cuda=None, driver=None):
+def cuda_choice(archs, cuda=None, driver=None, ling=False):
     """The CUDA toolkit of one model's engine: (12 or 13, why).  13 (the ready-made engine) unless a card is older
     than CUDA 13 supports (Pascal / Volta: CUDA 13 cannot compile for them) - one engine runs per model, so its oldest
     card decides.  `cuda` (--cuda 12|13) overrides it; setup recommends, it does not refuse (the caller warns)."""
@@ -2204,6 +2210,9 @@ def cuda_choice(archs, cuda=None, driver=None):
     if str(cuda) == "12":
         return 12, "--cuda 12 (as you chose" + ("; RTX 50 (sm_120) engines built with CUDA 12.8 crashed on long "
                                                   "prompts, #220" if archs and archs[-1] >= 120 else "") + ")"
+    if old and ling:
+        return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): Ling-3.2-Air runs its CUDA 12 package on it, "
+                    "with plain kernels (no tensor cores), slower than on an RTX 20 series or newer")
     if old:
         return 12, (f"sm_{old[0]} is older than CUDA 13 supports (it dropped Pascal and Volta): this model runs the "
                     "experimental CUDA 12 engine")
@@ -8864,7 +8873,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
         OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
                                                cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
-                                               12 if config_toolkit(cfg) == 12 else None)
+                                               12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32")
     if cfg.get("backend") == "hip":
         pass
     elif isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
@@ -10639,6 +10648,69 @@ def ling32_verify(dst: Path, name: str, own: bool) -> None:
     verify_sha256(dst, size, sha, own=own)
 
 
+def ling32_parts_room_gb(name: str, folder: Path) -> float:
+    """The disk a model that is fetched as parts still needs in `folder`, in GB: what the joined file still lacks, plus the largest part still to come (the disk holds the joined file and one
+    part at a time).  0 when the file is whole already."""
+    sizes = ling32_family.part_sizes(ling32_family.FILES[name][0])
+    if len(sizes) < 2:
+        return 0.0
+    joining = folder / (name + ".joining")
+    joined = 0
+    if joining.is_file():                              # a stopped run: the whole parts in it stay (the rest is cut back when it resumes)
+        end = 0
+        for s in sizes:
+            if end + s > joining.stat().st_size:
+                break
+            end += s
+        joined = end
+    n_done = 0
+    end = 0
+    for s in sizes:
+        if end + s > joined:
+            break
+        end += s
+        n_done += 1
+    rest = sizes[n_done:]
+    part_now = 0
+    p = folder / f"{name}.part-{n_done + 1:02d}"
+    if rest and p.is_file():
+        part_now = min(p.stat().st_size, rest[0])
+    return (sum(rest) + max(rest, default=0) - part_now) / 1e9
+
+
+def ling32_fetch_parts(urls: list[str], name: str, folder: Path, dst: Path) -> None:
+    """Fetch a file that a source holds as parts, into `dst`: the free space is checked first (the file and one part), each part is downloaded with resume (<name>.part-NN, its finish mark),
+    appended to <name>.joining and removed, so the disk holds the joined file plus one part.  A stopped run goes on after the last whole part that is in the joined file.  `dst` only appears when
+    every part is in (the caller checks the whole file's size and SHA-256 against the pin)."""
+    sizes = ling32_family.part_sizes(ling32_family.FILES[name][0])
+    if len(sizes) != len(urls):
+        fail(f"{name}: the source lists {len(urls)} parts, the model has {len(sizes)}", "the source is not the published build")
+    need = ling32_parts_room_gb(name, folder)
+    free = free_gb(folder)
+    if free < need:
+        fail(f"not enough free disk space in {folder}: the model needs about {need:.0f} GB while it is put together (the whole file and one part of it), {free:.0f} GB free",
+             "free some space, or use --data-dir / --models-dir on a bigger drive")
+    joining = folder / (name + ".joining")
+    n_done = ling32_family.join_resume(joining, sizes)
+    for j in range(n_done):                            # a part that is in the joined file already is not needed again
+        for leftover in (folder / f"{name}.part-{j + 1:02d}", folder / f"{name}.part-{j + 1:02d}.done"):
+            leftover.unlink(missing_ok=True)
+    for j in range(n_done, len(urls)):
+        p = folder / f"{name}.part-{j + 1:02d}"
+        download(urls[j], p, f"{name} (part {j + 1} of {len(urls)})")
+        got = p.stat().st_size if p.is_file() else -1
+        if got != sizes[j]:
+            p.unlink(missing_ok=True)
+            p.with_name(p.name + ".done").unlink(missing_ok=True)
+            fail(f"{name}: part {j + 1} is {got:,} bytes, not {sizes[j]:,}", "run setup again (the part is downloaded again)")
+        ling32_family.append_part(joining, p)
+        p.unlink(missing_ok=True)
+        p.with_name(p.name + ".done").unlink(missing_ok=True)
+    say(f"  {name}: {len(urls)} parts joined")
+    os.replace(joining, dst)
+    mark(dst)
+
+
 def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
     """One Ling-3.2-Air file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one)."""
     dst = folder / name
@@ -10659,15 +10731,8 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
         try:
             if len(urls) == 1:
                 download(urls[0], dst, name)
-            else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, joined as they come
-                parts = []
-                for j, u in enumerate(urls, 1):
-                    p = folder / f"{name}.part-{j:02d}"
-                    download(u, p, f"{name} (part {j} of {len(urls)})")
-                    parts.append(p)
-                say(f"  joining {len(parts)} parts of {name} ...")
-                ling32_family.join_parts(parts, dst)
-                mark(dst)
+            else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
+                ling32_fetch_parts(urls, name, folder, dst)
             ling32_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
@@ -10846,7 +10911,11 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         p = folder / n
         if not ling32_have(a, p):
             part = p.with_name(p.name + ".part")
-            left += (ling32_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+            lack = (ling32_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+            srcs0 = ling32_family.sources()
+            if srcs0 and local_native is None and len(ling32_family.urls_for(n, srcs0[0])) > 1:       # a source that holds the file as parts: the file and one part at a time
+                lack = max(lack, ling32_parts_room_gb(n, folder))
+            left += lack
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if mtp_on and not own:
         pm = folder / ling32_family.MTP_FILE
@@ -12575,9 +12644,13 @@ def main() -> int:
     amd = amd_gpus()
     amd_ok = [g for g in amd if amd_problem(g) is None]
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
+    is_ling = a.family in LING32_FAMILIES
     OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
-                                           other=bool(amd_ok) or a.backend == "hip")
-    if OLD_GPUS and a.backend != "hip":
+                                           other=bool(amd_ok) or a.backend == "hip", ling=is_ling)
+    if OLD_GPUS == LING_OLD_GPUS and a.backend != "hip":
+        warn("older NVIDIA GPUs (Pascal / Volta) can run Ling-3.2-Air through its CUDA 12 package, with plain kernels (no tensor cores): slower than an RTX 20 series or newer, "
+             "and the speed depends mostly on how much of the model fits the card's memory")
+    elif OLD_GPUS and a.backend != "hip":
         warn(f"older NVIDIA GPUs (Pascal / Volta) can be used ({OLD_GPUS}): experimental, through a second engine "
              "built with CUDA 12 (docs/OLDER_GPUS.md)")
     nv_ok = any(gpu_problem(g) is None for g in found)
@@ -12682,7 +12755,7 @@ def main() -> int:
             ok("GPUs: " + " + ".join(gpu_name(x) for x in chosen) + " together (the model's layers are split across them)")
         ok(f"GPU: {gpu['name']}, " + (f"unified memory ({gpu['vram_gb']:.0f} GB usable by the GPU)" if gpu.get("uma") else f"{gpu['vram_gb']:.1f} GB VRAM")
            + f", compute capability {cc(gpu)}, driver {gpu['driver']}")
-        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu))   # one engine per model: its oldest card decides
+        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu), ling=a.family in LING32_FAMILIES)   # one engine per model: its oldest card decides
         if why:
             (warn if cuda_tk == 13 or str(a.cuda) == "12" else ok)(f"CUDA {cuda_tk}: {why}")
         min_driver = CUDA12_COMPAT_DRIVER if cuda_tk == 12 else MIN_DRIVER

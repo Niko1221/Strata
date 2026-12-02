@@ -6,6 +6,7 @@ the engine arguments from the memory-tier plan, the model row and the install pl
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -193,6 +194,133 @@ class Fetch(unittest.TestCase):
         self.assertEqual(ling32_family.urls_for(ling32_family.MODEL_FILE, {"kind": "http", "base": "https://h.example/r"}), [f"https://h.example/r/{ling32_family.MODEL_FILE}"])
         self.assertEqual(ling32_family._normalise({"kind": "http-parts", "base": "https://h.example/r"})[0]["kind"], "http-parts")
         self.assertEqual(ling32_family._normalise({"kind": "nonsense", "base": "https://h.example/r"})[0]["kind"], "http")
+
+    # ---- the model as parts (the Hugging Face repo): resume, join as they come, free space first, the pinned hash at the end
+    def parts_server(self, d: Path, blob: bytes, step: int, *, cut_last_by: int = 0):
+        served = d / "served"
+        served.mkdir()
+        n = -(-len(blob) // step)
+        for i in range(n):
+            chunk = blob[i * step:(i + 1) * step]
+            if cut_last_by and i == n - 1:
+                chunk = chunk[:-cut_last_by]
+            (served / f"{ling32_family.MODEL_FILE}.part-{chr(97 + i // 26)}{chr(97 + i % 26)}").write_bytes(chunk)
+
+        class Q(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def run_parts(self, folder: Path, srv, *, free=None, record=None):
+        src = {"kind": "http-parts", "base": f"http://127.0.0.1:{srv.server_address[1]}"}
+        orig = setup.download
+
+        def rec(url, dst, what=None):
+            if record is not None:
+                record.append((url.rsplit(".", 1)[-1], sorted(p.name for p in folder.iterdir() if re.search(r"\.part-\d\d$", p.name))))
+            return orig(url, dst, what)
+        patches = [mock.patch.dict(os.environ, {}), mock.patch.object(ling32_family, "sources", lambda env=None, cfg=None, shipped=None: ling32_family._normalise(src)), mock.patch.object(setup, "download", rec)]
+        if free is not None:
+            patches.append(mock.patch.object(setup, "free_gb", lambda p: free))
+        with contextlib.ExitStack() as st:
+            for p in patches:
+                st.enter_context(p)
+            return setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, folder, False)
+
+    def test_the_parts_are_joined_one_at_a_time_and_the_whole_file_is_checked(self):
+        blob = bytes(range(256)) * 80
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            srv = self.parts_server(Path(d), blob, 8192)
+            folder = Path(d) / "models"
+            seen = []
+            try:
+                dst = self.run_parts(folder, srv, record=seen)
+            finally:
+                srv.shutdown()
+            self.assertEqual(dst.read_bytes(), blob)
+            self.assertEqual([s[0] for s in seen], ["part-aa", "part-ab", "part-ac"])
+            self.assertTrue(all(not s[1] for s in seen), seen)                     # no part is on the disk when the next one starts: the file plus one part, never all the parts
+            self.assertEqual(sorted(p.name for p in folder.iterdir() if ".part" in p.name or p.name.endswith(".joining")), [])
+
+    def test_a_stopped_join_goes_on_after_the_last_whole_part(self):
+        blob = bytes(range(256)) * 80
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            srv = self.parts_server(Path(d), blob, 8192)
+            folder = Path(d) / "models"
+            folder.mkdir()
+            (folder / (ling32_family.MODEL_FILE + ".joining")).write_bytes(blob[:8192 + 3000])         # part 1 is in, part 2 was being appended when the stop came
+            (folder / (ling32_family.MODEL_FILE + ".part-01")).write_bytes(blob[:8192])               # the stale part 1 (the stop came before it was removed)
+            seen = []
+            try:
+                dst = self.run_parts(folder, srv, record=seen)
+            finally:
+                srv.shutdown()
+            self.assertEqual([s[0] for s in seen], ["part-ab", "part-ac"])                       # part 1 is not fetched again, part 2 starts over
+            self.assertEqual(dst.read_bytes(), blob)
+            self.assertEqual(sorted(p.name for p in folder.iterdir() if ".part" in p.name or p.name.endswith(".joining")), [])
+
+    def test_the_free_space_is_checked_before_anything_is_downloaded(self):
+        blob = bytes(range(256)) * 80
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            srv = self.parts_server(Path(d), blob, 8192)
+            folder = Path(d) / "models"
+            seen = []
+            try:
+                with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                    with self.assertRaises(SystemExit):
+                        self.run_parts(folder, srv, free=0.00001, record=seen)
+            finally:
+                srv.shutdown()
+            self.assertEqual(seen, [])                                                     # nothing was asked for
+            self.assertIn("not enough free disk space", fail.call_args[0][0])
+            self.assertIn("one part", fail.call_args[0][0])
+            need = setup.ling32_parts_room_gb(ling32_family.MODEL_FILE, folder)
+            self.assertAlmostEqual(need, (len(blob) + 8192) / 1e9, places=9)             # the whole file and the largest part
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / (ling32_family.MODEL_FILE + ".joining")).write_bytes(blob[:8192])
+            self.assertAlmostEqual(setup.ling32_parts_room_gb(ling32_family.MODEL_FILE, folder), (len(blob) - 8192 + 8192) / 1e9, places=9)    # part 1 is in: the rest plus one part
+        with mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}):
+            self.assertEqual(setup.ling32_parts_room_gb(ling32_family.MODEL_FILE, Path("nowhere")), 0.0)     # one part or less (the real 42 GiB part size here): a whole file, no extra room
+
+    def test_a_part_of_the_wrong_size_or_a_wrong_whole_file_is_refused(self):
+        blob = bytes(range(256)) * 80
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            srv = self.parts_server(Path(d), blob, 8192, cut_last_by=1)
+            folder = Path(d) / "models"
+            try:
+                with self.assertRaises(SystemExit):
+                    self.run_parts(folder, srv)
+            finally:
+                srv.shutdown()
+            self.assertFalse((folder / ling32_family.MODEL_FILE).exists())               # no short file that looks whole
+            self.assertEqual((folder / (ling32_family.MODEL_FILE + ".joining")).stat().st_size, 2 * 8192)    # the two good parts stay joined for the next run
+        bad = bytes(reversed(blob))                                                         # right sizes, wrong bytes: the pinned SHA-256 refuses and removes the file
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            srv = self.parts_server(Path(d), bad, 8192)
+            folder = Path(d) / "models"
+            try:
+                with self.assertRaises(SystemExit):
+                    self.run_parts(folder, srv)
+            finally:
+                srv.shutdown()
+            self.assertFalse((folder / ling32_family.MODEL_FILE).exists())
+
+    def test_the_hugging_face_source_is_one_word_and_the_token_goes_only_to_hugging_face(self):
+        s = ling32_family.sources(env={ling32_family.SOURCE_ENV: "parts+https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"}, shipped=Path("nowhere.json"))
+        self.assertEqual([(x["kind"], x["base"]) for x in s], [("http-parts", "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main")])
+        urls = ling32_family.urls_for(ling32_family.MODEL_FILE, s[0])
+        self.assertEqual([u.rsplit("/", 1)[-1] for u in urls], [ling32_family.MODEL_FILE + ".part-aa", ling32_family.MODEL_FILE + ".part-ab"])
+        from strata_control import transfer
+        env = {"HF_TOKEN": "hf_testtoken"}
+        self.assertEqual(transfer.hf_auth_headers(urls[0], env), {"Authorization": "Bearer hf_testtoken"})            # the private repo, token from the environment only
+        self.assertEqual(transfer.hf_auth_headers("https://b34733d1.r2.cloudflarestorage.com/strata-models/x?X-Amz-Signature=1", env), {})
+        self.assertEqual(ling32_family.sources(env={ling32_family.SOURCE_ENV: "parts+ftp://nope"}, shipped=Path("nowhere.json")), [])
 
     def test_a_wrong_hash_is_refused(self):
         blob = b"x" * 999
@@ -391,6 +519,31 @@ class Install(unittest.TestCase):
         self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
         self.assertFalse([s for s in says if "runs best on a Mac" in s])               # 128 GB: no warning
         self.assertEqual(ling32_family.METAL_MIN_RAM_GIB, 120.0)                       # the recommendation, kept as one constant
+
+    def test_pascal_and_volta_cards_run_ling_without_the_experimental_opt_in(self):
+        found = [{"index": 0, "arch": "61", "name": "GTX 1070 Ti", "vram_gb": 8.0}, {"index": 1, "arch": "70", "name": "Tesla V100", "vram_gb": 32.0}]
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_EXPERIMENTAL_SM60", None)
+            self.assertEqual(setup.old_gpus_opt_in(found, ling=True), setup.LING_OLD_GPUS)                 # no switch for Ling
+            self.assertEqual(setup.old_gpus_opt_in([{"index": 0, "arch": "86", "name": "RTX 3060", "vram_gb": 12.0}], ling=True), None)    # a new card: nothing to admit
+            self.assertIsNone(setup.old_gpus_opt_in(found + [{"index": 2, "arch": "86", "name": "RTX 3090", "vram_gb": 24.0}], ling=False))   # every other family keeps the opt-in
+            self.assertEqual(setup.old_gpus_opt_in(found[:1], other=False), "it is the only kind of NVIDIA GPU in this PC")    # the other families' rule is unchanged
+            old = setup.OLD_GPUS
+            try:
+                setup.OLD_GPUS = None
+                self.assertIsNotNone(setup.gpu_problem(found[0]))                                           # without the admission the card is refused (the other families)
+                setup.OLD_GPUS = setup.LING_OLD_GPUS
+                self.assertIsNone(setup.gpu_problem(found[0]))
+                self.assertIsNone(setup.gpu_problem(found[1]))
+            finally:
+                setup.OLD_GPUS = old
+        tk, why = setup.cuda_choice([61, 70], None, 580, ling=True)
+        self.assertEqual(tk, 12)
+        self.assertIn("plain kernels", why)
+        self.assertNotIn("experimental", why)
+        tk, why = setup.cuda_choice([61], None, 580)
+        self.assertEqual(tk, 12)
+        self.assertIn("experimental", why)                                                               # the other families' wording is unchanged
 
     def test_a_small_mac_is_warned_and_installed_anyway(self):
         for ram in (64, 96):                                                           # no hard minimum (owner, 2026-12-02): "anyone can load it, it is just best with at least 128 GB"

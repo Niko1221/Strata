@@ -533,6 +533,49 @@ class FamilyData(unittest.TestCase):
         self.assertIn("std::atexit(loading_failed_note)", src)                          # the runtime's exit(4) is followed by the plain note
         self.assertIn("g_loading = false;       // the model and the engine buffers are made", src)
 
+    def test_old_nvidia_cards_get_one_honest_line_and_no_switch(self):
+        def notes(cards, vendor="nvidia"):
+            return S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=8.0, ram_gb=64.0, vendor=vendor, cards=cards)
+        pascal = {"name": "GeForce GTX 1070 Ti", "arch": 61, "vendor": "nvidia"}
+        volta = {"name": "Tesla V100-SXM2-32GB", "arch": "sm_70", "vendor": "nvidia"}
+        for cards in ([pascal], [volta], [pascal, volta], [{"name": "Tesla P100", "arch": "6.0"}]):
+            lines = [n for n in notes(cards) if "tensor cores" in n.text]
+            self.assertEqual(len(lines), 1, cards)
+            self.assertIn("plain kernels", lines[0].text)
+            self.assertNotIn("experimental", lines[0].text.lower() + lines[0].next.lower())             # no opt-in word: it starts as it is
+            self.assertEqual(lines[0].level, "warn")                                                    # a line, never an error
+            self.assertNotRegex(lines[0].text + lines[0].next, r"\d+(\.\d+)? ?tok")                      # no speed number in the text
+        self.assertIn("GTX 1070 Ti", [n for n in notes([pascal, volta]) if "tensor cores" in n.text][0].text)
+        for cards in ([], None, [{"name": "RTX 3060", "arch": 86}], [{"name": "RTX 2080 Ti", "arch": 75}], [{"name": "Radeon", "arch": 61, "vendor": "amd"}]):
+            self.assertEqual([n for n in notes(cards) if "tensor cores" in n.text], [], cards)
+        self.assertEqual([n for n in notes([pascal], vendor="amd") if "tensor cores" in n.text], [])
+
+    def test_the_part_helpers_size_resume_and_append(self):
+        self.assertEqual(ling32_family.part_sizes(20480, 8192), [8192, 8192, 4096])
+        self.assertEqual(ling32_family.part_sizes(8192, 8192), [8192])
+        real = ling32_family.part_sizes(ling32_family.FILES[ling32_family.MODEL_FILE][0])
+        self.assertEqual((len(real), real[0], sum(real)), (2, ling32_family.PART_BYTES, ling32_family.FILES[ling32_family.MODEL_FILE][0]))     # 42 GiB and the rest, as uploaded
+        with tempfile.TemporaryDirectory() as d:
+            j = Path(d) / "m.joining"
+            sizes = [8192, 8192, 4096]
+            self.assertEqual(ling32_family.join_resume(j, sizes), 0)                          # no file
+            j.write_bytes(b"a" * (8192 + 100))
+            self.assertEqual(ling32_family.join_resume(j, sizes), 1)                          # a part was being appended: cut back to the whole part
+            self.assertEqual(j.stat().st_size, 8192)
+            j.write_bytes(b"a" * 20480)
+            self.assertEqual(ling32_family.join_resume(j, sizes), 3)                          # all parts in
+            j.write_bytes(b"a" * 20481)
+            self.assertEqual(ling32_family.join_resume(j, sizes), 0)                          # longer than the file can be: not ours, removed
+            self.assertFalse(j.exists())
+            j.write_bytes(b"a" * 50)
+            self.assertEqual(ling32_family.join_resume(j, sizes), 0)                          # not even the first part: removed
+            self.assertFalse(j.exists())
+            p = Path(d) / "p"
+            p.write_bytes(b"xyz" * 10)
+            self.assertEqual(ling32_family.append_part(j, p, chunk=7), 30)
+            self.assertEqual(ling32_family.append_part(j, p, chunk=7), 30)
+            self.assertEqual(j.read_bytes(), b"xyz" * 20)
+
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])
         got = ling32_family.sources(env={"STRATA_LING32_SOURCE": "https://example.invalid/m/"})
