@@ -104,6 +104,9 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_strixhalo_megakernel.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_df2.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/hip_uma_guard.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../ink_elastic_sec4.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/core/vmm.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp"
   COMMENT "Compiling strata-inkling multi-gen HIP backend (${STRATA_HIP_ARCHS})"
   VERBATIM
 )
