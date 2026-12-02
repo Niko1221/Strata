@@ -391,6 +391,8 @@ __device__ __forceinline__ void volta_group_step(const __half* Wrow0, const __ha
     __syncwarp();
 }
 #endif
+#else
+inline size_t volta_extra_smem() { return 0; }   // AMD: no sm_70 accumulator tile (the helper is called by the host-side shared-memory sizing of the tensor-core MoE kernels)
 #endif
 
 // 8 weights (two words of 4 bytes, see load_w8) -> 8 exact integers as fp16
