@@ -20,6 +20,7 @@ const node = (tag, cls, text) => {
 };
 
 // ------------------------------------------------------------------ state
+const memoryChatSelected = () => typeof memoryMode !== "undefined" && memoryMode;
 let listOn = false;                  // the saved-chats list is on
 let chats = [], chat = null, chatId = "";
 let sidebarQuery = "", sidebarOpen = true;
@@ -36,10 +37,13 @@ const chatStore = StrataChatStore.createChatStore({
 
 // the open chat's messages are the page's `messages`; with the list on they are also the chat's, the same array
 function setMessages(next) {
-  messages = next;
+  if (memoryChatSelected()) return;                 // an ordinary IndexedDB load may finish after entering memory chat
+  messages = typeof transcripts !== "undefined" && transcripts.replaceActive ? transcripts.replaceActive(next) : next;
   if (chat) chat.messages = next;
 }
 function saveChat() {
+  if (typeof transcripts !== "undefined" && transcripts.active() !== messages) transcripts.replaceActive(messages);
+  if (memoryChatSelected()) return;                 // the selected profile transcript stays in memory, never the ordinary chat store
   if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
   chat.time = Date.now();
   chatStore.put(H.cleanChat(chat));
@@ -68,6 +72,7 @@ async function openChats(fromScreen) {
   setMessages(chat.messages);
 }
 async function setChatList(on, fromScreen) {
+  if (memoryChatSelected()) return;
   listOn = on;
   $("sidebar").hidden = !on;
   $("new-btn").hidden = on;                              // the list has its own New chat
@@ -117,6 +122,7 @@ function renderSidebar() {
 }
 
 function showChat(c) {
+  if (memoryChatSelected()) return;
   clearUndo();
   chat = c; chatId = c.id; messages = c.messages;
   store.set("chatId", chatId);
@@ -132,6 +138,7 @@ function openChat(id) {
   showChat(c);
 }
 function startChat() {
+  if (memoryChatSelected()) return;
   if (busy) { stillWriting(); return; }
   if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
   releasePending();
@@ -145,9 +152,11 @@ function startChat() {
 }
 // bring a saved chat back: a file the composer's save wrote (or any .md in that shape) becomes a chat in the list
 function importChats(files) {
+  if (memoryChatSelected()) return;
   for (const file of files || []) {
     if (busy) { stillWriting(); return; }
     file.text().then((text) => {
+      if (memoryChatSelected()) return;
       const c = H.parseChatMarkdown(text);
       if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); return; }
       c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
@@ -158,6 +167,7 @@ function importChats(files) {
   }
 }
 function deleteChat(c) {
+  if (memoryChatSelected()) return;
   if (busy && c.id === chatId) { stillWriting(); return; }
   const i = chats.indexOf(c), wasOpen = c.id === chatId;
   if (i < 0) return;                                // the list only ever passes a chat it holds
@@ -211,7 +221,7 @@ function setSidebar(open, save) {
 // a chat that was branched from another says so, and links back while the original is still in the list
 function renderParent() {
   const bar = $("chat-parent");
-  const p = listOn && chat ? chat.parent : null;
+  const p = !memoryChatSelected() && listOn && chat ? chat.parent : null;
   bar.hidden = !p;
   if (!p) return;
   const alive = chats.some((c) => c.id === p.id);
@@ -271,6 +281,7 @@ function undoHistory() {
 const hiddenText = (n) => tr("hist.hidden", {one: "{n} message hidden", other: "{n} messages hidden"}, {n});
 
 function msgActions(m, i) {
+  if (memoryChatSelected()) return null;
   if (!settings.chatEdit) return null;
   if (busy && busy.msg === m) return null;              // the answer being written has no buttons until it is done
   const row = node("div", "history-actions");
@@ -290,6 +301,7 @@ function msgActions(m, i) {
 }
 // true when a history change may start now (and says why not when it may not)
 function historyReady() {
+  if (memoryChatSelected()) return false;
   if (!settings.chatEdit) return false;
   if (busy) { stillWriting(); return false; }
   if (panel) { toast("warn", tr("hist.finishFirst", "Finish what is open first"), tr("hist.finishFirstText", "Save it or press Cancel.")); return false; }

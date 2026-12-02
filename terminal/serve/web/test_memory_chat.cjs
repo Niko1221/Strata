@@ -106,11 +106,13 @@ test('Chat page keeps a streaming turn on its original key and resets consent', 
   await evaluate('localStorage.setItem("strata.apikey", JSON.stringify("ordinary-key")); localStorage.setItem("strata.chat", JSON.stringify([{role:"user",text:"ordinary private history",time:1}])); location.reload()');
   await until(() => evaluate('document.querySelector("#chat .st-msg")?.textContent.includes("ordinary private history")'));
   assert.equal(await evaluate('document.querySelector("#memory-read").checked || document.querySelector("#memory-store").checked'), false);
-  await evaluate('window.pendingFileReads=[]; window.FileReader=class {readAsText(){window.pendingFileReads.push(this)} readAsDataURL(){window.pendingFileReads.push(this)}}; addFiles([{name:"synthetic.txt",type:"text/plain",size:4}])');
-  assert.equal(await evaluate('window.pendingFileReads.length'), 1);
+  await evaluate('window.pendingFileReads=[]; window.FileReader=class {readAsText(){window.pendingFileReads.push(this)} readAsDataURL(){window.pendingFileReads.push(this)}}; health.images=true; addFiles([{name:"synthetic.txt",type:"text/plain",size:4},{name:"synthetic.png",type:"image/png",size:4}])');
+  assert.equal(await evaluate('window.pendingFileReads.length'), 2);
   await evaluate('document.querySelector("#input").value="ordinary unsent draft"');
   await evaluate('document.querySelector("#memory-read").click()');
   await evaluate('window.pendingFileReads[0].result="stale ordinary attachment"; window.pendingFileReads[0].onload()');
+  await evaluate('window.pendingFileReads[1].result="data:image/png;base64,c3ludGhldGlj"; window.pendingFileReads[1].onload(); addFiles([{name:"memory-drop.txt",type:"text/plain",size:4}])');
+  assert.equal(await evaluate('window.pendingFileReads.length'), 2, 'memory mode never starts file reads');
   assert.equal(await evaluate('document.querySelector("#attachments").children.length'), 0, 'late FileReader callback cannot cross into memory chat');
   assert.equal(await evaluate('document.querySelector("#attach-btn").disabled'), true);
   assert.equal(await evaluate('document.querySelectorAll("#chat .st-msg").length'), 0);
@@ -132,6 +134,7 @@ test('Chat page keeps a streaming turn on its original key and resets consent', 
   await until(() => evaluate('!document.querySelector("#api-key").disabled'));
   assert.equal(await evaluate('document.querySelector("#memory-read").checked || document.querySelector("#memory-store").checked'), false);
   assert.equal(await evaluate('JSON.parse(localStorage.getItem("strata.apikey"))'), 'ordinary-key');
+  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("strata.chat")).map(m=>m.text)'), ['ordinary private history'], 'memory transcript is never saved as ordinary history');
   await evaluate('document.querySelector("#input").value="without fresh consent"; document.querySelector("#composer").requestSubmit()');
   await pause(100);
   assert.equal(requests.length, 1);
@@ -164,4 +167,23 @@ test('Chat page keeps a streaming turn on its original key and resets consent', 
   assert.equal(await evaluate('document.querySelectorAll("#chat .st-msg").length'), 0);
   await evaluate('document.querySelector("#memory-exit").click()');
   assert.equal(await evaluate('document.querySelectorAll("#chat .st-msg").length'), 0);
+
+  await evaluate('settings.chatList=true; setChatList(true,true)');
+  await evaluate('document.querySelector("#input").value="ordinary listed history"; document.querySelector("#composer").requestSubmit()');
+  await until(() => requests.length === 5);
+  await until(() => evaluate('!document.querySelector("#send-btn").disabled'));
+  await evaluate('document.querySelector("#memory-read").click(); document.querySelector("#api-key").value="profile-c"; document.querySelector("#api-key").dispatchEvent(new Event("input")); document.querySelector("#memory-read").click(); document.querySelector("#input").value="listed memory turn"; document.querySelector("#composer").requestSubmit()');
+  await until(() => requests.length === 6);
+  await until(() => evaluate('!document.querySelector("#send-btn").disabled'));
+  assert.equal(await evaluate('document.querySelector("#sidebar").hidden && !document.querySelector("#new-btn").hidden'), true);
+  assert.equal(await evaluate('(async()=>JSON.stringify(await chatStore.all()).includes("listed memory turn"))()'), false, 'memory transcript is never written to IndexedDB');
+  await evaluate('setMessages([{role:"user",text:"late ordinary list load",time:1}])');
+  assert.equal(await evaluate('document.querySelector("#chat").textContent.includes("listed memory turn")'), true, 'late ordinary history load cannot replace memory transcript');
+  await evaluate('document.querySelector("#memory-exit").click()');
+  assert.equal(await evaluate('document.querySelector("#chat").textContent.includes("ordinary listed history")'), true);
+  await evaluate('settings.chatList=false; setChatList(false,true)');
+  await evaluate('location.reload()');
+  await until(() => evaluate('document.querySelector("#chat .st-msg")?.textContent.includes("ordinary listed history")'));
+  assert.equal(await evaluate('document.querySelector("#chat").textContent.includes("listed memory turn")'), false);
+  assert.equal(await evaluate('document.querySelector("#api-key").value'), 'ordinary-key');
 });

@@ -13,7 +13,8 @@ test('the Linux shell hooks the drag signals of the page and keeps Windows and m
   assert.match(rust, /view\.connect_drag_data_received\(/); assert.match(rust, /file_uri_to_path\(u\.as_str\(\)\)/);
   assert.match(rust, /ctx\.drag_status\(gtk::gdk::DragAction::COPY, time\)/);
   assert.match(rust, /pointer_buttons_up\(widget\)/);
-  assert.match(rust, /hand_over_drop\(target\.clone\(\), port, token\.clone\(\), list\)/);
+  assert.match(rust, /hand_over_drop\(target\.clone\(\), port, token\.clone\(\), list, Some\(\(f64::from\(x\), f64::from\(y\)\)\)\)/);
+  assert.match(rust, /hand_over_drop\(target\.clone\(\), port, token\.clone\(\), list, position\.get\(\)\)/);
   assert.match(rust, /fn file_uri_to_path\(uri: &str\) -> Option<String>/);
   assert.match(rust, /#\[cfg\(windows\)\]\s+let builder = builder\.disable_drag_drop_handler\(\);/);
   const toml = await read('../../desktop/src-tauri/Cargo.toml');

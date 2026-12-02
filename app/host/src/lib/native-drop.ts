@@ -2,14 +2,23 @@
  * Files dropped on the app window on Linux and macOS. The page gets the drag events there but not the files (WebKit hides them), so the app
  * shell reads the drop, hands the paths to the host, and tells the page with these two events (app/desktop/src-tauri/src/main.rs):
  *   strata:native-drag  detail 'enter' | 'leave'      the drop box shows or goes away
- *   strata:native-drop  detail [{ id, name, type }]    the host holds each file once under its id
+ *   strata:native-drop  detail [{ id, name, type }] with optional position: { x, y } (CSS pixels)
+ *   Keeping an array also works with older Hosts. The host holds each file once under its id.
  */
 export const NATIVE_DRAG_EVENT = 'strata:native-drag';
 export const NATIVE_DROP_EVENT = 'strata:native-drop';
 export interface DroppedRef { id: string; name: string; type: string }
 
+/** Position is optional for compatibility with older app shells. */
+export function nativeDropPosition(detail: unknown): { x: number; y: number } | null {
+  const position = (detail as { position?: { x?: unknown; y?: unknown } } | null)?.position;
+  return typeof position?.x === 'number' && Number.isFinite(position.x) && typeof position.y === 'number' && Number.isFinite(position.y)
+    ? { x: position.x, y: position.y } : null;
+}
+
 /** The files the shell announced; anything that is not a well-formed entry is left out. */
 export function readDroppedRefs(detail: unknown): DroppedRef[] {
+  if (!Array.isArray(detail)) detail = (detail as { files?: unknown } | null)?.files;
   if (!Array.isArray(detail)) return [];
   return detail.flatMap(x => {
     const r = x as Record<string, unknown>;

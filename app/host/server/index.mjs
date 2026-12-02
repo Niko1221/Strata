@@ -31,6 +31,7 @@ import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createMemoryDocumentStore, MAX_DOCUMENT_BYTES, MemoryDocumentError } from './memory-documents.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
@@ -88,6 +89,7 @@ import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, 
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
+import { withLocalChatDocuments } from './local-chat-documents.mjs';
 import { handleMemoryRoute, getSoulDirective, getRecallContext } from './memory.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -96,6 +98,8 @@ import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createLlamaMemory, sameMemoryOrigin } from './llama-memory.mjs';
+import { createNativeHakuaChat } from './native-hakua-chat.mjs';
+import { createAgentMemoryBridge } from './agent-memory-bridge.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -163,7 +167,10 @@ const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () =
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */
 const CONTROL = findControl();
 const control = createControl({ control: CONTROL, log: line => console.log(line) });
-const llamaMemory=createLlamaMemory({directory:store.DATA_DIR,control:CONTROL,enable:()=>supervisor.enableMemory(),target:()=>supervisor.memoryTarget(),onBeforeStop:supervisor.onBeforeStop});
+const agentMemoryBridge=createAgentMemoryBridge({enabled:()=>cognitiveMemoryEnabled(),workspaces:()=>workspaces,
+  recall:options=>existsSync(cognitiveMemoryStore.dbPath)?cognitiveMemoryStore.recall(options):[]});
+const llamaMemory=createLlamaMemory({directory:store.DATA_DIR,control:CONTROL,enable:()=>supervisor.enableMemory(),target:()=>supervisor.memoryTarget(),onBeforeStop:supervisor.onBeforeStop,agentMemoryBridge});
+const nativeHakuaChat=createNativeHakuaChat({target:instanceId=>native.hakuaMemoryTarget(instanceId),agentMemoryBridge});
 /* Which window shows the page (the app window or, when that cannot run, a browser tab) and what only the app window can do: app-ui.mjs. */
 const appUi = createAppUi({ shutdown: () => shutdown() });
 /* The app's version has one source: the desktop shell passes it (STRATA_APP_VERSION, from app/desktop/src-tauri/Cargo.toml). Outside the app it is read from the same file in a checkout, else 'dev'. */
@@ -207,7 +214,8 @@ const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdat
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
 // What the person chose in Settings -> Tools (tool groups, web search service and key, the browser, their own tools).
-const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert),
+const applyChatDocuments = (base, messages, options) => withLocalChatDocuments(store.DATA_DIR, base, messages, { defaultPersona: SYSTEM_PROMPT, ...options });
+const llmProxy = createLlmProxy({ applyChatDocuments, targetOf: key => agent.llmTarget(key), samplingNow: () => samplingFromExpert(store.get().expert),
   policyOf: base => native.readyInstances().find(i => base === `http://127.0.0.1:${i.port}/v1`)?.servingPolicy });
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }, { durable: true }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }) });
 const rustxng = createRustxngRuntime();
@@ -277,6 +285,7 @@ const activeVisualTurns = new Map();
 let latestVisualChatId = null;
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const memoryDocuments = createMemoryDocumentStore({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
 function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
@@ -961,13 +970,13 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
-async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0, webReferences=null, plainOnly=false }) {
+async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0, webReferences=null, plainOnly=false, chatDocuments=null }) {
   skillLearning?.interrupt();
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId, webReferences });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,servingPolicy:instance.servingPolicy,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,referenceHistory(history,webReferences),workspaceId),images,extra:{...(sessionId?{strata_cache_session:createHash('sha256').update(String(sessionId)).digest('hex')}:{}),strata_mcp:!webReferences&&useTools===true,...(thinkingBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:getEffectiveSystemPrompt([]),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,servingPolicy:instance.servingPolicy,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,referenceHistory(history,webReferences),workspaceId),images,extra:{...(sessionId?{strata_cache_session:createHash('sha256').update(String(sessionId)).digest('hex')}:{}),strata_mcp:!webReferences&&useTools===true,...(thinkingBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:getEffectiveSystemPrompt([]),chatDocuments,signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -1013,6 +1022,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
           history: historyWithSkills(skillState, referenceHistory(history, webReferences), workspaceId),
           disableTools: plainOnly || !!webReferences,
           systemPrompt,
+          chatDocuments,
           modelLabel: v.label,
           candidates: readableCandidates(),
           onFrame: (frame) => {
@@ -1400,6 +1410,10 @@ async function api(req, res, path, method, url) {
     if(!native.state().capabilities.hakuaChatbot)return error(res,404,'Hakua memory chat is off.');
     return await llamaMemory.chat(req,res);
   }
+  if(path==='/api/hakua/native-chat'&&method==='POST'){
+    if(!localReferenceControl(req))return error(res,403,'Open native memory chat in the local Strata app.');
+    return await nativeHakuaChat.chat(req,res);
+  }
   if(path==='/api/hakua/access'&&method==='POST'){
     res.removeHeader('access-control-allow-origin');
     if(!sameMemoryOrigin(req))return error(res,403,'Open memory chat in the local Strata app.');
@@ -1483,6 +1497,28 @@ async function api(req, res, path, method, url) {
       return json(res, 200, out);
     } catch (e) {
       return error(res, 400, e.message ?? 'Memory tool failed.');
+    }
+  }
+  if (path.startsWith('/api/memory/documents/')) {
+    res.removeHeader('access-control-allow-origin');
+    res.setHeader('x-content-type-options', 'nosniff');
+    if (!localReferenceControl(req)) return error(res, 403, 'Open memory documents in the local Strata app.');
+    try {
+      let name;
+      try { name = decodeURIComponent(path.slice('/api/memory/documents/'.length)); }
+      catch { return error(res, 400, 'That document name is invalid.', { code: 'unknown-document' }); }
+      if (method === 'GET') return json(res, 200, memoryDocuments.get(name));
+      if (method === 'PUT' || method === 'DELETE') {
+        const body = await readBody(req, MAX_DOCUMENT_BYTES * 6 + 1024);
+        return json(res, 200, method === 'PUT' ? memoryDocuments.put(name, body) : memoryDocuments.remove(name, body));
+      }
+      res.setHeader('allow', 'GET, PUT, DELETE');
+      return error(res, 405, 'Use GET, PUT or DELETE for a memory document.');
+    } catch (e) {
+      if (e instanceof MemoryDocumentError) return error(res, e.status, e.message, { code: e.code });
+      if (e instanceof InvalidJsonError) return error(res, 400, 'Body must be JSON.');
+      if (e.message === 'Request body too large') return error(res, 413, 'The document request is too large.');
+      return error(res, 500, 'The local document could not be read or saved.');
     }
   }
   const resolveKnownWorkspace = (wsId, wsPath) => {
@@ -1589,7 +1625,11 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/hakua-chat'&&method==='POST'){
     if(!native.state().capabilities.hakuaChatbot)return error(res,404,'Hakua memory chat is off.');
     const body=await readBody(req);
-    return json(res,200,native.openHakuaChat({instanceId:body?.instanceId}));
+    if(body?.mode==='app'&&!localReferenceControl(req))return error(res,403,'Open native memory chat in the local Strata app.');
+    try{
+      const opened=native.openHakuaChat({instanceId:body?.instanceId,mode:body?.mode});
+      return json(res,200,opened.transport==='native'?nativeHakuaChat.access(opened.instanceId):opened);
+    }catch(e){return error(res,body?.mode==='app'?409:400,'Load a ready model and reopen its memory chat.');}
   }
   if(path==='/api/native/local/preview'&&method==='POST'){
    /* Control previews a folder or a typed model file without copying or changing it. */
@@ -3095,6 +3135,7 @@ async function api(req, res, path, method, url) {
       message,
       history: Array.isArray(body.history) ? body.history : [],
       onFrame: plain,
+      chatDocuments: localReferenceControl(req) && !body.remoteModel ? applyChatDocuments : null,
       signal: controller.signal,
       req,
       client: 'Strata chat',
@@ -3374,6 +3415,7 @@ let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
   llamaMemory.close();
+  nativeHakuaChat.close();
   skillLearning.close();
   clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();

@@ -1124,10 +1124,12 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
                 match drag {
                     tauri::DragDropEvent::Enter { .. } => { let _ = target.eval(&drag_script("enter")); }
                     tauri::DragDropEvent::Leave => { let _ = target.eval(&drag_script("leave")); }
-                    tauri::DragDropEvent::Drop { paths, .. } => {
+                    tauri::DragDropEvent::Drop { paths, position, .. } => {
                         let _ = target.eval(&drag_script("leave"));
                         let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                        hand_over_drop(target.clone(), port, token.clone(), paths);
+                        let point = target.scale_factor().ok().filter(|scale| scale.is_finite() && *scale > 0.0)
+                            .map(|scale| { let p = position.to_logical::<f64>(scale); (p.x, p.y) });
+                        hand_over_drop(target.clone(), port, token.clone(), paths, point);
                     }
                     _ => {}
                 }
@@ -1245,6 +1247,7 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
         let paths: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let hovering = Rc::new(Cell::new(false));
         let generation = Rc::new(Cell::new(0u32));
+        let position = Rc::new(Cell::new(None::<(f64, f64)>));
         {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             view.connect_drag_data_received(move |_, _, _, _, data, _, _| {
@@ -1258,8 +1261,9 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
         {
             // WebKit only accepts a drag when the page says so, and the page is not given the files: once the addresses of a file drag are known,
             // the shell accepts it (as a copy) itself, so GTK goes on to deliver the drop.
-            let paths = paths.clone();
-            view.connect_drag_motion(move |_, ctx, _, _, time| {
+            let (paths, position) = (paths.clone(), position.clone());
+            view.connect_drag_motion(move |_, ctx, x, y, time| {
+                position.set(Some((f64::from(x), f64::from(y))));
                 if paths.borrow().is_empty() { return false; }
                 ctx.drag_status(gtk::gdk::DragAction::COPY, time);
                 true
@@ -1268,14 +1272,14 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
         {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             let token = token.clone();
-            view.connect_drag_drop(move |_, ctx, _, _, time| {
+            view.connect_drag_drop(move |_, ctx, x, y, time| {
                 generation.set(generation.get() + 1);
                 let list = std::mem::take(&mut *paths.borrow_mut());
                 if list.is_empty() { return false; }   // not a file: the page deals with it
                 hovering.set(false);
                 ctx.drop_finish(true, time);
                 let _ = target.eval(&drag_script("leave"));
-                hand_over_drop(target.clone(), port, token.clone(), list);
+                hand_over_drop(target.clone(), port, token.clone(), list, Some((f64::from(x), f64::from(y))));
                 true
             });
         }
@@ -1289,7 +1293,7 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
                     let list = std::mem::take(&mut *paths.borrow_mut());
                     hovering.set(false);
                     let _ = target.eval(&drag_script("leave"));
-                    hand_over_drop(target.clone(), port, token.clone(), list);
+                    hand_over_drop(target.clone(), port, token.clone(), list, position.get());
                 }
             });
         }
@@ -1323,7 +1327,7 @@ fn drag_script(state: &str) -> String {
     format!("window.dispatchEvent(new CustomEvent('strata:native-drag', {{ detail: '{state}' }}));")
 }
 
-/// The script that tells the page which dropped files the host holds for it (`files_json` is the host's own JSON array of { id, name, type, size }).
+/// Announces the host's dropped files, with optional logical viewport coordinates for routing to the visible drop target.
 #[cfg_attr(windows, allow(dead_code))]
 fn drop_script(files_json: &str) -> String {
     format!("window.dispatchEvent(new CustomEvent('strata:native-drop', {{ detail: {files_json} }}));")
@@ -1332,7 +1336,7 @@ fn drop_script(files_json: &str) -> String {
 /// The files of one drop, by path, to the host (which reads them and keeps each for the page to fetch once); then the page is told.
 /// Off the window's own thread, so the window never waits for a big picture to be read.
 #[cfg(not(windows))]
-fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths: Vec<String>) {
+fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths: Vec<String>, position: Option<(f64, f64)>) {
     std::thread::spawn(move || {
         let body = serde_json::json!({ "paths": paths }).to_string();
         let answer = http_request_body(
@@ -1346,7 +1350,12 @@ fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths:
             Ok((status, _)) => { eprintln!("[strata] the host did not take the dropped files: {status}"); None }
             Err(e) => { eprintln!("[strata] the dropped files could not be handed to the host: {e}"); None }
         };
-        let json = files.map(|f| f.to_string()).unwrap_or_else(|| "[]".to_string());
+        let files = files.unwrap_or_else(|| serde_json::json!([]));
+        // Keep detail an array for already installed Hosts; newer Hosts also read its position property.
+        let json = match position {
+            Some((x, y)) => format!("Object.assign({}, {{ position: {} }})", files, serde_json::json!({ "x": x, "y": y })),
+            None => files.to_string(),
+        };
         let _ = window.eval(&drop_script(&json));
     });
 }

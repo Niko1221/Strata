@@ -16,10 +16,11 @@ export function sameMemoryOrigin(req) {
     return !req.headers.origin || new URL(req.headers.origin).origin===host.origin;
   } catch{return false;}
 }
-export function createLlamaMemory({directory,control,enable,target,onBeforeStop,spawnWorker=spawn,env=process.env,timeoutMs=600000}) {
+export function createLlamaMemory({directory,control,enable,target,onBeforeStop,spawnWorker=spawn,env=process.env,timeoutMs=600000,agentMemoryBridge=null}) {
   let identity=null,opening=null;
   const active=new Set();
-  const cancelAll=()=>{for(const worker of active)worker.kill();};
+  const preparations=new Set();
+  const cancelAll=()=>{for(const abort of preparations)abort.abort();for(const worker of active)worker.kill();};
   const detach=onBeforeStop?.(cancelAll);
   const ready=()=>{
     if(!control?.python||!existsSync(join(control.dir,'serve','llama_memory.py')))
@@ -32,7 +33,8 @@ export function createLlamaMemory({directory,control,enable,target,onBeforeStop,
       const localIdentity=desktopMemoryIdentity({directory,env});
       const runtime=await enable();
       identity=localIdentity;
-      return {...identity,localMemory:true,runtimeId:String(runtime.pid)};
+      return {...identity,localMemory:true,runtimeId:String(runtime.pid),
+        ...(agentMemoryBridge?{memorySessionId:agentMemoryBridge.openSession(runtime.pid)}:{})};
     })().finally(()=>{opening=null;});
     return opening;
   }
@@ -50,9 +52,30 @@ export function createLlamaMemory({directory,control,enable,target,onBeforeStop,
     let runtime;
     try { runtime=target(); }
     catch { return error(res,409,'The loaded model stopped. Load it and reopen memory chat.'); }
-    if(String(runtime.pid)!==body.runtimeId)return error(res,409,'The loaded model changed. Close and reopen memory chat.');
-    if(active.size)return error(res,409,'Wait for this memory turn to finish or stop it.');
-    const {runtimeId,...request}=body;
+    const runtimeIdentity=String(runtime.pid);
+    if(runtimeIdentity!==body.runtimeId)return error(res,409,'The loaded model changed. Close and reopen memory chat.');
+    if(active.size||preparations.size)return error(res,409,'Wait for this memory turn to finish or stop it.');
+    const {runtimeId,agent_memory,...request}=body;
+    let agentMemoryResult=null;
+    if(agent_memory!==undefined){
+      if(!agentMemoryBridge)return error(res,400,'Agent memory lookup is unavailable in this installation.');
+      const abort=new AbortController(),closed=()=>abort.abort();
+      preparations.add(abort);
+      res.once('close',closed);
+      try{
+        agentMemoryResult=await agentMemoryBridge.recallForTurn({consent:agent_memory,runtimeId:runtimeIdentity,
+          messages:request.messages,signal:abort.signal});
+        if(agentMemoryResult.context)request.messages=[{role:'system',content:agentMemoryResult.context},...request.messages];
+      }catch(e){
+        if(e?.status===400||e?.status===409)return error(res,e.status,e.message);
+        agentMemoryResult={status:'unavailable',count:0};
+      }
+      finally{res.off('close',closed);preparations.delete(abort);}
+      if(res.destroyed)return;
+      if(abort.signal.aborted)return error(res,409,'The memory turn stopped before generation.');
+      try{if(String(target().pid)!==runtimeIdentity)throw new Error();}
+      catch{return error(res,409,'The loaded model changed. Close and reopen memory chat.');}
+    }
     const childEnv=controlEnvironment(control,{env});
     for(const name of Object.keys(childEnv))if(/(?:API_KEY|TOKEN|SECRET|PASSWORD|ATTEST_KEY)$/.test(name))delete childEnv[name];
     childEnv[DESKTOP_MEMORY_KEY_ENV]=identity.profileKey;
@@ -86,6 +109,10 @@ export function createLlamaMemory({directory,control,enable,target,onBeforeStop,
       let value;try{value=JSON.parse(line);}catch{return fail('The local memory worker returned an invalid response.');}
       if(value.error)return fail(value.error,value.status===400?400:502);
       if(!res.headersSent)res.writeHead(200,{'content-type':'application/x-ndjson; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
+      if(agentMemoryResult){
+        res.write(JSON.stringify({type:'agent-memory',status:agentMemoryResult.status,count:agentMemoryResult.count})+'\n');
+        agentMemoryResult=null;
+      }
       if(!res.write(JSON.stringify(value)+'\n')){worker.stdout.pause();res.once('drain',()=>worker.stdout.resume());}
       if(value.done===true){finish();worker.kill();}
     });

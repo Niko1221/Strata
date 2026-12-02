@@ -6,6 +6,7 @@ import { Brand } from '../components/Brand';
 import { SettingsModels } from '../components/SettingsModels';
 import { SettingsTools } from '../components/SettingsTools';
 import { SettingsStorage } from '../components/SettingsStorage';
+import { MemoryDocuments } from '../components/MemoryDocuments';
 import { PrivacyNotes } from '../components/PrivacyNotes';
 import { AboutVersions, SettingsUpdates } from '../components/SettingsUpdates';
 import { NativeOperations } from '../components/NativeOperations';
@@ -23,7 +24,7 @@ import { LANGUAGES } from '../lib/i18n';
 import { setLanguage, setWhileBusy } from '../lib/store';
 import { UserRulesSetting } from '../components/UserRules';
 import { CONTENT_FONT_RANGE, setContentFontSize, setDensity, setReplyWidth, setFocus, setMotion, setShortcuts, setTheme, setTransparency, setUiScale, UI_SCALES, useStore, setSettingsSection } from '../lib/store';
-const PANELS = [{ name: 'Appearance', icon: 'sun', sections: ['General', 'Reading & focus'] }, { name: 'Models', icon: 'models', sections: [] }, { name: 'Context and memory', icon: 'memory', sections: ['Chat context', 'System RAM'] }, { name: 'Tools', icon: 'tool', sections: [] }, { name: 'Storage', icon: 'disk', sections: ['Storage'] }, { name: 'About', icon: 'info', sections: ['About', 'Update', 'Privacy'] }] as const;
+const PANELS = [{ name: 'Appearance', icon: 'sun', sections: ['General', 'Reading & focus'] }, { name: 'Models', icon: 'models', sections: [] }, { name: 'Context and memory', icon: 'memory', sections: ['Memory documents', 'Chat context', 'System RAM'] }, { name: 'Tools', icon: 'tool', sections: [] }, { name: 'Storage', icon: 'disk', sections: ['Storage'] }, { name: 'About', icon: 'info', sections: ['About', 'Update', 'Privacy'] }] as const;
 const panelId = (name: typeof PANELS[number]['name']) => name.replaceAll(' ', '-');
 export function SettingsScreen() {
     const prefs = useStore(s => s);
@@ -77,7 +78,7 @@ export function SettingsScreen() {
     }
     const needle = search.trim().toLowerCase();
     const matchedFields = needle ? fields.filter(f => `${f.label} ${tr(f.label)} ${f.hint} ${tr(f.hint)} ${f.aliases ?? ''} ${f.section} ${tr(f.section)}`.toLowerCase().includes(needle)) : [];
-    const matchedPanels = needle ? PANELS.filter(p => `${p.name} ${tr(p.name)}`.toLowerCase().includes(needle)) : [];
+    const matchedPanels = needle ? PANELS.filter(p => `${p.name} ${tr(p.name)} ${p.sections.map(s => `${s} ${tr(s)}`).join(' ')} ${p.name === 'Context and memory' ? 'SOUL.md MEMORY.md' : ''}`.toLowerCase().includes(needle)) : [];
     return <div className="settings-layout">
     <nav className="settingsindex" role="tablist" aria-label={tr("Settings sections")} onKeyDown={e => {
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
@@ -103,9 +104,11 @@ export function SettingsScreen() {
         {tr(matchedPanels.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Sections")}</h2><div className="st-card settings-search-sections">{tr(matchedPanels.map(p => <Btn key={p.name} size="sm" variant="secondary" icon={p.icon as IconName} onClick={() => { setSearch(''); activate(p.name); }}>{tr(p.name)}</Btn>))}</div></section> : null)}
         {tr(matchedFields.length ? <section className="settings-section"><h2 className="h4" style={{ marginBottom: 10 }}>{tr("Matching settings")}</h2><div className="st-card st-card--flush">{tr(matchedFields.map(f => <Field key={`${f.section}:${f.label}`} label={tr(f.label)} hint={tr(f.hint)}>{tr(f.control)}</Field>))}</div></section> : null)}
         {tr(!matchedFields.length && !matchedPanels.length ? <p className="small muted settings-search-empty">{tr("No settings match your search.")}</p> : null)}
-      </div> : PANELS.map(panel => <div key={panel.name} role="tabpanel" tabIndex={0} id={`settings-panel-${panelId(panel.name)}`} aria-labelledby={`settings-tab-${panelId(panel.name)}`} hidden={active !== panel.name}>
+      </div> : null)}
+      {PANELS.map(panel => <div key={panel.name} role="tabpanel" tabIndex={0} id={`settings-panel-${panelId(panel.name)}`} aria-labelledby={`settings-tab-${panelId(panel.name)}`} hidden={!!needle || active !== panel.name}>
+        {panel.name === 'Context and memory' ? <div className="settings-body"><MemoryDocuments active={!needle && active === panel.name} /></div> : null}
         {tr(panel.name === 'Models' ? <SettingsModels /> : panel.name === 'Tools' ? (active === panel.name ? <SettingsTools /> : null) : active === panel.name ? <div className="stack stack--lg settings-body">
-          {tr(panel.sections.map(section => <section className="settings-section" key={section}>
+          {tr(panel.sections.filter(section => section !== 'Memory documents').map(section => <section className="settings-section" key={section}>
             <h2 className="h3" style={{ marginBottom: 14 }}>{tr(section)}</h2>
             {tr(section === 'Privacy' ? <PrivacyNotes /> : <div className="st-card st-card--flush">
               {tr(section === 'About' ? <div className="settings-about-brand"><Brand variant="lockup" height={28}/><AboutVersions/></div> : null)}
@@ -117,7 +120,7 @@ export function SettingsScreen() {
             {tr(fields.some(f => f.section === section && f.advanced) ? <details className="disclosure" style={{ marginTop: 12 }}><summary>{tr("Advanced")}</summary><div className="st-card st-card--flush">{tr(fields.filter(f => f.section === section && f.advanced).map(f => <Field key={f.label} label={tr(f.label)} hint={tr(f.hint)}>{tr(f.control)}</Field>))}</div></details> : null)}
           </section>))}
         </div> : null)}
-      </div>))}
+      </div>)}
       </div>
     </div>
   </div>;

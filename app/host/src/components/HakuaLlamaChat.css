@@ -6,3 +6,6 @@
 .hakua-memory-consent label{display:flex;align-items:flex-start;gap:var(--st-s-2)}
 .hakua-memory-consent input{accent-color:var(--st-accent);margin-top:var(--st-s-1)}
 .hakua-memory-dialog textarea{resize:vertical;min-height:calc(var(--st-s-16)*2)}
+.hakua-agent-memory{margin-top:var(--st-s-4);padding:var(--st-s-3);border:1px solid var(--st-line);border-radius:var(--st-r-sm)}
+.hakua-agent-memory>label{display:flex;gap:var(--st-s-2);margin-top:var(--st-s-2)}
+.hakua-agent-memory>.input-field{flex-direction:column}

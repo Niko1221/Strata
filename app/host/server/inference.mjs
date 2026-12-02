@@ -207,7 +207,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* -------------------------------------------------------------- the stream --- */
 
-export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], disableTools=false }) {
+export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], disableTools=false, chatDocuments=null }) {
   const be = await detectBackend();
 
   if (be.kind === 'strata') {
@@ -219,6 +219,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       onFrame,
       signal,
       supervised: false,
+      chatDocuments,
       engine,
       extra: disableTools?{strata_mcp:false}:{},
       modelId: be.modelId || 'strata',
@@ -235,6 +236,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       signal,
       extra: disableTools?{strata_mcp:false}:{},
       supervised: be.kind === 'engine',
+      chatDocuments,
       engine,
       // an adopted server (Ollama, LM Studio, llama.cpp) is asked for a model it listed, not the placeholder "local" (#5574)
       ...(be.kind === 'openai-compatible' ? { modelId: chatModelId(be.models) } : {}),
@@ -251,7 +253,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={},servingPolicy=null }) {
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={},servingPolicy=null,chatDocuments=null }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
   const messages = [
@@ -272,7 +274,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
       stream_options: { include_usage: true },
       ...samplingForPolicy(sampling, servingPolicy),
       ...extra,
-      messages,
+      messages: chatDocuments ? chatDocuments(baseUrl, messages) : messages,
     }),
   });
 

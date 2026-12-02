@@ -1159,7 +1159,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   if(q36Config(cfg,args.model)&&!cfg.log)cfg.log=join(work,`${id}.engine.log`);
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
-  if(memoryAccess)desktopMemoryAccess.set(id,memoryAccess);
+  if(memoryAccess)desktopMemoryAccess.set(id,{...memoryAccess,runtimeId:randomUUID()});
   const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:sc117RunContext(args.model,cfg.arch,args.context)??entry.context??0,aliases:cfg.aliases??[],arch:(String(cfg.arch??'').toLowerCase()==='hy4flash'?'hy4flash':String(cfg.arch??'').toLowerCase()==='inkling2_loop'?'inkling2_loop':(cfg.arch??null)),vision:hasPreparedPictures(cfg),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,ownerJob:job.id,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
   instance.servingPolicy=policyFor(args.model,cfg).id;
   if(automaticPlacement)instance.placementCandidates=placement;
@@ -1780,18 +1780,30 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  // Remove nonserializable process references from public jobs.
  const publicState=()=>{const value=state();value.jobs=value.jobs.map(({process,engineAbort,rawResult,...job})=>job);return value;};
  async function localPreview(path){if(!packaged)throw new Error('Checking local model files is part of the Strata app.');if(typeof path!=='string'||!path.trim()||[...path].some(c=>c.charCodeAt(0)<32))throw new Error('Choose a folder.');return control.importPlan(path.trim());}
- /** Opt-in Hakua memory chat: opens the selected native instance's Python web page on loopback only. Never puts keys in the URL. */
+ function hakuaMemoryTarget(instanceId){
+  if(!hakuaChatbotEnabled())throw new Error('Hakua memory chat is off.');
+  const instance=resolveInstance(instanceId??defaultId);
+  if(instance.status!=='ready')throw new Error('The native model is no longer ready.');
+  const access=desktopMemoryAccess.get(instance.id);
+  if(!access)return null; // Explicit operator profiles stay on their existing native page.
+  const port=Number(instance.port);
+  if(!Number.isInteger(port)||port<1024||port>65535)throw new Error('This model has no valid local port.');
+  return {...access,instanceId:instance.id,port,model:instance.apiModelId};
+ }
+ /** Opt-in Hakua memory chat: app mode is only for an exact desktop-managed load. */
  function openHakuaChat(args={},opener=openLoopbackUrl){
   if(!hakuaChatbotEnabled())throw new Error('Hakua memory chat is off. Set STRATA_HAKUA_CHATBOT=1 to show it.');
   const instance=resolveInstance(args.instanceId??defaultId);
   if(instance.status!=='ready')throw new Error('Load a model first. Hakua memory chat needs a ready native instance.');
   const port=Number(instance.port);
   if(!Number.isInteger(port)||port<1024||port>65535)throw new Error('This model has no valid local port.');
+  const access=desktopMemoryAccess.get(instance.id);
+  if(args.mode==='app'&&access)return {...access,instanceId:instance.id,localMemory:true,transport:'native'};
   // Keys stay out of the URL and command line; the person authenticates in the memory-chat page.
   const opened=opener(`http://127.0.0.1:${port}/`);
-  return {...opened,...(desktopMemoryAccess.get(instance.id)??{})};
+  return {...opened,...(access?{profileKey:access.profileKey,profileRoot:access.profileRoot}:{})};
  }
- return {state:publicState,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,saveSc117Context,settingsHints,runObservations,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>autotuner.undoFor((await tuneConfig(args)).path)},refresh,localPreview,openHakuaChat,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,settingsKv,save,saveChecked,settingsFile,openSettingsFile,operation,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),close};
+ return {state:publicState,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,saveSc117Context,settingsHints,runObservations,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>autotuner.undoFor((await tuneConfig(args)).path)},refresh,localPreview,openHakuaChat,hakuaMemoryTarget,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,settingsKv,save,saveChecked,settingsFile,openSettingsFile,operation,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),close};
 }
 /* A DeepSeek config on AMD written by setup 0.2.8 or earlier names ONE card and marks it "asked", though setup picked it itself (strata_control/gpu_pick.py): it must not stop the app's recommended cards from applying. A card setup named for itself is the first of the usable cards, largest memory first; another card number was the person's. Roles and a "gpus_by" marker are always honoured. */
 export function setupPickedOneCard(config,hardware){

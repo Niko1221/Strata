@@ -92,6 +92,7 @@ window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 
 // ------------------------------------------------------------------ server access
 let apiKey = store.get("apikey", "");
+let apiKeyEnteredThisSession = false;
 function headers(json = false) {
   const h = {};
   if (apiKey) h.Authorization = "Bearer " + apiKey;
@@ -100,7 +101,20 @@ function headers(json = false) {
 }
 $("api-key").value = apiKey;
 function saveApiKey(notify = false) {
-  apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
+  if (memoryMode && busy) { $("api-key").value = apiKey; return; }
+  const next = $("api-key").value.trim();
+  const changed = next !== apiKey;
+  apiKey = next;                                    // usable even when browser storage is blocked or full
+  apiKeyEnteredThisSession = !!next;
+  if (memoryMode) {
+    if (changed) {
+      $("memory-read").checked = $("memory-store").checked = false;
+      resetMemoryComposer();
+      messages = transcripts.setKey(apiKey);
+      renderChat();
+    }
+    return;                                        // a memory profile key is never the ordinary browser key
+  }
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
@@ -1031,7 +1045,7 @@ let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 const transcripts = (globalThis.StrataMemoryChat
   ? StrataMemoryChat.createMemoryTranscripts(store.get("chat", []))
-  : {active:()=>store.get("chat", []), select:()=>store.get("chat", []), setKey:()=>store.get("chat", []), replaceActive:(m)=>m});
+  : {active:()=>store.get("chat", []), select:()=>store.get("chat", []), setKey:()=>store.get("chat", []), replaceActive:(m)=>m, version:()=>0});
 let memoryMode = false;
 let memoryConsent = null;             // one-shot strata_memory payload for the next generateReply
 let messages = transcripts.active();
@@ -1046,19 +1060,34 @@ function clearComposerDraft() {
   renderAttachments();
   autosize();
 }
+function resetMemoryComposer() {
+  memoryConsent = null;
+  pending = null;
+  closePanel();
+  clearUndo();
+  clearComposerDraft();
+  renderPending();
+}
+function syncMemoryChrome() {
+  $("sidebar").hidden = memoryMode || !listOn;
+  $("new-btn").hidden = !memoryMode && listOn;
+  $("attach-btn").disabled = $("file").disabled = memoryMode;
+  $("memory-exit").hidden = !memoryMode;
+  setBusy(!!busy);
+}
 function switchMemoryMode() {
   if (!globalThis.StrataMemoryChat) return;
   const selected = $("memory-read").checked || $("memory-store").checked;
   if (!selected || memoryMode) return;
   if (busy) { toast("warn", "Wait for this answer", "Change memory consent after the turn ends."); return; }
+  if (transcripts.active() !== messages) transcripts.replaceActive(messages);
+  resetMemoryComposer();
   memoryMode = true;
   apiKey = "";
   $("api-key").value = apiKey;
   apiKeyEnteredThisSession = false;
   messages = transcripts.select(true);
-  clearComposerDraft();
-  $("attach-btn").disabled = $("file").disabled = true;
-  $("memory-exit").hidden = false;
+  syncMemoryChrome();
   renderChat();
 }
 if ($("memory-read") && $("memory-store")) {
@@ -1067,15 +1096,15 @@ if ($("memory-read") && $("memory-store")) {
 if ($("memory-exit")) $("memory-exit").onclick = () => {
   if (busy) return;
   $("memory-read").checked = $("memory-store").checked = false;
+  resetMemoryComposer();
   memoryMode = false;
   transcripts.setKey("");
   apiKey = store.get("apikey", "");
   $("api-key").value = apiKey;
   apiKeyEnteredThisSession = false;
   messages = transcripts.select(false);
-  clearComposerDraft();
-  $("attach-btn").disabled = $("file").disabled = false;
-  $("memory-exit").hidden = true;
+  if (listOn && chat) messages = transcripts.replaceActive(chat.messages);
+  syncMemoryChrome();
   renderChat();
 };
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
@@ -1393,11 +1422,13 @@ function setBusy(on) {
   if ($("memory-read")) $("memory-read").disabled = on;
   if ($("memory-store")) $("memory-store").disabled = on;
   if ($("memory-exit")) $("memory-exit").disabled = on;
+  $("api-key").disabled = memoryMode && on;
   $("input").disabled = !!panel;
   $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
                                          : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
   if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
   $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
+  if (memoryMode) $("s-list").disabled = $("s-edit").disabled = true;
   renderUndoBar();
   renderPending();
 }
@@ -1502,7 +1533,7 @@ async function send(payload) {
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
-const canFinishFromThinking = (m) => StrataHistory.canFinishFromThinking(messages, m, !!busy);
+const canFinishFromThinking = (m) => !memoryMode && StrataHistory.canFinishFromThinking(messages, m, !!busy);
 const finishMessages = (m) => [...apiMessages(), StrataHistory.finishTurn(m.reasoning)];
 function finishFromThinking(m) {
   if (!canFinishFromThinking(m)) return;
@@ -1511,6 +1542,7 @@ function finishFromThinking(m) {
 }
 // an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
 async function generateReply(opts = {}) {
+  if (memoryMode && !memoryConsent) { toast("warn", "Memory request unavailable", "Select a memory permission for this turn."); return; }
   const finishing = !!opts.into;
   const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
   if (finishing) { delete m.stopped; delete m.meta; m.fromThinking = true; }
@@ -1537,7 +1569,7 @@ async function generateReply(opts = {}) {
     delete body.top_p; delete body.top_k;
   }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
-  if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
+  if (!memoryMode && settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
   if (memoryMode && memoryConsent) body.strata_memory = memoryConsent;
   if (memoryMode) { $("memory-read").checked = false; $("memory-store").checked = false; }
   memoryConsent = null;
@@ -1642,13 +1674,14 @@ $("new-btn").onclick = () => {
   if (!messages.length) return;
   const backup = messages;
   clearToolMedia();
-  messages = [];
-  transcripts.resetCacheSession?.();
+  messages = transcripts.replaceActive([]);
+  if (memoryMode) clearComposerDraft();
+  const version = transcripts.version();
   saveChat();
   renderChat();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
-    messages = backup; saveChat(); renderChat();
+    if (busy || messages.length || transcripts.version() !== version) return;  // never restore across a profile or mode change
+    messages = transcripts.replaceActive(backup); saveChat(); renderChat();
   }});
 };
 $("export-btn").onclick = () => {
@@ -1677,6 +1710,9 @@ function isTextFile(f) {
 const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
 
 function addFiles(files) {
+  if (memoryMode) return;                           // memory is text only, including drops and pasted images
+  const version = composerVersion;
+  const current = () => !memoryMode && composerVersion === version;
   for (const f of files) {
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
@@ -1684,6 +1720,7 @@ function addFiles(files) {
       const r = new FileReader();
       r.onload = () => {
         const url = r.result;
+        if (!current()) return;
         // the original goes in at once; the preview is added to the same entry when it is ready (a message sent before that keeps none)
         const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
         attachments.push(entry);
@@ -1698,6 +1735,7 @@ function addFiles(files) {
     if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
     const r = new FileReader();
     r.onload = () => {
+      if (!current()) return;
       const text = String(r.result);
       if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
       attachments.push({kind: "file", name: f.name, text});
@@ -1847,7 +1885,7 @@ $("s-reset").onclick = () => loadDrawer(DEFAULTS);
 $("s-apply").onclick = async () => {
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
-  const locked = !!busy || !!panel;
+  const locked = memoryMode || !!busy || !!panel;
   settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),

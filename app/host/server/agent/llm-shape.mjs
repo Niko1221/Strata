@@ -206,7 +206,7 @@ const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding'
  * The forwarding endpoint. `targetOf(key)` gives the real base address or the resident Inkling2 route, `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
  */
-export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null }) {
+export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, applyChatDocuments = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
@@ -222,7 +222,13 @@ export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null })
       const sampling = samplingForPolicy(samplingNow(), policyOf(base));
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
+        try {
+          const parsed = JSON.parse(body.toString('utf8'));
+          if (nativeAgent && applyChatDocuments && Array.isArray(parsed?.messages)) {
+            parsed.messages = applyChatDocuments(base, parsed.messages, { agent: true });
+          }
+          body = Buffer.from(JSON.stringify(shapeBody(parsed, { sampling, budget, nativeAgent })));
+        } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));

@@ -10117,7 +10117,7 @@ def make_handler(svc: Service):
             hit = matched_key(given, svc.api_key)
             if hit is not None:
                 self.key_id = hit                          # #5004: the per-key limits count this request against it
-                return True
+                return self._memory_route_allowed(given)
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -10126,7 +10126,7 @@ def make_handler(svc: Service):
             return auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
 
         def _memory_route_allowed(self, given):
-            harness = svc.memory_harness
+            harness = getattr(svc, "memory_harness", None)
             if harness is None or harness.principal(given) is None:
                 return True
             path = self.path.split("?")[0].rstrip("/")
@@ -10711,7 +10711,10 @@ def make_handler(svc: Service):
                                        if path == "/v1/responses" else {"error": model_err})
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    self.record = svc.begin_request(path, req)
+                    # A memory turn is private even when neither reading nor saving was selected.
+                    harness = getattr(svc, "memory_harness", None)
+                    if harness is None or harness.principal(self._memory_key()) is None:
+                        self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):

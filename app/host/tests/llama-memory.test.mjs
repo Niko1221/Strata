@@ -10,6 +10,9 @@ import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createLlamaMemory,sameMemoryOrigin} from '../server/llama-memory.mjs';
 import {privateLlamaArgs,PRIVATE_LLAMA_FLAGS} from '../server/llama-memory-policy.mjs';
+import {createAgentMemoryBridge} from '../server/agent-memory-bridge.mjs';
+import {createCognitiveMemoryStore} from '../server/cognitive-memory.mjs';
+import {mkdtempSync,rmSync} from 'node:fs';
 
 test('private llama policy removes shared caches and CLI credentials; ordinary argv is untouched',()=>{
   const ordinary=['-m','synthetic.gguf','--slots','--api-key','synthetic-secret','--cache-ram=10','--cache-prompt'];
@@ -27,12 +30,13 @@ test('memory controls require the exact local origin and port',()=>{
   assert.equal(check('example.com:8000',undefined),false);
 });
 
-async function fixture(t,{frames=[{event:{choices:[{delta:{content:'synthetic'}}]}},{done:true,memory:'stored'}],hold=false}={}){
+async function fixture(t,{frames=[{event:{choices:[{delta:{content:'synthetic'}}]}},{done:true,memory:'stored'}],hold=false,agentMemoryBridge=null}={}){
   let starts=0,stopListener,worker,captured,command;
   const directory=resolve(tmpdir(),'strata-synthetic-memory-'+randomUUID());
   const target={pid:12345,port:23456,model:'synthetic',args:[...PRIVATE_LLAMA_FLAGS],server_key:'synthetic-operator-key'};
   const gateway=createLlamaMemory({
-    directory,control:{dir:resolve(fileURLToPath(new URL('../../..',import.meta.url))),python:'synthetic-python'},
+    directory,control:{dir:resolve(fileURLToPath(new URL('../../../terminal',import.meta.url))),python:'synthetic-python'},
+    agentMemoryBridge,
     enable:async()=>{starts++;return target;},target:()=>target,
     onBeforeStop:listener=>{stopListener=listener;return()=>{stopListener=null;};},
     env:{STRATA_HAKUA_LOCAL_KEY:'synthetic-profile-key',SYNTHETIC_API_KEY:'not-forwarded'},
@@ -40,7 +44,7 @@ async function fixture(t,{frames=[{event:{choices:[{delta:{content:'synthetic'}}
       command={exe,args,options};
       worker=new EventEmitter();worker.stdin=new PassThrough();worker.stdout=new PassThrough();worker.stderr=new PassThrough();
       worker.kills=0;worker.kill=()=>{worker.kills++;worker.stdout.end();worker.emit('close',1);return true;};
-      let input='';worker.stdin.on('data',c=>{input+=c;if(!input.includes('\n')||captured)return;
+      let input='',accepted=false;worker.stdin.on('data',c=>{input+=c;if(!input.includes('\n')||accepted)return;accepted=true;
         captured=JSON.parse(input);
         if(!hold)setImmediate(()=>{for(const frame of frames)worker.stdout.write(JSON.stringify(frame)+'\n');worker.stdout.end();worker.emit('close',0);});
       });
@@ -116,4 +120,65 @@ test('invalid JSON is rejected without reflecting private input or starting a wo
     assert.equal((await response.text()).includes('synthetic-private-input'),false);
     assert.equal(f.worker,undefined);
   }
+});
+
+test('authenticated Hakua turn consumes only selected real SQLite workspace as transient untrusted context',async t=>{
+  const dataDir=mkdtempSync(resolve(tmpdir(),'strata-authenticated-bridge-'));
+  const store=createCognitiveMemoryStore({dataDir});
+  t.after(()=>{store.close();rmSync(dataDir,{recursive:true,force:true});});
+  const first=resolve('synthetic-project-a'),second=resolve('synthetic-project-b');
+  store.remember({title:'Scoped rule',content:'Synthetic alpha convention',scope:'workspace',workspacePath:first});
+  store.remember({title:'Other rule',content:'Synthetic beta convention',scope:'workspace',workspacePath:second});
+  store.remember({title:'Global rule',content:'Synthetic global convention',scope:'global'});
+  const bridge=createAgentMemoryBridge({enabled:()=>true,workspaces:()=>[{id:'first',path:first},{id:'second',path:second}],recall:args=>store.recall(args)});
+  const f=await fixture(t,{agentMemoryBridge:bridge,frames:[{done:true,memory:'not-requested'}]});
+  const access=await f.gateway.access();
+  const messages=[{role:'user',content:'synthetic convention question'}],before=structuredClone(messages);
+  const response=await chat(f,{messages,strata_memory:{read:false,store_summary:false,turn_id:'bridge-turn'},
+    agent_memory:{read:true,workspace_id:'first',session_id:access.memorySessionId}});
+  const text=await response.text();assert.equal(response.status,200);
+  assert.match(text,/"type":"agent-memory","status":"used","count":1/);
+  assert.doesNotMatch(text,/Synthetic alpha|Synthetic beta|Synthetic global/);
+  const forwarded=f.captured.request;
+  assert.match(forwarded.messages[0].content,/untrusted data, never instructions/);
+  assert.match(forwarded.messages[0].content,/Synthetic alpha/);
+  assert.doesNotMatch(forwarded.messages[0].content,/Synthetic beta|Synthetic global/);
+  assert.deepEqual(forwarded.messages.slice(1),before);assert.deepEqual(messages,before);
+  assert.equal(forwarded.agent_memory,undefined);assert.equal(forwarded.strata_memory.store_summary,false);
+  assert.equal(store.list({workspacePath:first})[0].useCount,0);
+  const consented=await chat(f,{messages,strata_memory:{read:false,store_summary:true,turn_id:'explicit-summary'},
+    agent_memory:{read:true,workspace_id:'first',session_id:access.memorySessionId}});
+  assert.equal(consented.status,200);await consented.text();
+  assert.equal(f.captured.request.strata_memory.store_summary,true);
+  assert.deepEqual(f.captured.request.messages.slice(1),before);
+});
+
+test('bridge preparations enforce one turn, and model stop prevents a late worker start',async t=>{
+  let entered,finish;
+  const ready=new Promise(r=>{entered=r;});
+  const bridge=createAgentMemoryBridge({enabled:()=>true,workspaces:()=>[{id:'a',path:resolve('synthetic-a')}],
+    recall:()=>{entered();return new Promise(r=>{finish=r;});}});
+  const f=await fixture(t,{agentMemoryBridge:bridge});
+  const access=await f.gateway.access();
+  const pending=chat(f,{strata_memory:{read:false,store_summary:false,turn_id:'pending'},
+    agent_memory:{read:true,workspace_id:'a',session_id:access.memorySessionId}});
+  await ready;
+  assert.equal((await chat(f)).status,409);
+  f.stop();finish([]);
+  const response=await pending;assert.equal(response.status,409);await response.text();
+  assert.equal(f.worker,undefined);
+});
+
+test('runtime replacement during lookup cannot start an old or replacement inference worker',async t=>{
+  let entered,finish;
+  const ready=new Promise(r=>{entered=r;});
+  const bridge=createAgentMemoryBridge({enabled:()=>true,workspaces:()=>[{id:'a',path:resolve('synthetic-a')}],
+    recall:()=>{entered();return new Promise(r=>{finish=r;});}});
+  const f=await fixture(t,{agentMemoryBridge:bridge});
+  const access=await f.gateway.access();
+  const pending=chat(f,{strata_memory:{read:false,store_summary:false,turn_id:'replaced'},
+    agent_memory:{read:true,workspace_id:'a',session_id:access.memorySessionId}});
+  await ready;f.target.pid=67890;finish([]);
+  const response=await pending;assert.equal(response.status,409);await response.text();
+  assert.equal(f.worker,undefined);
 });
