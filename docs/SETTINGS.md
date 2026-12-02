@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (457)
+## Switches you can turn on (459)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -137,6 +137,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_INK_ELASTIC_1M` | text | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_ELASTIC_HEAT` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_FAST_KERNELS` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_INTELARC` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
@@ -228,6 +229,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_STRIXHALO_ZEN5` | text | AMD | - |
 | `STRATA_INK_TAIL_SKIP` | on / off | NVIDIA and AMD | [INKLING_TURBO.md](INKLING_TURBO.md) |
 | `STRATA_INK_TC_ATTN_DEPTH` | on / off | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_TC_ATTN_KV8` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_TC_ATTN_NBUF` | on / off | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_TC_ATTN_SPLITS` | number | NVIDIA and AMD | - |
 | `STRATA_INK_TOPUP_MAXB` | number | AMD | - |
@@ -474,7 +476,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (156)
+## Switches that go back to earlier behaviour (158)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -516,6 +518,7 @@ version made it the default.
 | `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | v0.2.24 | - |
 | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | v0.2.24 | - |
 | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_ELASTIC_EXPERTS` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
 | `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | v0.2.23 | - |
@@ -544,6 +547,7 @@ version made it the default.
 | `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | v0.2.23 | - |
 | `STRATA_INK_SPLIT` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_TIER` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_VRAM_GUARD` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
@@ -564,7 +568,7 @@ version made it the default.
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
-| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | v0.2.24 | - |
+| `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
 | `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |

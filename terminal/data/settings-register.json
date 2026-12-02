@@ -799,7 +799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2287,
+     "line": 2293,
      "value": "\"1\""
     }
    ],
@@ -954,7 +954,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2288,
+     "line": 2294,
      "value": "\"copy\""
     }
    ],
@@ -1791,7 +1791,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -4661,7 +4661,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1342,
+     "line": 1439,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4694,7 +4694,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1340,
+     "line": 1437,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4763,7 +4763,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4581,
+     "line": 4587,
      "value": "\"1\""
     }
    ],
@@ -5387,7 +5387,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9222
+     "line": 9228
     }
    ],
    "doc_mentions": [
@@ -8965,7 +8965,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4584,
+     "line": 4590,
      "value": "\"1\""
     }
    ],
@@ -10534,7 +10534,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4580,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -10680,7 +10680,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4580,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -10786,7 +10786,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4580,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -10925,7 +10925,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4580,
+     "line": 4586,
      "value": "\"2\""
     }
    ],
@@ -11112,7 +11112,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4584,
+     "line": 4590,
      "value": "\"1\""
     }
    ],
@@ -15143,7 +15143,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:54"
+    "docs/INKLING_KV.md:93"
    ],
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
@@ -21041,7 +21041,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 5747,
+     "line": 6211,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21377,13 +21377,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1594,
+     "line": 1626,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2115,
+     "line": 2147,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21416,7 +21416,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2113,
+     "line": 2145,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22460,7 +22460,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 1107,
+     "line": 1201,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22523,6 +22523,109 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ELASTIC_EXPERTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_elastic_sec4.hpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:64"
+   ],
+   "first_commit": "52954a6a09",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool (0.2.25): d_sec4 in virtual memory, the global K/V grows on the card and takes 2 MiB chunks from the coldest experts instead of spilling to host RAM. On by default where virtual memory exists; 0 = one cudaMalloc as before.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_ELASTIC_HEAT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 2594,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "993666eef9",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "24a663ca74",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool: choose the experts to give up by the router's own counts of the last tokens (32-token half-life) instead of the pack's order. Measured no gain, so off; 1 = on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_ELASTIC_MIN_EXP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_elastic_sec4.hpp",
+     "line": 151,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:65"
+   ],
+   "first_commit": "52954a6a09",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA, elastic expert pool: the floor of experts that stay on the card (256..32768 MiB, default 1536).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_EXACT",
    "backends": [
     "cuda-hip"
@@ -22530,7 +22633,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2116,
+     "line": 2148,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22543,12 +22646,15 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:58",
+    "docs/INKLING_KV.md:86"
+   ],
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "0b58d83200",
-   "last_date": "2026-11-23",
+   "last_commit": "24a663ca74",
+   "last_date": "2026-12-02",
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid (0221 INKPLACE): which lane computes the cold experts. Unset (default) = speed-first: a short launch probe times the CPU lane and the card copy-in lane on this placement and keeps the CPU lane unless the copy-in lane is at least 10% faster, with one INFO line. =1 forces the copy-in lane (identical bits wherever an expert lives, PCIe bound); =0 forces the CPU lane.",
@@ -22563,7 +22669,13 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1512,
+     "line": 1513,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
+     "line": 1537,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22580,8 +22692,8 @@
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "7d1ae1e5d6",
-   "last_date": "2026-11-23",
+   "last_commit": "52954a6a09",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid exact mode (0221 INKPLACE): the cold experts' copies run inside the decode CUDA graph; =0 keeps the eager copy path (A/B).",
@@ -22777,7 +22889,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4517,
+     "line": 4544,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22810,7 +22922,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4540,
+     "line": 4567,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22883,7 +22995,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 2955,
+     "line": 3277,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22922,7 +23034,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 2958,
+     "line": 3280,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23186,7 +23298,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4524,
+     "line": 4551,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23219,7 +23331,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4526,
+     "line": 4553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23252,7 +23364,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4528,
+     "line": 4555,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23285,7 +23397,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4527,
+     "line": 4554,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23575,7 +23687,19 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 3123,
+     "line": 956,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 1173,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 3457,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23594,8 +23718,8 @@
    "first_commit": "d5026839ff",
    "first_date": "2026-12-01",
    "since": "v0.2.24",
-   "last_commit": "d5026839ff",
-   "last_date": "2026-12-01",
+   "last_commit": "993666eef9",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "Rollback (0.2.24, #6770): =0 takes the global K/V back to the earlier growth (new buffer, copy, free the old one: a card needs one old visit buffer extra, and it stopped 1.2 to 1.8 GB short of the planned context). Default on: with one slot on one CUDA card the K/V is an address range for max_ctx and physical memory is mapped as the context grows, no copy.",
@@ -23610,7 +23734,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_runner.cuh",
-     "line": 6821,
+     "line": 7284,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23624,12 +23748,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:73"
+    "docs/INKLING_KV.md:89"
    ],
-   "first_commit": "",
+   "first_commit": "580852d82f",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "",
+   "last_commit": "580852d82f",
    "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "inkling2/cuda",
@@ -23987,7 +24111,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4441,
+     "line": 4468,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24092,7 +24216,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1668,
+     "line": 1700,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24389,7 +24513,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4366,
+     "line": 4393,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24488,7 +24612,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1713,
+     "line": 1745,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -24659,7 +24783,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_moe_cuda.cuh",
-     "line": 4522,
+     "line": 4549,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -27727,7 +27851,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2111,
+     "line": 2143,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28769,7 +28893,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 590,
+     "line": 659,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28797,6 +28921,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_TC_ATTN_KV8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
+     "line": 694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2ea6cff44f",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "2ea6cff44f",
+   "last_date": "2026-12-02",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA (0.2.25): run the tensor-core split-K attention also for K8V8 / K8V4 K/V (the old kernel otherwise).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_TC_ATTN_MIN_CTX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
+     "line": 684,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2ea6cff44f",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "2ea6cff44f",
+   "last_date": "2026-12-02",
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA (0.2.25): below this K/V capacity (allocated global positions) the old attention kernel keeps the global visits (default 0 = no gate).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_TC_ATTN_NBUF",
    "backends": [
     "cuda-hip"
@@ -28804,7 +28994,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 583,
+     "line": 652,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28839,7 +29029,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_attn_tc.cuh",
-     "line": 568,
+     "line": 637,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28905,7 +29095,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2110,
+     "line": 2142,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28938,7 +29128,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2519,
+     "line": 2551,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -28971,7 +29161,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2623,
+     "line": 2667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29004,7 +29194,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2621,
+     "line": 2665,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29037,7 +29227,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2622,
+     "line": 2666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29136,7 +29326,7 @@
    "reads": [
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 1550,
+     "line": 1582,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -29323,6 +29513,109 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "Precision form of the GPU picture reader's matrix products (BF16 tensor cores by default, FP32-class accuracy); diagnostic A/B.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 267,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:63"
+   ],
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling, elastic expert pool (0.2.25): live VRAM pressure guard (platform/vram_guard): sheds experts when other programs take memory, takes them back when it is given back. 0 = off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_HIGH_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 272,
+     "backend": "cuda-hip",
+     "fn": "env_u64"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "VRAM guard: headroom above which shed experts may come back (128..8192 MiB, default 512).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_LOW_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/vram_guard.cpp",
+     "line": 271,
+     "backend": "cuda-hip",
+     "fn": "env_u64"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INKLING_KV.md:65"
+   ],
+   "first_commit": "cdbe2c27e7",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "cdbe2c27e7",
+   "last_date": "2026-12-02",
+   "status": "default",
+   "owner": "inkling2/cuda",
+   "note": "VRAM guard: headroom below which experts are shed (64..4096 MiB, default 192).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32206,11 +32499,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "L32",
    "note": "adaptive expert tier: on where the RAM tier is read in place (the Windows iGPU); =0 / =1 overrides. Measured on one machine (Strix) and one 48-prompt session",
@@ -32239,11 +32532,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: decay of the access counts, default 0.99 (0.5 to 0.9999)",
@@ -32272,11 +32565,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: margin a candidate must beat the evicted expert by, default 0.5",
@@ -32305,11 +32598,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: smallest count that can be admitted, default 2",
@@ -32338,11 +32631,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: largest admit queue, default 16 (1 to 256)",
@@ -32371,11 +32664,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: quarantine length of a just-evicted expert, default 24 (2 to 4000)",
@@ -32404,11 +32697,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dc10bc0a03",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dc10bc0a03",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "adaptive tier: spare slots kept free, default 8 (1 to 64)",
@@ -32437,11 +32730,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "967ac817e3",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "967ac817e3",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: one slot size (the largest slab) for every expert instead of the planner's two sizes",
@@ -32470,11 +32763,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "affcba0e32",
+   "first_date": "2026-11-30",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "affcba0e32",
+   "last_date": "2026-11-30",
    "status": "rollback",
    "owner": "L32",
    "note": "=1: the experts section is read with the buffered reader; the Windows default is unbuffered reads (FILE_FLAG_NO_BUFFERING)",
@@ -32503,11 +32796,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=ref: the scalar reference unpack for the CPU experts (a check against the vector kernel)",
@@ -32536,11 +32829,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "b17847cd0b",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b17847cd0b",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "writes the logits of the last prompt position to this file (bit-identity gates compare the files)",
@@ -32569,11 +32862,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "dd8323ad95",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "dd8323ad95",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the router gate of prefill chunks uses the one-row float GEMV again (the row-blocked version is bit-identical, 4 rows per warp)",
@@ -32602,11 +32895,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "293c0f40cb",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "293c0f40cb",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "L32",
    "note": "the two-threads-per-column KDA chunk walk: on by default on AMD (the one-thread form spills), off elsewhere; =0 / =1 forces it",
@@ -32635,11 +32928,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "lookahead debug level, default 0",
@@ -32668,11 +32961,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "where the tier lookahead predictor runs: =1 on the compute stream (the default on AMD, where a second stream cost 11 ms a token), =0 on its own stream (the default on CUDA)",
@@ -32701,11 +32994,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "times the lookahead ranking and prints it",
@@ -32734,11 +33027,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ae56704e44",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ae56704e44",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the expanded-form MLA is not the default of prefill chunks of 1024+ tokens on NVIDIA sm_80+ (the absorbed form again, as before 0.2.25); --mla-prefill absorbed|expanded still chooses explicitly",
@@ -32767,11 +33060,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "da6bbe2614",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "da6bbe2614",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP cost model does not floor a row in between at the line of the rows that still miss (the default does)",
@@ -32800,11 +33093,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "a3af2b86f0",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "a3af2b86f0",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP layer's 2 / 3-bit experts use the per-pair kernels in prefill chunks again (default: grouped tensor-core tiles on CUDA; HIP always per-pair); the drafter only, the verify stays exact",
@@ -32833,11 +33126,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "c6368c0e16",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7ba65b411c",
+   "last_date": "2026-12-02",
    "status": "opt-in",
    "owner": "L32",
    "note": "=1: the MTP cost table is measured online; off by default (1.2 to 1.4 percent worse in the R9700 ABAB)",
@@ -32866,11 +33159,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "816d5e65f6",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "e2192bb5f8",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP controller's plain-step option is off (default on)",
@@ -32905,11 +33198,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "3005bbf0ef",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "3005bbf0ef",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the MTP sidecar's experts stay a resident block on the card instead of going through the expert pool",
@@ -32938,11 +33231,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "8b616985ad",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "8b616985ad",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1 (eager runs, no --graph): GPU time of the parts of an MTP cycle, printed at the end",
@@ -32971,11 +33264,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "55e42b3818",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "55e42b3818",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: coverage statistics of the history and of the predicted unions of the prefetch",
@@ -33004,11 +33297,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prefetch is issued when the compute is at most this many layers before the target layer, default 2",
@@ -33037,11 +33330,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1 (experiment): SSD prefetch reads stay in the ring, no copy into a card slot",
@@ -33070,11 +33363,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: no SSD prefetch (RAM-tier prefetch only)",
@@ -33103,11 +33396,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prefetch: rank cut-off of the predicted list, default 8 (1 to 32)",
@@ -33136,11 +33429,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2211376e72",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2211376e72",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: decode prefetch only for experts that are on the SSD (the RAM tier and the card are left to the demand path)",
@@ -33169,11 +33462,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: no SSD prefetch while a demand read is unfinished",
@@ -33202,11 +33495,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4c1985f5c1",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4c1985f5c1",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "at most this many SSD prefetch reads unfinished, default 0 (no limit)",
@@ -33235,11 +33528,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "ff4b0431b0",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "ff4b0431b0",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "experts per layer prefetched for a speculative verify batch, default 0 (off), up to 64",
@@ -33268,11 +33561,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: =1 makes the tier store treat its big pinned host allocation (warm prefix, SSD ring) as refused, so the ordinary-pages fallback runs (z440 fixtures; the real trigger is the Windows driver pinning at most about half of the RAM)",
@@ -33301,11 +33594,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: refuses every cudaHostRegister of the pinned-memory fallback above this many MiB, so a partly pinned warm prefix can be tested",
@@ -33334,11 +33627,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=1 forces and =0 forbids the preload of the RAM pool at the start; otherwise the plan's pool mode decides",
@@ -33367,11 +33660,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "f6bb2eb723",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "f6bb2eb723",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "measurement only: the true routing of every decode layer written to this file",
@@ -33400,11 +33693,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "d77a496e0b",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "d77a496e0b",
+   "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "L32",
    "note": "=1: the experts section is allocated on the card in chunks (1 GiB down to 16 MiB pieces) instead of one block",
@@ -33439,11 +33732,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "d77a496e0b",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "d77a496e0b",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "stop the segmented allocation at this many MiB of device chunks (tests of the part that stays pinned)",
@@ -33472,11 +33765,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "176aff27da",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "176aff27da",
+   "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "L32",
    "note": "=0 turns the span hint off",
@@ -33505,11 +33798,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "62d3d48c04",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "62d3d48c04",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the speculative verify goes back to the chunk loop (the MTP layer cache rows follow each span otherwise)",
@@ -33538,11 +33831,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2211376e72",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "2211376e72",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "pieces per SSD slab read, default 1 (up to 8)",
@@ -33571,11 +33864,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "889cfb3998",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "889cfb3998",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "=1 / 2 forces one or two weight stages in the tensor-core prefill GEMMs; unset: picked per device by measured occupancy (one stage when it keeps more blocks per SM; sm_80 / sm_90 keep two)",
@@ -33604,11 +33897,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "909a360ba7",
+   "first_date": "2026-11-30",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "909a360ba7",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "L32",
    "note": "=1: loads a mirror of the experts section (up to 256 MiB) to check the tier reads against",
@@ -33637,11 +33930,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "2cf2383d7c",
+   "first_date": "2026-11-30",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "3005bbf0ef",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "=1: every expert is read from a slab on the card (a timing floor, wrong answers); crashes with --genjobs",
@@ -33670,11 +33963,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "d0f600ed16",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "d0f600ed16",
+   "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
    "note": "set (any value): the tiers use the per-pair routed-expert kernels again (the grouped tensor-core experts are the tier default since 0.2.25; --no-tier-tc-moe does the same)",
@@ -33703,11 +33996,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4902593d65",
+   "first_date": "2026-11-30",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4902593d65",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "L32",
    "note": "=1: the per-layer wait spins on an event instead of cudaStreamSynchronize (no wake-up latency, 40 syncs a token)",
@@ -33736,11 +34029,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "6f0121af24",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "6f0121af24",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "prints every device allocation",
@@ -33769,11 +34062,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2); 0 / unset = by the device (2 on gfx12)",
@@ -33802,11 +34095,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "213e6c89fc",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "78542b31c3",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "AMD WMMA (gfx11 / gfx12) trunk GEMM: tokens per block = 16 x this (2 or 4); 0 / unset = by the device (4 on gfx12)",
@@ -33827,7 +34120,7 @@
     },
     {
      "file": "engine/src/inkling2/cuda/ink_hybrid.cuh",
-     "line": 2112,
+     "line": 2144,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -34141,7 +34434,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4584,
+     "line": 4590,
      "value": "\"1\""
     }
    ],
@@ -35716,8 +36009,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "6241e7ddf1",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "metal/engine",
    "note": "The GPU keep-alive's interval in milliseconds (default 250; 0 turns the keep-alive off). While idle, a tiny GPU job every interval keeps the engine's GPU memory in place, so the first request after a pause does not wait (#6078). Read by metal/src/mtl_rt.mm.",
@@ -37353,7 +37646,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12168,
+     "line": 12331,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -37742,10 +38035,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "59af1c1f06",
+   "first_commit": "30c4f533fd",
    "first_date": "2026-11-30",
-   "since": "v0.2.24",
-   "last_commit": "59af1c1f06",
+   "since": null,
+   "last_commit": "092272e43c",
    "last_date": "2026-11-30",
    "status": "research",
    "owner": "L32",
@@ -37775,9 +38068,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b9447e7cab",
+   "first_commit": "52c2330f01",
    "first_date": "2026-11-30",
-   "since": "v0.2.24",
+   "since": null,
    "last_commit": "b9447e7cab",
    "last_date": "2026-11-30",
    "status": "rollback",
@@ -37808,11 +38101,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "0b66b2b000",
+   "first_date": "2026-12-01",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "3c15c6047f",
+   "last_date": "2026-12-01",
    "status": "research",
    "owner": "L32",
    "note": "32-head tiles in the split mode of the MLA kernel, default 2 (bit-identical to the other values)",
@@ -37993,7 +38286,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4863,
+     "line": 4869,
      "value": "\"1\""
     }
    ],
@@ -38213,7 +38506,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -41557,7 +41850,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9221
+     "line": 9227
     }
    ],
    "doc_mentions": [
@@ -43003,7 +43296,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2285,
+     "line": 2291,
      "value": "\"1\""
     }
    ],
@@ -43157,7 +43450,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2284,
+     "line": 2290,
      "value": "\"1\""
     }
    ],
@@ -43243,7 +43536,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2286,
+     "line": 2292,
      "value": "\"0.0\""
     }
    ],
@@ -45594,7 +45887,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4581,
+     "line": 4587,
      "value": "\"1\""
     }
    ],
@@ -48189,7 +48482,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -53462,7 +53755,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -53739,7 +54032,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4583,
+     "line": 4589,
      "value": "\"1\""
     }
    ],
@@ -53949,7 +54242,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -55051,7 +55344,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4155,
+     "line": 4161,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -55509,7 +55802,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9196,
+     "line": 9202,
      "value": "6"
     },
     {
@@ -55593,7 +55886,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7694,
+     "line": 7700,
      "value": "frozenset({\"0\""
     }
    ],
@@ -56270,17 +56563,17 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 302,
+     "line": 303,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 2328,
+     "line": 2334,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 4864,
+     "line": 4870,
      "value": "\"0\""
     },
     {
@@ -57690,7 +57983,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4585,
+     "line": 4591,
      "value": "\"1\""
     }
    ],
@@ -64291,7 +64584,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4584,
+     "line": 4590,
      "value": "\"1\""
     }
    ],
