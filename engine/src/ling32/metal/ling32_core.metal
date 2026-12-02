@@ -536,7 +536,7 @@ kernel void kda_chunk_seq(device float* S [[buffer(0)]], device const float* vc 
 // RoPE table: [pos][L32_ROPE/2] (cos, sin) float2, computed on the CPU in double
 // MLA prep, part 1: per token the latent row (RMSNorm(ckv[:kvl]) * ln) and the rotated k_pe go to the cache row pos0 + t.  grid N, 256 threads
 kernel void mla_prep_cache(device const float* ckv [[buffer(0)]], device const float* ln [[buffer(1)]], device float* cache [[buffer(2)]], device const float2* rope_cs [[buffer(3)]],
-                           device const int* d_pos0 [[buffer(4)]], constant int& cs [[buffer(5)]],
+                           device const int* d_pos0 [[buffer(4)]], constant int& cs [[buffer(5)]], device half* kh [[buffer(6)]], device half* kl [[buffer(7)]],
                            uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr int W = L32_KVL + L32_ROPE;
     threadgroup float sm[32];
@@ -546,12 +546,22 @@ kernel void mla_prep_cache(device const float* ckv [[buffer(0)]], device const f
     for (int i = int(tid); i < L32_KVL; i += 256) ss += cr[i] * cr[i];
     ss = tg_sum(ss, sm, tid, 256);
     const float r = 1.0f / sqrt(ss / float(L32_KVL) + L32_EPS);
-    for (int i = int(tid); i < L32_KVL; i += 256) cache[cidx_(pos, i)] = cr[i] * r * ln[i];
+    for (int i = int(tid); i < L32_KVL; i += 256) {
+        const float v = cr[i] * r * ln[i];
+        cache[cidx_(pos, i)] = v;
+        const half hv = half(v);
+        kh[(ulong)pos * W + i] = hv;
+        kl[(ulong)pos * W + i] = half(v - float(hv));
+    }
     for (int j = int(tid); j < L32_ROPE / 2; j += 256) {
         const float2 cs_ = rope_cs[(ulong)pos * (L32_ROPE / 2) + j];
         const float xe = cr[L32_KVL + 2 * j], xo = cr[L32_KVL + 2 * j + 1];
-        cache[cidx_(pos, L32_KVL + 2 * j)] = xe * cs_.x - xo * cs_.y;
-        cache[cidx_(pos, L32_KVL + 2 * j + 1)] = xo * cs_.x + xe * cs_.y;
+        const float ve = xe * cs_.x - xo * cs_.y, vo = xo * cs_.x + xe * cs_.y;
+        cache[cidx_(pos, L32_KVL + 2 * j)] = ve;
+        cache[cidx_(pos, L32_KVL + 2 * j + 1)] = vo;
+        const half he = half(ve), ho = half(vo);
+        kh[(ulong)pos * W + L32_KVL + 2 * j] = he; kl[(ulong)pos * W + L32_KVL + 2 * j] = half(ve - float(he));
+        kh[(ulong)pos * W + L32_KVL + 2 * j + 1] = ho; kl[(ulong)pos * W + L32_KVL + 2 * j + 1] = half(vo - float(ho));
     }
 }
 // part 2: rotate the rope part of every head's query in place.  grid (N, H), 32 threads

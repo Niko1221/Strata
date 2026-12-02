@@ -380,18 +380,30 @@ kernel void mla_attn_mmah(device const float* qabs [[buffer(0)]], device const f
     for (int i = 0; i < 16; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int kb = j_lo; kb < j_hi; kb += KB) {
-        for (int tl = 0; tl < 2; ++tl) {
-            const int kt = int(sg) * 2 + tl;
-            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            device const float* kbase = cache + cidx_(kb + kt * 8, 0);
-            for (int k = 0; k < W; k += 8) {
-                simdgroup_float8x8 qf, kf;
-                if (k < L32_KVL) simdgroup_load(qf, qb + k, L32_KVL);
-                else simdgroup_load(qf, qr + (k - L32_KVL), L32_NOPE + L32_ROPE);
-                simdgroup_load(kf, kbase + (k >> 3) * 64, 8, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc, qf, kf, acc);
+        {   // the two key tiles of this simdgroup share every query fragment (two independent chains, unrolled)
+            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            device const float* kb0 = cache + cidx_(kb + int(sg) * 16, 0);
+            device const float* kb1 = cache + cidx_(kb + int(sg) * 16 + 8, 0);
+#pragma clang loop unroll_count(8)
+            for (int k = 0; k < L32_KVL; k += 8) {
+                simdgroup_float8x8 qf, kf0, kf1;
+                simdgroup_load(qf, qb + k, L32_KVL);
+                simdgroup_load(kf0, kb0 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_load(kf1, kb1 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, qf, kf0, acc0);
+                simdgroup_multiply_accumulate(acc1, qf, kf1, acc1);
             }
-            simdgroup_store(acc, Ss + kt * 8, KB);
+#pragma unroll
+            for (int k = L32_KVL; k < W; k += 8) {
+                simdgroup_float8x8 qf, kf0, kf1;
+                simdgroup_load(qf, qr + (k - L32_KVL), L32_NOPE + L32_ROPE);
+                simdgroup_load(kf0, kb0 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_load(kf1, kb1 + (k >> 3) * 64, 8, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, qf, kf0, acc0);
+                simdgroup_multiply_accumulate(acc1, qf, kf1, acc1);
+            }
+            simdgroup_store(acc0, Ss + int(sg) * 16, KB);
+            simdgroup_store(acc1, Ss + int(sg) * 16 + 8, KB);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
