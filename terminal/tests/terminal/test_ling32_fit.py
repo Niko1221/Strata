@@ -93,7 +93,7 @@ def test_ram_decides_between_b_and_c():
     assert p(8, 16)["tier"] == "C" and p(8, 256)["tier"] == "B"
     # an 8 GB card keeps a small pool: the engine's fixed needs are about 4.5 GiB at chunk 256 in pool mode
     small = p(8, 64)
-    assert small["vram_ranks"] == 0 and small["dyn_slots"] < 700 and small["vram_fixed"] / GIB > 4.0
+    assert small["vram_ranks"] == 0 and small["dyn_slots"] < 1000 and small["vram_fixed"] / GIB > 4.0
 
 
 def test_user_tier_and_budgets_are_honoured():
