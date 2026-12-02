@@ -28,20 +28,20 @@ DEFAULT_ORIGIN_REMOTE = "origin"
 # Fork contracts F01–F11 plus Hakua / Hermes / packaging surfaces that must survive merge.
 PROPRIETARY_PATHS: Sequence[str] = (
     "_docs/upstream-intake/fork-contracts.json",
-    "adapters/upstream",
-    "apps/host/server/memory.mjs",
-    "apps/host/server/native-control.mjs",
-    "apps/host/server/run-config-check.mjs",
-    "apps/host/src/lib/store.ts",
-    "packaging/full_windows.py",
-    "serve/memory_harness.py",
-    "spin8",
-    "tests/contracts/test_fork_feature_matrix.py",
-    "tests/contracts/test_upstream_compatibility.py",
+    "engine/q38/src/adapters/upstream",
+    "app/host/server/memory.mjs",
+    "app/host/server/native-control.mjs",
+    "app/host/server/run-config-check.mjs",
+    "app/host/src/lib/store.ts",
+    "tools/packaging/full_windows.py",
+    "terminal/serve/memory_harness.py",
+    "engine/q38/src/spin8",
+    "terminal/tests/contracts/test_fork_feature_matrix.py",
+    "terminal/tests/contracts/test_upstream_compatibility.py",
     "tools/check_upstream_cut.py",
     "tools/generate_t00_intake.py",
     "tools/merge_upstream_fork.py",
-    "tqcodec",
+    "engine/q38/src/tqcodec",
 )
 
 PROPRIETARY_FEATURES: Sequence[Dict[str, str]] = (
@@ -50,16 +50,16 @@ PROPRIETARY_FEATURES: Sequence[Dict[str, str]] = (
     {"id": "F03", "name": "TurboQuant Dialects", "anchor": "tqcodec"},
     {"id": "F04", "name": "Dynamic Shared Audit Fix & Guard", "anchor": "src + host guards"},
     {"id": "F05", "name": "Model/Pack/Position/Hash Snapshot Integrity", "anchor": "native-control / run-config"},
-    {"id": "F06", "name": "GUI/CLI Fork-Specific Settings & Clean OFF", "anchor": "apps/host"},
+    {"id": "F06", "name": "GUI/CLI Fork-Specific Settings & Clean OFF", "anchor": "app/host"},
     {"id": "F07", "name": "Windows Ownership, Job Guard & Fail-Closed", "anchor": "packaging / control"},
     {"id": "F08", "name": "Hikari 27B PQ2_0 & Nimble Weights", "anchor": "prism / model bundles"},
     {"id": "F09", "name": "Research PoC, Negative Results & Ledger", "anchor": "_docs"},
     {"id": "F10", "name": "Refusal-Direction / Control Vector Steering", "anchor": "research opt-in"},
     {"id": "F11", "name": "Arbitrary GGUF & DeepSeek Derivative Integration", "anchor": "ModelBundle router"},
-    {"id": "HAKUA", "name": "Hakua consented authenticated memory chat", "anchor": "apps/host + serve/memory_harness.py"},
+    {"id": "HAKUA", "name": "Hakua consented authenticated memory chat", "anchor": "app/host + terminal/serve/memory_harness.py"},
     {"id": "KEYS", "name": "Fork / Hakua harness API keys + run-config known keys", "anchor": "run-config-check / native keys"},
     {"id": "HERMES", "name": "Hermes agent + long-term memory integration", "anchor": "serve / docs"},
-    {"id": "PKG", "name": "Hakua-labelled Windows full packaging (-hakua)", "anchor": "packaging/full_windows.py"},
+    {"id": "PKG", "name": "Hakua-labelled Windows full packaging (-hakua)", "anchor": "tools/packaging/full_windows.py"},
 )
 
 logging.basicConfig(

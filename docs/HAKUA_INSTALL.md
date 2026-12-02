@@ -2,7 +2,7 @@
 
 ## Hakua 0.9.0
 
-Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.9.0/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
+Quit Strata and its tray process after any active requests have finished. Run the [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) against the existing per-user installation, usually %LOCALAPPDATA%\Programs\Strata. The app update uses the existing model library, profiles and chat data. This unsigned release uses manual app updates through the fork’s GitHub Releases page. Compare downloads against the [SHA-256 list](https://github.com/zapabob/Strata/releases/download/v0.9.0/SHA256SUMS.txt). The [offline bundle](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64.tar.7z) contains the same setup program, both CUDA packages and their checksums. The model weights are a separate download.
 
 ### Connect to Inkling2-OS
 

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCS_INTAKE = REPO_ROOT / "_docs" / "upstream-intake"
 
 

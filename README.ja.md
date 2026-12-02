@@ -6,7 +6,7 @@ Hakuaは、対応する言語モデルをWindows PCで動かすStrataの派生�
 
 ## インストールと更新
 
-応答の生成が終わったらトレイからStrataを終了し、普段のWindowsアカウントでインストーラーを実行してください。オフライン版にはCUDAコンポーネントが含まれます。モデルの重みは別途取得します。[Windows x64 インストーラー](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [オフライン版とSHA-256](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [導入手順](docs/HAKUA_INSTALL.md)
+この版の更新には、下記の署名なしインストーラーを使います。応答の生成が終わったらトレイからStrataを終了し、普段のWindowsアカウントで実行してください。オフライン版にはCUDAコンポーネントが含まれます。モデルの重みは別途取得します。[Windows x64 インストーラー](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [オフライン版とSHA-256](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [導入手順](docs/HAKUA_INSTALL.md)
 
 ## 0.9.0で加わった機能
 

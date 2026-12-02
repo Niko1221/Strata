@@ -6,7 +6,7 @@ Run supported language models locally on Windows. Use the desktop app for chat, 
 
 ## Install or update
 
-Finish active requests, quit Strata from the tray and run the per-user Windows x64 installer. The offline bundle includes the native CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [Offline bundle and SHA-256 checksums](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [Installation guide](docs/HAKUA_INSTALL.md)
+Finish active requests, quit Strata from the tray and run the per-user Windows x64 installer. This unsigned release uses manual app updates. The offline bundle includes the native CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.9.0/Strata-0.9.0-windows-x64-setup.exe) · [Offline bundle and SHA-256 checksums](https://github.com/zapabob/Strata/releases/tag/v0.9.0) · [Installation guide](docs/HAKUA_INSTALL.md)
 
 ## Changes in this version
 
