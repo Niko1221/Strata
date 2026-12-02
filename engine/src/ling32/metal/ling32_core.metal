@@ -595,20 +595,48 @@ kernel void mla_attn_combine(device const float* part [[buffer(0)]], device floa
     if (*d_pos0 < reg_lo || *d_pos0 >= reg_hi) return;   // the context regime of the attention kernel pair that wrote part
     device const float* pp = part + (ulong)th * S * (L32_KVL + 2);
     const int Seff = min(S, (*d_pos0 + int(th / L32_H) + kc) / kc);   // splits holding keys: ceil((pos0 + t + 1) / kc)
-    float M = -FLT_MAX;
-    for (int s = 0; s < Seff; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
-    float lsum = 0.0f;
-    for (int s = 0; s < Seff; ++s) {
-        const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
-        lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * (ms > -FLT_MAX ? exp(ms - M) : 0.0f);
+    threadgroup float w[1024];
+    threadgroup float sm[32];
+    threadgroup float lsum_s;
+    if (Seff > 1024) {   // (more splits than the weight table: the plain version)
+        float M = -FLT_MAX;
+        for (int s = 0; s < Seff; ++s) M = max(M, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
+        float lsum = 0.0f;
+        for (int s = 0; s < Seff; ++s) {
+            const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+            lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * (ms > -FLT_MAX ? exp(ms - M) : 0.0f);
+        }
+        for (int r = 0; r < 2; ++r) {
+            const int k = int(tid) + r * 256;
+            float a = 0.0f;
+            for (int s = 0; s < Seff; ++s) {
+                const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+                if (ms > -FLT_MAX) a += pp[(ulong)s * (L32_KVL + 2) + k] * exp(ms - M);
+            }
+            ctx[(ulong)th * L32_KVL + k] = a / lsum;
+        }
+        return;
     }
+    // the maximum of the split maxima (any order: exact), the weight of every split once, the denominator in split order (the same sum as the plain version), then the weighted sum of the partials
+    float mloc = -FLT_MAX;
+    for (int s = int(tid); s < Seff; s += 256) mloc = max(mloc, pp[(ulong)s * (L32_KVL + 2) + L32_KVL]);
+    const float M = tg_max(mloc, sm, tid, 256);
+    for (int s = int(tid); s < Seff; s += 256) {
+        const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
+        w[s] = ms > -FLT_MAX ? exp(ms - M) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float lsum = 0.0f;
+        for (int s = 0; s < Seff; ++s) lsum += pp[(ulong)s * (L32_KVL + 2) + L32_KVL + 1] * w[s];
+        lsum_s = lsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float lsum = lsum_s;
     for (int r = 0; r < 2; ++r) {
         const int k = int(tid) + r * 256;
         float a = 0.0f;
-        for (int s = 0; s < Seff; ++s) {
-            const float ms = pp[(ulong)s * (L32_KVL + 2) + L32_KVL];
-            if (ms > -FLT_MAX) a += pp[(ulong)s * (L32_KVL + 2) + k] * exp(ms - M);
-        }
+        for (int s = 0; s < Seff; ++s) a += pp[(ulong)s * (L32_KVL + 2) + k] * w[s];
         ctx[(ulong)th * L32_KVL + k] = a / lsum;
     }
 }
@@ -825,4 +853,11 @@ kernel void copy_row_k(device const float* src [[buffer(0)]], device float* dst 
 
 kernel void copy_u32(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (int(i) < n) dst[i] = src[i];
+}
+
+// pictures (Engine::forward_mm): the rows of x whose flag is set take the picture embedding (fp32 [N][L32_D]) instead of the token embedding.  grid N, 256 threads
+kernel void embed_override(device const float* emb [[buffer(0)]], device const uchar* flag [[buffer(1)]], device float* x [[buffer(2)]],
+                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (flag[t] == 0) return;
+    for (int i = int(tid); i < L32_D; i += 256) x[(ulong)t * L32_D + i] = emb[(ulong)t * L32_D + i];
 }

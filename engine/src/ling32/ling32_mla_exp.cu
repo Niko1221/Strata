@@ -47,19 +47,26 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], 
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750   // Turing: two m16n8k8 steps on the same fp32 accumulators
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
 #endif
 }
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
 #endif
 }
 
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
 #endif
 }
@@ -67,6 +74,8 @@ __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(smem)), "l"(gmem));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750   // Turing: no cp.async, the 16 bytes go through registers (the wait / commit below are no-ops)
+    *static_cast<uint4*>(smem) = *static_cast<const uint4*>(gmem);
 #endif
 }
 __device__ __forceinline__ void cp_async_commit() {
@@ -95,7 +104,7 @@ __global__ void mla_exp_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __
 // memory; the fp16 weights are exact, so a product takes two mma (c_hi W, c_lo W / 2048).  The result is written as hi / lo planes of fp16 (lo scaled by 2048), the form the attention reads.
 __global__ void __launch_bounds__(256, 1) mla_exp_proj_kernel(const float* __restrict__ cache, int lat_stride, const uint16_t* __restrict__ wk16, const uint16_t* __restrict__ wv16,
                                                               __half* __restrict__ Khi, __half* __restrict__ Klo, __half* __restrict__ Vhi, __half* __restrict__ Vlo, int S, int k0, int nvalid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Ah = reinterpret_cast<__half*>(smem_raw);   // [64][72]
     __half* Al = Ah + kPBM * kPS;
@@ -204,7 +213,7 @@ template <int WARPS>
 __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float* __restrict__ q, const __half* __restrict__ Khi, const __half* __restrict__ Klo, const __half* __restrict__ Vhi,
                                                                      const __half* __restrict__ Vlo, float* __restrict__ Oacc, float* __restrict__ ML, int N, int H, int pos0, int k0, int S,
                                                                      int nk_valid, int first, float scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Ksh[2] = {reinterpret_cast<__half*>(smem_raw), reinterpret_cast<__half*>(smem_raw + kStageBytes)};
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, tq = lane & 3;
@@ -269,16 +278,25 @@ __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float
         }
     };
 
-    if (ntiles > 0) {
-        load_tile(0, 0);
-    }
-    cp_async_commit();
-    for (int j = 0; j < ntiles; ++j) {
-        if (j + 1 < ntiles) load_tile(j + 1, (j + 1) & 1);
+#if __CUDA_ARCH__ >= 800
+    constexpr int kNS = 2;   // two stages: the next tile is copied (cp.async) while this one is computed
+#else
+    constexpr int kNS = 1;   // Turing: no cp.async and 64 KB of shared memory per block: one stage, the tile is loaded right before it is used (the loop's closing __syncthreads frees it)
+#endif
+    if (kNS == 2) {
+        if (ntiles > 0) load_tile(0, 0);
         cp_async_commit();
-        cp_async_wait<1>();
+    }
+    for (int j = 0; j < ntiles; ++j) {
+        if (kNS == 2) {
+            if (j + 1 < ntiles) load_tile(j + 1, (j + 1) & 1);
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            load_tile(j, 0);
+        }
         __syncthreads();
-        const __half* Ks = Ksh[j & 1];
+        const __half* Ks = Ksh[kNS == 2 ? (j & 1) : 0];
         const __half* Kl = Ks + kBK * kKS;
         const __half* Vs = Kl + kBK * kKS;
         const __half* Vl = Vs + kBK * kVS;
@@ -446,7 +464,10 @@ void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const u
     if (static_cast<size_t>(reinterpret_cast<char*>(ML + static_cast<size_t>(N) * H * 2) - p) > ws_bytes) { std::fprintf(stderr, "ling32: expanded MLA workspace too small\n"); std::abort(); }
     constexpr int kWarps = 8;
     const size_t proj_smem = (2 * kPBM * kPS + 256 * kPS) * sizeof(__half);
-    const size_t attn_smem = 2 * kStageBytes;
+    int ccmaj = 0, dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, dev);
+    const size_t attn_smem = (ccmaj >= 8 ? 2 : 1) * kStageBytes;   // Turing: one stage (43 KB; two would not fit its 64 KB)
     set_smem_attr(mla_exp_proj_kernel, proj_smem, "mla_exp_proj_kernel");
     set_smem_attr(mla_exp_attn_kernel<kWarps>, attn_smem, "mla_exp_attn_kernel");
     const int total = pos0 + N;

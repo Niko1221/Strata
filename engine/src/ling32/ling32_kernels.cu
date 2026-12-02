@@ -291,6 +291,9 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
             }
             __syncthreads();
             float cg[8][4];
+#if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh); the fresh-accumulator mode (MODE & 2) is not modelled there
+            volta_group_step<MODE, 4>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + kTcN + warp * 16 * kVoltaCwLd, lane, cg);
+#else
 #pragma unroll
             for (int j = 0; j < 8; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
 #pragma unroll
@@ -325,6 +328,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
                     for (int j = 0; j < 8; ++j) { cg[j][0] += cz[j][0]; cg[j][1] += cz[j][1]; cg[j][2] += cz[j][2]; cg[j][3] += cz[j][3]; }
                 }
             }
+#endif
             const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -524,7 +528,8 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
     launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
     return;
 #else
-    constexpr size_t smem1 = 1 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4, smem2 = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
+    const size_t vx = volta_extra_smem();   // sm_70: the per-warp accumulator tiles of the WMMA group step
+    const size_t smem1 = 1 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx, smem2 = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
     static_assert(1 * Stage<CODE>::kBytes + kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area (and the weight tile behind it, free by then)");
     static std::atomic<int> pick[16] = {};   // per device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
     int dev = 0;

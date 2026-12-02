@@ -237,10 +237,11 @@ int default_mla_prefill_kernel(int device) {
     (void)device;
     return 1;
 #else
-    int major = 0;
+    int major = 0, minor = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
     cudaGetLastError();
-    return major >= 8 ? 2 : 1;
+    return (major > 7 || (major == 7 && minor >= 5)) ? 2 : 1;   // sm_75 (Turing: mma.sync m16n8k8 pairs) and up; Volta (sm_70) keeps the scalar kernel
 #endif
 }
 // Prefill chunk (tokens per forward): by the card's memory as before (the grouped-expert tiles fill better the more tokens a chunk holds, the activations cost ~0.6 MB per token), but never
@@ -769,7 +770,9 @@ int cmd_run(const RunOpts& o_in) {
         if (o.mtp_auto && !o.mtp_file.empty()) {   // --mtp-auto: the sidecar only where it pays (tier A, unified memory, tier B over a fast link)
             std::string why;
             if (tiered) h2d_gbps = measure_h2d_gbps(o.device);
-            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why);
+            int min_card = kMtpAutoMinCardExperts;
+            if (const char* ev = std::getenv("STRATA_L32_MTP_AUTO_MIN_CARD")) if (ev[0]) min_card = std::atoi(ev);   // test hook: the pool-size cut by hand (0: off; ling32_mtp_auto_regress)
+            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why, tiered ? plan.dyn_slots + plan.vram_ranks * 40 : -1, min_card);   // 40 routed layers
             if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
             std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
             if (!pays) {
@@ -864,16 +867,18 @@ int cmd_run(const RunOpts& o_in) {
     eo.mla_hipx_slab = o.mla_hipx_slab;
     eo.tier_grouped = !o.no_tier_tc && std::getenv("STRATA_L32_TIER_GROUPED_OFF") == nullptr;   // default ON: the tiers run the same grouped tensor-core experts as a resident model (--no-tier-tc-moe: the per-pair kernels)
 #if !defined(STRATA_USE_HIP)
-    {   // Turing (sm_75): the tensor-core kernels (mma.sync m16n8k16, ldmatrix, cp.async) exist from sm_80 and compile to nothing below it, so they must never run there: every path that uses them is
-        // switched to its SIMT kernel (what --exact selects); the decode kernels are the same on every card
-        int ccmaj = 0;
+    {   // Turing (sm_75) runs the tensor-core kernels with the k16 step as two mma.sync m16n8k8 (ling32_dev.cuh), ldmatrix as is, cp.async as a register copy.  Volta (sm_70) runs the trunk GEMM and
+        // the grouped experts on WMMA 16x16x16 (volta_group_step).  Pascal has no tensor cores: every path that uses them is switched to its SIMT kernel (what --exact selects); the decode kernels are the same on every card
+        int ccmaj = 0, ccmin = 0;
         cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, o.device);
+        cudaDeviceGetAttribute(&ccmin, cudaDevAttrComputeCapabilityMinor, o.device);
         cudaGetLastError();
-        if (ccmaj > 0 && ccmaj < 8) {
+        const bool no_mma = ccmaj > 0 && ccmaj < 7;   // Pascal and below: no tensor cores (sm_70 runs the WMMA group step of the trunk GEMM and the grouped experts; its MLA stays on the scalar kernels)
+        if (no_mma && std::getenv("STRATA_L32_TC_FORCE") == nullptr) {
             eo.tc_min_n = 0;
             eo.tc_moe_min_n = 0;
             eo.tier_grouped = false;
-            std::printf("compute capability %d.x: no tensor-core kernels (sm_80+): trunk, grouped experts and expanded MLA use the SIMT kernels\n", ccmaj);
+            std::printf("compute capability %d.%d: no tensor cores: trunk, grouped experts and expanded MLA use the SIMT kernels\n", ccmaj, ccmin);
         }
     }
 #endif
