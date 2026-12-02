@@ -773,7 +773,41 @@ class Strata:
         adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision)
         p = adv["plan"]
         return {"tier": adv["tier"], "placement": {"vram_gb": p["vram_gb"], "ram_gb": p["ram_gb"], "ssd_gb": p["ssd_gb"]}, "mode": "cross_tier_ssd" if p["mode"] == "C" else "ram_vram_zero_ssd",
-                "speed": adv["speed"], "recommended": True, "unified": unified, "context": p["ctx"], "warnings": adv["warnings"], "feasible": bool(p["ok"]), "vision": p["vision"]}
+                "speed": adv["speed"], "recommended": True, "unified": unified, "context": p["ctx"], "warnings": adv["warnings"], "feasible": bool(p["ok"]), "vision": p["vision"],
+                **self.ling32_platform(usable, vram_gib, ram_gib, unified)}
+
+    @staticmethod
+    def ling32_platform(usable, vram_gib, ram_gib, unified: bool) -> dict:
+        """What is different about Ling-3.2-Air on this PC's make of card, as codes the app writes its own (translated) sentences for: the engine backend (`cuda`, `hip`, `metal`, `sycl`), whether the engine of that
+        backend exists, and `notes` (intel_no_engine, amd_compiled / amd_unsupported, mac_memory, old_nvidia, mtp_off_small_card, no_card), and whether the MTP draft layer is on by default here (ling32_fit.mtp_wanted).
+        No speed figure is in any of it: the numbers of the planner's own speed class are for the Terminal's tables."""
+        from strata_control import ling32_family, ling32_fit
+        cards = [g for g in (usable or []) if g.get("usable", True)]
+        card = max(cards, key=lambda g: float(g.get("vram_gb") or g.get("unified_gb") or 0.0), default=None)
+        vendor = str((card or {}).get("vendor") or "").lower()
+        notes: list[dict] = []
+        backend = {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda")
+        if backend == "sycl":
+            notes.append({"code": "intel_no_engine"})
+        elif backend == "hip":
+            level, _words = ling32_family.hip_support((card or {}).get("arch"))
+            if level != "tested":
+                notes.append({"code": "amd_" + level, "card": str((card or {}).get("arch") or "")})
+        elif backend == "metal":
+            notes.append({"code": "mac_memory", "ram_gb": round(float(ram_gib or 0.0)), "below": bool(ling32_family.metal_ram_below_advice(ram_gib)), "advice": ling32_family.metal_ram_advice()})
+        else:
+            import re
+            old = [str(c.get("name") or "") for c in cards if str(c.get("vendor") or "nvidia").lower() in ("nvidia", "cuda")
+                   and (m := re.search(r"(\d)\.?(\d)\b", str(c.get("arch") or c.get("cc") or "").replace("sm_", ""))) and 60 <= int(m.group(1)) * 10 + int(m.group(2)) < 75]
+            if old:
+                notes.append({"code": "old_nvidia", "cards": old})
+        if not cards:
+            notes.append({"code": "no_card"})
+        if backend != "metal" and ling32_fit.mtp_small_card(vram_gib, unified):
+            notes.append({"code": "mtp_off_small_card"})
+        # engine_exists: Intel lights up when the family says its engine ships (SYCL_ENGINE_SHIPPED)
+        return {"backend": backend, "engine_exists": backend in ling32_family.BACKENDS or (backend == "sycl" and bool(getattr(ling32_family, "SYCL_ENGINE_SHIPPED", False))), "notes": notes, "mtp_default": ling32_fit.mtp_wanted(None, default_on=ling32_family.DEFAULT_MTP, vram_gib=vram_gib, unified=unified),
+                "mac": backend == "metal", "mac_advice": ling32_family.metal_ram_advice() if backend == "metal" else None}
 
     def ling32_size(self, family, model) -> dict | None:
         """The one build of Ling-3.2-Air as a model-table row: the download is the file and the Vision shard (pictures are on by default); the footprint is the experts + trunk."""
@@ -1048,7 +1082,7 @@ class Strata:
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
-                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or (val("--context") if cfg.get("arch") == "hy4-flash" else None)),
+                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or (val("--context") if cfg.get("arch") == "hy4-flash" else None) or (val("--ctx") if cfg.get("arch") == "ling32" else None)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
@@ -2586,6 +2620,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                         "mtp (the default) downloads the draft layer"},
              "mtp": {"type": "string", "enum": ["on", "off"],
                      "description": "off = Drafting Off: the MTP draft layer (~5 GB) is not downloaded and the model starts without it (setup --mtp off)"},
+             "tier": {"type": "string", "enum": ["auto", "A", "B", "C"],
+                      "description": "Ling-3.2-Air only: the memory tier (A = all in video memory, B = video memory + RAM, C = video memory + RAM + SSD); auto (default) = what this computer holds"},
              "custom_label": {"type": "string", "maxLength": 80,
                               "description": "with gguf_dir (one .gguf or .strata file): your own model files (a fine-tune, a merge, another maker's quantization) of a model "
                                              "Strata runs, under a name of your choice; they get their own settings file and the official install of that model is left alone"},
@@ -2803,7 +2839,7 @@ class Tools:
 
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
-                       gguf_dir=None, drafter=None, mtp=None, custom_label=None) -> dict:
+                       gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -2852,7 +2888,7 @@ class Tools:
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
             plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
-                                           data_dir, gguf_dir, drafter, mtp, custom_label)
+                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 raise ToolError("Strata is running (started by strata_start): stop it first with strata_stop - setup "
@@ -2866,7 +2902,7 @@ class Tools:
                 raise ToolError(plan["disk_short"])
             return self.launch_install(plan, args)
 
-    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None):
+    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None):
         s = self.s
         models, families, contexts, _src = s.tables()
         context_asked = context is not None
@@ -3021,8 +3057,10 @@ class Tools:
             args += ["--backend", backend]
         if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32"):
             args += ["--drafter", drafter]
-        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32"):
+        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air too: its --mtp on|off is the MTP sidecar (setup.py ling32_mtp_choice)
             args += ["--mtp", mtp]
+        if tier in ("A", "B", "C") and md.get("ling32"):
+            args += ["--tier", tier]
         fit = None
         ram = hw.get("ram_gb")
         if ram is not None:
