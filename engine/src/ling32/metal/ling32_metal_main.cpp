@@ -370,6 +370,8 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
+        if (const char* tm = std::getenv("L32_COMB_PROBE")) s += fmt("#define COMB_PROBE %d\n", std::atoi(tm));   // timing probe of moe_combine_norm / add_rmsnorm (wrong results)
+        if (const char* tm = std::getenv("L32_ROUTE_PROBE")) s += fmt("#define ROUTE_PROBE %d\n", std::atoi(tm));   // timing probe of the router kernel (wrong results)
         if (const char* tm = std::getenv("L32_MPP_TS")) s += fmt("#define MLA_MPP_TS %d\n", std::atoi(tm));   // experiments: fp16 products of the prefill attention (scores / values)
         if (const char* tm = std::getenv("L32_MPP_TP")) s += fmt("#define MLA_MPP_TP %d\n", std::atoi(tm));
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
@@ -481,6 +483,8 @@ struct Engine {
         Engine& E;
         bool nb_next = false;   // the next dispatch needs no barrier before it (independent of everything since the last barrier)
         void add(const std::string& kernel, std::vector<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tgx) {
+            static const std::string skip = std::getenv("L32_SKIP_DISP") ? std::getenv("L32_SKIP_DISP") : "";   // TIMING EXPERIMENT ONLY (results are wrong): ",name1,name2," drops these dispatches from the tape
+            if (!skip.empty() && skip.find("," + kernel + ",") != std::string::npos) { nb_next = false; return; }
             mtl::Dispatch d;
             d.p = &E.P(kernel);
             d.args = std::move(args);

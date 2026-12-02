@@ -242,12 +242,19 @@ kernel void alflb_route2x(device const float* logits [[buffer(0)]], device const
     }
 }
 
+#ifndef ROUTE_PROBE
+#define ROUTE_PROBE 0   // timing probe (bit 1: no group scores, 2: no group selection, 4: no ranks): wrong results, decode speed only
+#endif
 // ALF-LB router, one threadgroup of 256 threads per token (the group scores in parallel, the top-n by rank).  Same selection as alflb_route.
 kernel void alflb_route2(device const float* logits [[buffer(0)]], device const float* sel_bias [[buffer(1)]], device int* out_idx [[buffer(2)]], device float* out_w [[buffer(3)]],
                          uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr int E = L32_E, per = L32_E / L32_NGROUP, top_n = L32_TOPK, NCAND = L32_TOPKG * (L32_E / L32_NGROUP);
-    threadgroup float sig[E], sc[E], scc[NCAND];
-    threadgroup int eid[NCAND], chosen[L32_TOPK], glist[L32_NGROUP];
+    threadgroup float sig[E], sc[E];
+    threadgroup float4 scc4[NCAND / 4];   // the candidates as vectors: the rank loop reads 4 per step
+    threadgroup int4 eid4[NCAND / 4];
+    threadgroup float* scc = (threadgroup float*)scc4;
+    threadgroup int* eid = (threadgroup int*)eid4;
+    threadgroup int chosen[L32_TOPK], glist[L32_NGROUP];
     threadgroup float gscore[L32_NGROUP];
     device const float* lg = logits + (ulong)t * E;
     const uint lane = tid & 31, warp = tid >> 5;
@@ -256,6 +263,7 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
         sc[e] = sig[e] + sel_bias[e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !(ROUTE_PROBE & 1)
     for (int g = int(warp); g < L32_NGROUP; g += 8) {
         float m1 = -FLT_MAX, m2 = -FLT_MAX;
         for (int i = int(lane); i < per; i += 32) {
@@ -270,7 +278,11 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
         }
         if (lane == 0) gscore[g] = m1 + m2;
     }
+#else
+    if (tid < L32_NGROUP) gscore[tid] = float(tid);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !(ROUTE_PROBE & 2)
     if (tid == 0) {
         int keep = 0;
         for (int k = 0; k < L32_TOPKG; ++k) {
@@ -281,6 +293,9 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
             glist[k] = best;
         }
     }
+#else
+    if (tid < L32_TOPKG) glist[tid] = int(tid);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int c = int(tid); c < NCAND; c += 256) {
         const int e = glist[c / per] * per + c % per;
@@ -288,13 +303,24 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
         scc[c] = sc[e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !(ROUTE_PROBE & 4)
     for (int c = int(tid); c < NCAND; c += 256) {
         const float vv = scc[c];
         const int e = eid[c];
         int r = 0;
-        for (int f = 0; f < NCAND; ++f) r += (scc[f] > vv || (scc[f] == vv && eid[f] < e)) ? 1 : 0;
+        for (int f = 0; f < NCAND / 4; ++f) {   // the number of candidates ranked before this one (any order: an integer count), 4 per step
+            const float4 sv = scc4[f];
+            const int4 ev = eid4[f];
+            r += (sv.x > vv || (sv.x == vv && ev.x < e)) ? 1 : 0;
+            r += (sv.y > vv || (sv.y == vv && ev.y < e)) ? 1 : 0;
+            r += (sv.z > vv || (sv.z == vv && ev.z < e)) ? 1 : 0;
+            r += (sv.w > vv || (sv.w == vv && ev.w < e)) ? 1 : 0;
+        }
         if (r < top_n) chosen[r] = e;
     }
+#else
+    if (tid < top_n) chosen[tid] = eid[tid];
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (int(tid) < top_n) {
         float tot = 0.0f;
