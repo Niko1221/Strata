@@ -1,0 +1,1243 @@
+"""serve/test_loop_guard.py - the loop guard (serve/loop_guard.py): what it calls a loop and what not, and what the
+server does with one - against engines that continue an answer from wherever the prompt says it got to.
+
+    python -m unittest serve.test_loop_guard -v
+
+Ported from Project Maya (https://github.com/mw00/project-maya, MIT) serve/test_loop_guard.py at main 7bf15ac: the
+module's own tests (Detection, Policy, ToolCalls, Settings, ToolRepeat, ToolBlock's notes, Collapse) as they are; the
+server tests adapted to pancake's Service.run (Qwen's tool-call form, the request carrying prepare()'s blocked calls,
+the `_reply_from` key of a penalised pass, strata:* metric names) and pancake's own precedence with #606 and #728.
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import random
+import re
+import sys
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import loop_guard as LG  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import (IM_END, LOOP_STOP_NOTE, ByteTokenizer, Service, check_request_sampling,  # noqa: E402
+                          loop_guard_setting)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Words:
+    """A stand-in for a BPE vocabulary: a word with its leading space, a run of punctuation or of white space."""
+    PIECE = re.compile(r" ?\w+| ?[^\w\s]+|\s+")
+
+    def __init__(self):
+        self.ids: dict[str, int] = {}
+
+    def __call__(self, text: str) -> list[int]:
+        return [self.ids.setdefault(p, len(self.ids)) for p in self.PIECE.findall(text)]
+
+
+def first_loop(ids):
+    """(index of the token at which the detector fires, Loop) or None."""
+    det = LG.LoopDetector()
+    for i, t in enumerate(ids):
+        loop = det.push(t)
+        if loop is not None:
+            return i, loop
+    return None
+
+
+def numbers_table(rows):
+    return "| id | name | score | city |\n|---|---|---|---|\n" + "".join(
+        f"| {i} | user{i * 7 % 13} | {(i * 37) % 100} | city{i % 5} |\n" for i in range(rows))
+
+
+LONG_BLOCK = " ".join(random.Random(11).choices(   # a plan of several hundred tokens (Maya-S thought one 4 times)
+    "check the metric logs then the deploy diff and the gc pauses before the p99 of each host".split(), k=600)) + "\n"
+
+LEGIT = {
+    "markdown table": numbers_table(60),
+    "a long block twice": "Draft:\n" + LONG_BLOCK + "Final:\n" + LONG_BLOCK + "Done.",
+    "JSON array": json.dumps(list(range(300))),
+    "JSON objects": json.dumps([{"id": i, "name": f"item {i}", "tags": ["a", "b"], "price": i * 3}
+                                for i in range(40)], indent=2),
+    "one function name": "".join(f"result = process_item(items[{i}], options)\n" for i in range(80)),
+    "similar code lines": "".join(f"    x[{i}] = a[{i}] * w[{i % 4}] + b[{i}];\n" for i in range(64)),
+    "a block twice": ("def area(r):\n    \"\"\"The area of a circle of radius r.\"\"\"\n    return 3.14159 * r * r\n\n"
+                      * 2) + "print(area(2))\n",
+    "a short line three times": "Hello there, world!\n" * 3 + "Done.",
+    "a short row of zeros": "board = [" + ", ".join(["0"] * 30) + "]\n",
+    "prose": " ".join(random.Random(7).choices(
+        "the a model token answer loop guard server engine test of to and in on with for is are was".split(), k=3000)),
+}
+
+
+class Detection(unittest.TestCase):
+    def test_real_loops_fire(self):
+        w = Words()
+        cases = {   # text before the loop, the block, at least how many copies there are
+            "number sequence": ("The values are: ", "1017, 245, 26, 100, 47, 187, ", 40),
+            "sentence in thinking": ("Let me think. ", "Wait, I should double-check the second step again. ", 20),
+            "paragraph": ("Summary:\n", "- Also: logging added to a path that previously short-circuited (e.g., "
+                                        "cached response now logs and populates cache differently)\n", 10),
+            "code block": ("```python\n", "def step(state):\n    state.count += 1\n    if state.count > 10:\n"
+                                          "        state.reset()\n    return state\n\n", 10),
+            "one token": ("Result: ", "0 ", 300),
+            "a long plan in thinking": ("Let me plan. ", LONG_BLOCK, 3),
+        }
+        for name, (head, block, n) in cases.items():
+            with self.subTest(name):
+                h, b = w(head), w(block)
+                ids = h + b * n
+                got = first_loop(ids)
+                self.assertIsNotNone(got, name)
+                at, loop = got
+                p = len(b)
+                period = p if p >= LG.P_MIN else p * -(-LG.P_MIN // p)    # (a short one as its multiple)
+                self.assertEqual(loop.period, period)
+                reps = LG.REPS_SHORT if period < LG.SHORT_BELOW else LG.REPS_LONG
+                copies = max(reps, -(-LG.MIN_SPAN // period))
+                # it fires on the last token of the copies it needs, and not before
+                self.assertLessEqual(at + 1 - len(h), copies * period + period)
+                self.assertGreaterEqual(loop.copies, reps)
+                self.assertGreaterEqual(loop.repeats + loop.period, LG.MIN_SPAN)
+
+    def test_legit_repetition_does_not_fire(self):
+        for name, text in LEGIT.items():
+            with self.subTest(name):
+                self.assertIsNone(first_loop(Words()(text)), name)
+        # byte by byte too (the tests' tokenizer below), the harder case: a byte block is longer in tokens
+        for name, text in LEGIT.items():
+            if name != "prose":
+                with self.subTest(name + " (bytes)"):
+                    self.assertIsNone(first_loop(list(text.encode())), name)
+
+    def test_hold_covers_the_repeats(self):
+        w = Words()
+        head, block = w("Here we go:\n"), w("alpha beta gamma delta epsilon zeta eta theta iota kappa ")
+        det, held = LG.LoopDetector(), []
+        for t in head + block * 12:
+            loop = det.push(t)
+            if loop is not None:
+                # everything that is dropped was still held back a token earlier
+                self.assertGreaterEqual(det.hold, loop.repeats)
+                break
+            held.append(det.hold)
+        self.assertIsNotNone(loop)
+        self.assertEqual(held[:len(head) + len(block)], [0] * (len(head) + len(block)))   # nothing repeats yet
+        prose = Words()(LEGIT["prose"])
+        det = LG.LoopDetector()
+        holds = [det.push(t) or det.hold for t in prose]
+        # ordinary text: hardly held at all (this prose draws on 22 words, so a 2048-token window finds a few more
+        # chance runs of a token or two than 400 did: 2.01 against 1.9; recorded answers hold back the same)
+        self.assertLess(sum(holds) / len(holds), 2.5)
+
+    def test_reset_keeps_checking(self):
+        w = Words()
+        block = w("one two three four five six seven eight nine ten eleven twelve ")
+        det = LG.LoopDetector()
+        ids = w("start\n") + block * 9
+        loops = [det.push(t) for t in ids]
+        self.assertIsNotNone(loops[-1])
+        kept = ids[:len(ids) - loops[-1].repeats]
+        det.reset(kept)
+        self.assertEqual(det.hold, 0)
+        self.assertTrue(any(det.push(t) for t in block * 9))       # the same loop again is seen again
+        # what is kept may end in copies that were already sent: a new loop still needs copies of its own
+        det.reset(ids[:-1])
+        firsts = [i for i, t in enumerate(block * 9) if det.push(t)]
+        self.assertTrue(firsts)
+        self.assertGreaterEqual(firsts[0] + 1, 3 * len(block))
+
+
+class Policy(unittest.TestCase):
+    def loop_ids(self, n=12):
+        return list(range(100, 100 + 20)) * n
+
+    def fire(self, g, ids):
+        for t in ids:
+            act = g.push(t)
+            if act is not None:
+                return act
+        return None
+
+    def test_answer_penalty_then_stop(self):
+        g = LG.LoopGuard()
+        a1 = self.fire(g, self.loop_ids())
+        self.assertEqual((a1.kind, a1.where, a1.period), (LG.PENALTY, "answer", 20))
+        g.resume(list(range(100, 120)), a1)
+        a2 = self.fire(g, self.loop_ids())
+        self.assertEqual(a2.kind, LG.STOP)
+
+    def test_thinking_penalties_then_close_then_stop(self):
+        g = LG.LoopGuard(think_end=7, in_think=True)
+        for _ in range(LG.THINK_PENALTIES):                         # the penalty first, twice
+            a = self.fire(g, self.loop_ids())
+            self.assertEqual((a.kind, a.where), (LG.PENALTY, "thinking"))
+            g.resume([], a)
+        a2 = self.fire(g, self.loop_ids())
+        self.assertEqual((a2.kind, a2.where), (LG.CLOSE_THINKING, "thinking"))
+        g.resume([7], a2)
+        self.assertFalse(g.in_think)
+        a3 = self.fire(g, self.loop_ids())
+        self.assertEqual((a3.kind, a3.where), (LG.STOP, "answer"))  # the fourth in all
+
+    def test_never_a_stop_while_thinking(self):
+        g = LG.LoopGuard(think_end=7, in_think=True)
+        kinds = []
+        for _ in range(6):
+            a = self.fire(g, self.loop_ids(20))
+            kinds.append(a.kind)
+            if a.kind == LG.CLOSE_THINKING:
+                break
+            g.resume([], a)
+        self.assertEqual(kinds, [LG.PENALTY] * LG.THINK_PENALTIES + [LG.CLOSE_THINKING])
+
+    def test_thinking_needs_more_copies(self):
+        ids = list(range(100, 140)) * 3 + [5] * 50                  # a 40-token block 3 times: a loop in the answer
+        self.assertIsNotNone(self.fire(LG.LoopGuard(), ids))
+        self.assertIsNone(self.fire(LG.LoopGuard(think_end=7, in_think=True), ids))   # not yet in the thinking
+        self.assertIsNotNone(self.fire(LG.LoopGuard(think_end=7, in_think=True), list(range(100, 140)) * 6))
+
+    def test_the_hold_is_bounded(self):
+        g = LG.LoopGuard()
+        block = list(range(200, 200 + 500))                         # a 500-token block written again
+        for t in block + block[:400]:
+            self.assertIsNone(g.push(t))
+            self.assertLessEqual(g.hold, LG.HOLD_MAX)
+        self.assertEqual(g.hold, LG.HOLD_MAX)                       # (the detector's own run: 400)
+        self.assertEqual(g.det.hold, 400)
+
+    def test_a_loop_in_the_answer_after_one_in_the_thinking(self):
+        g = LG.LoopGuard(think_end=7, in_think=True)
+        g.resume([], self.fire(g, self.loop_ids()))
+        self.assertIsNone(g.push(7))                                # the model closes its thinking itself
+        a2 = self.fire(g, self.loop_ids())
+        self.assertEqual((a2.kind, a2.where), (LG.PENALTY, "answer"))   # the answer's first: a penalty
+        g.resume([], a2)
+        self.assertEqual(self.fire(g, self.loop_ids()).kind, LG.STOP)   # the answer's second
+
+    def test_no_thinking_token_no_thinking_close(self):
+        g = LG.LoopGuard(think_end=None, in_think=True)            # (a model without one: the answer's rules)
+        g.resume([], self.fire(g, self.loop_ids()))
+        self.assertEqual(self.fire(g, self.loop_ids()).kind, LG.STOP)
+
+    def test_sampling(self):
+        g = LG.LoopGuard()
+        base = {"temperature": 0, "top_k": 20}
+        self.assertIs(g.sampling(base, 0, 500)[0], base)            # before a loop: the request's own, as it is
+        self.assertEqual(g.sampling(base, 0, 500)[1], 500)
+        act = self.fire(g, self.loop_ids())
+        kept = list(range(1000))
+        g.resume(kept, act)
+        smp, n = g.sampling(base, len(kept), 5000)
+        self.assertEqual(smp, {"temperature": 0, "top_k": 20, "repetition_penalty": LG.LOOP_PENALTY,
+                               "penalty_last_n": LG.PENALTY_MIN_N})
+        self.assertEqual(n, 2 * 20 + LG.PENALTY_EXTRA)
+        self.assertEqual(base, {"temperature": 0, "top_k": 20})    # (not changed in place)
+        self.assertEqual(g.sampling(base, len(kept), 10)[1], 10)   # never past what is left
+        self.assertIs(g.sampling(base, len(kept) + n, 500)[0], base)   # the window over: the request's own
+        # a request's own stronger penalty or longer window stays
+        smp, _ = g.sampling({"repetition_penalty": 1.3, "penalty_last_n": -1}, len(kept), 5000)
+        self.assertEqual((smp["repetition_penalty"], smp["penalty_last_n"]), (1.3, -1))
+        smp, _ = g.sampling({"penalty_last_n": 0}, len(kept), 5000)   # "no penalties": the guard's own window
+        self.assertEqual(smp["penalty_last_n"], LG.PENALTY_MIN_N)
+        self.assertEqual(LG.penalty_window(300), 600)
+
+
+def chars(text):
+    """A text as ids (its code points); the guard's `piece` is chr."""
+    return [ord(c) for c in text]
+
+
+class ToolCalls(unittest.TestCase):
+    """The guard never cuts inside a tool call: calls written alike, three in a row, stay whole."""
+    CALL = "<tool_call>read_file<arg_key>path</arg_key><arg_value>/src/main.py</arg_value></tool_call>"
+    PROSE = "xyz" + "1017, 245, 26, 100, 47, 187, " * 12
+    SHORT = "xyz" + "1017, 245, 26, 100, 47, 187, " * 4     # (one loop, no more)
+
+    def guard(self, **kw):
+        return LG.ToolSafeGuard(piece=chr, **kw)
+
+    def feed(self, g, text):
+        """Every action the guard returns for `text`, and what a server keeps (the ids minus what an action drops)."""
+        acts, kept = [], []
+        for t in chars(text):
+            kept.append(t)
+            act = g.push(t, len(kept))
+            if act is not None:
+                acts.append(act)
+                del kept[len(kept) - act.drop:]
+                g.resume(kept, act)
+                if act.kind == LG.STOP:
+                    break
+        return acts, "".join(map(chr, kept))
+
+    def test_three_identical_calls_stay_whole(self):
+        text = "Reading the files.\n" + (self.CALL + "\n") * 3 + "Done."
+        self.assertIsNotNone(first_loop(chars(text)))       # (the plain detector does see it as a loop)
+        plain, _ = self.feed(LG.LoopGuard(), text)
+        self.assertTrue(plain and plain[0].drop > 0)
+        g = self.guard()
+        acts, kept = self.feed(g, text)
+        self.assertEqual((acts, kept), ([], text))
+        self.assertEqual(kept.count(self.CALL), 3)
+        self.assertEqual((g.events, g.hits), ([], {"thinking": 0, "answer": 0}))
+
+    def test_three_identical_calls_with_json_arguments_stay_valid_json(self):
+        args = json.dumps({"path": "/src/main.py", "lines": [1, 2, 3]})
+        call = "<tool_call>read_file<arg_key>args</arg_key><arg_value>" + args + "</arg_value></tool_call>"
+        acts, kept = self.feed(self.guard(), "\n".join(["ok"] + [call] * 4))
+        self.assertEqual(acts, [])
+        bodies = re.findall(r"<arg_value>(.*?)</arg_value>", kept)
+        self.assertEqual([json.loads(b) for b in bodies], [json.loads(args)] * 4)
+
+    def test_calls_of_the_other_families(self):
+        ns = "]<]minimax[>["
+        mm = (f'{ns}<tool_call>{ns}<invoke name="read_file">{ns}<path>/src/main.py{ns}</path>{ns}</invoke>'
+              f"{ns}</tool_call>")
+        one = ('<｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">/src/main.py'
+               "</｜DSML｜ parameter></｜DSML｜ invoke>")
+        dsml = "<｜DSML｜ calls>" + one * 3 + "</｜DSML｜ calls>"
+        for text in ("Reading.\n" + (mm + "\n") * 3 + "Done.", "Reading.\n" + dsml + "\nDone.",
+                     "Reading.\n" + (dsml + "\n") * 3 + "Done."):
+            g = self.guard()
+            acts, kept = self.feed(g, text)
+            self.assertEqual(kept, text)
+            self.assertTrue(all(a.kind == LG.PENALTY and a.drop == 0 for a in acts), acts)
+            self.assertEqual(g.hits, {"thinking": 0, "answer": 0})
+
+    def test_a_loop_in_prose_is_still_cut(self):
+        text = "Reading the files.\n" + self.PROSE
+        acts, kept = self.feed(self.guard(), text)
+        plain, plain_kept = self.feed(LG.LoopGuard(), text)
+        self.assertEqual([(a.kind, a.drop) for a in acts], [(a.kind, a.drop) for a in plain])
+        self.assertEqual(kept, plain_kept)
+        self.assertEqual(acts[0].kind, LG.PENALTY)
+        self.assertGreater(acts[0].drop, 0)
+        self.assertLess(len(kept), len(text))
+
+    def test_a_loop_in_prose_after_a_call_is_cut_and_the_call_stays(self):
+        text = "Reading.\n" + self.CALL + "\nThe numbers:\n" + self.PROSE
+        acts, kept = self.feed(self.guard(), text)
+        self.assertEqual(acts[0].kind, LG.PENALTY)
+        self.assertGreater(acts[0].drop, 0)
+        self.assertIn(self.CALL, kept)
+        self.assertLess(len(kept), len(text))
+
+    def test_a_cut_in_prose_then_three_calls(self):
+        g = self.guard()
+        acts, kept = self.feed(g, self.SHORT)
+        self.assertEqual([a.kind for a in acts], [LG.PENALTY])
+        acts, kept2 = self.feed(g, "\n" + self.CALL * 3)
+        self.assertEqual(kept2.count(self.CALL), 3)
+        self.assertTrue(all(a.drop == 0 for a in acts))
+
+    def test_a_loop_inside_one_call_only_gets_the_penalty_and_keeps_every_token(self):
+        body = "".join(f"line {i % 3}: alpha beta gamma delta\n" for i in range(40))
+        text = "<tool_call>write_file<arg_key>content</arg_key><arg_value>" + body + "</arg_value></tool_call>"
+        g = self.guard(think_end=1, in_think=True)
+        acts, kept = self.feed(g, text)
+        self.assertEqual(kept, text)
+        self.assertEqual([(a.kind, a.drop, a.where) for a in acts], [(LG.PENALTY, 0, "tool call")])
+        self.assertEqual(g.hits, {"thinking": 0, "answer": 0})
+        self.assertTrue(g.in_think)                         # (the thinking is not closed)
+        smp, _ = g.sampling({"temperature": 0}, acts[0].at, 100)
+        self.assertEqual(smp["repetition_penalty"], LG.LOOP_PENALTY)
+
+    def test_without_a_piece_it_is_the_plain_guard(self):
+        acts, _ = self.feed(LG.ToolSafeGuard(), "x" + self.CALL * 3)
+        self.assertTrue(acts and acts[0].drop > 0)
+
+    def test_a_marker_split_across_tokens(self):
+        g = self.guard()
+        for t in chars("<tool_"):
+            g.push(t)
+        self.assertFalse(g.in_tool)
+        for t in chars("call>abc"):
+            g.push(t)
+        self.assertTrue(g.in_tool)
+        for t in chars("</tool_call>"):
+            g.push(t)
+        self.assertFalse(g.in_tool)
+
+
+class Settings(unittest.TestCase):
+    def test_on_by_default_and_the_ways_to_turn_it_off(self):
+        self.assertTrue(loop_guard_setting({}, {}))
+        self.assertFalse(loop_guard_setting({}, {"MAYA_LOOP_GUARD": "0"}))
+        self.assertFalse(loop_guard_setting({}, {"STRATA_LOOP_GUARD": "off"}))
+        self.assertFalse(loop_guard_setting({"loop_guard": False}, {}))
+        self.assertFalse(loop_guard_setting({"loop_guard": "false"}, {}))
+        self.assertTrue(loop_guard_setting({"loop_guard": True}, {}))
+        self.assertTrue(loop_guard_setting({"loop_guard": False}, {"MAYA_LOOP_GUARD": "1"}))   # the environment wins
+
+    def test_the_request_field(self):
+        for value, want in ((True, True), (False, False), ("false", False), ("on", True), (0, False), (None, None)):
+            req = {"loop_guard": value}
+            check_request_sampling(req)
+            self.assertEqual(req.get("loop_guard"), want)
+        with self.assertRaises(ValueError):
+            check_request_sampling({"loop_guard": "maybe"})
+
+
+class Tok(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
+
+
+class LoopingEngine:
+    """One answer, continued from wherever the prompt says it got to (the first prompt + what was written, as the
+    server's restarts send it): `head`, then `block` again and again - unless a call samples with a repetition penalty
+    and there is an `escape`: then that (and the end), and later calls go on with the rest of it; once the prompt holds
+    the end of thinking, `answer` and the end.  Records every call: (prompt, max_new, sampling)."""
+
+    def __init__(self, tok, head, block, escape=None, answer=None, think_end=None, script=None):
+        self.tok, self.max_context = tok, 1 << 20
+        self.end = tok.encode(IM_END, parse_special=True)
+        enc = lambda s: tok.encode(s, parse_special=True) if s is not None else None   # noqa: E731
+        self.head, self.block, self.escape, self.answer = enc(head), enc(block), enc(escape), enc(answer)
+        self.script = enc(script)                   # (a plain answer, no loop: head/block unused)
+        self.think_end, self.base, self.escaped_at = think_end, None, None
+        self.calls: list[tuple[list[int], int, dict]] = []
+        self.made = 0                               # tokens written in all (the streaming test reads it)
+
+    def _at(self, k):
+        return self.head[k] if k < len(self.head) else self.block[(k - len(self.head)) % len(self.block)]
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.calls.append((list(ids), max_new, dict(sampling or {})))
+        if self.base is None:
+            self.base = list(ids)
+        written = ids[len(self.base):]
+        rp = (sampling or {}).get("repetition_penalty") or 1.0
+        if self.script is not None:
+            out = self.script[len(written):] + self.end
+        elif self.think_end is not None and self.think_end in written:
+            out = self.answer + self.end
+        elif self.escaped_at is not None and len(written) >= self.escaped_at:
+            out = self.escape[len(written) - self.escaped_at:] + self.end
+        elif self.escape is not None and rp > 1.0:
+            self.escaped_at = len(written)
+            out = self.escape + self.end
+        else:
+            out = (self._at(len(written) + i) for i in itertools.count())
+        for i, t in enumerate(out):
+            if i >= max_new or cancel.is_set():
+                return
+            self.made += 1
+            yield t
+
+
+HEAD = "Here are the numbers you asked for:\n"    # (its end is not the block's: the first copy stays as it is)
+BLOCK = "1017, 245, 26, 100, 47, 187, "
+ESCAPE = "and so on.\n\nIn short, the sequence repeats with period six."
+
+
+def kept_block(test, content, head=HEAD, after=""):
+    """The block text that stays between `head` and `after`: the first copy, and what streamed before the loop was
+    clear (the stream holds back at most HOLD_MAX tokens; the tests' tokens are bytes).  Returns it."""
+    test.assertTrue(content.startswith(head) and content.endswith(after), content)
+    body = content[len(head):len(content) - len(after)]
+    test.assertTrue((BLOCK * 100).startswith(body), body)
+    test.assertGreaterEqual(len(body), len(BLOCK))                  # the first copy stays
+    return body
+
+
+def run(svc, max_new=3000, sampling=None, thinking=False, prompt="go", tools=None):
+    """svc.run's stream: (reasoning text, content text, done, [(content chars so far, engine tokens then)])."""
+    ids = svc.tok.encode(prompt)
+    reasoning, content, seen, done = "", "", [], None
+    for kind, val in svc.run(ids, thinking, tools, max_new, dict(sampling or {}), threading.Event()):
+        if kind == "event" and val.kind == "reasoning":
+            reasoning += val.text
+        elif kind == "event" and val.kind == "content":
+            content += val.text
+            seen.append((len(content), svc.engine.made))
+        elif kind == "done":
+            done = val
+    return reasoning, content, done, seen
+
+
+def own(sampling):
+    """An engine call's sampling without the server's own private keys."""
+    return {k: v for k, v in sampling.items() if not k.startswith("_")}
+
+
+class Server(unittest.TestCase):
+    def service(self, engine, tok=None):
+        tok = tok or engine.tok
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.answer_room = False         # (these cases test the guard at the cap itself)
+        return svc
+
+    def test_a_loop_is_dropped_and_penalised_then_escapes(self):
+        eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
+        svc = self.service(eng)
+        _, content, done, _ = run(svc, sampling={"temperature": 0})
+        body = kept_block(self, content, after=ESCAPE)
+        self.assertLessEqual(len(body), 4 * len(BLOCK) - LG.HOLD_MAX)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(len(eng.calls), 2)
+        (p1, n1, s1), (p2, n2, s2) = eng.calls
+        self.assertEqual((n1, own(s1)), (3000, {"temperature": 0}))     # the request's own until the loop
+        period = len(BLOCK)
+        self.assertEqual(p2, p1 + svc.tok.encode(HEAD + body))     # on from what was sent
+        self.assertEqual(own(s2), {"temperature": 0, "repetition_penalty": LG.LOOP_PENALTY,
+                                   "penalty_last_n": max(LG.PENALTY_MIN_N, 2 * period)})
+        self.assertEqual(s2["_reply_from"], len(p1))              # pancake: the penalty window starts at the reply
+        self.assertNotIn("_reply_from", s1)
+        self.assertEqual(n2, 2 * period + LG.PENALTY_EXTRA)
+        m = svc.metrics()
+        self.assertEqual({k: m["loop_guard"][k] for k in ("detected", "penalised", "stopped")},
+                         {"detected": 1, "penalised": 1, "stopped": 0})
+        self.assertTrue(m["loop_guard"]["on"])
+        self.assertIn(f"a {period}-token block", done["loop_guard"][0])
+        self.assertIn("strata:loop_guard_detected_total 1", svc.prometheus())
+
+    def test_three_identical_tool_calls_in_one_reply_are_not_cut(self):
+        call = "<tool_call>\n<function=read_file>\n<parameter=path>\n/src/main.py\n</parameter>\n</function>\n</tool_call>"
+        script = "Reading the file three times.\n" + (call + "\n") * 3
+        eng = LoopingEngine(Tok(), None, None, script=script)
+        svc = self.service(eng)
+        calls = []
+        for kind, val in svc.run(svc.tok.encode("go"), False, [{"name": "read_file", "parameters": {
+                "type": "object", "properties": {"path": {"type": "string"}}}}], 3000, {}, threading.Event()):
+            if kind == "event" and val.kind == "tool_call":
+                calls.append(json.dumps(val.call.arguments))
+        self.assertEqual(calls, [json.dumps({"path": "/src/main.py"})] * 3)
+        self.assertEqual(len(eng.calls), 1)                 # (no restart: the guard did nothing)
+        self.assertEqual(svc.loop_guard_counts["detected"], 0)
+
+    def test_the_request_sampling_comes_back_after_the_window(self):
+        long_escape = " ".join(f"Step {i}: the term at {i} is {i * i % 97}." for i in range(30))
+        eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=long_escape)
+        svc = self.service(eng)
+        _, content, done, _ = run(svc, sampling={"temperature": 0.7, "seed": 5})
+        body = kept_block(self, content, after=long_escape)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(len(eng.calls), 3)
+        window = 2 * len(BLOCK) + LG.PENALTY_EXTRA
+        self.assertEqual(eng.calls[1][1], window)
+        self.assertEqual(eng.calls[2][2], {"temperature": 0.7, "seed": 5})   # the request's own again
+        written = len(svc.tok.encode(HEAD + body)) + window
+        self.assertEqual(eng.calls[2][1], 3000 - written)
+
+    def test_a_loop_that_persists_in_the_answer_ends_it(self):
+        eng = LoopingEngine(Tok(), HEAD, BLOCK)                     # loops whatever the penalty
+        svc = self.service(eng)
+        _, content, done, _ = run(svc)
+        body = kept_block(self, content)
+        self.assertLessEqual(len(body), 2 * 4 * len(BLOCK))
+        self.assertEqual(done["finish"], "stop")
+        self.assertLess(done["completion_tokens"], 300)
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(svc.loop_guard_counts, {"detected": 2, "penalised": 1, "thinking_closed": 0, "stopped": 1,
+                                                 "tool_repeats": 0, "tool_blocked": 0, "collapsed": 0, "kept_going": 0})
+
+    def test_a_third_loop_in_the_thinking_closes_it(self):
+        tok = Tok()
+        think_end = tok.encode("</think>", parse_special=True)[0]
+        eng = LoopingEngine(tok, "I need to list them:\n", BLOCK, answer="\n\nThe numbers: 1017, 245, 26.",
+                            think_end=think_end)
+        svc = self.service(eng)
+        self.assertEqual(svc.think_end_id, think_end)
+        reasoning, content, done, _ = run(svc, thinking=True)
+        kept_block(self, reasoning, head="I need to list them:\n")
+        self.assertEqual(content.strip(), "The numbers: 1017, 245, 26.")
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(len(eng.calls), 4)                         # two penalties first, then the close
+        self.assertEqual(eng.calls[3][0][-1], think_end)           # the thinking closed by its own token
+        self.assertEqual(eng.calls[3][0].count(think_end), 1)
+        self.assertEqual(svc.loop_guard_counts, {"detected": 3, "penalised": 2, "thinking_closed": 1, "stopped": 0,
+                                                 "tool_repeats": 0, "tool_blocked": 0, "collapsed": 0, "kept_going": 0})
+
+    def test_a_stop_before_any_answer_text_says_so(self):
+        eng = LoopingEngine(Tok(), "I need to list them:\n", BLOCK)
+        svc = self.service(eng)
+        svc.think_end_id = None
+        reasoning, content, done, _ = run(svc, thinking=True)
+        self.assertTrue(reasoning.startswith("I need to list them:\n" + BLOCK))
+        self.assertEqual(content, LOOP_STOP_NOTE)
+        self.assertEqual(done["finish"], "stop")
+
+    def test_a_copied_block_streams_on(self):
+        draft = "".join(f"step {i}: check item {i * 7 % 23} and log it\n" for i in range(12))
+        eng = LoopingEngine(Tok(), "", "", script="Draft:\n" + draft + "Final:\n" + draft + "Done.")
+        svc = self.service(eng)
+        _, content, done, seen = run(svc)
+        self.assertEqual(content, "Draft:\n" + draft + "Final:\n" + draft + "Done.")
+        self.assertGreater(len(draft), 4 * LG.HOLD_MAX)
+        self.assertLessEqual(max(made - chars for chars, made in seen), LG.HOLD_MAX + 8)
+        self.assertEqual(svc.loop_guard_counts["detected"], 0)
+
+    def test_streaming_holds_back_only_the_repeats(self):
+        eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
+        svc = self.service(eng)
+        _, content, _, seen = run(svc)
+        self.assertEqual(content.count(BLOCK), 1)                  # a dropped copy never reached the client
+        n_head = len(svc.tok.encode(HEAD))
+        early = [made for chars, made in seen if chars <= len(HEAD) - 4]
+        self.assertTrue(early)
+        self.assertLessEqual(max(made - chars for chars, made in seen if chars <= len(HEAD) - 4), 8)
+        self.assertLessEqual(max(early), n_head + 4)
+
+    def test_no_loop_same_calls_and_same_answer_on_and_off(self):
+        text = (numbers_table(12) + json.dumps(list(range(60))) + "\n" +
+                "".join(f"result = process_item(items[{i}], options)\n" for i in range(12)) +
+                "".join(f"    x[{i}] = a[{i}] * w[{i % 4}] + b[{i}];\n" for i in range(12)) +
+                LEGIT["a block twice"] + LEGIT["a short line three times"])
+        out = {}
+        for mode in ("server on", "server off", "request off", "request on"):
+            eng = LoopingEngine(Tok(), "", "", script=text)
+            svc = self.service(eng)
+            svc.loop_guard = mode != "server off"
+            sampling = {"temperature": 0.6, "top_p": 0.95, "seed": 3}
+            if mode.startswith("request"):
+                svc.loop_guard = mode == "request off"              # (the request's field wins both ways)
+                sampling["loop_guard"] = mode == "request on"
+            r, c, done, _ = run(svc, max_new=20000, sampling=sampling)
+            calls = [(p, n, {k: v for k, v in s.items() if k != "loop_guard"}) for p, n, s in eng.calls]
+            out[mode] = (r, c, done["finish"], done["completion_tokens"], calls, svc.loop_guard_counts["detected"])
+        self.assertEqual(out["server on"][1], text)
+        for mode in ("server off", "request off", "request on"):
+            self.assertEqual(out[mode], out["server on"], mode)
+        self.assertEqual(len(out["server on"][4]), 1)              # one engine call, its sampling the request's
+
+    def test_off_lets_the_loop_run(self):
+        eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
+        svc = self.service(eng)
+        svc.loop_guard = False
+        _, content, done, _ = run(svc, max_new=600)
+        self.assertEqual(done["finish"], "length")
+        self.assertGreater(content.count(BLOCK), 15)
+        self.assertEqual(len(eng.calls), 1)
+
+
+class Precedence(unittest.TestCase):
+    """pancake: one event is handled once - a run of one token is #606's (repeat_stop_tokens), a loop in the
+    thinking is #728's when "reasoning_loop_recovery" is configured; the guard takes the rest."""
+
+    def test_a_one_token_run_is_left_to_606(self):
+        eng = LoopingEngine(Tok(), "Answer: ", "!")
+        svc = Server().service(eng)
+        _, content, done, _ = run(svc, max_new=2000)
+        self.assertEqual(done["finish"], "length")                  # #606's end, its count as before
+        self.assertEqual(content.count("!"), svc.repeat_stop_tokens - 1)
+        self.assertEqual(len(eng.calls), 1)
+        self.assertEqual(svc.loop_guard_counts["detected"], 0)
+
+    def test_without_606_the_guard_takes_a_one_token_run(self):
+        eng = LoopingEngine(Tok(), "Answer: ", "!")
+        svc = Server().service(eng)
+        svc.repeat_stop_tokens = 0
+        _, content, done, _ = run(svc, max_new=2000)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(svc.loop_guard_counts["stopped"], 1)
+
+    def test_a_thinking_loop_is_left_to_728_when_it_is_on(self):
+        tok = Tok()
+        think_end = tok.encode("</think>", parse_special=True)[0]
+        eng = LoopingEngine(tok, "I need to list them:\n", BLOCK, answer="\n\nDone.", think_end=think_end)
+        svc = Server().service(eng)
+        svc.reasoning_loop_recovery = "stop"
+        reasoning, content, done, _ = run(svc, thinking=True, max_new=3000)
+        self.assertEqual(svc.loop_guard_counts["detected"], 0)
+        self.assertEqual(len(eng.calls), 1)                         # (#728 needs the HIGH_EFFORT prompt to recover:
+        self.assertGreater(reasoning.count(BLOCK), 10)              #  "stop" ends it at its check, "length")
+        self.assertEqual(done["finish"], "length")
+
+    def test_an_answer_loop_is_still_the_guards_with_728_on(self):
+        eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
+        svc = Server().service(eng)
+        svc.reasoning_loop_recovery = "recover"
+        _, content, done, _ = run(svc)
+        kept_block(self, content, after=ESCAPE)
+        self.assertEqual(svc.loop_guard_counts["penalised"], 1)
+
+
+class Budget(unittest.TestCase):
+    """The thinking budget (#123) beside the guard: a held tail is never part of the continued prompt."""
+
+    def test_the_wrap_up_follows_what_was_read(self):
+        tok = Tok()
+        think_end = tok.encode("</think>", parse_special=True)[0]
+        thoughts = "".join(f"Point {i}: the value is {i * 37 % 101}.\n" for i in range(60))
+        eng = LoopingEngine(tok, "", "", script=thoughts, think_end=think_end, answer="Answer.")
+        eng.script = tok.encode(thoughts, parse_special=True)
+        svc = Server().service(eng)
+        svc.reasoning_budget_tokens = 300
+        reasoning, content, done, _ = run(svc, thinking=True, max_new=4000)
+        self.assertEqual(len(eng.calls), 2)
+        p1, p2 = eng.calls[0][0], eng.calls[1][0]
+        said = tok.decode(p2[len(p1):])
+        self.assertTrue(reasoning.startswith(said.split("\n\nI have thought")[0][:200]))
+        self.assertIn("</think>", said)
+
+
+def agent(*rounds, user="find out why the module is offline"):
+    """A Chat Completions request: the user's message, then (command, result) rounds of one bash call each."""
+    msgs = [{"role": "user", "content": user}]
+    for i, (cmd, out) in enumerate(rounds):
+        msgs += [{"role": "assistant", "content": "", "tool_calls": [
+                     {"id": f"c{i}", "type": "function",
+                      "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}]},
+                 {"role": "tool", "tool_call_id": f"c{i}", "content": out}]
+    return {"messages": msgs, "tools": [{"type": "function", "function": {"name": "bash", "parameters": {}}}]}
+
+
+NMCLI = ("nmcli -s connection show Smulnet | grep pmf", "802-11-wireless-security.pmf: 0 (default)")
+GREP = ("grep -n UL_RETRY src/uplink.cpp", "13:#define UL_RETRY_MIN 2000")
+
+
+class ToolRepeat(unittest.TestCase):
+    """Across turns: the same tool call with the same result again and again (GLM-5.3 over opencode ran two
+    commands in turn 25 times) gets a note after its result; the model reads it before it answers."""
+
+    def messages(self, req):
+        from serve.frontend import openai_to_messages
+        return openai_to_messages(req)[0]
+
+    def test_what_counts(self):
+        rep = LG.tool_repeat(self.messages(agent(NMCLI, GREP, NMCLI, GREP, NMCLI)))
+        self.assertEqual(rep, LG.ToolRepeat("bash", 3))
+        self.assertIn("`bash` has now run 3 times", LG.tool_note(rep))
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(NMCLI, NMCLI, NMCLI)) +       # (the note itself)
+                                         [{"role": "user", "content": LG.tool_note(rep)}]))
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(NMCLI, GREP, NMCLI, GREP))))       # twice: not yet
+        # the same command after an edit: another result each time - not a loop
+        edits = [r for n in (5, 4, 3, 2) for r in (("make test", f"{n} failed"), (f"sed -i {n}s/x/y/ a.c", ""))]
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(*edits[:-1]))))
+        # in a row with nothing in between, a result that differs only in numbers or garbled bytes is the same one
+        # (GLM-5.3's telnet test: "bytes received: 12 \ufffd\ufffd" then "15 \ufffd\ufffd\ufffd" ...) - not a wait
+        probe = [("python3 probe.py", f"bytes received: {n} REPLY: " + "\ufffd" * n) for n in (12, 15, 12, 15)]
+        self.assertEqual(LG.tool_repeat(self.messages(agent(*probe))), LG.ToolRepeat("bash", 4))
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(*[("sleep 30; tail -1 train.log", f"step {n}00/900")
+                                                               for n in range(1, 6)]))))
+        # the user's "continue" says nothing new: the count goes on
+        req = agent(NMCLI, NMCLI)
+        req["messages"] += [{"role": "user", "content": "Continue."}] + agent(NMCLI)["messages"][1:]
+        self.assertEqual(LG.tool_repeat(self.messages(req)), LG.ToolRepeat("bash", 3))
+        # the user spoke since: only the calls after their message count
+        req = agent(NMCLI, NMCLI, NMCLI)
+        req["messages"] += [{"role": "user", "content": "stop repeating and try a different approach"}]
+        req["messages"] += agent(NMCLI)["messages"][1:]
+        self.assertIsNone(LG.tool_repeat(self.messages(req)))
+        # the request does not end with a tool result: the model is answering the user
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(NMCLI, NMCLI, NMCLI, user="x")) +
+                                         [{"role": "user", "content": "thanks"}]))
+
+    def test_the_prompt_gets_the_note_and_the_counts(self):
+        svc = Server().service(LoopingEngine(Tok(), HEAD, BLOCK))
+        seen = []
+        encode = svc.encode_prompt
+        svc.encode_prompt = lambda messages, *a, **k: seen.append(messages) or encode(messages, *a, **k)
+        req = agent(NMCLI, GREP, NMCLI, GREP, NMCLI)
+        msgs, tools, kw = __import__("serve.frontend", fromlist=["x"]).openai_to_messages(req)
+        svc.prepare(msgs, tools, dict(kw), 100, req={})
+        self.assertEqual(seen[-1][-1], {"role": "user", "content": LG.tool_note(LG.ToolRepeat("bash", 3))})
+        self.assertEqual(seen[-1][:-1], LG.collapse(msgs).messages)     # (the repeated rounds: left out, below)
+        self.assertEqual(msgs[-1]["content"], NMCLI[1])                 # the request's own messages stay as sent
+        self.assertEqual(svc.metrics()["loop_guard"]["tool_repeats"], 1)
+        self.assertIn("strata:loop_guard_tool_repeats_total 1", svc.prometheus())
+        svc.prepare(msgs, tools, dict(kw), 100, req={"loop_guard": False})   # the request's "loop_guard": false
+        self.assertEqual(seen[-1], msgs)
+        svc.prepare(self.messages(agent(NMCLI, GREP)), tools, dict(kw), 100, req={})
+        self.assertEqual(seen[-1][-1]["role"], "tool")
+        self.assertEqual(svc.metrics()["loop_guard"]["tool_repeats"], 1)
+
+
+
+def call_text(cmd):
+    return f"<tool_call>\n<function=bash>\n<parameter=command>\n{cmd}\n</parameter>\n</function>\n</tool_call>"
+
+
+class ScriptEngine:
+    """Answer k of a request (its k-th engine call) is an empty thinking and scripts[k] (the last one again after
+    that), then the end.  Records every call's prompt."""
+
+    def __init__(self, tok, *scripts):
+        self.tok, self.max_context, self.made = tok, 1 << 20, 0
+        self.end = tok.encode(IM_END, parse_special=True)
+        self.think_end = tok.encode("</think>", parse_special=True)
+        self.scripts = [tok.encode("</think>\n\n" + s, parse_special=True) for s in scripts]   # (thinking: on)
+        self.prompts: list[list[int]] = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        from serve.server import CTX_SLACK
+        if len(ids) + max_new + CTX_SLACK > self.max_context:     # (as the engine rejects it)
+            raise ValueError(f"the prompt ({len(ids)} tokens) and max_new {max_new} are more than the context "
+                             f"{self.max_context}")
+        self.prompts.append(list(ids))
+        script = self.scripts[min(len(self.prompts), len(self.scripts)) - 1]
+        if any(i == self.think_end[0] for i in ids[-2:]):   # (the prompt already closed the thinking)
+            script = script[len(self.think_end):]
+        for t in (script + self.end)[:max_new]:
+            self.made += 1
+            yield t
+
+
+class ToolBlock(unittest.TestCase):
+    """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
+    differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server
+    answers it in the prompt and the model goes on in the same answer."""
+
+    def answer(self, *scripts, rounds=(NMCLI,) * 5, engine=None, max_tokens=2000, req=None):
+        from serve.frontend import openai_to_messages
+        eng = engine or ScriptEngine(Tok(), *scripts)
+        svc = Server().service(eng)
+        msgs, tools, kw = openai_to_messages(agent(*rounds))
+        req = {} if req is None else req
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, max_tokens, req=req)
+        events, done = [], None
+        for kind, x in svc.run(ids, thinking, tools, max_new, req, threading.Event()):
+            if kind == "event":
+                events.append(x)
+            elif kind == "done":
+                done = x
+        calls = [e.call.arguments["command"] for e in events if e.kind == "tool_call"]
+        text = "".join(e.text for e in events if e.kind == "content")
+        return svc, eng, req, calls, text, done
+
+    def test_notes_differ_and_when_it_blocks(self):
+        notes = [LG.tool_note(LG.ToolRepeat("bash", t)) for t in range(LG.TOOL_REPS, LG.TOOL_BLOCK + 1)]
+        self.assertEqual(len(notes), LG.TOOL_NUDGES)
+        self.assertEqual(len(set(notes)), LG.TOOL_NUDGES)               # worded differently each time
+        self.assertIn("blocked", notes[-1])                             # the last one says what comes next
+        msgs = ToolRepeat().messages
+        self.assertEqual(LG.tool_blocked(msgs(agent(NMCLI, GREP, NMCLI, GREP, NMCLI, GREP, NMCLI))), {})   # 4: notes
+        got = LG.tool_blocked(msgs(agent(NMCLI, GREP, NMCLI, GREP, NMCLI, GREP, NMCLI, GREP, NMCLI)))
+        self.assertEqual(list(got.values()), [LG.ToolRepeat("bash", 5)])   # NMCLI 5 times; GREP 4: not yet
+        self.assertEqual(list(got), [("bash", LG.args_key({"command": NMCLI[0]}))])
+        req = agent(*(NMCLI,) * 5)
+        req["messages"].append({"role": "user", "content": "try the band"})
+        self.assertEqual(LG.tool_blocked(msgs(req)), {})                 # the user spoke: free again
+
+    def test_blocked_then_moves_on(self):
+        other = "nmcli -f 802-11-wireless-security.key-mgmt connection show Smulnet"
+        svc, eng, kw, calls, text, done = self.answer(call_text(NMCLI[0]), "Checking the key management.\n" +
+                                                      call_text(other))
+        self.assertEqual(calls, [other])                                # the blocked one never went out
+        self.assertEqual(len(eng.prompts), 2)
+        first, second = eng.prompts
+        said = svc.tok.decode(second[len(first):])
+        self.assertTrue(said.startswith("</think>\n\n" + call_text(NMCLI[0])))   # what the model wrote, kept ...
+        self.assertIn(LG.block_result(LG.ToolRepeat("bash", 5)), said)  # ... the server's answer to it ...
+        self.assertIn(LG.block_note(LG.ToolRepeat("bash", 5)), said)    # ... and the note
+        self.assertTrue(second[:len(first)] == first)                   # (the conversation's cache goes on)
+        self.assertEqual((done["finish"], svc.metrics()["loop_guard"]["tool_blocked"]), ("stop", 1))
+        self.assertIn("strata:loop_guard_tool_blocked_total 1", svc.prometheus())
+
+    def test_again_and_again_it_is_steered_never_stopped(self):
+        other = "cat host/bellhost/bridge.py"
+        eng = ScriptEngine(Tok(), *[call_text(NMCLI[0])] * 3, call_text(other))
+        eng.temps = []
+        gen = eng.generate
+        eng.generate = lambda ids, n, smp, *a, **k: eng.temps.append((smp or {}).get("temperature")) or gen(ids, n, smp,
+                                                                                                         *a, **k)
+        svc, eng2, kw, calls, text, done = self.answer(engine=eng)
+        self.assertEqual(calls, [other])                                # it went on until it did something else
+        self.assertNotIn("stopped", text)
+        self.assertEqual(len(eng.prompts), 4)
+        rep, args = LG.ToolRepeat("bash", 5), LG.args_key({"command": NMCLI[0]})
+        for k in (1, 2, 3):                                             # each time its thinking starts elsewhere
+            said = svc.tok.decode(eng.prompts[k][len(eng.prompts[k - 1]):])
+            self.assertTrue(said.endswith(LG.block_steer(rep, args, k)), said[-200:])
+        self.assertEqual(len({LG.block_steer(rep, args, k) for k in (1, 2, 3)}), 3)
+        self.assertEqual(eng.temps[:2], [None, None])                  # the request's own, then hotter from the 2nd
+        self.assertGreater(eng.temps[3], eng.temps[2])
+        self.assertLessEqual(max(t for t in eng.temps if t), LG.BLOCK_HEAT_MAX)
+        self.assertEqual(svc.metrics()["loop_guard"]["tool_blocked"], 3)
+
+    def test_an_unlimited_answer_kept_going_fits_the_context(self):
+        # v1.1.41: no max_tokens (max_new = the context's room), kept going - the next engine call's prompt holds
+        # KEEP_NOTE and a steer too, and max_new - n ran past the context: "the prompt (188077 tokens) and max_new
+        # 860569 are more than the context 1048576", the answer an error
+        other = "grep -n on_bytes host/bellhost/bridge.py"
+        talk = "OK \u2014 the loop guard is right. Stop repeating identical greps. Break out: use what I have."
+        svc, eng, kw, calls, text, done = self.answer(talk, call_text(other), rounds=(NMCLI,) * 4, max_tokens=None)
+        self.assertEqual(calls, [other])
+        self.assertEqual(len(eng.prompts), 2)
+        self.assertEqual(svc.metrics()["loop_guard"]["kept_going"], 1)
+        # and a blocked call's result in the prompt
+        other = "cat host/bellhost/bridge.py"
+        svc, eng, kw, calls, text, done = self.answer(call_text(NMCLI[0]), call_text(other), max_tokens=None)
+        self.assertEqual((calls, len(eng.prompts)), ([other], 2))
+
+    def test_a_continue_hears_what_is_blocked(self):
+        from serve.frontend import openai_to_messages
+        svc = Server().service(ScriptEngine(Tok(), "x"))
+        seen, render = [], svc.encode_prompt
+        svc.encode_prompt = lambda messages, *a, **k: seen.append(messages) or render(messages, *a, **k)
+        req = agent(*(NMCLI,) * 5)
+        req["messages"].append({"role": "user", "content": "continue"})
+        msgs, tools, kw = openai_to_messages(req)
+        req = {}
+        svc.prepare(msgs, tools, kw, 100, req=req)
+        self.assertTrue(req["_loop_blocked"])                                 # still blocked after "continue" ...
+        self.assertEqual(seen[-1][-2:], [msgs[-1], {"role": "user", "content": LG.blocked_note(
+            LG.tool_blocked(msgs))}])                                   # ... and the model is told so first
+        self.assertIn(NMCLI[0], seen[-1][-1]["content"])
+
+    def test_it_does_not_end_its_turn_with_nothing(self):
+        # GLM-5.3 ended its turn with "OK - the loop guard is right. ... Break out: use what I have or answer the
+        # user." and the agent stopped: in a conversation that repeats itself, that answer goes on
+        other = "grep -n on_bytes host/bellhost/bridge.py"
+        talk = "OK \u2014 the loop guard is right. Stop repeating identical greps. Break out: use what I have."
+        svc, eng, kw, calls, text, done = self.answer(talk, call_text(other), rounds=(NMCLI,) * 4)
+        self.assertEqual(calls, [other])
+        said = svc.tok.decode(eng.prompts[1][len(eng.prompts[0]):])
+        self.assertIn(LG.KEEP_NOTE, said)
+        self.assertEqual(eng.prompts[1][-1], eng.think_end[0])   # (the answer went out: it goes on as the answer,
+        #                                                        its thinking closed - not re-opened after it)
+        self.assertEqual(svc.metrics()["loop_guard"]["kept_going"], 1)
+        # an answer with something new in it may end the turn, however short it is: the model asked for the date
+        svc, eng, kw, calls, text, done = self.answer("30.10.2026", call_text(other), rounds=(NMCLI,) * 4)
+        self.assertEqual((calls, len(eng.prompts), text), ([], 1, "30.10.2026"))
+        # a report of what it found may end the turn
+        report = "What I found:\n\n" + "\n".join(f"- Finding {i}: the operator claim at step {i} is read-only, so "
+                                                  "the bytes are dropped in on_bytes." for i in range(5))
+        svc, eng, kw, calls, text, done = self.answer(report, report.replace("Finding", "Result"),
+                                                      report.replace("Finding", "Fact"), rounds=(NMCLI,) * 4)
+        self.assertEqual((calls, len(eng.prompts)), ([], 1))            # (it says something new: it ends)
+        # the same report once more, what it already said: not something new - it goes on
+        from serve.frontend import openai_to_messages
+        req = agent(*(NMCLI,) * 4)
+        req["messages"].insert(1, {"role": "assistant", "content": report})
+        req["messages"].insert(2, {"role": "user", "content": "continue"})
+        eng = ScriptEngine(Tok(), report, call_text(other))
+        svc = Server().service(eng)
+        msgs, tools, kw = openai_to_messages(req)
+        req = {}
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000, req=req)
+        got = [x.call.arguments["command"] for k, x in svc.run(ids, thinking, tools, max_new, req, threading.Event())
+               if k == "event" and x.kind == "tool_call"]
+        self.assertEqual(got, [other])
+        # and only so often: talk again and again ends the turn after KEEP_MAX pushes (never the token cap)
+        svc, eng, kw, calls, text, done = self.answer(talk, talk, talk, talk, call_text(other), rounds=(NMCLI,) * 4)
+        self.assertEqual((len(eng.prompts), calls, done["finish"]), (1 + LG.KEEP_MAX, [], "stop"))
+        self.assertEqual(svc.metrics()["loop_guard"]["kept_going"], LG.KEEP_MAX)
+        # a conversation that does not repeat itself: a short answer ends the turn as always
+        svc, eng, kw, calls, text, done = self.answer("Done.", call_text(other), rounds=(NMCLI, GREP))
+        self.assertEqual((calls, len(eng.prompts), text), ([], 1, "Done."))
+
+    def test_what_is_not_blocked(self):
+        # four runs: notes only, the call goes out
+        self.assertEqual(self.answer(call_text(NMCLI[0]), rounds=(NMCLI,) * 4)[3], [NMCLI[0]])
+        # other arguments, and a blocked call next to another one in the same answer
+        self.assertEqual(self.answer(call_text("nmcli dev wifi"))[3], ["nmcli dev wifi"])
+        self.assertEqual(self.answer(call_text("ls") + "\n" + call_text(NMCLI[0]))[3], ["ls", NMCLI[0]])
+        # the request's "loop_guard": false: nothing blocked
+        from serve.frontend import openai_to_messages
+        svc = Server().service(ScriptEngine(Tok(), "x"))
+        msgs, tools, kw = openai_to_messages(agent(*(NMCLI,) * 5))
+        req = {"loop_guard": False}
+        svc.prepare(msgs, tools, kw, 100, req=req)
+        self.assertNotIn("_loop_blocked", req)
+
+
+
+
+class Collapse(unittest.TestCase):
+    """A conversation that repeats itself: the prompt leaves out what the model already wrote (GLM-5.3 had "Hmm -
+    hold on: I realize something important." 543 times in an 88K prompt and went on writing it)."""
+
+    STUCK = ("Hmm \u2014 hold on: I realize something important. Hmm \u2014 hmm.\n\n"
+             "OK let me stop theorizing and go empirical: check the slot log.")
+
+    def turns(self, n, new=lambda i: ""):
+        """The user's question, then n rounds of the same thinking and the same grep (round i's own thinking new(i))."""
+        msgs = [{"role": "user", "content": "why do nc bytes never reach the device?"}]
+        for i in range(n):
+            msgs += [{"role": "assistant", "content": "", "reasoning_content": self.STUCK + new(i),
+                      "tool_calls": [{"id": f"c{i}", "type": "function", "function": {
+                          "name": "bash", "arguments": {"command": NMCLI[0]}}}]},
+                     {"role": "tool", "tool_call_id": f"c{i}", "content": NMCLI[1]}]
+        return msgs
+
+    def test_what_is_left_out(self):
+        self.assertIsNone(LG.collapse(self.turns(2)))                  # twice: no loop yet, the prompt as it is
+        msgs = self.turns(4, new=lambda i: f" Found: claim {i} is read-only." if i == 2 else "")
+        c = LG.collapse(msgs)
+        self.assertEqual(len(c.messages), 1 + 2)                       # the 1st round, whole; the rest repeats it -
+        self.assertEqual(c.messages[1]["reasoning_content"],          # its thinking with it, less the talk about
+                         "Hmm \u2014 hold on: I realize something important. Hmm \u2014 hmm.")   # the loop
+        self.assertEqual(c.rounds, 3)
+        msgs[5]["content"] = "The claim is read-only, so nc's bytes are dropped."   # text for the user stays
+        self.assertEqual(LG.collapse(msgs).messages[3], {"role": "assistant", "content": msgs[5]["content"]})
+        self.assertEqual(msgs[3]["reasoning_content"], self.STUCK)      # the request's own messages stay as sent
+
+    def test_content_as_parts(self):
+        # #717: an assistant message's content may be a list of OpenAI parts; it must not break the collapse
+        self.assertEqual(LG._text([{"type": "text", "text": "a"}, {"type": "image_url"}, "x", {"text": "b"}]), "a b")
+        self.assertEqual(LG._text(None), "")
+        msgs = self.turns(4, new=lambda i: f" Found: claim {i}." if i == 2 else "")
+        for m in msgs:
+            if m["role"] == "assistant":
+                m["content"] = [{"type": "text", "text": m["content"]}]
+        c = LG.collapse(msgs)
+        self.assertEqual(c.rounds, 3)
+        self.assertTrue(LG.go_on({"content": [{"type": "text", "text": "continue"}]}))
+
+    def test_a_check_run_again_in_a_row(self):
+        msgs = [{"role": "user", "content": "x"}]
+        for i, n in enumerate((12, 15, 12, 15)):
+            msgs += [{"role": "assistant", "content": "", "reasoning_content": f"Try {i}.", "tool_calls": [
+                         {"id": f"c{i}", "type": "function", "function": {"name": "bash",
+                                                                          "arguments": {"command": "probe"}}}]},
+                     {"role": "tool", "tool_call_id": f"c{i}", "content": f"bytes received: {n}"}]
+        c = LG.collapse(msgs)
+        self.assertEqual(len(c.messages), 3)                           # the first; the rest differ only in numbers
+
+    def test_the_next_request_starts_the_same(self):
+        msgs = self.turns(8, new=lambda i: f" Step {i}." if i % 3 == 0 else "")
+        whole = LG.collapse(msgs).messages
+        for cut in range(3, len(msgs) + 1, 2):                         # (every request ends with a tool result)
+            part = LG.collapse(msgs[:cut])
+            if part is not None:
+                self.assertEqual(part.messages, whole[:len(part.messages)])
+
+    def test_the_answer_text_by_paragraph_and_short_ones_stay(self):
+        code = "```\n}\n```"
+        msgs = [{"role": "user", "content": "x"}] + [{"role": "assistant", "content": f"Done.\n\n{code}\n\nThe fix "
+                                                      "is in uplink.cpp, line 13."} for _ in range(3)]
+        c = LG.collapse(msgs)
+        self.assertEqual([m["content"] for m in c.messages[2:]], [f"Done.\n\n{code}"] * 2)
+
+    def test_a_long_conversation_keeps_its_prompt_whole(self):
+        """#702: above COLLAPSE_MAX_CHARS the collapse is skipped, so the prompt's prefix stays the same and the
+        engine's conversation cache is still valid (a 126K-token prompt was read again, ~2 minutes)."""
+        msgs = self.turns(200)
+        self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
+        self.assertIsNone(LG.collapse(msgs))
+        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"          # (the behaviour before #702)
+        try:
+            self.assertIsNotNone(LG.collapse(msgs))
+            os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "lots"              # (not a number: the default, no error)
+            self.assertIsNone(LG.collapse(msgs))
+        finally:
+            os.environ.pop("MAYA_LOOP_GUARD_COLLAPSE_MAX", None)
+
+    def test_a_conversation_without_a_loop_is_untouched(self):
+        msgs = [{"role": "user", "content": "x"}]
+        for i in range(6):
+            msgs += [{"role": "assistant", "content": f"Step {i}: reading part {i}.", "reasoning_content": f"Part {i}."},
+                     {"role": "user", "content": f"ok {i}"}]
+        self.assertIsNone(LG.collapse(msgs))
+
+
+def calls(*rounds, user="make the parser accept trailing commas"):
+    """A Chat Completions request: the user's message, then rounds of (tool name, arguments) - one call a round, or a
+    list of them for parallel calls - each with a result of its own (all different: no tool-repeat, no echo)."""
+    msgs = [{"role": "user", "content": user}]
+    n = 0
+    for r in rounds:
+        group = r if isinstance(r, list) else [r]
+        tcs = []
+        for name, args in group:
+            tcs.append({"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}})
+            n += 1
+        msgs.append({"role": "assistant", "content": "", "tool_calls": tcs})
+        msgs += [{"role": "tool", "tool_call_id": tc["id"], "content": f"result {tc['id']} ok"} for tc in tcs]
+    names = sorted({c[0] for r in rounds for c in (r if isinstance(r, list) else [r])})
+    return {"messages": msgs, "tools": [{"type": "function", "function": {"name": nm, "parameters": {}}}
+                                        for nm in names]}
+
+
+def edit(i):
+    return ("edit", {"filePath": f"src/p{i}.py", "oldString": f"a{i}", "newString": f"b{i}"})
+
+
+def read(i):
+    return ("read", {"filePath": f"src/r{i}.py"})
+
+
+BUILD = ("bash", {"command": "nice -n 10 python -m unittest tests.test_parser"})
+
+
+class Behaviour(unittest.TestCase):
+    """pancake item 33: edits without a build/test/run and reads without an edit, counted across turns from the
+    request's own messages - log-only by default, a note when "loop_guard_behaviour" is "note"."""
+
+    def messages(self, req):
+        from serve.frontend import openai_to_messages
+        return openai_to_messages(req)[0]
+
+    def test_tool_kinds(self):
+        # opencode's own names (its database, 2026-11-09) and Claude Code's
+        for name in ("edit", "write", "patch", "apply_patch", "multiedit", "Edit", "MultiEdit", "Write", "NotebookEdit"):
+            self.assertEqual(LG.call_kind(name, {}), LG.EDIT, name)
+        for name in ("read", "grep", "glob", "list", "Read", "Grep", "Glob", "LS"):
+            self.assertEqual(LG.call_kind(name, {}), LG.READ, name)
+        for name in ("todowrite", "task", "webfetch", "caveman_caveman_retrieve", None, 3):
+            self.assertEqual(LG.call_kind(name, {}), LG.OTHER, name)
+        for cmd, kind in (("make -j8", LG.CHECK), ("cd build && ninja", LG.CHECK), ("pytest -q tests/", LG.CHECK),
+                          ("nice -n 10 python -m unittest serve.test_server", LG.CHECK), ("cargo test", LG.CHECK),
+                          ("npm test", LG.CHECK), ("./a.out --x", LG.CHECK), ("python3 tools/run.py", LG.CHECK),
+                          ("timeout 60 ./bench.sh", LG.CHECK), ("sed -i s/a/b/ x.c && make", LG.CHECK),
+                          ("sed -i s/a/b/ x.c", LG.EDIT), ("cat <<EOF > f.py", LG.EDIT), ("echo x >> a.txt", LG.EDIT),
+                          ("cat a.c", LG.READ), ("grep -rn foo src | head", LG.READ), ("ls 2>/dev/null", LG.READ),
+                          ("git diff", LG.READ), ("sed -n 1,20p a.c", LG.READ), ("cd src; ls", LG.READ),
+                          ("pip install x", LG.OTHER), ("git commit -m x", LG.OTHER), ("", LG.OTHER)):
+            self.assertEqual(LG.call_kind("bash", {"command": cmd}), kind, cmd)
+            self.assertEqual(LG.call_kind("Bash", json.dumps({"command": cmd})), kind, cmd)   # (arguments as JSON)
+        # the configured table wins: an MCP tool named as a read, a tool taken out
+        tools = {"serena_find_symbol": LG.READ, "grep": LG.OTHER, "run_tests": LG.CHECK}
+        self.assertEqual(LG.call_kind("serena_find_symbol", {}, tools), LG.READ)
+        self.assertEqual(LG.call_kind("grep", {}, tools), LG.OTHER)
+        self.assertEqual(LG.call_kind("run_tests", {}, tools), LG.CHECK)
+
+    def test_edits_without_a_check(self):
+        m = self.messages(calls(*[edit(i) for i in range(LG.EDITS_WITHOUT_CHECK)]))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(LG.EDITS_WITHOUT_CHECK, 0, (LG.EDITS_KIND,)))
+        m = self.messages(calls(*[edit(i) for i in range(LG.EDITS_WITHOUT_CHECK - 1)]))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(LG.EDITS_WITHOUT_CHECK - 1, 0, ()))
+        # a build in between starts the count over; reads do not
+        m = self.messages(calls(*[edit(i) for i in range(6)], BUILD, edit(7), read(1), edit(8)))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(2, 0, ()))
+        # once a threshold: the next request (one more edit) is not counted again, the next multiple is
+        m = self.messages(calls(*[edit(i) for i in range(9)]))
+        self.assertEqual(LG.behaviour(m).crossed, ())
+        m = self.messages(calls(*[edit(i) for i in range(16)]))
+        self.assertEqual(LG.behaviour(m).crossed, (LG.EDITS_KIND,))
+        # parallel calls in one turn cross it too
+        m = self.messages(calls(*[edit(i) for i in range(6)], [edit(6), edit(7), edit(8)]))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(9, 0, (LG.EDITS_KIND,)))
+        # thresholds of its own; 0 turns a count off
+        m = self.messages(calls(edit(1), edit(2), edit(3)))
+        self.assertEqual(LG.behaviour(m, edits=3).crossed, (LG.EDITS_KIND,))
+        self.assertEqual(LG.behaviour(m, edits=0).crossed, ())
+
+    def test_reads_without_an_edit(self):
+        n = LG.READS_WITHOUT_EDIT
+        m = self.messages(calls(*[read(i) for i in range(n)]))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(0, n, (LG.READS_KIND,)))
+        mixed = [("grep", {"pattern": f"x{i}"}) if i % 3 == 0 else ("glob", {"pattern": f"*{i}"}) if i % 3 == 1
+                 else ("bash", {"command": f"cat src/f{i}.c"}) for i in range(n)]
+        self.assertEqual(LG.behaviour(self.messages(calls(*mixed))).crossed, (LG.READS_KIND,))
+        # an edit starts the count over; a build or another tool does not
+        m = self.messages(calls(*[read(i) for i in range(n - 1)], edit(1), read(99)))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(1, 1, ()))
+        m = self.messages(calls(*[read(i) for i in range(n - 2)], BUILD, ("todowrite", {"todos": []}), read(98)))
+        self.assertEqual(LG.behaviour(m), LG.Behaviour(0, n - 1, ()))
+
+    def test_the_user_starts_the_count_over(self):
+        req = calls(*[edit(i) for i in range(5)])
+        req["messages"] += [{"role": "user", "content": "Continue."}] + calls(edit(5), edit(6), edit(7))["messages"][1:]
+        self.assertEqual(LG.behaviour(self.messages(req)), LG.Behaviour(8, 0, (LG.EDITS_KIND,)))
+        req = calls(*[edit(i) for i in range(5)])
+        req["messages"] += [{"role": "user", "content": "now do the lexer"}] + calls(edit(5), edit(6), edit(7))["messages"][1:]
+        self.assertEqual(LG.behaviour(self.messages(req)), LG.Behaviour(3, 0, ()))
+        # a request that does not end with a tool result: the model answers the user, nothing counted
+        req = calls(*[edit(i) for i in range(8)])
+        req["messages"].append({"role": "user", "content": "thanks"})
+        self.assertIsNone(LG.behaviour(self.messages(req)))
+        self.assertIsNone(LG.behaviour([]))
+
+    def test_lines_and_note(self):
+        b = LG.Behaviour(8, 20, (LG.EDITS_KIND, LG.READS_KIND))
+        lines = LG.behaviour_lines(b, noted=True)
+        self.assertEqual(lines, ["behaviour: 8 edits without a build, test or run (threshold 8), noted",
+                                 "behaviour: 20 reads and searches without an edit (threshold 20), noted"])
+        self.assertEqual(LG.behaviour_lines(LG.Behaviour(3, 4, ())), [])
+        note = LG.behaviour_note(b)
+        self.assertTrue(note.startswith("[The server's loop guard, not the user: 8 edits"), note)
+        self.assertIn("20 reads and searches", note)
+
+    def test_settings(self):
+        self.assertEqual(LG.behaviour_settings({}, env={}), LG.BehaviourSettings("log", 8, 20, {}))
+        self.assertEqual(LG.behaviour_settings({"loop_guard_behaviour": "note"}, env={}).mode, "note")
+        self.assertEqual(LG.behaviour_settings({"loop_guard_behaviour": False}, env={}).mode, "off")
+        s = LG.behaviour_settings({"loop_guard_behaviour": {"mode": "note", "edits": 5, "reads": 0,
+                                                            "tools": {"Run_Tests": "check"}}}, env={})
+        self.assertEqual(s, LG.BehaviourSettings("note", 5, 0, {"run_tests": "check"}))
+        s = LG.behaviour_settings({"loop_guard_behaviour": "note"},
+                                  env={"STRATA_LOOP_BEHAVIOUR": "off", "STRATA_LOOP_BEHAVIOUR_EDITS": "3",
+                                       "STRATA_LOOP_BEHAVIOUR_READS": "4"})
+        self.assertEqual(s[:3], ("off", 3, 4))
+        for bad in ("loud", 3, {"mode": "log", "edits": -1}, {"reads": "many"}, {"tools": {"x": "write"}},
+                    {"threshold": 4}):
+            with self.assertRaises(ValueError, msg=bad):
+                LG.behaviour_settings({"loop_guard_behaviour": bad}, env={})
+
+    def _svc(self, mode):
+        svc = Server().service(LoopingEngine(Tok(), HEAD, BLOCK))
+        svc.loop_guard_behaviour = LG.BehaviourSettings(mode)
+        seen = []
+        encode = svc.encode_prompt
+        svc.encode_prompt = lambda messages, *a, **k: seen.append(messages) or encode(messages, *a, **k)
+        return svc, seen
+
+    def _prepare(self, svc, req, own=None):
+        from serve.frontend import openai_to_messages
+        msgs, tools, kw = openai_to_messages(req)
+        own = {} if own is None else own
+        svc.prepare(msgs, tools, dict(kw), 100, req=own)
+        return msgs, own
+
+    def test_log_only_by_default(self):
+        svc, seen = self._svc("log")
+        msgs, own = self._prepare(svc, calls(*[edit(i) for i in range(8)]))
+        self.assertEqual(seen[-1], msgs)                                 # the prompt as sent: log only
+        self.assertEqual(own["_loop_behaviour"], ["behaviour: 8 edits without a build, test or run (threshold 8)"])
+        m = svc.metrics()["loop_guard"]
+        self.assertEqual(m["behaviour"], {"mode": "log", "edits": 8, "reads": 20, "edits_without_check": 1,
+                                          "reads_without_edit": 0, "notes": 0})
+        self.assertNotIn("edits_without_check", m)                       # (the Maya counters keep their shape)
+        self.assertIn("strata:loop_guard_edits_without_check_total 1", svc.prometheus())
+        self.assertIn("strata:loop_guard_behaviour_notes_total 0", svc.prometheus())
+        # the next request of the conversation: still over the threshold (the line), not counted again
+        _, own = self._prepare(svc, calls(*[edit(i) for i in range(9)]))
+        self.assertEqual(own["_loop_behaviour"], ["behaviour: 9 edits without a build, test or run (threshold 8)"])
+        self.assertEqual(svc.metrics()["loop_guard"]["behaviour"]["edits_without_check"], 1)
+        # below the thresholds: no line, and a key left from an earlier prepare of the same dict goes
+        _, own = self._prepare(svc, calls(edit(1), BUILD), own=own)
+        self.assertNotIn("_loop_behaviour", own)
+
+    def test_note_mode(self):
+        svc, seen = self._svc("note")
+        msgs, own = self._prepare(svc, calls(*[read(i) for i in range(20)]))
+        self.assertEqual(seen[-1][:-1], msgs)
+        self.assertEqual(seen[-1][-1], {"role": "user", "content": LG.behaviour_note(LG.Behaviour(0, 20, (LG.READS_KIND,)))})
+        self.assertEqual(own["_loop_behaviour"], ["behaviour: 20 reads and searches without an edit (threshold 20), noted"])
+        b = svc.metrics()["loop_guard"]["behaviour"]
+        self.assertEqual((b["reads_without_edit"], b["notes"]), (1, 1))
+        # the tool-repeat note already follows the result: one note at a time (still counted)
+        req = calls(*[read(i) for i in range(17)], read(1), read(1), read(1))
+        msgs, own = self._prepare(svc, req)
+        self.assertEqual(seen[-1][-1]["content"], LG.tool_note(LG.ToolRepeat("read", 3)))
+        self.assertEqual(svc.metrics()["loop_guard"]["behaviour"]["reads_without_edit"], 2)
+        self.assertEqual(svc.metrics()["loop_guard"]["behaviour"]["notes"], 1)
+
+    def test_off_and_the_request_switch(self):
+        svc, seen = self._svc("off")
+        msgs, own = self._prepare(svc, calls(*[edit(i) for i in range(8)]))
+        self.assertEqual(seen[-1], msgs)
+        self.assertNotIn("_loop_behaviour", own)
+        self.assertEqual(svc.metrics()["loop_guard"]["behaviour"]["edits_without_check"], 0)
+        svc, seen = self._svc("note")
+        msgs, own = self._prepare(svc, calls(*[edit(i) for i in range(8)]), own={"loop_guard": False})
+        self.assertEqual(seen[-1], msgs)                                 # the request's "loop_guard": false
+        self.assertNotIn("_loop_behaviour", own)
+        self.assertEqual(svc.metrics()["loop_guard"]["behaviour"]["edits_without_check"], 0)
+
+    def test_the_answer_carries_the_lines(self):
+        eng = LoopingEngine(Tok(), None, None, script="Done.")
+        svc = Server().service(eng)
+        _, content, done, _ = run(svc, sampling={"_loop_behaviour": ["behaviour: 8 edits without a build, test or "
+                                                                     "run (threshold 8)"]})
+        self.assertEqual(content, "Done.")
+        self.assertEqual(done["loop_guard"], ["behaviour: 8 edits without a build, test or run (threshold 8)"])
+        _, _, done, _ = run(Server().service(LoopingEngine(Tok(), None, None, script="Done.")))
+        self.assertNotIn("loop_guard", done)
+
+    def test_the_default(self):
+        svc = Server().service(LoopingEngine(Tok(), HEAD, BLOCK))
+        self.assertEqual(svc.loop_guard_behaviour, LG.BehaviourSettings())     # the default: log only
+
+
+if __name__ == "__main__":
+    unittest.main()
