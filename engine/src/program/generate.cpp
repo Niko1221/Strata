@@ -10767,7 +10767,7 @@ int main(int argc, char** argv) {
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
-        if (sp.greedy || sp.temperature <= 0.0f)
+        if (sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature))
             std::fprintf(stderr, "strata generate: sampling greedy\n");
         else
             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
@@ -19088,7 +19088,7 @@ int main(int argc, char** argv) {
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
-                s.greedy = req_temperature <= 0.0f;
+                s.greedy = strata::kernels::sampler_temperature_greedy(req_temperature);   // T-573: a NaN or tiny temperature is greedy, as in the sampler kernels
                 s.temperature = req_temperature;
                 s.top_p = req_top_p;
                 s.top_k = req_top_k;

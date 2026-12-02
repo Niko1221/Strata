@@ -3809,7 +3809,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     spec_nq_ < 0 || spec_nq_ > T || (spec_nq_ > 0 && spec_q_ == nullptr))) {
         err = "verify: proposal row count/pointer is invalid"; return false;
     }
-    if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {
+    if (measure && (!head_sampling_ || sampling_.greedy || strata::kernels::sampler_temperature_greedy(sampling_.temperature))) {   // T-573: NaN / tiny = greedy
         err = "verify: proposal requires sampled head"; return false;
     }
 #if defined(STRATA_GPU_METAL)
@@ -3817,7 +3817,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     (void) pool;
     (void) user;
     {   // a sampled, penalised or biased request: the head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
-        const bool sampled_m = !sampling_.greedy && sampling_.temperature > 0.0f;
+        const bool sampled_m = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);
         if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
             strata::kernels::SamplerParams sp_m = sampling_;
             sp_m.counter = (uint64_t) pos0;
@@ -4238,7 +4238,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool sampled = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);   // T-573: the kernels' greedy rule
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
@@ -5643,7 +5643,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     const bool bias = sp.logit_bias != nullptr;
     hist = nullptr;
     hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
+    if ((sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature)) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -6213,7 +6213,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool sampled = !sampling_.greedy && !strata::kernels::sampler_temperature_greedy(sampling_.temperature);   // T-573: the kernels' greedy rule
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
