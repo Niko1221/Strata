@@ -755,6 +755,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(rdna_wave_parity_tsum PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=0;STRATA_TSUM=1")
     set_tests_properties(rdna_wave_parity_rdna PROPERTIES ENVIRONMENT "STRATA_RDNA_Q6K=1;STRATA_TSUM=1")
     set_tests_properties(rdna_wave_parity rdna_wave_parity_tsum rdna_wave_parity_rdna PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # the gfx11 DPP xor shuffle of hip_compat/intrinsics.hpp (cmake -DSTRATA_HIP_DPP_SHFL=ON) against __shfl_xor, bit for bit;
+    # it calls the DPP form directly, so it checks it in a default build too
+    set_source_files_properties(tests/hip/dpp_shfl_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(hip_dpp_shfl_parity tests/hip/dpp_shfl_parity.cpp)
+    target_link_libraries(hip_dpp_shfl_parity PRIVATE strata_hip_runtime)
+    add_test(NAME hip_dpp_shfl_parity COMMAND hip_dpp_shfl_parity)
+    set_tests_properties(hip_dpp_shfl_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)

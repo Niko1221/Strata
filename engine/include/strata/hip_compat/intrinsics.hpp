@@ -4,6 +4,9 @@
 // This header is included only from the HIP cuda_runtime compatibility shim.
 #if defined(__HIPCC__)
 #include <hip/hip_version.h>
+#if defined(STRATA_HIP_DPP_SHFL)
+#include <hip/hip_fp16.h>   // (as in the pancake tree: its __shfl_xor overloads are declared before shfl_xor_dpp's fallback)
+#endif
 
 #include <cstdint>
 
@@ -107,10 +110,80 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+// pancake gfx11 DPP xor shuffles (opt-in, default OFF: cmake -DSTRATA_HIP_DPP_SHFL=ON defines STRATA_HIP_DPP_SHFL=1 for every
+// HIP source).  __shfl_xor_sync with mask 1 / 2 / 4 / 8 becomes a DPP row_xmask move (inside a 16-lane row) and with mask 16 a
+// v_permlanex16 (the other row), instead of ds_bpermute's LDS round trip.  Each lane receives the 32-bit word of lane ^ mask,
+// the lane __shfl_xor reads, so with all 32 lanes active and a wave-uniform mask (the CUDA contract of a full-mask
+// __shfl_xor_sync, which require_full_wave_mask enforces) the result is the same bits: a register move, no arithmetic of any
+// kernel changes.  hip_dpp_shfl_parity checks it against __shfl_xor bit for bit (every mask and width, 4- and 8-byte values,
+// NaN payloads).  Other masks, widths above 32 and other value sizes keep __shfl_xor.  It was default on in the pancake tree
+// (Strata-rdna3 89da64b93, STRATA_NO_DPP_SHFL removed it) and is not measured alone (only inside the TEST_LEDGER.md T-009
+// bundle).  shfl_xor_dpp exists on every HIP target (plain __shfl_xor where this device pass has no DPP form), so the parity
+// test runs in a default build; STRATA_DPP_SHFL is defined only where __shfl_xor_sync really takes the DPP form.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__)
+#define STRATA_HIP_DPP_XOR 1
+__device__ __forceinline__ int dpp_xor32(int v, int m) {
+    switch (m) {
+        case 1: return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);
+        case 2: return __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
+        case 4: return __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
+        case 8: return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
+        case 16: return __builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false);
+        default: return __shfl_xor(v, m, 32);
+    }
+}
+template <typename T>
+__device__ __forceinline__ T shfl_xor_dpp(T value, int lane_mask, int width = 32) {
+    if constexpr (sizeof(T) == 4) {
+        if (lane_mask < width && width <= 32) {
+            int b;
+            __builtin_memcpy(&b, &value, 4);
+            b = dpp_xor32(b, lane_mask);
+            T r;
+            __builtin_memcpy(&r, &b, 4);
+            return r;
+        }
+    } else if constexpr (sizeof(T) == 8) {
+        if (lane_mask < width && width <= 32) {
+            int b[2];
+            __builtin_memcpy(b, &value, 8);
+            b[0] = dpp_xor32(b[0], lane_mask);
+            b[1] = dpp_xor32(b[1], lane_mask);
+            T r;
+            __builtin_memcpy(&r, b, 8);
+            return r;
+        }
+    }
+    return __shfl_xor(value, lane_mask, width);
+}
+#else
+template <typename T>
+__device__ __forceinline__ T shfl_xor_dpp(T value, int lane_mask, int width = 32) {
+    return __shfl_xor(value, lane_mask, width);
+}
+#endif
+#if defined(STRATA_HIP_DPP_SHFL) && defined(STRATA_HIP_DPP_XOR)
+#define STRATA_DPP_SHFL 1
+#endif
+// The pancake tree's name for the same move (kernels that call it outside __shfl_xor_sync): the DPP form only where it is on.
+template <typename T>
+__device__ __forceinline__ T shfl_xor_fast(T value, int lane_mask, int width = 32) {
+#if defined(STRATA_DPP_SHFL)
+    return shfl_xor_dpp(value, lane_mask, width);
+#else
+    return __shfl_xor(value, lane_mask, width);
+#endif
+}
+
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(STRATA_DPP_SHFL)
+    return shfl_xor_dpp(value, lane_mask, width);
+#else
     return __shfl_xor(value, lane_mask, width);
+#endif
 }
 
 template <typename T>
