@@ -421,6 +421,15 @@ struct InkCudaModel {
             const size_t compact_margin = (768ull << 20) + (64ull << 20) + (plan_slots_pre == 1 ? df2_pre_bytes : 0u);   // + DFlash 2's real total for 1 slot (the precheck did not count it); 16 and more slots: the rings that fit
             std::fprintf(stderr, "[Ink5060Ti] COMPACT check: free %zu MiB, trunk %zu MiB + experts %zu MiB + headroom %zu MiB = %zu MiB needed\n",
                          vfree_pre >> 20, est_trunk >> 20, est_sec4 >> 20, compact_margin >> 20, (est_trunk + est_sec4 + compact_margin) >> 20);
+            // PLAN-0225 item 17: a 16 GB row (COMPACT without the hybrid) whose card cannot hold every expert because a display or another program holds part of it: the experts are short by
+            // a few hundred MiB, not by the trunk. COMPACT_HYBRID (the 12 GB row's set) then runs instead of the old path (5060 Ti 16 GB, SQ-20 v2, 800 MiB held: decode 51 -> 108 tok/s on chat with
+            // DFlash 2, 48 -> 82 on code), when at least 3 GiB of experts still fit next to the compact trunk (below that the old path stays) and the run is one slot.
+            if (do_compact_vram && !opt5060_ld.compact_hybrid && all_sf4_or_mx8_pre && plan_slots_pre == 1 && vfree_pre < est_trunk + est_sec4 + compact_margin &&
+                vfree_pre >= est_trunk + (3ull << 30) && sm120_compact_to_hybrid(primary_gpu)) {
+                std::fprintf(stderr, "[Ink5060Ti] COMPACT needs %zu MiB for every expert, %zu MiB are free (a display or another program holds the rest): COMPACT_HYBRID runs instead of the old path "
+                                     "(the compact trunk, the experts that fit on the card, the rest in RAM; PACK / PREFILL / PLD / CORE_GRAPH / C64_SPEC off as on the 12 GB row; STRATA_INK_SM120_COMPACT_HYBRID=0 refuses COMPACT here)\n",
+                             (est_trunk + est_sec4 + compact_margin) >> 20, vfree_pre >> 20);
+            }
             const bool hybrid_going = do_compact_vram && opt5060_ld.compact_hybrid && (!all_sf4_or_mx8_pre || vfree_pre < est_trunk + est_sec4 + compact_margin);
             if (hybrid_going) {
                 // COMPACT_HYBRID: the experts do not all fit (8 / 12 GB card): build the compact trunk anyway (it is 2.3 GiB smaller than the BF16 trunk) and let the normal hybrid
