@@ -6,8 +6,11 @@
 The rule (mtp_auto_pays in ling32_tier_planner.hpp, table-tested in ling32_tier_planner_test) decides from the memory tier and the measured host-to-device link; STRATA_L32_H2D_GBPS replaces the measurement here.
 Legs (greedy, 24 generated tokens, 300-token prompt):
 
-  tier B, link 24.4 GB/s (a PCIe 4.0 x16 card)   --mtp-auto: 'not loaded', no speculative decoding, the plan is made again without the sidecar
-  tier B, link 46 GB/s (PCIe 5.0 x16)            --mtp-auto: 'loaded', speculative decoding on
+  tier B, link 24.4 GB/s, small pool (3090 / 4090) --mtp-auto: 'not loaded', no speculative decoding, the plan is made again without the sidecar
+  tier B, link 24.4 GB/s, big pool (R9700)         --mtp-auto: 'loaded', speculative decoding on
+  tier B, link 12 GB/s, big pool                   --mtp-auto: 'not loaded' (below the 16 GB/s floor)
+  tier B, link 46 GB/s (PCIe 5.0 x16)              --mtp-auto: 'loaded' with the pool cut off, 'not loaded' with a small pool
+  (the pool cut is moved by STRATA_L32_MTP_AUTO_MIN_CARD: the fixture's pool is tiny in bytes but holds many fixture experts)
   tier B, link 24.4 GB/s                         --mtp FILE (forced): the sidecar is loaded and speculation runs
   tier A (all resident)                          --mtp-auto: 'loaded'
 
@@ -51,7 +54,9 @@ def main():
     legs = [
         # name, extra args, link, expected 'MTP sidecar (--mtp-auto): ' text, whether speculation runs
         ("plain tier B", tier_b, None, None, False),
-        ("auto, tier B, link 24.4", tier_b + ["--mtp-auto", mtp] + spec, 24.4, "not loaded", False),
+        ("auto, tier B, link 24.4, small pool", tier_b + ["--mtp-auto", mtp] + spec, 24.4, "not loaded", False, 1000000),   # RTX 3090 / 4090: about 4000 slots
+        ("auto, tier B, link 24.4, big pool", tier_b + ["--mtp-auto", mtp] + spec, 24.4, "loaded", True, 0),   # AMD R9700: 5958 slots at 24-26 GB/s, MTP wins (the fixture's pool counts as big)
+        ("auto, tier B, link 12, big pool", tier_b + ["--mtp-auto", mtp] + spec, 12.0, "not loaded", False, 0),   # PCIe 3.0 x16: below the 16 GB/s floor
         ("auto, tier B, link 46, pool cut off", tier_b + ["--mtp-auto", mtp] + spec, 46.0, "loaded", True, 0),
         ("auto, tier B, link 46, small pool", tier_b + ["--mtp-auto", mtp] + spec, 46.0, "not loaded", False, 1000000),   # the fixture's pool is tiny in bytes but holds many fixture experts: the cut is moved above them
         ("forced, tier B, link 24.4", tier_b + ["--mtp", mtp] + spec, 24.4, None, True),
