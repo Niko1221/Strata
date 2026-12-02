@@ -21,9 +21,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
 # --- zstd: the system one, else the bundled decoder (the reader only decompresses) ---
+# LING32_VENDORED_ZSTD=ON always takes the bundled decoder: a release package must not need libzstd.so.1 on the user's PC (the packaging scripts set it)
+option(LING32_VENDORED_ZSTD "Link the bundled zstd decoder even when the system has libzstd (release packages)" OFF)
 find_library(ZSTD_LIBRARY NAMES zstd libzstd zstd_static)
 find_path(ZSTD_INCLUDE_DIR zstd.h)
-if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
+if(NOT LING32_VENDORED_ZSTD AND ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
   set(_zstd_link "${ZSTD_LIBRARY}")
   set(_zstd_inc "${ZSTD_INCLUDE_DIR}")
 else()

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Licence notices for the third-party libraries an engine package bundles (strata-engine, strata-inkling, strata-hy4, strata-ling32: every package package_engine.py makes).
+
+`ensure()` is called by package_engine.py for every package: each bundled shared library (.so, .so.N, .dll, .dylib) must match a rule in RULES, and the notice file the rule names
+is copied from tools/packaging/notices/ into the package's licenses/ (when the build did not already put one there, as collect_libs.py does for distribution libraries and the
+Intel oneAPI runtime).  A library with no rule, or whose notice source does not exist, stops the packaging: nothing is shipped without its licence text.  Every package also gets
+licenses/strata-static-components.txt (third-party code compiled into the engine programs: the Zstandard decoder, stb_image).
+
+    python tools/packaging/lib_notices.py check PACKAGE_OR_STAGE_FOLDER      # exit 1 when a bundled library has no notice in <folder>/licenses/ (an existing package, read only)
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import sys
+from pathlib import Path
+
+NOTICES = Path(__file__).resolve().parent / "notices"
+STATIC = "strata-static-components.txt"
+
+#: (file name patterns, lower case) -> notice files; the first is the one copied.  An empty tuple: the library is Strata's own and needs no third-party notice.
+RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("libstrata_*", "strata_*.dll", "libstrata-*"), ()),
+    # ROCm / HIP / LLVM
+    (("libamdhip64*", "amdhip64*.dll", "libhiprtc*", "hiprtc*.dll"), ("rocm-hip.txt",)),
+    (("libamd_comgr*", "amd_comgr*.dll", "libllvm*", "libclang-cpp*"), ("rocm-comgr-llvm.txt",)),
+    (("libhsa-runtime64*", "hsa-runtime64*.dll"), ("rocm-rocr.txt",)),
+    (("librocprofiler-register*",), ("rocm-rocprofiler-register.txt",)),
+    (("librocm_kpack*", "rocm_kpack*.dll"), ("rocm-kpack.txt",)),
+    (("librocm_sysdeps_*",), ("rocm-sysdeps.txt",)),
+    (("libhipblas*", "hipblas*.dll", "libhipblaslt*", "librocblas*", "rocblas*.dll", "librocsolver*", "rocsolver*.dll", "libtensilelite*", "origami*.dll", "liborigami*",
+      "librocroller*", "libroctx64*"), ("rocm-math-libs.txt",)),
+    # NVIDIA
+    (("libcudart*", "cudart64_*.dll", "libcublas*", "cublas*.dll", "libnvrtc*", "nvrtc*.dll", "libcufft*", "cufft*.dll"), ("nvidia-cuda-runtime.txt",)),
+    # Intel oneAPI
+    (("libsycl*", "sycl*.dll", "libur_*", "ur_*.dll", "libumf*", "libmkl_*", "mkl_*.dll", "libimf*", "libsvml*", "svml*.dll", "libirng*", "libintlc*", "libiomp5*", "libiomp5md.dll",
+      "libmmd.dll", "libpi_*"), ("intel-oneapi.txt",)),
+    (("libhwloc*",), ("libhwloc.txt",)),
+    # Microsoft Visual C++ runtime
+    (("vcruntime140*.dll", "msvcp140*.dll", "vcomp140*.dll", "concrt140*.dll", "vcamp140*.dll", "vccorlib140*.dll"), ("microsoft-vc-runtime.txt",)),
+    # distribution libraries collect_libs.py bundles
+    (("libatomic*",), ("libatomic.txt",)),
+    (("libgomp*",), ("libgomp.txt",)),
+    (("libz.so*",), ("libz.txt",)),
+]
+LIB_PATTERNS = ("*.so", "*.so.*", "*.dll", "*.dylib")
+
+
+def is_library(name: str) -> bool:
+    low = Path(name).name.lower()
+    return any(fnmatch.fnmatch(low, p) for p in LIB_PATTERNS)
+
+
+def rule_for(name: str):
+    low = Path(name).name.lower()
+    for pats, notices in RULES:
+        if any(fnmatch.fnmatch(low, p) for p in pats):
+            return notices
+    return None
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def ensure(staging: Path, files: list[dict], entrypoint: str = "") -> list[dict]:
+    """Check every bundled library of `files` (manifest entries: path, sha256, bytes) against RULES and copy the notice files the package does not hold yet into
+    staging/licenses/.  Returns the manifest entries of the files it added; raises SystemExit (refuse to package) when a library has no rule or its notice is missing."""
+    held = {f["path"] for f in files}
+    added: list[dict] = []
+    refuse: list[str] = []
+
+    def put(name: str) -> None:
+        rel = f"licenses/{name}"
+        if rel in held:
+            return
+        src = NOTICES / name
+        if not src.is_file():
+            refuse.append(f"{name} (the notice text) is missing from tools/packaging/notices/")
+            return
+        dest = staging / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(src.read_bytes())
+        held.add(rel)
+        added.append({"path": rel, "sha256": _sha256(dest), "bytes": dest.stat().st_size})
+
+    for f in sorted(files, key=lambda x: x["path"]):
+        rel = f["path"]
+        if Path(rel).name == entrypoint or not is_library(rel):
+            continue
+        notices = rule_for(rel)
+        if notices is None:
+            refuse.append(f"{rel}: no licence notice is defined for this library (add a rule to tools/packaging/lib_notices.py and the text to tools/packaging/notices/)")
+        elif notices and not any(f"licenses/{n}" in held for n in notices):
+            put(notices[0])
+    put(STATIC)
+    if refuse:
+        raise SystemExit("refusing to package: a bundled library has no licence notice:\n  " + "\n  ".join(refuse))
+    return added
+
+
+def missing(folder: Path, entrypoint: str = "") -> list[str]:
+    """For an existing package or staging folder (read only): one line per bundled library whose notice file is not in <folder>/licenses/, or that no rule knows."""
+    lic = folder / "licenses"
+    problems = []
+    for p in sorted(folder.rglob("*")):
+        if not p.is_file() or p.name == entrypoint or not is_library(p.name):
+            continue
+        rel = str(p.relative_to(folder)).replace("\\", "/")
+        notices = rule_for(rel)
+        if notices is None:
+            problems.append(f"{rel}: no licence notice is defined for this library")
+        elif notices and not any((lic / n).is_file() for n in notices):
+            problems.append(f"{rel}: licenses/{notices[0]} is missing")
+    return problems
+
+
+def main(argv=None) -> int:
+    a = list(sys.argv[1:] if argv is None else argv)
+    if len(a) == 2 and a[0] == "check":
+        problems = missing(Path(a[1]))
+        for p in problems:
+            print(f"{a[1]}: {p}")
+        print(f"{a[1]}: {'notices missing' if problems else 'notices ok'}")
+        return 1 if problems else 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

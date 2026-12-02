@@ -385,9 +385,31 @@ class Notices(unittest.TestCase):
         self.assertIn("--tier vram", out[0].text)
 
     def test_other_makes_of_card_are_told(self):
-        amd = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor="amd")
-        self.assertTrue(any("NVIDIA" in n.text for n in amd))
-        self.assertFalse(any("NVIDIA" in n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor="nvidia")))
+        def words(vendor):
+            return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor=vendor))
+        self.assertIn("tested on Radeon RX 9070 and Strix Halo", words("amd"))                  # AMD has an engine now: tested cards named, the rest "unverified"
+        self.assertNotIn("will not start", words("amd"))
+        self.assertIn("no Intel engine yet", words("intel"))
+        self.assertIn("128 GB of memory", words("apple"))                                       # a Mac keeps the whole model in memory
+        self.assertIn("none of them", words("someone-else"))
+        for vendor in ("nvidia", "cuda", None):
+            self.assertNotIn("Ling-3.2-Air on", words(vendor))
+            self.assertNotIn("Ling-3.2-Air runs on", words(vendor))
+
+    def test_backends_flags_and_gfx_support(self):
+        self.assertEqual(ling32_family.BACKENDS, ("cuda", "hip", "metal"))
+        self.assertEqual(ling32_family.backend_of(), "cuda")
+        self.assertEqual(ling32_family.backend_of(hip=True), "hip")
+        self.assertEqual(ling32_family.backend_of(darwin=True), "metal")
+        self.assertEqual(ling32_family.backend_of(sycl=True), "sycl")
+        self.assertEqual(ling32_family.ENGINE_FLAGS["hip"], ["--graph"])                         # not the NVIDIA-tuned --tc / --mla-kernel
+        self.assertEqual(ling32_family.ENGINE_FLAGS["metal"], [])
+        self.assertEqual(ling32_family.MTP_ENGINE_FLAGS["metal"], ling32_family.MTP_ENGINE_FLAGS["cuda"])      # one command line on every backend
+        self.assertEqual(ling32_family.hip_support("gfx1151:sramecc-:xnack-")[0], "tested")
+        self.assertEqual(ling32_family.hip_support("gfx1201")[0], "tested")
+        self.assertEqual(ling32_family.hip_support("gfx1100")[0], "compiled")
+        self.assertEqual(ling32_family.hip_support("gfx1031")[0], "unsupported")
+        self.assertEqual(ling32_family.hip_support(None)[0], "unsupported")
 
     def test_the_default_context_is_128k_like_every_model(self):
         self.assertEqual(ling32_family.DEFAULT_CONTEXT, 131072)

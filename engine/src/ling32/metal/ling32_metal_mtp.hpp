@@ -117,7 +117,7 @@ struct MtpRt {
     float alpha[8] = {0.85f, 0.77f, 0.55f, 0.4f, 0.3f, 0.3f, 0.3f, 0.3f};   // P(slot j accepted | the slots before it were)
     double step_ms[8] = {0, 17.2, 21.1, 25.7, 32.5, 40, 48, 56};         // modelled cycle time per K (ms)
     int C = 16;                    // candidates re-scored with the exact head
-    mtl::Buffer mE, mcat, mout, mrow, mlog, part_v, part_i, cand_id, cand_val, mpos_arr, mnxt, agm, mcache;
+    mtl::Buffer mE, mcat, mout, mrow, mlog, part_v, part_i, cand_id, cand_val, mpos_arr, mnxt, agm, mcache, mcacheh;
     std::map<std::tuple<int, int, int>, std::vector<mtl::Dispatch>> cyc;   // (rows of the update pass, rollback index + 1, K)
     std::map<std::tuple<int, int, int>, std::vector<mtl::Dispatch>> pre;   // prefill chunk: (n, n_logits, rows of the update pass)
     // the state between cycles
@@ -142,7 +142,7 @@ static void mtp_pass(Engine& E, Engine::Tape& t, int N, Ref X, int trunk, Ref to
     E.allow_grouped = false;
     E.posr = posref;
     t.add("add_rmsnorm", {Engine::B(E.R(E.x)), Engine::B(E.R(E.dlt)), Engine::B(E.ar(M.L.in_ln)), Engine::B(E.R(E.h)), Engine::I(0)}, N, 1, 1, 256);
-    E.mla_block(t, M.L.mla, R.mcache, N);
+    E.mla_block(t, M.L.mla, R.mcache, R.mcacheh, N);
     t.add("add_rmsnorm", {Engine::B(E.R(E.x)), Engine::B(E.R(E.dlt)), Engine::B(E.ar(M.L.post_ln)), Engine::B(E.R(E.cur)), Engine::I(1)}, N, 1, 1, 256);
     E.moe_block(t, M.L, E.c.n_layers, N, M.sec4, M.desc, 0, 0.0f, 0.0f, 0, false);
     E.posr = Ref{nullptr, 0};
@@ -165,7 +165,8 @@ static bool mtp_init(Engine& E, const std::string& path, int K, std::string& err
     R->mlog = cx.alloc(size_t(E.c.V) * 4);
     R->part_v = cx.alloc(128 * 16 * 4); R->part_i = cx.alloc(128 * 16 * 4); R->cand_id = cx.alloc(64 * 4); R->cand_val = cx.alloc(64 * 4);
     R->mpos_arr = cx.alloc(64 * 4); R->mnxt = cx.alloc(N * 4); R->agm = cx.alloc(64 * 4);
-    R->mcache = cx.alloc(size_t((E.max_ctx + 64 + 7) / 8 * 8) * E.c.mla_latent_vals() * 4);
+    R->mcache = cx.alloc(E.cache_rows() * E.c.mla_latent_vals() * 4);
+    R->mcacheh = cx.alloc(E.cache_rows() * E.c.mla_latent_vals() * 4);
     // KDA snapshots of a verify of up to K + 1 rows
     E.snap_slots = K;
     E.ext_len = 3 + K + 1;

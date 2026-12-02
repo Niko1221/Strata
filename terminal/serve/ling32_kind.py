@@ -181,12 +181,16 @@ def _mtp_args(args: list, exe, cfg, announce: bool) -> list:
         return args
     if "--spec" in args:
         return args
-    info = probe(exe, args, cfg) if exe else None
+    from strata_control import ling32_family
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    if backend not in ling32_family.MTP_ENGINE_FLAGS:
+        backend = "cuda"
+    info = probe(exe, args, cfg) if exe else None            # every backend answers `--info FILE --kv` with mtp=1 (the Metal program since f9fbc1d186)
     if not has_mtp(info):
         if announce:
             print(f"[strata] {NO_MTP_NOTE}", flush=True)
         return args
-    out = [*args, "--mtp", str(path), "--spec", "mtp", "--spec-adaptive"]
+    out = [*args, "--mtp", str(path), *ling32_family.MTP_ENGINE_FLAGS[backend]]
     block = (cfg or {}).get("ling32_spec_block")
     if isinstance(block, int) and not isinstance(block, bool) and 1 <= block <= 8:
         out += ["--spec-block", str(block)]

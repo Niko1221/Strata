@@ -428,8 +428,8 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, dis
     warns: list[str] = list(p["notes"])
     if not p["ok"]:
         warns.append(p["error"])
-    if backend != "cuda":
-        warns.append("Ling-3.2-Air runs on NVIDIA cards in this version; the other backends are not ready yet")
+    if backend not in ("cuda", "hip", "metal"):
+        warns.append("Ling-3.2-Air runs on NVIDIA, AMD and Apple Silicon in this version; this backend has no engine yet")
     if not unified and not vram_gib:
         warns.append("no graphics card was found: the experts would all come through the SSD ring and the trunk would not fit")
     if p["mode"] == "C" and p["ok"]:
