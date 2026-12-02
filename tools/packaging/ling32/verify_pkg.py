@@ -49,8 +49,10 @@ def ggml_in(path: Path, chunk: int = 1 << 24) -> list[str]:
     return sorted(found)
 
 
-def check(folder: Path, *, run: bool = True, fixture: Path | None = None) -> list[str]:
+def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes: list[str] | None = None) -> list[str]:
+    """The problems found (empty: the package is fine).  `notes` collects what was seen (the `--version` line, the `--info --kv` line) so a pass can say it."""
     problems: list[str] = []
+    notes = notes if notes is not None else []
     try:
         component = ec.read_manifest_any(folder)
         ec.verify(component, full=True)
@@ -82,6 +84,7 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None) -> lis
         try:
             out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=folder)
             first = (out.stdout.strip().splitlines() or [""])[0]
+            notes.append(f"--version: {first}")
             if not first.startswith("strata-ling32"):
                 problems.append(f"--version said {first!r} (exit {out.returncode}), not 'strata-ling32 <version>'")
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -90,6 +93,7 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None) -> lis
             try:
                 out = subprocess.run([str(exe), "--info", str(fixture), "--kv"], capture_output=True, text=True, timeout=120, env=env, cwd=folder)
                 line = (out.stdout.strip().splitlines() or [""])[0]
+                notes.append(f"--info --kv: {line}")
                 facts = dict(p.split("=", 1) for p in line.split() if "=" in p)
                 if facts.get("arch") != "ling32" or facts.get("mtp") != "1":
                     problems.append(f"--info --kv said {line!r}: expected arch=ling32 and mtp=1")
@@ -104,7 +108,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-run", action="store_true", help="do not start the program (a package of another platform or backend)")
     ap.add_argument("--fixture", type=Path, default=None, help="a small .strata model: `--info MODEL --kv` must say arch=ling32 mtp=1")
     a = ap.parse_args(argv)
-    problems = check(a.folder, run=not a.no_run, fixture=a.fixture)
+    notes: list[str] = []
+    problems = check(a.folder, run=not a.no_run, fixture=a.fixture, notes=notes)
+    for n in notes:
+        print(f"{a.folder}: {n}")
     if problems:
         for p in problems:
             print(f"{a.folder}: REFUSED: {p}")
