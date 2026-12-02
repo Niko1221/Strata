@@ -114,3 +114,17 @@ target_include_directories(strata-inkling-vit-check PRIVATE ${_ink_cuda_inc})
 set_target_properties(strata-inkling-vit-check PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}" CUDA_RUNTIME_LIBRARY Shared)
 target_compile_options(strata-inkling-vit-check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 target_link_libraries(strata-inkling-vit-check PRIVATE strata_inkling_core CUDA::cudart CUDA::cublas)
+
+# The sm_70 / sm_75 kernels against the kernels they replace, bit for bit, on synthetic inputs (GPU, no model): -DSTRATA_INK_PARITY_SM7X=ON,
+# then --target ink_sm7x_parity (docs/NVIDIA_V100.md). Exit 77 = no card of compute capability 7.0 or newer.
+option(STRATA_INK_PARITY_SM7X "Build ink_sm7x_parity (the sm_70 / sm_75 Inkling kernels against the kernels they replace)" OFF)
+if(STRATA_INK_PARITY_SM7X)
+  add_executable(ink_sm7x_parity "${CMAKE_CURRENT_SOURCE_DIR}/ink_sm7x_parity.cu")
+  target_include_directories(ink_sm7x_parity PRIVATE ${_ink_cuda_inc})
+  set_target_properties(ink_sm7x_parity PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}" CUDA_RUNTIME_LIBRARY Shared)
+  target_compile_options(ink_sm7x_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(ink_sm7x_parity PRIVATE strata_inkling_cuda_sm120 CUDA::cudart CUDA::cublas)
+  enable_testing()
+  add_test(NAME ink_sm7x_parity COMMAND ink_sm7x_parity)
+  set_tests_properties(ink_sm7x_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()

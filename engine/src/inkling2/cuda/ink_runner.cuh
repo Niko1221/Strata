@@ -2932,6 +2932,7 @@ struct InkCudaRunner {
 
         INK_CK(cudaSetDevice(m.primary_gpu));
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
+        (void)ink_gemv_ps_ok();          // the persistent verify GEMV's start-up check, also outside any graph capture
         {
             const char* hv = std::getenv("STRATA_INK_HASH");
             if (hv && hv[0] == '1') {
@@ -4213,7 +4214,10 @@ struct InkCudaRunner {
                 return;
             }
             if (ti0.fmt == FMT_BF16) {
-                if (is_fp16) {
+                if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
+                    if (!(ink_gemv_ps_ok() && ink_gemv_ps_launch(st, mp, mp.cumN[count], X, M, K)))   // persistent CTAs, X staged once
+                        k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
@@ -4268,7 +4272,10 @@ struct InkCudaRunner {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
-                if (is_fp16) {
+                if (is_fp16 && M > 1 && ink_gemv_mlp_on(cur_cc)) {
+                    if (!(ink_gemv_ps_ok() && ink_gemv_ps_launch(st, mp, N, X, M, K)))   // persistent CTAs, X staged once
+                        k_ink_gemv_multi_bf16_mlp<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                     else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
@@ -7225,7 +7232,17 @@ struct InkCudaRunner {
                 const int mc = std::min(screen_cap, M - m0);
                 const float* hm = d_h_norm + (size_t)m0 * kInkHidden;
                 k_ink_row_l2norm<<<mc, 256, 0, st>>>(hm, d_h_norm2, d_max_lb, d_cand_cnt, mc);
-                if (mc == 1) {
+                // sm_70: k_ink_screen_pass1_multiM_h (bit-identical, h staged once per CTA, conflict-free shared reads); STRATA_INK_SCREEN_H=0
+                // keeps the old kernel
+                static const bool screen_h = [] { const char* e = std::getenv("STRATA_INK_SCREEN_H"); return !(e && e[0] == '0'); }();
+                const int cur_cc_s = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
+                if (screen_h && cur_cc_s == 70 && mc <= 4) {
+                    static int n_sm = 0;
+                    if (n_sm == 0) { int dv = 0; cudaGetDevice(&dv); cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dv); if (n_sm <= 0) n_sm = 80; }
+                    const unsigned gs = (unsigned)std::min(g1, n_sm * 4);
+                    if (mc == 1) k_ink_screen_pass1_multiM_h<1><<<gs, 256, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+                    else         k_ink_screen_pass1_multiM_h<4><<<gs, 256, 0, st>>>(m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps, hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
+                } else if (mc == 1) {
                     k_ink_screen_pass1_multiM<1><<<g1, 256, 0, st>>>(
                         m.unembed_screen.q8, m.unembed_screen.sc, m.unembed_screen.eps,
                         hm, d_h_norm2, d_dot_hat, d_max_lb, mc, V);
