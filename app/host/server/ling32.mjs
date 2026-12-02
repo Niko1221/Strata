@@ -13,6 +13,13 @@ export const LING32_FAMILY = 'ling-3.2-air';
 export const LING32_MODELS = ['SQ-96'];
 /** The run config's key for the MTP sidecar (ling32_family.MTP_CONFIG_KEY). */
 export const LING32_MTP_KEY = 'ling32_mtp';
+/** The run config's word next to the path (L32-TERM, ling32_family.MTP_MODE_KEY): "auto" (also when absent: the ENGINE decides at start, `--mtp-auto`) or "on" (forced, `--mtp`); no path = off. */
+export const LING32_MTP_MODE_KEY = 'ling32_mtp_mode';
+export const LING32_MTP_MODES = ['auto', 'on', 'off'];
+/** The Draft layer choice of a saved Ling run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto. */
+export const ling32MtpChoice = config => config?.mtp === false ? 'off' : (config?.mtp === true || config?.[LING32_MTP_MODE_KEY] === 'on') ? 'on' : 'auto';
+/** What to write into a run config for a choice: off = the app's switch false, on = switch true and mode on, auto = neither (the engine decides). */
+export const ling32MtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true, [LING32_MTP_MODE_KEY]: 'on' } : { mtp: null, [LING32_MTP_MODE_KEY]: null };
 export const LING32_MTP_FILE = 'Ling-3.2-Air-MTP.strata';
 /** A start of this family may wait this long for READY (seconds, serve/ling32_kind.py READY_WINDOW_S; Control accepts at most 1800). */
 export const LING32_READY_S = 1800;

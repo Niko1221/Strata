@@ -92,5 +92,10 @@
  "lg13": "A camada de rascunho adivinha várias palavras à frente para responder mais depressa. É um arquivo de 1 GB.",
  "lg14": "Pensar por padrão",
  "lg15": "O Ling-3.2-Air só pensa quando um pedido pede (o menu Pensar de uma conversa pede). Ligado, todo pedido que não diga nada pensa primeiro: mais lento, melhor em perguntas difíceis.",
- "lg16": "A camada de rascunho MTP adivinha várias palavras à frente, o que acelera as respostas. É um arquivo de 1 GB (Ling-3.2-Air-MTP.strata) que a instalação baixa junto do modelo; uma placa de 12 GB ou menos inicia sem ele, a menos que você o ligue."
+ "lg16": "Auto: o motor carrega a camada de rascunho MTP só onde ela acelera as respostas nesta placa (ele mede o enlace ao iniciar). Ligado força, Desligado nunca carrega. O arquivo tem 1 GB.",
+ "lg17": "Auto: a camada de rascunho só é usada onde acelera as respostas nesta placa; o motor mede isso ao iniciar. O arquivo tem 1 GB.",
+ "lg18": "Camada de rascunho: ligada.",
+ "lg19": "Camada de rascunho: desligada. O enlace desta placa move {0} GB/s, o que é pouco para ter ganho.",
+ "lg20": "Camada de rascunho: desligada.",
+ "lg21": "Auto (ligada quando compensa)"
 }

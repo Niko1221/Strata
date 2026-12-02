@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { ling32MtpChoice, ling32MtpPatch } from '../server/ling32.mjs';
 import { isLing32, isLing32Family, isLing32Instance, ling32VisionShard, withoutLing32Vision, ling32EffortWord, LING32_READY_S, LING32_DRAIN_S, LING32_MODELS } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
 import { runtimeVision, markPictures } from '../server/native-vision.mjs';
@@ -144,8 +145,12 @@ test('the host installs and loads Ling like the other native programs, with a 30
 test('Ling\'s settings: a thinking default of its own, the draft layer switch, none of the Flash-Next fields', () => {
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\[[^\]]*'drafting'[^\]]*'parallel'/);
-  assert.match(settings, /\(isLing \|\| f\.id !== 'thinking'\)/, 'only Ling shows the thinking default');
-  assert.ok(!/const LING_HIDDEN_FIELDS = new Set\(\[[^\]]*'mtp'/.test(settings), 'the MTP switch is shown');
+  assert.match(settings, /\(isLing \|\| \(f\.id !== 'thinking' && f\.id !== 'ling_mtp'\)\)/, 'only Ling shows the thinking default');
+  assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\['mtp'/, 'the boolean switch is replaced by the Auto / On / Off choice');
+  assert.match(settings, /f\.id !== 'ling_mtp'/, 'only Ling shows the choice');
+  assert.match(src('server/native-settings.mjs'), /id:'ling_mtp',label:'Draft layer \(MTP\)',group:'Serving',type:'enum',choices:\['auto','on','off'\]/);
+  assert.match(src('server/native-control.mjs'), /ling32MtpPatch\(value\)/, 'the settings save turns the choice into the run config words');
+  assert.match(src('server/native-control.mjs'), /values\.ling_mtp=ling32MtpChoice\(config\)/);
   assert.match(src('server/native-settings.mjs'), /id:'thinking',label:'Thinking by default'/);
   assert.match(src('server/native-control.mjs'), /values\.thinking=config\.thinking\?\?'off'/);
 });
@@ -164,12 +169,33 @@ test('the strings of the Ling panel are in all ten languages with the same place
   const dir = join(root, 'src', 'locales');
   const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
-  const keys = Array.from({ length: 16 }, (_, i) => `lg${String(i + 1).padStart(2, '0')}`);
+  const keys = Array.from({ length: 21 }, (_, i) => `lg${String(i + 1).padStart(2, '0')}`);
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
   const slots = s => (s.match(/\{\d+\}/g) ?? []).sort().join();
   for (const l of langs) for (const k of keys) assert.equal(slots(catalogs[l][k]), slots(catalogs.en[k]), `${l} ${k} placeholders`);
   for (const k of keys) assert.ok(!/tok\/s|tokens? per second/i.test(catalogs.en[k]), `${k} has no speed figure`);
   const models = src('src/components/NativeModels.tsx') + src('server/native-control.mjs') + src('server/native-settings.mjs');
-  for (const k of keys) assert.ok(models.includes(catalogs.en[k]) || models.includes(catalogs.en[k].replace(/\{\d\}/g, '{') ) || models.includes(catalogs.en[k].split('{0}')[0]), `${k} is used`);
+  for (const k of keys) {
+    const en = catalogs.en[k], escaped = en.replaceAll('\u2019', '\\u2019');
+    assert.ok(models.includes(en) || models.includes(escaped) || models.includes(en.replace(/\{\d\}/g, '{')) || models.includes(en.split('{0}')[0]) || models.includes(escaped.split('{0}')[0]), `${k} is used`);
+  }
   assert.match(catalogs.fr.lg03, /mémoire\u00a0:/, 'French no-break space before the colon');
+});
+
+test('the Draft layer choice: off is the switch false, on forces the sidecar, auto leaves it to the engine', () => {
+  assert.equal(ling32MtpChoice({ mtp: false }), 'off');
+  assert.equal(ling32MtpChoice({ mtp: false, ling32_mtp_mode: 'on' }), 'off');
+  assert.equal(ling32MtpChoice({ mtp: true }), 'on');
+  assert.equal(ling32MtpChoice({ ling32_mtp_mode: 'on' }), 'on');
+  assert.equal(ling32MtpChoice({ ling32_mtp_mode: 'auto' }), 'auto');
+  assert.equal(ling32MtpChoice({}), 'auto');
+  assert.deepEqual(ling32MtpPatch('off'), { mtp: false });
+  assert.deepEqual(ling32MtpPatch('on'), { mtp: true, ling32_mtp_mode: 'on' });
+  assert.deepEqual(ling32MtpPatch('auto'), { mtp: null, ling32_mtp_mode: null });
+  for (const word of ['auto', 'on', 'off']) assert.equal(ling32MtpChoice({ ...Object.fromEntries(Object.entries(ling32MtpPatch(word)).filter(([, v]) => v !== null)) }), word);
+  const panel = src('src/components/NativeModels.tsx');
+  assert.match(panel, /Auto \(on when it pays\)/);
+  assert.match(panel, /live\.spec === 'mtp' \|\| live\.mtp\?\.on === true/, 'the line says what the engine does, not what the setting says');
+  assert.match(panel, /ling_mtp: lingMtp/, 'a Load carries the choice only when it changed');
+  assert.match(src('server/native-control.mjs'), /cfg\.ling_mtp!==undefined/, 'the host turns the choice of a Load into the run config words');
 });

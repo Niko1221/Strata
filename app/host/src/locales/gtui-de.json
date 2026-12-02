@@ -92,5 +92,10 @@
  "lg13": "Die Entwurfsebene rät mehrere Wörter voraus, damit schneller geantwortet wird. Sie ist eine 1-GB-Datei.",
  "lg14": "Denken als Standard",
  "lg15": "Ling-3.2-Air denkt nur, wenn eine Anfrage es verlangt (das Denken-Menü eines Chats tut das). Ein: Jede Anfrage ohne Angabe denkt zuerst nach, langsamer, besser bei schweren Fragen.",
- "lg16": "Die MTP-Entwurfsebene rät mehrere Wörter voraus und macht Antworten schneller. Sie ist eine 1-GB-Datei (Ling-3.2-Air-MTP.strata), die das Setup neben dem Modell herunterlädt; eine Karte mit 12 GB oder weniger startet ohne sie, außer Sie schalten sie ein."
+ "lg16": "Auto: Die Engine lädt die MTP-Entwurfsebene nur dort, wo sie auf dieser Karte Antworten beschleunigt (sie misst die Anbindung beim Start). Ein erzwingt sie, Aus lädt sie nie. Die Datei ist 1 GB groß.",
+ "lg17": "Auto: Die Entwurfsebene wird nur verwendet, wo sie auf dieser Karte Antworten beschleunigt; die Engine misst das beim Start. Die Datei ist 1 GB groß.",
+ "lg18": "Entwurfsebene: ein.",
+ "lg19": "Entwurfsebene: aus. Die Anbindung dieser Karte schafft {0} GB/s, das ist zu wenig für einen Gewinn.",
+ "lg20": "Entwurfsebene: aus.",
+ "lg21": "Auto (ein, wenn es sich lohnt)"
 }

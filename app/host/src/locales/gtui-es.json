@@ -92,5 +92,10 @@
  "lg13": "La capa de borrador adivina varias palabras por adelantado para responder más rápido. Es un archivo de 1 GB.",
  "lg14": "Pensar por defecto",
  "lg15": "Ling-3.2-Air solo piensa cuando una petición lo pide (el menú Pensar de un chat lo hace). Activado, toda petición que no diga nada piensa primero: más lento, mejor en preguntas difíciles.",
- "lg16": "La capa de borrador MTP adivina varias palabras por adelantado, lo que acelera las respuestas. Es un archivo de 1 GB (Ling-3.2-Air-MTP.strata) que la instalación descarga junto al modelo; una tarjeta de 12 GB o menos arranca sin ella salvo que la actives."
+ "lg16": "Auto: el motor carga la capa de borrador MTP solo donde acelera las respuestas en esta tarjeta (mide el enlace al arrancar). Activada la fuerza, Desactivada no la carga nunca. El archivo es de 1 GB.",
+ "lg17": "Auto: la capa de borrador solo se usa donde acelera las respuestas en esta tarjeta; el motor lo mide al arrancar. El archivo es de 1 GB.",
+ "lg18": "Capa de borrador: activada.",
+ "lg19": "Capa de borrador: desactivada. El enlace de esta tarjeta mueve {0} GB/s, que es muy poco para ganar algo.",
+ "lg20": "Capa de borrador: desactivada.",
+ "lg21": "Auto (activada cuando compensa)"
 }

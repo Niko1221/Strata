@@ -63,14 +63,33 @@ sources_backup = sources_file.read_text(encoding="utf-8")
 sources_file.write_text(json.dumps({"note": "box copy", "sources": [{"kind": "http", "base": "", "files": files}]}), encoding="utf-8")
 print("source files named:", sorted(files), flush=True)
 
+IS_WIN = os.name == "nt"
 control = SB / "control"
-(control / "python" / "bin").mkdir(parents=True, exist_ok=True)
-for item in TERMINAL.iterdir():
-    if item.name not in ("__pycache__", "tests") and not (control / item.name).exists():
-        os.symlink(item, control / item.name)
-wrapper = control / "python" / "bin" / "python3"
-wrapper.write_text("#!/bin/sh\nexec \"" + sys.executable + "\" \"$@\"\n", encoding="utf-8")
-wrapper.chmod(0o755)
+if IS_WIN:
+    # the Control the desktop shell bundles: python\\python.exe (a venv launcher of this Python, with the packages of this Python on its path), strata.py and strata_control: a copy of this tree's terminal folder
+    if not control.exists():
+        shutil.copytree(TERMINAL, control, ignore=shutil.ignore_patterns("__pycache__", "tests", "*.pyc"))
+    venv = control / "python"
+    if not (venv / "python.exe").exists():
+        subprocess.run([sys.executable, "-m", "venv", "--copies", "--system-site-packages", str(venv)], check=True)
+        shutil.copy2(venv / "Scripts" / "python.exe", venv / "python.exe")
+else:
+    (control / "python" / "bin").mkdir(parents=True, exist_ok=True)
+    for item in TERMINAL.iterdir():
+        if item.name not in ("__pycache__", "tests") and not (control / item.name).exists():
+            os.symlink(item, control / item.name)
+    wrapper = control / "python" / "bin" / "python3"
+    wrapper.write_text("#!/bin/sh\nexec \"" + sys.executable + "\" \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+EXPECT_BACKEND = os.environ.get("LING32_BACKEND", "cuda")      # cuda | hip | metal: what the catalog row must say on this machine
+PICTURES = os.environ.get("LING32_NO_VISION") != "1"       # the Mac engine reads no pictures yet: no picture file, no picture check
+VISION_WORD = "yes" if PICTURES else "no"
+OWN_DIR = os.environ.get("LING32_OWN_DIR")          # the model files stay where they are (a read-only folder): the install adopts them, nothing is copied or downloaded
+if os.environ.get("LING32_SIDECAR"):             # the MTP sidecar lives in another read-only folder: a copy goes into the sandbox data folder, where setup looks for it
+    side_dir = SB / "data" / "models" / "ling-3.2-air"
+    side_dir.mkdir(parents=True, exist_ok=True)
+    if not (side_dir / "Ling-3.2-Air-MTP.strata").exists():
+        shutil.copy2(os.environ["LING32_SIDECAR"], side_dir / "Ling-3.2-Air-MTP.strata")
 
 port = free_port()
 env = dict(os.environ)
@@ -83,10 +102,13 @@ env.update({"HOME": str(SB / "home"), "USERPROFILE": str(SB / "home"), "STRATA_H
 # the engine package was copied in by hand (the feed has no Ling engine yet): a feed that cannot be read lets the installed engine run (shape_engine.ensure); a readable feed without the shape answers "none for this PC"
 (SB / "no-feed").mkdir(exist_ok=True)
 env["STRATA_UPDATE_FEED"] = str(SB / "no-feed" / "missing.json")
-env.pop("STRATA_LING32_SHOW", None)                 # the catalog shows Ling because a source is configured, as it will at the release
+if os.environ.get("LING32_SHOW") == "1":
+    env["STRATA_LING32_SHOW"] = "1"
+else:
+    env.pop("STRATA_LING32_SHOW", None)                 # the catalog shows Ling because a source is configured, as it will at the release
 (SB / "dist" / "index.html").write_text("<!doctype html><title>Strata</title>", encoding="utf-8")
 log = open(SB / "host.log", "w")
-host = subprocess.Popen([str(NODE / "node"), "server/index.mjs"], cwd=str(HOST), env=env, stdout=log, stderr=subprocess.STDOUT)
+host = subprocess.Popen([str(NODE / ("node.exe" if os.name == "nt" else "node")), "server/index.mjs"], cwd=str(HOST), env=env, stdout=log, stderr=subprocess.STDOUT)
 BASE = f"http://127.0.0.1:{port}"
 TOKEN = None
 
@@ -153,13 +175,13 @@ try:
     size = ling["sizes"][0]
     row = size.get("ling32") or {}
     print("ROW", json.dumps({k: row.get(k) for k in ("tier", "placement", "mode", "backend", "engine_exists", "notes", "mtp_default", "feasible")}), flush=True)
-    check("row: NVIDIA cuda backend, engine exists, feasible", row.get("backend") == "cuda" and row.get("engine_exists") is True and row.get("feasible") is True, row.get("backend"))
+    check(f"row: {EXPECT_BACKEND} backend, engine exists, feasible", row.get("backend") == EXPECT_BACKEND and row.get("engine_exists") is True and row.get("feasible") is True, row.get("backend"))
     hw = native.get("hardware") or {}
     print("HW", json.dumps({"ram_gb": hw.get("ram_gb"), "gpus": [(g.get("name"), g.get("vram_gb")) for g in hw.get("gpus", [])], "disk_free_gb": hw.get("disk_free_gb")}), flush=True)
     eng = (native.get("engine") or {})
     print("ENGINE", json.dumps({k: eng.get(k) for k in ("usable", "notice")}), "shapes", json.dumps(eng.get("shapes")), flush=True)
 
-    args = {"family": "ling-3.2-air", "model": size["model"], "context": 131072, "vision": "yes", "loadAfter": False, "multiple": False}
+    args = {"family": "ling-3.2-air", "model": size["model"], "context": 131072, "vision": VISION_WORD, "loadAfter": False, "multiple": False, **({"gguf_dir": OWN_DIR} if OWN_DIR else {}), **({"mtp": os.environ["LING32_MTP"]} if os.environ.get("LING32_MTP") else {})}
     st, planned = call("POST", "/api/native/plan", args)
     check("plan (disk, sizes)", st == 200 and isinstance(planned, dict) and not (planned.get("plan") or {}).get("disk_short"), json.dumps(planned)[:300])
 
@@ -168,7 +190,7 @@ try:
     st, job = call("POST", "/api/native/operations", {"kind": "install", "args": args})
     check("install started", st in (200, 202), (st, str(job)[:200]))
     jid = job["id"]
-    cancelled = (MODELS / "Ling-3.2-Air-SQ-96.strata.done").exists()          # the model is here already (a second pass): nothing to cancel
+    cancelled = bool(OWN_DIR) or (MODELS / "Ling-3.2-Air-SQ-96.strata.done").exists()          # the model is here already (a second pass): nothing to cancel
     last = ""
     while True:
         j, n = job_of(jid)
@@ -209,10 +231,10 @@ try:
     check("install job done", bool(j) and j["state"] == "done", json.dumps({k: (j or {}).get(k) for k in ("state", "error")}))
     names = sorted(p.name for p in MODELS.glob("*")) if MODELS.exists() else []
     print("FILES", names, flush=True)
-    check("the three files are in the models folder, no .part left", {"Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata", "Ling-3.2-Air-MTP.strata"} <= set(names) and not any(x.endswith(".part") for x in names), names)
+    check("the three files are in the models folder, no .part left", bool(OWN_DIR) or {"Ling-3.2-Air-SQ-96.strata", "Ling-3.2-Air-Vision.strata", "Ling-3.2-Air-MTP.strata"} <= set(names) and not any(x.endswith(".part") for x in names), names)
     n = native_state()
     inst = next((m for m in (n.get("installed") or {}).get("models", []) if m.get("model") == "ling-3.2-air-sq-96"), None)
-    check("installed row: ready, context 131072, pictures yes, draft layer on", bool(inst) and inst.get("ready") and inst.get("context") == 131072 and inst.get("images") == "yes" and inst.get("draftLayer") is True,
+    check("installed row: ready, context 131072, pictures yes, draft layer on", bool(inst) and inst.get("ready") and inst.get("context") == 131072 and (inst.get("images") == "yes" or not PICTURES) and inst.get("draftLayer") is True,
           json.dumps({k: (inst or {}).get(k) for k in ("ready", "context", "images", "draftLayer", "missing")}))
     cfg_path = next((SB / "install").glob("strata-ling-3.2-air-sq-96.json"), None)
     if cfg_path:
@@ -221,7 +243,7 @@ try:
 
     # Load
     t0 = time.time()
-    st, job = call("POST", "/api/native/operations", {"kind": "load", "args": {"model": "ling-3.2-air-sq-96", "vision": "yes", "multiple": False}})
+    st, job = call("POST", "/api/native/operations", {"kind": "load", "args": {"model": "ling-3.2-air-sq-96", "vision": VISION_WORD, "multiple": False}})
     jid = job["id"]
     j = None
     while time.time() - t0 < 2400:
@@ -232,7 +254,7 @@ try:
     print(f"LOAD {int(time.time()-t0)}s", json.dumps({k: (j or {}).get(k) for k in ("state", "error", "summary")})[:400], flush=True)
     check("load job done", bool(j) and j["state"] == "done", json.dumps({k: (j or {}).get(k) for k in ("state", "error")}))
     i = (n or native_state())["instances"][0] if (n or native_state())["instances"] else {}
-    check("instance ready: ling32, context 131072, pictures", i.get("status") == "ready" and i.get("arch") == "ling32" and i.get("context") == 131072 and i.get("vision") is True, json.dumps({k: i.get(k) for k in ("status", "arch", "context", "vision", "parallel")}))
+    check("instance ready: ling32, context 131072, pictures", i.get("status") == "ready" and i.get("arch") == "ling32" and i.get("context") == 131072 and (i.get("vision") is True or not PICTURES), json.dumps({k: i.get(k) for k in ("status", "arch", "context", "vision", "parallel")}))
     key, iport = None, None
     for f in list((SB / "data").rglob("native-instances/*.json")) + list((SB / "host").rglob("native-instances/*.json")):
         try:
@@ -261,14 +283,15 @@ try:
         print(f"CHAT {dt:.1f}s {text!r} usage={out.get('usage')}", flush=True)
         check("chat: two plus two", "four" in text.lower() or "4" in text, text)
         check("thinking is off by default (no reasoning in the answer)", not out["choices"][0]["message"].get("reasoning_content"), out["choices"][0]["message"].get("reasoning_content"))
-        from PIL import Image, ImageDraw
-        im = Image.new("RGB", (448, 448), "white")
-        ImageDraw.Draw(im).ellipse((100, 100, 350, 350), fill="red")
-        b = io.BytesIO(); im.save(b, "PNG"); url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
-        out, dt = ask([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What shape and what colour is in this picture? Answer briefly."}]}])
-        text = out["choices"][0]["message"]["content"]
-        print(f"PICTURE {dt:.1f}s {text!r}", flush=True)
-        check("picture: a red circle", "red" in text.lower() and "circle" in text.lower(), text)
+        if PICTURES:
+            from PIL import Image, ImageDraw
+            im = Image.new("RGB", (448, 448), "white")
+            ImageDraw.Draw(im).ellipse((100, 100, 350, 350), fill="red")
+            b = io.BytesIO(); im.save(b, "PNG"); url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
+            out, dt = ask([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "What shape and what colour is in this picture? Answer briefly."}]}])
+            text = out["choices"][0]["message"]["content"]
+            print(f"PICTURE {dt:.1f}s {text!r}", flush=True)
+            check("picture: a red circle", "red" in text.lower() and "circle" in text.lower(), text)
         out, dt = ask([{"role": "user", "content": "Write 120 words about a lighthouse keeper."}], max_tokens=200)
         print(f"DECODE {dt:.1f}s usage={out.get('usage')}", flush=True)
         out, dt = ask([{"role": "user", "content": "Is 17 a prime number? Think it through."}], reasoning_effort="high", max_tokens=300)
@@ -277,7 +300,11 @@ try:
         m = (metrics().get("engine") or {}).get("ling32") or {}
         print("STATS", json.dumps({k: m.get(k) for k in ("tier", "experts", "spec", "mtp", "images", "vision")}), json.dumps(m.get("last_request")), flush=True)
         check("stats: tier, experts, MTP block, last request", "tier" in m and "mtp" in m and "last_request" in m, list(m))
-        check("stats: MTP on (spec=mtp)", (m.get("mtp") or {}).get("on") is True and m.get("spec") == "mtp", json.dumps(m.get("mtp")))
+        mtp_stat = m.get("mtp") or {}
+        forced = os.environ.get("LING32_MTP") == "on"
+        print("MTP-STATE", json.dumps({"spec": m.get("spec"), "mtp": mtp_stat, "h2d_gbps": m.get("h2d_gbps"), "line": mtp_stat.get("line")}), flush=True)
+        # forced (LING32_MTP=on): the engine must run the sidecar; auto (nothing said): the engine decides (it loads it where the link has room), the stat must only agree with itself
+        check("stats: MTP state is what the engine says (forced on: spec=mtp)", (mtp_stat.get("on") is True and m.get("spec") == "mtp") if forced else (mtp_stat.get("on") is (m.get("spec") == "mtp")), json.dumps(mtp_stat))
         if os.environ.get("LING32_BENCH") == "1":                  # decode speed of the host's instance: a warm-up and five greedy requests of 256 tokens
             import importlib.util
             spec = importlib.util.spec_from_file_location("ling32_bench_common", WT / "app" / "host" / "scripts" / "ling32-bench-common.py")
@@ -292,7 +319,7 @@ try:
     # MTP off through the settings, reload, ask again
     st, saved = call("PATCH", "/api/native/models/ling-3.2-air-sq-96/settings", {"values": {"mtp": False}})
     check("settings: mtp off saved", st == 200, str(saved)[:100])
-    st, job = call("POST", "/api/native/operations", {"kind": "load", "args": {"model": "ling-3.2-air-sq-96", "vision": "yes", "multiple": False}})
+    st, job = call("POST", "/api/native/operations", {"kind": "load", "args": {"model": "ling-3.2-air-sq-96", "vision": VISION_WORD, "multiple": False}})
     t0 = time.time()
     while time.time() - t0 < 2400:
         j, n = job_of(job["id"])
