@@ -15579,6 +15579,7 @@ private:
                         default: break;
                     }
                 };
+                static const bool halo_sk_i8_dec = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_SK_I8_DEC", true);
                 if (halo_gguf_i8 && gguf_type_is_rco_i8(gu_gt)) {
                     int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
                     float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
@@ -15594,6 +15595,13 @@ private:
                         k_halo_moe_grouped_gemv_w13_situ_gguf_i8<kGt><<<dim3((c_.inter + 7) / 8, max_u), 256, 0, stream_>>>(
                             d_exps, d_off, d_btk, d_act_eids, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                     });
+                } else if (halo_sk_i8_dec && halo_gguf_i8 && layer_gu_class_[ip] == 0 && (D & 255) == 0) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(sc_x_q8_.dev_ptr);
+                    float*  xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    const int nb64 = B * (D >> 6);
+                    k_quant_f32_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(mlpin, xq, xd, nb64);
+                    k_halo_moe_grouped_gemv_w13_situ_sk_i8<<<dim3((c_.inter + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_btk, d_act_eids, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
                 } else {
                     if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                     k_halo_moe_grouped_gemv_w13_situ<<<dim3((c_.inter + 3) / 4, max_u), 256, 0, stream_>>>(
@@ -15615,6 +15623,14 @@ private:
                         k_halo_moe_grouped_gemv_w2_gguf_i8<kGt><<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
                             d_exps, d_off, d_act_eids, aq, ad, d_by, D, c_.inter);
                     });
+                } else if (halo_sk_i8_dec && halo_gguf_i8 && layer_dn_class_[ip] == 0 && (c_.inter & 63) == 0 && ((2 * c_.inter) & 255) == 0) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const int tot_pairs = B * c_.top_k;
+                    const int nb64 = tot_pairs * (c_.inter >> 6);
+                    k_quant_f16_to_q8_64<<<(nb64 + 15) / 16, 256, 0, stream_>>>(d_act, aq, ad, nb64);
+                    k_halo_moe_grouped_gemv_w2_sk_i8<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
+                        d_exps, d_off, d_act_eids, aq, ad, d_by, D, c_.inter);
                 } else {
                     k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
                         d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
