@@ -34,6 +34,8 @@ struct EngineOptions {
     int max_ctx = 8192;            // MLA latent cache rows per MLA layer (fp16, 576 values each)
     int kv_init_ctx = 0;           // lazy latent KV (tier B / C): the cache starts with this many rows per MLA layer (the planner counted only these) and doubles when the position gets close; the tier store gives pool slots back when the card has no room.  0 = max_ctx rows up front
     int max_tokens = 256;          // tokens per forward() call
+    bool scratch_regrow = false;   // tier B / C with lazy KV: the activation scratch of a chunk exists only while a prompt is prefilled (a second, small set of decode_rows rows serves decode); when the prompt is done the big set is freed and the store regrows its dynamic pool into the memory (STRATA_L32_REGROW)
+    int decode_rows = 64;          // rows of the always-resident scratch set of scratch_regrow (decode steps, verify batches of a speculative cycle)
     int logits_rows = 0;           // rows of the logits buffer (V floats each): 0 = max_tokens (every row of a chunk can be asked for); a chat / serve run asks for at most the verify rows of a speculative cycle, so the engine sets 32 there and the 0.6 GiB of a 1024-token chunk stay free for expert slots
     int tc_min_n = 0;              // trunk projections with float activations and at least this many tokens: tensor-core GEMM (fp16 tiles, fp32 accumulate); 0 = always the float GEMV
     int tc_moe_min_n = 0;          // routed experts of batches with at least this many tokens (float activations): grouped by expert, tensor-core tiles; 0 = per-pair kernels
@@ -159,6 +161,7 @@ public:
         // the store also serves the MTP layer's experts (the sidecar's Section 4 in pinned RAM, GpuModel::mtp_pool): the engine then calls prepare() for il = n_layers as for a trunk layer
         virtual bool serves_mtp() { return false; }
         virtual size_t release_bytes(size_t /*need*/) { return 0; }   // lazy KV: free at least this many bytes of the provider's card memory (dynamic expert slots, whole chunks); returns the bytes freed (0: nothing left to give)
+        virtual size_t grow_bytes(size_t /*max_bytes*/) { return 0; }   // scratch regrow: hand back up to this many bytes of the card to the provider (dynamic expert slots of chunks that release_bytes freed); returns the bytes taken
         // called right before prepare(): the device routing weights [N * top_k] and the pair rows of ye [N * top_k, D] of this layer (--turbo-ssd renormalises the weights and clears skipped rows)
         virtual void set_route_buffers(float* /*d_rw*/, float* /*d_ye*/) {}
         virtual const uint8_t* const* next_pass(int /*j*/, void* /*stream*/) { return nullptr; }
