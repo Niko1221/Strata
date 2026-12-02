@@ -14650,6 +14650,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIPBLASLT_DESC_CACHE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 242,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "pancake, exact (the same solution with the same descriptor contents): =1 / on keeps the hipBLASLt launch descriptors (op + A/B/C layouts) of up to 256 call shapes instead of creating and destroying them on every prompt GEMM; =N (N >= 2) at most N shapes (LRU); unset / 0 / off: the per-call descriptors, as upstream; STRATA_HIPBLASLT_VERBOSE=1 adds hits / misses / evictions to the summary line; fork ca2f1eecc, MOD_PLAN.md section 3 item 80 (default on in the fork, no T-id, no measured gain recorded)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIPBLASLT_MIN_M",
    "backends": [
     "hip"
