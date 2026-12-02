@@ -42,6 +42,7 @@ public:
     // Ling32Engine::ExpertProvider
     const uint8_t* const* prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) override;
     int passes() override;
+    size_t release_bytes(size_t need) override;   // lazy latent KV: frees whole tail chunks of dynamic slots (>= need bytes if possible)
     bool serves_mtp() override;   // the MTP layer's experts (GpuModel::mtp_pool) are served here as slots of the pool
     const uint8_t* const* next_pass(int j, void* stream) override;
     bool cpu_pending() override;

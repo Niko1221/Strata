@@ -123,6 +123,7 @@ struct TierPlan {
     std::vector<std::string> notes;
     TierMode mode = TierMode::A;
     int lookahead_k = 0;                 // 0 (A), 2 (B), 4 (C)
+    int kv_rows = 0;                     // lazy latent KV: the rows the plan counted (the engine starts with this capacity and grows it, the tier store gives pool slots back); 0 = the whole context up front
     bool prefetch = true;
     int prefetch_width = 16;
     int io_qd = 16;
