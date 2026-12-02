@@ -781,7 +781,12 @@ bool get_payload(In& in, SavedConversation& s) {
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
     s.checkpoints.resize((size_t) n);
-    for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+    // #7648: the chain is derived data, recomputed when an archive is read back (the file format does not carry it: a
+    // stored copy could disagree with the tokens).
+    for (auto& c : s.checkpoints) {
+        if (!get_checkpoint(in, c)) return false;
+        c.block_hashes = conversation_block_hashes(c.ids);
+    }
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {

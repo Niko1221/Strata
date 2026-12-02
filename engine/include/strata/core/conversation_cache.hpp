@@ -45,6 +45,11 @@ struct ConversationImageKey {
 
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
+    // #7648: H(k) = mix(H(k-1), block k's tokens), one per block of conversation_hash_block tokens (a partial last block
+    // included).  Equal H(k) means the first (k+1)*block tokens are equal, so a match is a binary search over the blocks
+    // plus one block's tokens scanned - not a scan of the whole prefix.  Derived data: filled when the checkpoint is
+    // captured and recomputed when an archive is loaded.
+    std::vector<uint64_t> block_hashes;
     std::vector<ConversationImageKey> imgs;
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
@@ -70,7 +75,8 @@ struct ConversationCheckpoint {
     std::vector<ConversationCheckpoint> stage_parts;
 
     size_t bytes() const {
-        size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
+        size_t n = ids.capacity() * sizeof(int32_t) + block_hashes.capacity() * sizeof(uint64_t) +
+               imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
@@ -259,6 +265,86 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
+// #7648: the block-level hash chain.  The block size trades the tail scanned inside a block against the per-block hash
+// cost; 1024 keeps that scan under one block and the index at ~270 u64 for a 277K-token conversation (2 KB).
+inline constexpr int64_t conversation_hash_block = 1024;
+
+/// STRATA_SESSION_CKPT_HASH=1 enables matching through the chain; unset keeps the token scan, byte for byte.
+inline bool conversation_hash_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SESSION_CKPT_HASH");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+inline uint64_t conversation_block_mix(uint64_t h, int64_t tok) {
+    return (h ^ (uint64_t) (uint32_t) tok) * 1099511628211ull;
+}
+
+/// The chain over a checkpoint's (or a prompt's) tokens: one hash per block, the last one possibly partial.
+inline std::vector<uint64_t> conversation_block_hashes(const std::vector<int32_t>& ids) {
+    std::vector<uint64_t> v;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < ids.size(); i += (size_t) conversation_hash_block) {
+        const size_t e = std::min(ids.size(), i + (size_t) conversation_hash_block);
+        for (size_t k = i; k < e; ++k) h = conversation_block_mix(h, ids[k]);
+        v.push_back(h);
+    }
+    return v;
+}
+
+template<class Token>
+inline std::vector<uint64_t> conversation_prompt_block_hashes(const std::vector<Token>& prompt) {
+    std::vector<uint64_t> v;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < prompt.size(); i += (size_t) conversation_hash_block) {
+        const size_t e = std::min(prompt.size(), i + (size_t) conversation_hash_block);
+        for (size_t k = i; k < e; ++k) h = conversation_block_mix(h, (int64_t) prompt[k]);
+        v.push_back(h);
+    }
+    return v;
+}
+
+/// The deepest block whose chain hash is equal.  Equality is monotone (a later block's hash covers the earlier ones),
+/// so this is a binary search over the first count blocks.  -1 when even the first one differs.
+inline int64_t conversation_deepest_block(const std::vector<uint64_t>& ph, const std::vector<uint64_t>& ch,
+                                          size_t count) {
+    const size_t n = std::min(std::min(ph.size(), ch.size()), count);
+    size_t lo = 0, hi = n;   // the first index that differs
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (ph[mid] == ch[mid]) lo = mid + 1; else hi = mid;
+    }
+    return (int64_t) lo - 1;
+}
+
+// #7648: conversation_prefix through the chain.  The test is the WHOLE prefix, so every complete block must be equal and
+// only the tail (a partial last block, or the rest of the last complete block) is scanned - at most one block either way.
+// A divergence inside a scanned block answers 0, exactly as the token scan does.
+template<class Token>
+int64_t conversation_prefix_hash(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                                 const std::vector<ConversationImageKey>& images, const std::vector<uint64_t>& ph) {
+    const size_t n = c.ids.size();
+    if (n == 0 || n >= prompt.size()) return 0;
+    if (c.block_hashes.empty() || ph.empty() || n < (size_t) conversation_hash_block)
+        return conversation_prefix(c, prompt, images);
+    const size_t full = n / (size_t) conversation_hash_block;
+    const int64_t k = conversation_deepest_block(ph, c.block_hashes, full);
+    if (k < (int64_t) full - 1) return 0;   // a complete block of the checkpoint differs
+    size_t at = full * (size_t) conversation_hash_block;
+    if (at == 0) return conversation_prefix(c, prompt, images);
+    while (at < n && c.ids[at] == (int64_t) prompt[at]) ++at;
+    if (at < n) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+    }
+    if (j != c.imgs.size()) return 0;
+    return (int64_t) n;
+}
+
 // A parked live state can be LONGER than the prompt (a fork: the requester rewrote the turn, a sibling shares only the
 // opening).  conversation_prefix answers 0 there - every id must be part of the prompt's prefix - so such a request
 // matched nothing and the entry was never reused, although the engine rewinds a live state to any prefix and rereads
@@ -294,6 +380,30 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
         if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
     }
     if (j != c.imgs.size()) return 0;
+    return (int64_t) n;
+}
+
+// #7648: conversation_live_lcp through the chain.  The longest common prefix ends inside one block: the deepest equal
+// complete block bounds it, and the scan inside that block is exact (the scan's answer is kept as it is - it never backs
+// off to the block edge).
+template<class Token>
+int64_t conversation_live_lcp_hash(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                                   const std::vector<ConversationImageKey>& images, const std::vector<uint64_t>& ph) {
+    const size_t limit = std::min(c.ids.size(), prompt.size());
+    if (c.block_hashes.empty() || ph.empty() || limit < (size_t) conversation_hash_block)
+        return conversation_live_lcp(c, prompt, images);
+    const size_t full = limit / (size_t) conversation_hash_block;
+    const int64_t k = conversation_deepest_block(ph, c.block_hashes, full);
+    if (k < 0) return conversation_live_lcp(c, prompt, images);   // the first block differs: under one block to scan
+    size_t n = std::min<size_t>(limit, (size_t) (k + 1) * (size_t) conversation_hash_block);
+    while (n < limit && (int64_t) c.ids[n] == (int64_t) prompt[n]) ++n;
+    if (n <= 1024 || n >= prompt.size()) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+    }
+    for (size_t i = j; i < c.imgs.size() && c.imgs[i].start < (int64_t) n; ++i) return 0;
     return (int64_t) n;
 }
 
@@ -399,14 +509,20 @@ public:
     template<class Token>
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
         Match best;
+        // #7648: the prompt's chain is computed once per request, then every entry's match is a binary search over its
+        // blocks.  STRATA_SESSION_CKPT_HASH only: unset, the token scan runs as it always did.
+        const bool h = conversation_hash_enabled() && prompt.size() >= (size_t) conversation_hash_block;
+        const std::vector<uint64_t> ph = h ? conversation_prompt_block_hashes(prompt) : std::vector<uint64_t>{};
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
             if (e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                int64_t n = conversation_prefix(c, prompt, images);
-                if (live && n == 0) n = conversation_live_lcp(c, prompt, images);   // a fork reads a prefix of the state
+                int64_t n = h ? conversation_prefix_hash(c, prompt, images, ph) : conversation_prefix(c, prompt, images);
+                if (live && n == 0)
+                    n = h ? conversation_live_lcp_hash(c, prompt, images, ph)
+                          : conversation_live_lcp(c, prompt, images);   // a fork reads a prefix of the state
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
             };
             consider(e.live, true);

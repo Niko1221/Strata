@@ -228,6 +228,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   # #7648: session_file_read_prefix reads the part of a session file a restore needs
   # #7648: a fork reads a prefix of a parked live state (conversation_live_lcp), and borrows instead of taking
+  # #7648: the block hash chain answers what the token scan answers, and the index it builds is timed
+  add_executable(conversation_hash_chain_test src/core/conversation_hash_chain_test.cpp)
+  target_include_directories(conversation_hash_chain_test PRIVATE include)
+  target_compile_features(conversation_hash_chain_test PRIVATE cxx_std_17)
+  target_link_libraries(conversation_hash_chain_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_hash_chain_test COMMAND conversation_hash_chain_test)
   add_executable(conversation_fork_test src/core/conversation_fork_test.cpp)
   target_include_directories(conversation_fork_test PRIVATE include)
   target_compile_features(conversation_fork_test PRIVATE cxx_std_17)

@@ -14742,6 +14742,7 @@ int main(int argc, char** argv) {
             if (parts == nullptr && ckpt_pool.on()) (c.gdn.empty() ? ck_fresh : ck_from_pool)++;
             if (parts == nullptr) pool_topup();   // the next save finds one ready (between requests only)
             c.ids.assign(cur.begin(), cur.begin() + L);
+            c.block_hashes = strata::core::conversation_block_hashes(c.ids);   // #7648: the checkpoint's chain
             c.imgs = imgs_below(req_imgs, L);
             if (parts != nullptr) {
                 if (parts->size() != stages.size() + 1) return false;
@@ -14830,6 +14831,8 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(st->dev);
                     ConvCheckpoint part;
                     part.ids = c.ids;
+                part.block_hashes = c.block_hashes;
+                    part.block_hashes = c.block_hashes;   // the same prefix, the same chain
                     if (!gpu_sync_ok()) return false;
                     lap(sync_ms);
                     if (!checkpoint_save(part, st->ss, g)) return false;
@@ -15002,6 +15005,7 @@ int main(int argc, char** argv) {
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                     part.ids.assign(cur.begin(), cur.begin() + done);
+                part.block_hashes = strata::core::conversation_block_hashes(part.ids);
                     if (!checkpoint_save(part, stage_ss, g)) {
                         // #3350: the copy ran out of memory (not the GPU): leave this part out. The set at `done` is then
                         // incomplete and the checkpoint is skipped below, as for a part that was never made
@@ -17054,6 +17058,7 @@ int main(int argc, char** argv) {
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                 strata::core::ConversationCheckpoint ck;
                 ck.ids = ids;
+                ck.block_hashes = strata::core::conversation_block_hashes(ck.ids);
                 if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
                     !strata::core::conversation_checkpoint_restore(ck, to, g, e))
                     return false;
@@ -17139,6 +17144,7 @@ int main(int argc, char** argv) {
                 } else {
                     strata::core::ConversationCheckpoint ck;
                     ck.ids = bs[(size_t) b].ids;
+                ck.block_hashes = strata::core::conversation_block_hashes(ck.ids);
                     if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
                         !strata::core::conversation_checkpoint_restore(ck, to, g, e))
                         return false;
@@ -17880,6 +17886,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint c = ckpt_pool.take();   // (STRATA_CKPT_POOL: a dropped checkpoint's vectors, their pages in)
             pool_topup();
             c.ids = sl.ids;
+            c.block_hashes = strata::core::conversation_block_hashes(c.ids);
             c.imgs.clear();
             c.pinned = false;
             c.plan = {};
