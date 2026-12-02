@@ -12,12 +12,13 @@ B = PREFIX + [31, 32, 33, 34]
 
 
 class Engine:
-    def __init__(self, no_checkpoint=False, tail_role=None):
+    def __init__(self, no_checkpoint=False, tail_role=None, extra_env=None):
         env = dict(os.environ)
         if no_checkpoint:
             env["INK_TEST_NO_CHECKPOINT"] = "1"
         if tail_role is not None:
             env["INK_TEST_TAIL_ROLE"] = str(tail_role)
+        env.update(extra_env or {})
         self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   text=True, env=env)
         self.info = {}
@@ -316,6 +317,99 @@ class QuitShutdown(unittest.TestCase):
     def test_stdin_left_open(self):
         for _ in range(5):
             self.run_once(50, None)
+
+
+CHAT = list(range(100, 140))                 # a conversation (40 tokens; its prompt-end checkpoint covers the first 39)
+HELPER = list(range(500, 520))               # a title request: another prompt, 20 tokens
+OTHER = list(range(700, 730))
+
+
+class ParkedConversations(unittest.TestCase):
+    """#7620 (--slot-cache-mib): a request that continues nothing of the slot's conversation used to wipe it; with a budget the conversation is parked in
+    host RAM first and comes back when a later prompt starts with it. The mock backend keeps its global K/V as tokens and refuses a restore over K/V that
+    is not the checkpoint's, so a wrong put-back cannot pass: every reused answer is compared with a cold run."""
+
+    def engine(self, **env):
+        e = Engine(extra_env={"INK_TEST_SLOT_CACHE_MIB": "64", **env})
+        self.addCleanup(e.close)
+        return e
+
+    def cold(self, ids):
+        e = Engine()
+        try:
+            return e.request(ids, pin=None)[0]
+        finally:
+            e.close()
+
+    def test_without_a_budget_the_helper_request_wipes_the_conversation(self):
+        e = Engine()
+        self.addCleanup(e.close)
+        self.assertEqual(e.info.get("slot_cache_mib"), "0")
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)
+        _, reuse = e.request(CHAT + [201, 202, 203], pin=None)
+        self.assertEqual(reuse, 0)
+
+    def test_a_parked_conversation_comes_back_after_a_helper_request_and_answers_as_cold(self):
+        e = self.engine()
+        self.assertEqual(e.info.get("slot_cache_mib"), "64")
+        self.assertEqual(e.request(CHAT, pin=None)[1], 0)
+        self.assertEqual(e.request(HELPER, pin=None)[1], 0)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, len(CHAT) - 1, "the chat's prompt-end checkpoint came back")
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_two_conversations_change_places_each_time_and_both_answer_as_cold(self):
+        e = self.engine()
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)
+        a = CHAT + [201, 202]
+        self.assertEqual(e.request(a, pin=None)[1], len(CHAT) - 1)
+        b = HELPER + [301, 302]
+        tokens, reuse = e.request(b, pin=None)
+        self.assertEqual(reuse, len(HELPER) - 1, "the helper's conversation was parked when the chat came back")
+        self.assertEqual(tokens, self.cold(b))
+        a2 = a + [211, 212]
+        tokens, reuse = e.request(a2, pin=None)
+        self.assertGreaterEqual(reuse, len(CHAT) - 1)
+        self.assertEqual(tokens, self.cold(a2))
+
+    def test_a_normal_follow_up_parks_nothing(self):
+        e = self.engine()
+        first, _ = e.request(CHAT, pin=None)
+        follow = CHAT + first + [201, 202]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertGreater(reuse, len(CHAT) - 1, "the held stream continued: no checkpoint or parked state was needed")
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_the_least_recently_used_conversation_goes_when_the_budget_is_full(self):
+        # room for one toy state beside a small one: the 40-token chat is 376 bytes, the 20-token helper 216, the budget 500
+        for newest_first in (False, True):
+            e = Engine(extra_env={"INK_TEST_SLOT_CACHE_BYTES": "500"})
+            self.addCleanup(e.close)
+            e.request(CHAT, pin=None)
+            e.request(HELPER, pin=None)                                       # the chat is parked (376 of 500 bytes)
+            e.request(OTHER, pin=None)                                        # the helper is parked: 376 + 216 does not fit, the chat (the oldest) goes
+            if newest_first:
+                self.assertEqual(e.request(HELPER + [301], pin=None)[1], len(HELPER) - 1, "the newer parked state is still there")
+            else:
+                self.assertEqual(e.request(CHAT + [201], pin=None)[1], 0, "the oldest was dropped for the budget: read again")
+
+    def test_a_state_that_cannot_be_put_back_is_read_again_and_answers_as_cold(self):
+        e = self.engine(INK_TEST_UNPARK_FAILS="1")
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_a_backend_that_cannot_park_behaves_as_before(self):
+        e = self.engine(INK_TEST_NO_PARK="1")
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)
+        self.assertEqual(e.request(CHAT + [201, 202, 203], pin=None)[1], 0)
 
 
 if __name__ == "__main__":

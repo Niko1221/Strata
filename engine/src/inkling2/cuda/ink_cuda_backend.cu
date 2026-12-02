@@ -1189,6 +1189,99 @@ public:
         return true;
     }
 
+    // ---- #7620 (--slot-cache-mib): a slot's conversation parked in host RAM, and put back ----
+    // The global K/V of one slot, positions [0, n), visit by visit (global visits only), to / from one host buffer. Per visit the arrays are K, V and, for
+    // FP8 / K8V8 / K8V4, the K and V scales (FP16: K and V). A position below the card's part is read from the card (or the virtual-memory range), the rest
+    // from the mapped host tail (the descriptor's h_* arrays), exactly as ink_kv_load4 addresses them. false: n does not fit what is allocated.
+    struct KvPark {
+        void* dev = nullptr;        // the visit's array on the card (or null)
+        void* host = nullptr;       // its mapped host tail (or null)
+        size_t row = 0;             // bytes of one position of this array
+        size_t dev_stride = 0;      // positions between two slots of the card's array
+        size_t host_stride = 0;     // positions between two slots of the host tail
+        int dev_rows = 0;           // positions [0, dev_rows) are on the card, [dev_rows, cap) on the host
+    };
+    int kv_park_arrays(int v, KvPark* out) const {
+        const auto& kv = runner_->kv_desc[v];
+        if (kv.is_swa) return 0;
+        const size_t kvdim = (size_t)strata::ink::kInkKVHeads * strata::ink::kInkHeadDim;
+        const int dev_rows = kv.host_cap > 0 ? kv.dev_cap : kv.cap_pos;
+        const size_t dstride = kv.host_cap > 0 ? (size_t)kv.dev_cap : (size_t)kv.cap_pos;
+        auto put = [&](int i, void* d, void* h, size_t row) {
+            out[i].dev = d; out[i].host = h; out[i].row = row; out[i].dev_stride = dstride; out[i].host_stride = (size_t)kv.host_cap; out[i].dev_rows = dev_rows;
+        };
+        if (kv.kv_fmt == 0) {
+            put(0, kv.k_f16, kv.h_k_f16, kvdim * sizeof(__half));
+            put(1, kv.v_f16, kv.h_v_f16, kvdim * sizeof(__half));
+            return 2;
+        }
+        put(0, kv.k_f8, kv.h_k_f8, kvdim);
+        put(1, kv.v_f8, kv.h_v_f8, kv.kv_fmt == 3 ? kvdim / 2 : kvdim);
+        put(2, kv.k_sc, kv.h_k_sc, (size_t)strata::ink::kInkKVHeads * sizeof(float));
+        put(3, kv.v_sc, kv.h_v_sc, (size_t)strata::ink::kInkKVHeads * sizeof(float));
+        return 4;
+    }
+    size_t kv_park_bytes(int n) const {
+        size_t total = 0;
+        KvPark a[4];
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int na = kv_park_arrays(v, a);
+            for (int i = 0; i < na; ++i) total += a[i].row * (size_t)n;
+        }
+        return total;
+    }
+    bool kv_park_io(bool to_host, int slot, int n, uint8_t* buf) {
+        KvPark a[4];
+        size_t off = 0;
+        cudaSetDevice(gpu_id_);
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int na = kv_park_arrays(v, a);
+            if (na == 0) continue;
+            if (n > runner_->kv_desc[v].cap_pos) return false;
+            for (int i = 0; i < na; ++i) {
+                const int on_card = std::min(n, a[i].dev_rows);
+                if (on_card > 0) {
+                    if (!a[i].dev) return false;
+                    uint8_t* p = static_cast<uint8_t*>(a[i].dev) + (size_t)slot * a[i].dev_stride * a[i].row;
+                    INK_CK(cudaMemcpy(to_host ? (void*)(buf + off) : (void*)p, to_host ? (const void*)p : (const void*)(buf + off), (size_t)on_card * a[i].row, cudaMemcpyDefault));
+                }
+                if (n > on_card) {
+                    if (!a[i].host) return false;
+                    uint8_t* p = static_cast<uint8_t*>(a[i].host) + (size_t)slot * a[i].host_stride * a[i].row;   // host rows start at position dev_rows
+                    uint8_t* q = buf + off + (size_t)on_card * a[i].row;
+                    if (to_host) std::memcpy(q, p, (size_t)(n - on_card) * a[i].row); else std::memcpy(p, q, (size_t)(n - on_card) * a[i].row);
+                }
+                off += (size_t)n * a[i].row;
+            }
+        }
+        return true;
+    }
+    std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        auto& ck = prompt_ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return nullptr;
+        auto parked = std::make_unique<CudaParked>();
+        try {
+            parked->kv.resize(kv_park_bytes(seq_len));
+            if (!kv_park_io(true, slot, seq_len, parked->kv.data())) return nullptr;
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        parked->ck = std::move(ck);
+        ck = PromptCkpt{};                 // the slot has no checkpoint now (the conversation lives in `parked`)
+        return parked;
+    }
+    bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
+        auto* parked = dynamic_cast<CudaParked*>(&st);
+        if (!parked || !parked->ck.valid || parked->ck.seq_len != seq_len || parked->kv.size() != kv_park_bytes(seq_len)) return false;
+        if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
+        prompt_ckpts_[slot] = std::move(parked->ck);
+        parked->ck = PromptCkpt{};
+        return restore_checkpoint(slot, seq_len, false);
+    }
+
     void snapshot_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
@@ -2768,6 +2861,15 @@ private:
         strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
         strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
         strata::ink::PinnedVec<float> dspark_frnn;
+    };
+    // #7620: a parked conversation: the slot's prompt-end checkpoint and the global K/V up to it (kv_park_io's layout)
+    struct CudaParked final : ParkedState {
+        PromptCkpt ck;
+        std::vector<uint8_t> kv;
+        size_t bytes() const override {
+            return kv.size() + ck.sconv.size() * sizeof(float) + ck.swa_k.size() + ck.swa_v.size() + ck.swa_ksc.size() + ck.swa_vsc.size()
+                 + ck.dspark_k.size() + ck.dspark_v.size() + ck.dspark_frnn.size() * sizeof(float);
+        }
     };
 
     bool initialized_ = false;

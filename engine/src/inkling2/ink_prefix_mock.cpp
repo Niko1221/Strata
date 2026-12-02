@@ -62,6 +62,29 @@ public:
     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
+    // #7620: a parked conversation = the slot's global K/V up to n and its prompt-end checkpoint; putting it back rewrites the K/V (the restore above then finds it intact)
+    struct MockParked final : ink2::InkBackend::ParkedState {
+        std::vector<int32_t> global;
+        Checkpoint ck;
+        size_t bytes() const override { return (global.size() + ck.prefix.size()) * sizeof(int32_t) + 64; }
+    };
+    std::unique_ptr<ink2::InkBackend::ParkedState> park_slot(int s, int n) override {
+        if (std::getenv("INK_TEST_NO_PARK") || n <= 0 || static_cast<int>(prompt[s].prefix.size()) != n || static_cast<int>(global[s].size()) < n) return nullptr;
+        auto p = std::make_unique<MockParked>();
+        p->global.assign(global[s].begin(), global[s].begin() + n);
+        p->ck = std::move(prompt[s]);
+        prompt[s] = {};
+        return p;
+    }
+    bool unpark_slot(int s, int n, ink2::InkBackend::ParkedState& st) override {
+        auto* p = dynamic_cast<MockParked*>(&st);
+        if (std::getenv("INK_TEST_UNPARK_FAILS") || !p || static_cast<int>(p->ck.prefix.size()) != n || static_cast<int>(p->global.size()) != n) return false;
+        global[s] = p->global;
+        prompt[s] = p->ck;
+        position[s] = n;
+        recurrent[s] = p->ck.recurrent;
+        return true;
+    }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
         for (int i = 0; i < b.n_tokens; ++i) {
@@ -92,6 +115,9 @@ int main() {
     cfg.bopts.max_ctx = 32768;
     cfg.draft_mode = "off";
     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
+    if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_MIB")) cfg.slot_cache_bytes = std::atoll(t) * 1048576LL;   // --slot-cache-mib
+    if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_BYTES")) cfg.slot_cache_bytes = std::atoll(t);   // the same in bytes (a budget the toy states fill)
+    cfg.park_min_tokens = 8;            // the test prompts are 24 tokens long
     int rc;
     {
         MockBackend backend;
