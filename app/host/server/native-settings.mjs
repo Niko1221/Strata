@@ -21,6 +21,8 @@ export const NATIVE_FIELDS=[
  {id:'drafting',notForModel:'deepseek',label:'Drafting',group:'Serving',type:'enum',choices:['auto','mtp','dflash2','dfly2','dspark','off'],hint:draftingHint(1.2)},
  {id:'batchMtp',notForModel:'deepseek',label:'MTP per request',group:'Serving',type:'boolean',hint:'Each concurrent request uses the draft layer. Left alone, Strata turns it on for one graphics card with 24 GB or more and several requests at once, and off otherwise; choose on or off here to decide yourself.'},
  {id:'ds_experts',label:'Speed (DeepSeek)',group:'Serving',type:'enum',choices:['5','6'],forModel:'deepseek',hint:'Faster uses 5 of 6 experts per word: a small quality change, usually not noticeable. Full quality uses all 6. Left alone, the engine picks Faster on a PC whose graphics cards total 16 GB or less.'},
+ {id:'inkling_loop_guard',label:'Thinking-loop entropy guard',group:'Serving',type:'enum',choices:['off','auto','elt','strict'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (byte-identical)',auto:'Auto (balanced)',elt:'ELT (Δ²H curvature)',strict:'Strict (fast early exit)'},hint:'Opt-in Looped-Transformer entropy divergence guard (STRATA_INK_LOOP_GUARD). Zero prefill overhead (~1.3 µs/tok decode); normal tokens stay untouched (0.0 KL).'},
+ {id:'inkling_output_ortho',label:'Output projective orthogonalization',group:'Serving',type:'enum',choices:['off','mean','prev','loop'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (default)',mean:'Mean (<v′, 1> = 0, 0 KL)',prev:'Prev (<v′, vₜ₋₁> = 0)',loop:'Loop (<v′, u_ema> = 0)'},hint:'Opt-in projective-geometry zero-inner-product projection (STRATA_INK_OUTPUT_ORTHO). Mean preserves softmax identically; prev/loop break collinear repetition attractors.'},
  {id:'parallel',label:'Concurrent requests',group:'Serving',type:'number',min:1,max:8,hint:'More slots need more memory and can slow each response.'},
  {id:'engine_silence_s',label:'Engine stall timeout (seconds)',group:'Recovery',type:'number',min:10,max:3600},
  {id:'api_monitor',label:'Keep API request metadata',group:'Recovery',type:'boolean'},
@@ -88,7 +90,7 @@ export function setSpeedSwitch(env,id,on){
 /** What the settings answer carries: each switch that applies, with its words, its default, the entries it writes outside the default, and whether the feature is on. */
 export function speedSwitchRows(env,context){return SPEED_SWITCHES.filter(s=>speedSwitchApplies(s.id,context)).map(s=>({...s,on:speedSwitchIsOn(env,s.id)}));}
 /** Settings the app itself applies when it starts a model (they are not read from the engine's source, so the engine's text never says it supports them). */
-export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting','ds_experts','q36_memory','refusal_direction_removal'];
+export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting','ds_experts','q36_memory','refusal_direction_removal','inkling_loop_guard','inkling_output_ortho'];
 /** The families that have a Drafting choice and the model names the DFlash2 drafter was made for (strata_control/drafting.py SUPPORTED_FAMILIES, _SUPPORTED_NAME): Qwen3.8-Flash-Next, Gyro and Unsloth's quantizations of the same weights; not Swift, Coder or NVFP4. */
 export const DRAFTING_FAMILIES=GENERATED_DRAFTING_FAMILIES;
 const DFLASH2_MODEL=new RegExp(DFLASH2_MODEL_PATTERN,'i');

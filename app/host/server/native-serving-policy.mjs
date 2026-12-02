@@ -92,6 +92,7 @@ export function servingSettingsView(config, policy, fields) {
     settingsIssues: servingSettingsIssues(config, policy),
     fields: projected.map(field => {
       if(['output_language','dense_kv'].includes(field.id))return {...field,supported:policy.id==='q38dense',...(policy.id!=='q38dense'?{choices:[],unavailableReason:policy.note}:{})};
+      if(['inkling_loop_guard','inkling_output_ortho'].includes(field.id))return {...field,supported:policy.id==='inkling2_loop',...(policy.id!=='inkling2_loop'?{choices:[],unavailableReason:policy.note}:{})};
       if(policy.id==='q38dense'&&['mtp','drafting','batchMtp','parallel','ds_experts','refusal_direction_removal','vram_reserve_mib','gpu_layers','kv_resident'].includes(field.id))return {...field,supported:false,choices:[],unavailableReason:policy.note};
       const blocked = field.id in SERVING_FLAGS && (policy.id !== 'q36' || field.id.startsWith('spin8_')) ||
         policy.id === 'deepseek41' && ['mtp', 'batchMtp', 'drafting'].includes(field.id) || field.id === 'ds_experts' && policy.id !== 'deepseek41';
@@ -120,6 +121,16 @@ export function applyServingPatch(config, patch) {
     delete next[key];
     if (key in SERVING_FLAGS) for (const list of ['args', USER_KEY, 'args_written'])
       if (Array.isArray(next[list])) next[list] = removeFlags(next[list], SERVING_FLAGS[key]);
+  }
+  const envMap = { inkling_loop_guard: 'STRATA_INK_LOOP_GUARD', inkling_output_ortho: 'STRATA_INK_OUTPUT_ORTHO' };
+  for (const [fieldId, envKey] of Object.entries(envMap)) {
+    if (!(fieldId in patch)) continue;
+    const nextEnv = { ...(next.env && typeof next.env === 'object' ? next.env : {}) };
+    const val = patch[fieldId];
+    if (!val || val === 'off') delete nextEnv[envKey];
+    else nextEnv[envKey] = String(val);
+    if (Object.keys(nextEnv).length) next.env = nextEnv;
+    else delete next.env;
   }
   return next;
 }

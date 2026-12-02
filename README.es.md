@@ -1,19 +1,19 @@
-# Hakua / Strata
-
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
-
-Hakua / Strata es la bifurcación de [Niko1221/Strata](https://github.com/Niko1221/Strata) orientada a Windows. Ejecuta modelos locales para chat, programación y tareas con agentes. El motor nativo puede distribuir los pesos de expertos entre la memoria gráfica, la RAM y el SSD en modelos MoE compatibles.
-
-## Primeros pasos
-
-Descarga el instalador de Windows para tu cuenta desde las [versiones de Hakua](https://github.com/zapabob/Strata/releases). El motor CUDA se distribuye por separado. En **Modelos**, elige el perfil asociado a los pesos instalados. Inkling 2 Mini SC117 ofrece perfiles SQ-10, SQ-15 y SQ-20. Ajusta el contexto a la memoria disponible. Consulta la [guía de Windows](docs/HAKUA_INSTALL.md) y la [documentación de modelos](docs/MODELS.md).
-
-## Reutilizar flujos de trabajo
-
-Activa la búsqueda de habilidades bajo demanda en **Configuración → Herramientas**. El agente puede buscar y abrir las que necesite sin cargar el catálogo completo. En **Habilidades**, el aprendizaje de tareas terminadas y la aplicación automática se activan por separado. Las instrucciones se guardan en un archivo `SKILL.md` editable. La selección automática usa nombres, frases de activación y el espacio de trabajo. Las habilidades, los agentes auxiliares, las operaciones con archivos y `/goal` tienen controles independientes. [Guía de flujos de trabajo](docs/WORKFLOW_SKILLS.md)
-
-## Mediciones y límites
-
-Con una RTX 5060 Ti de 16 GB, SC117 SQ-10 generó mediante `/goal` una escena Pagoda Bench en un único HTML y corrigió su propio renderizador tras recibir diagnósticos. Chrome mostró cinco tejados al alejar la vista. La escena informó de 7.079 vóxeles. La vista inicial recortaba la parte superior y no se midió una puntuación oficial. Las [mediciones del motor 0.8.5](_docs/2026-11-27_v085-release-notes.md) corresponden a entradas cortas con la capacidad de contexto indicada.
-
-El [registro de versiones](docs/HAKUA_RELEASE.md) describe compatibilidad, firmas y alcance de las pruebas. Hakua se distribuye con [licencia MIT](LICENSE). Los modelos y componentes tienen condiciones propias.
+# Hakua / Strata
+
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+
+![Hakua / Strata v0.8.15](_docs/2026-12-02_hakua-v0815-release-cute.jpg)
+
+Hakua / Strata es la bifurcación para Windows de [Niko1221/Strata](https://github.com/Niko1221/Strata) para ejecutar modelos locales en chat, programación y agentes, distribuyendo expertos MoE entre VRAM, RAM y SSD.
+
+## Respeto y gratitud hacia RustXNG
+
+Expresamos nuestro más profundo respeto y agradecimiento a **[RustXNG](https://github.com/RustXNG/RustXNG)** de **sahenjp** (y a su espejo en GitLab **[sahenjp/rustxng-mirror](https://gitlab.com/sahenjp/rustxng-mirror)**, AGPL-3.0-or-later). Su rápido motor de metabúsqueda en Rust con 40 motores, disyuntores por motor, clasificación cruzada y APIs locales Content/MCP permite que los agentes de IA locales busquen en la web sin claves API externas ni rastreo. Hakua 0.8.15 incluye **RustXNG v0.40.1** (compilado desde GitLab, verificado por SHA-256, con código fuente AGPL incluido).
+
+## Primeros pasos (v0.8.15)
+
+Descarga el [instalador de Windows x64](https://github.com/zapabob/Strata/releases/download/v0.8.15/Strata-0.8.15-windows-x64-setup.exe) o el [paquete sin conexión](https://github.com/zapabob/Strata/releases/tag/v0.8.15). La versión 0.8.15 añade los cuatro **sergiogmn Cyber GGUF** junto con los cuatro **Abiray Unbound v3.1 GSQ-RCO GGUF**, incorpora en **Configuración → Serving** el **protector de entropía de bucles (`STRATA_INK_LOOP_GUARD`)** y la **ortogonalización proyectiva de producto interno cero (`STRATA_INK_OUTPUT_ORTHO`)** (`0,0 %` de sobrecarga en prefill, `1,3 µs/token`, `0,0 KL` en tokens normales), e incluye un optimizador Pareto inspirado en SakanaAI ShinkaEvolve. [Guía de Windows](docs/HAKUA_INSTALL.md) · [Modelos](docs/MODELS.md)
+
+## Flujos de trabajo y licencias
+
+Activa las habilidades `SKILL.md` en **Configuración → Herramientas** ([Guía](docs/WORKFLOW_SKILLS.md)). Consulta el [registro de versiones](docs/HAKUA_RELEASE.md). Hakua usa [licencia MIT](LICENSE) y RustXNG usa AGPL-3.0-or-later.
