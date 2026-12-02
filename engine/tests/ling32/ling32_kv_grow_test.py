@@ -29,7 +29,7 @@ def run(exe, wide, work, name, jobs, extra, env_extra=None, mode="jobs"):
     out = os.path.join(work, name)
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ)
-    for k in ("STRATA_L32_LAZY_KV", "STRATA_L32_KV_FORCE_RELEASE"):
+    for k in ("STRATA_L32_LAZY_KV", "STRATA_L32_KV_FORCE_RELEASE", "STRATA_L32_LAZY_OOM"):
         env.pop(k, None)
     if env_extra:
         env.update(env_extra)
@@ -66,6 +66,7 @@ def main():
         ("lazy_b_rel", "jobs", tier_b + ["--kv-init", "64"], {"STRATA_L32_KV_FORCE_RELEASE": "1"}, True),
         ("ref_c", "jobs", tier_c + ["--kv-init", "0"], None, False),
         ("lazy_c", "jobs", tier_c + ["--kv-init", "64"], None, True),
+        ("lazy_b_oom", "jobs", tier_b + ["--kv-init", "64"], {"STRATA_L32_LAZY_OOM": "1"}, True),   # the first allocation after the store is attached (the prompt span's buffers) fails once: release pool slots and retry
         ("ref_spec_gen", "genjobs", tier_b + ["--kv-init", "0"], None, False),
         ("lazy_spec_gen", "genjobs", tier_b + ["--kv-init", "64", "--mtp", mtp, "--spec", "mtp", "--spec-adaptive"], {"STRATA_L32_KV_FORCE_RELEASE": "1"}, True),
     ]
@@ -83,10 +84,13 @@ def main():
         if not lazy and r[2] != 0:
             print("FAIL: %s: the up-front run printed a growth message" % name)
             return 1
+    if res["lazy_b_oom"][3] < 1:
+        print("FAIL: the injected allocation failure did not release pool slots (retry path not taken)")
+        return 1
     if res["lazy_b_rel"][3] < 1 or res["lazy_spec_gen"][3] < 1:
         print("FAIL: the forced release did not give any pool slots back")
         return 1
-    for a, b in (("ref_b", "lazy_b"), ("ref_b", "lazy_b_rel"), ("ref_c", "lazy_c")):
+    for a, b in (("ref_b", "lazy_b"), ("ref_b", "lazy_b_rel"), ("ref_b", "lazy_b_oom"), ("ref_c", "lazy_c")):
         if res[a][0] != res[b][0] or res[a][1] != res[b][1]:
             print("FAIL: %s differs from %s (dump %s vs %s)" % (b, a, res[b][0], res[a][0]))
             return 1
