@@ -1108,6 +1108,12 @@ int main(int argc, char** argv) {
             // #7620 (opt-in): host RAM for conversations parked when another request is about to overwrite their slot (with --serve; 0 = off, the default)
             cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
             slot_cache_given = true;
+        } else if (a == "--conversation-cache-dir") {
+            // 0.2.25 item 1 (opt-in, with --serve): conversations are also written to files in this folder and read back after a restart (CUDA; default cap 8 GB)
+            cfg.conv_cache_dir = next();
+            if (cfg.conv_cache_bytes <= 0) cfg.conv_cache_bytes = 8LL << 30;
+        } else if (a == "--conversation-cache-gb") {
+            cfg.conv_cache_bytes = static_cast<long long>(std::max(0.0, std::atof(next().c_str())) * 1073741824.0);
         } else if (a == "--chunk") {
             cfg.bopts.chunk = std::max(1, std::atoi(next().c_str()));
             cfg.bopts.chunk_auto = false;

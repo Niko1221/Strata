@@ -574,5 +574,150 @@ class ParkedConversations(unittest.TestCase):
         self.assertEqual(e.request(CHAT + [201, 202, 203], pin=None)[1], 0)
 
 
+class ConversationCacheOnDisk(unittest.TestCase):
+    """0.2.25 item 1 (--conversation-cache-dir): a conversation written to a file when it is parked or when the engine stops, read back by the first request that continues it, also after
+    a restart. Every reused answer is compared with a cold run; the mock refuses a restore over K/V that is not the checkpoint's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="inkdisk")
+        cls.vision = os.path.join(cls.root, "vision")
+        os.mkdir(cls.vision)
+        write_vision_folder(cls.vision)
+        cls.pic = {}
+        for name, seed in (("a", 1), ("b", 2), ("a_again", 1)):
+            cls.pic[name] = os.path.join(cls.root, name + ".png")
+            write_png(cls.pic[name], 80, 120, seed)
+        cls.n = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def newdir(self):
+        type(self).n += 1
+        d = os.path.join(self.root, "cache%d" % self.n)
+        return d
+
+    def eng(self, d, vision=False, **env):
+        e = dict(INK_TEST_CONV_DIR=d, **env)
+        if vision:
+            e["INK_TEST_VISION"] = self.vision
+        return Engine(extra_env=e)
+
+    def files(self, d):
+        return sorted(f for f in os.listdir(d) if f.startswith("conv-") and f.endswith(".inc")) if os.path.isdir(d) else []
+
+    def cold(self, ids, images=(), vision=False):
+        e = Engine(extra_env=dict(INK_TEST_VISION=self.vision) if vision else None)
+        try:
+            return e.request(ids, pin=None, images=images)[0]
+        finally:
+            e.close()
+
+    def run_first(self, d, ids, vision=False, images=(), **env):
+        e = self.eng(d, vision, **env)
+        try:
+            return e.request(ids, pin=None, images=images)
+        finally:
+            e.close()
+
+    def test_after_a_restart_the_first_turn_reads_the_conversation_back_and_answers_as_cold(self):
+        d = self.newdir()
+        self.run_first(d, CHAT)
+        self.assertEqual(len(self.files(d)), 1, "the engine wrote the conversation when it stopped")
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, len(CHAT) - 1)
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_without_the_folder_a_restart_reads_everything_again(self):
+        e = Engine()
+        e.request(CHAT, pin=None)
+        e.close()
+        e = Engine()
+        self.addCleanup(e.close)
+        self.assertEqual(e.request(CHAT + [201, 202, 203], pin=None)[1], 0)
+
+    def test_a_request_that_overwrites_the_slot_writes_the_conversation_and_it_comes_back_without_a_restart(self):
+        d = self.newdir()
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        e.request(CHAT, pin=None)
+        e.request(HELPER, pin=None)                                   # takes the slot: no slot cache, so the conversation goes to a file only
+        self.assertEqual(len(self.files(d)), 1)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, len(CHAT) - 1)
+        self.assertEqual(tokens, self.cold(follow))
+
+    def test_a_file_of_another_identity_is_ignored_and_removed(self):
+        d = self.newdir()
+        self.run_first(d, CHAT)
+        self.assertEqual(len(self.files(d)), 1)
+        e = self.eng(d, INK_TEST_IDENTITY="v2")
+        self.addCleanup(e.close)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(follow))
+        self.assertEqual(self.files(d), [], "the old file was removed at start-up")
+
+    def test_a_damaged_file_is_ignored_and_the_turn_reads_cold(self):
+        d = self.newdir()
+        self.run_first(d, CHAT)
+        p = os.path.join(d, self.files(d)[0])
+        with open(p, "r+b") as f:
+            f.seek(os.path.getsize(p) - 5)
+            b = f.read(1)
+            f.seek(os.path.getsize(p) - 5)
+            f.write(bytes([b[0] ^ 0x5A]))
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        follow = CHAT + [201, 202, 203]
+        tokens, reuse = e.request(follow, pin=None)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(follow))
+        self.assertEqual(self.files(d), [], "the damaged file was removed")
+
+    def test_a_conversation_larger_than_the_cap_is_not_written_and_nothing_breaks(self):
+        d = self.newdir()
+        self.run_first(d, CHAT, INK_TEST_CONV_BYTES="300")
+        self.assertEqual(self.files(d), [])
+        e = self.eng(d)
+        self.addCleanup(e.close)
+        self.assertEqual(e.request(CHAT + [201, 202, 203], pin=None)[1], 0)
+
+    def test_a_backend_that_cannot_export_writes_and_reads_nothing(self):
+        for env in ({"INK_TEST_NO_IDENTITY": "1"}, {"INK_TEST_NO_SERIALIZE": "1"}):
+            d = self.newdir()
+            tokens, _ = self.run_first(d, CHAT, **env)
+            self.assertEqual(self.files(d), [], env)
+            e = self.eng(d, **env)
+            self.addCleanup(e.close)
+            follow = CHAT + [201, 202, 203]
+            t2, reuse = e.request(follow, pin=None)
+            self.assertEqual(reuse, 0, env)
+            self.assertEqual(t2, self.cold(follow), env)
+
+    def test_a_picture_conversation_comes_back_after_a_restart_for_the_same_picture_only(self):
+        d = self.newdir()
+        self.run_first(d, P1, vision=True, images=[self.pic["a"]])
+        self.assertEqual(len(self.files(d)), 1)
+        follow = P1 + [51, 52, 53]
+        e = self.eng(d, vision=True)
+        self.addCleanup(e.close)
+        tokens, reuse = e.request(follow, pin=None, images=[self.pic["a_again"]])     # another file, the same pixels
+        self.assertEqual(reuse, len(TEXT) + PIC_ROWS + len(Q1) - 1)
+        self.assertEqual(tokens, self.cold(follow, [self.pic["a"]], vision=True))
+        e2 = self.eng(d, vision=True)
+        self.addCleanup(e2.close)
+        tokens, reuse = e2.request(follow, pin=None, images=[self.pic["b"]])          # the same ids behind another picture
+        self.assertEqual(reuse, 0)
+        self.assertEqual(tokens, self.cold(follow, [self.pic["b"]], vision=True))
+
+
 if __name__ == "__main__":
     unittest.main()

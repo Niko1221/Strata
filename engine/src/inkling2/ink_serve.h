@@ -26,6 +26,7 @@
 
 #include "ink_backend.h"
 #include "ink_batch.h"
+#include "ink_conv_disk.h"
 #include "ink_gov.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
@@ -526,6 +527,10 @@ struct ServeConfig {
     // a later request continues one (a title, a summary request, a helper agent between two steps of a chat; the app puts a 12 GB card on one slot).
     int64_t slot_cache_bytes = 0;
     int park_min_tokens = 512;       // the shortest conversation worth parking (a shorter one is read again faster than it is moved); tests lower it
+    // --conversation-cache-dir DIR / --conversation-cache-gb N (0.2.25 item 1, opt-in): a conversation parked (or still in its slot when the engine stops) is also written to a file in DIR,
+    // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
+    std::string conv_cache_dir;
+    int64_t conv_cache_bytes = 0;
     std::string version = "0.1.72";
 };
 
@@ -671,6 +676,41 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     size_t parked_bytes = 0;
     const size_t park_budget = static_cast<size_t>(std::max<int64_t>(0, cfg.slot_cache_bytes));
     const int kParkMinTokens = std::max(1, cfg.park_min_tokens);   // a conversation shorter than this is cheaper to read again than to move
+    // 0.2.25 item 1: the disk layer (ink_conv_disk.h). Its identity string says what the bytes mean: this engine build, the model file (name, size, build string, a hash of its first and last
+    // MiB), and the backend's layout parts (K/V type, window, drafter state). A backend that cannot export a conversation answers "" and nothing is written or read.
+    ConvDisk conv_disk;
+    bool disk_on = false;
+    if (!cfg.conv_cache_dir.empty() && cfg.conv_cache_bytes > 0) {
+        const std::string bid = backend.conversation_identity();
+        if (bid.empty()) {
+            std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: this load cannot export a conversation (layer split, the elastic 1M tiers, or a backend without the hooks): no file is written or read\n");
+        } else {
+            uint64_t fp = 0;
+            uint64_t fsz = 0;
+            {
+                std::error_code fec;
+                fsz = static_cast<uint64_t>(std::filesystem::file_size(mf.path, fec));
+                if (FILE* mfp = std::fopen(mf.path.c_str(), "rb")) {
+                    std::vector<uint8_t> chunk(1u << 20);
+                    size_t got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                    fp = conv_hash64(chunk.data(), got);
+                    if (fsz > (2u << 20) && std::fseek(mfp, -static_cast<long>(1u << 20), SEEK_END) == 0) {
+                        got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                        fp = conv_hash64(chunk.data(), got, fp);
+                    }
+                    std::fclose(mfp);
+                }
+            }
+            char idb[512];
+            std::snprintf(idb, sizeof idb, "strata-inkling-%s;model=%s;size=%llu;build=%s;fp=%016llx;", cfg.version.c_str(), base.c_str(), static_cast<unsigned long long>(fsz),
+                          mf.m.build.c_str(), static_cast<unsigned long long>(fp));
+            std::string derr;
+            disk_on = conv_disk.open(cfg.conv_cache_dir, static_cast<uint64_t>(cfg.conv_cache_bytes), std::string(idb) + bid, derr);
+            if (!disk_on) std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: %s: not used\n", derr.c_str());
+            else std::fprintf(stderr, "[ink-serve] conversation cache on: %s, %zu conversation file(s), %.0f of %.0f MiB (%zu of another build / damaged removed)\n", cfg.conv_cache_dir.c_str(),
+                              conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
+        }
+    }
     auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
     auto park_make_room = [&](size_t need) {
         while (!parked.empty() && parked_bytes + need > park_budget) {
@@ -683,10 +723,22 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // the slot's conversation (rq.prompt_ckpt_prefix is what its checkpoint covers) goes to host RAM; false: nothing parked (too short, off, no room, the backend cannot)
     auto park_current = [&](ActiveReq& rq) -> bool {
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
-        if (park_budget == 0 || n < kParkMinTokens) return false;
+        if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
+        if (park_budget == 0 && conv_disk.has(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                                  // disk only: already in a file
         auto st = backend.park_slot(rq.slot, n);
         if (!st) return false;
+        if (disk_on) {      // 0.2.25 item 1: the same state, as a file (the cost of a turn that reads a conversation back from here is the file read, not the prompt)
+            const double t0 = now_s();
+            std::vector<uint8_t> bytes;
+            std::string derr;
+            if (st->serialize(bytes) && conv_disk.save(rq.prompt_ckpt_prefix, rq.ckpt_pics, bytes.data(), bytes.size(), derr))
+                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens written to the conversation cache (%.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", rq.slot, n,
+                             bytes.size() / 1048576.0, now_s() - t0, conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0);
+            else
+                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not written to the conversation cache%s%s\n", rq.slot, n, derr.empty() ? "" : ": ", derr.c_str());
+            if (park_budget == 0) return true;   // disk only: the state is not kept in memory (the slot is about to be overwritten, or the engine is stopping)
+        }
         const size_t b = st->bytes();
         if (b > park_budget) {
             std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
@@ -852,7 +904,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
             // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
             bool parked_done = false;
-            if (park_budget > 0) {
+            if (park_budget > 0 || disk_on) {
                 const int best_here = std::max({full_match, ckpt_match, shared_match});
                 int pi = -1, pl = 0;
                 for (size_t i = 0; i < parked.size(); ++i) {
@@ -861,9 +913,39 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
                         pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
                 }
-                if (pi >= 0) {
-                    ParkedConv taken = std::move(parked[static_cast<size_t>(pi)]);
-                    park_forget(static_cast<size_t>(pi));
+                // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
+                ParkedConv from_file;
+                bool have_file = false;
+                if (pi < 0 && disk_on) {
+                    std::vector<uint8_t> payload;
+                    std::string fnote;
+                    int fn = 0;
+                    const double t0 = now_s();
+                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
+                        auto st = backend.parked_from_bytes(payload.data(), payload.size());
+                        if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
+                            from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
+                            for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
+                            from_file.bytes = payload.size();
+                            from_file.st = std::move(st);
+                            have_file = true;
+                            pl = fn;
+                            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
+                        } else {
+                            std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                        }
+                    } else if (!fnote.empty()) {
+                        std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                    }
+                }
+                if (pi >= 0 || have_file) {
+                    ParkedConv taken;
+                    if (have_file) {
+                        taken = std::move(from_file);
+                    } else {
+                        taken = std::move(parked[static_cast<size_t>(pi)]);
+                        park_forget(static_cast<size_t>(pi));
+                    }
                     park_current(rq);                                  // the slot's own conversation changes places with the parked one
                     parked_done = true;
                     if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
@@ -1644,6 +1726,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (rg.gov_plain_left > 0) --rg.gov_plain_left;
                 gov_t_plain = (gov_t_plain <= 0.0) ? ms : 0.9 * gov_t_plain + 0.1 * ms;
             }
+        }
+    }
+    // 0.2.25 item 1: the engine is stopping (QUIT or the client closed): every slot's conversation that is not running goes to the conversation cache, so the first turn after the restart reads
+    // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
+    if (disk_on) {
+        for (int s = 0; s < P; ++s) {
+            if (!reqs[s].active) park_current(reqs[s]);
         }
     }
     return 0;

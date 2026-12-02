@@ -83,7 +83,34 @@ public:
         std::vector<int64_t> global;     // (int64: a picture row is 1<<40 | a hash of its embedding row)
         Checkpoint ck;
         size_t bytes() const override { return (global.size() + ck.prefix.size()) * sizeof(int64_t) + 64; }
+        // 0.2.25 item 1: "MKP1", n_global, n_prefix (uint64), recurrent (uint64), then the two arrays
+        bool serialize(std::vector<uint8_t>& out) const override {
+            if (std::getenv("INK_TEST_NO_SERIALIZE")) return false;
+            out.clear();
+            auto put = [&](const void* p, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); };
+            const uint32_t magic = 0x31504B4Du;
+            const uint64_t ng = global.size(), np = ck.prefix.size(), rec = ck.recurrent;
+            put(&magic, 4); put(&ng, 8); put(&np, 8); put(&rec, 8);
+            put(global.data(), global.size() * 8); put(ck.prefix.data(), ck.prefix.size() * 8);
+            return true;
+        }
     };
+    std::unique_ptr<ink2::InkBackend::ParkedState> parked_from_bytes(const uint8_t* b, size_t n) override {
+        if (n < 28) return nullptr;
+        uint32_t magic; uint64_t ng, np, rec;
+        std::memcpy(&magic, b, 4); std::memcpy(&ng, b + 4, 8); std::memcpy(&np, b + 12, 8); std::memcpy(&rec, b + 20, 8);
+        if (magic != 0x31504B4Du || ng > (n - 28) / 8 || np > (n - 28) / 8 - ng || 28 + (ng + np) * 8 != n) return nullptr;
+        auto p = std::make_unique<MockParked>();
+        p->global.resize(ng); p->ck.prefix.resize(np); p->ck.recurrent = rec;
+        std::memcpy(p->global.data(), b + 28, ng * 8); std::memcpy(p->ck.prefix.data(), b + 28 + ng * 8, np * 8);
+        return p;
+    }
+    // INK_TEST_IDENTITY changes what a file is bound to (a file of another identity must be refused); INK_TEST_NO_IDENTITY: this load cannot export a conversation
+    std::string conversation_identity() const override {
+        if (std::getenv("INK_TEST_NO_IDENTITY")) return std::string();
+        const char* id = std::getenv("INK_TEST_IDENTITY");
+        return std::string("mock;") + (id ? id : "v1");
+    }
     std::unique_ptr<ink2::InkBackend::ParkedState> park_slot(int s, int n) override {
         if (std::getenv("INK_TEST_NO_PARK") || n <= 0 || static_cast<int>(prompt[s].prefix.size()) != n || static_cast<int>(global[s].size()) < n) return nullptr;
         auto p = std::make_unique<MockParked>();
@@ -147,6 +174,10 @@ int main() {
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_MIB")) cfg.slot_cache_bytes = std::atoll(t) * 1048576LL;   // --slot-cache-mib
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_BYTES")) cfg.slot_cache_bytes = std::atoll(t);   // the same in bytes (a budget the toy states fill)
     cfg.park_min_tokens = 8;            // the test prompts are 24 tokens long
+    if (const char* d = std::getenv("INK_TEST_CONV_DIR")) {   // --conversation-cache-dir
+        cfg.conv_cache_dir = d;
+        cfg.conv_cache_bytes = std::getenv("INK_TEST_CONV_BYTES") ? std::atoll(std::getenv("INK_TEST_CONV_BYTES")) : (64ll << 20);
+    }
     int rc;
     {
         MockBackend backend;

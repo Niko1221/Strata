@@ -130,7 +130,14 @@ public:
     struct ParkedState {
         virtual ~ParkedState() = default;
         virtual size_t bytes() const = 0;
+        // 0.2.25 item 1 (--conversation-cache-dir): the state as bytes for a file; false = this state cannot be written (nothing is written, the turn reads cold)
+        virtual bool serialize(std::vector<uint8_t>& out) const { (void)out; return false; }
     };
+    // The same state back from bytes serialize() made (null: not this engine's layout, damaged, or not supported).
+    virtual std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) { (void)p; (void)n; return nullptr; }
+    // What the bytes of a parked state mean on THIS backend: the layout parts a file must match to be restored here (K/V type and layout, window, drafter state).
+    // "" = this backend / load cannot export a conversation (layer split, elastic tiers ...): no file is written, none is read.
+    virtual std::string conversation_identity() const { return std::string(); }
     virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
         (void)slot; (void)seq_len;
         return nullptr;

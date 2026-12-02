@@ -112,14 +112,25 @@ public:
 
     /// The longest stored conversation whose tokens are a prefix of `ids` (shorter than ids) and whose pictures match the request's. Returns its payload and prefix length.
     /// A file that fails its checks is removed and the next best is tried.
-    bool load_best(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics, std::vector<uint8_t>& payload, int& n_prefix, std::string& note) {
+    /// Is a file for exactly this conversation (these tokens, these pictures) already stored? A hit counts as a use (the file is the newest).
+    bool has(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+        for (Entry& e : entries_) {
+            if (e.tokens != tokens || !pics_match(e.pics, static_cast<int>(tokens.size()), pics) || !pics_match(pics, static_cast<int>(tokens.size()), e.pics)) continue;
+            e.stamp = ++clock_;
+            return true;
+        }
+        return false;
+    }
+
+    /// `min_prefix`: only conversations longer than this are considered (the caller already has that much from memory).
+    bool load_best(const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics, std::vector<uint8_t>& payload, int& n_prefix, std::string& note, int min_prefix = 0) {
         namespace fs = std::filesystem;
         for (;;) {
             int best = -1;
             for (size_t i = 0; i < entries_.size(); ++i) {
                 const Entry& e = entries_[i];
                 const size_t n = e.tokens.size();
-                if (n == 0 || n >= ids.size()) continue;
+                if (n == 0 || n >= ids.size() || static_cast<int>(n) <= min_prefix) continue;
                 if (best >= 0 && n <= entries_[static_cast<size_t>(best)].tokens.size()) continue;
                 if (!std::equal(e.tokens.begin(), e.tokens.end(), ids.begin())) continue;
                 if (!pics_match(e.pics, static_cast<int>(n), pics)) continue;

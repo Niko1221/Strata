@@ -102,6 +102,17 @@ int main() {
         CHECK(!d.save(seq(400, 30), {}, blob(20000, 8).data(), 20000, err) && !err.empty());   // larger than the cap: refused, nothing written
         CHECK(d.count() == 2);
     }
+    // has(): the exact conversation; min_prefix: shorter ones are not read
+    {
+        fs::remove_all(root);
+        ink2::ConvDisk d;
+        CHECK(d.open(root.string(), 1u << 20, ID, err));
+        CHECK(d.save(seq(1, 100), {}, blob(600, 9).data(), 600, err));
+        CHECK(d.has(seq(1, 100), {}) && !d.has(seq(1, 99), {}) && !d.has(seq(2, 100), {}));
+        CHECK(!d.has(seq(1, 100), {pic(5, 4, 0x11)}));
+        CHECK(!d.load_best(seq(1, 150), {}, out, n, note, 100));       // 100 is not longer than the 100 the caller already has
+        CHECK(d.load_best(seq(1, 150), {}, out, n, note, 99) && n == 100);
+    }
     // files that are not ours stay, a leftover temporary file goes
     {
         std::ofstream(root / "notes.txt") << "mine";
