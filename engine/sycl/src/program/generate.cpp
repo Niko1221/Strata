@@ -648,6 +648,7 @@ struct Options {
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
+    int vram_reserve_floor_mib = 0;    ///< --vram-reserve-floor-mib N: with --expert-cache auto, a reserve above N shrinks (down to N) when that holds EVERY expert of the profile in VRAM (the zero-doorbell window graph); 0 = off
     /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
@@ -2034,6 +2035,7 @@ int main(int argc, char **argv) try {
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-floor-mib") o.vram_reserve_floor_mib = std::max(0, std::atoi(next("--vram-reserve-floor-mib")));
         else if (a == "--vram-reserve-later-mib")
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
         else if (a == "--prefill") {
@@ -4901,6 +4903,23 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
+        // --vram-reserve-floor-mib: a card that holds every expert of the profile once the reserve is cut to the floor runs the
+        // zero-doorbell window graph (no host round trip per layer: Arc Pro B70, Coder IQ1_M, 4 K context: decode +13% at the
+        // default window, +35% for one-token steps).  What is allocated after the cache (the prompt path's own buffers, the draft
+        // head, the pipeline's window) is priced into the reserve above, so the floor is only the margin for the driver and the graphs.
+        if (o.vram_reserve_floor_mib > 0 && o.vram_reserve_mib > o.vram_reserve_floor_mib && !profile.empty() &&
+            o.expert_cache < (int64_t) profile.size()) {
+            const int64_t short_b = ((int64_t) profile.size() - (int64_t) o.expert_cache) * blob;
+            const int64_t need_mib = (short_b + (1 << 20) - 1) >> 20;
+            const int64_t r = (int64_t) o.vram_reserve_mib - need_mib;
+            if (r >= o.vram_reserve_floor_mib) {
+                std::fprintf(stderr, "strata generate: expert cache auto: every expert of the profile (%lld) fits with a %lld MiB reserve (the floor is %d MiB): "
+                                     "%d MiB reserve instead of %d -> %lld slots, all in VRAM\n",
+                             (long long) profile.size(), (long long) r, o.vram_reserve_floor_mib, (int) r, o.vram_reserve_mib, (long long) profile.size());
+                o.vram_reserve_mib = (int) r;
+                o.expert_cache = (int) profile.size();
+            }
+        }
         // #496: the verify window cannot start without a cache (#174), and a cache too small to lend the prompt path
         // a 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it
         // allocate its own on top - more than the reserve.  When the default reserve leaves less than that (a 6 GB
