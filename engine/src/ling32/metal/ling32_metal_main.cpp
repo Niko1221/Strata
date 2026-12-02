@@ -301,7 +301,7 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
-    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
+    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights; 3 and 4 measured: no gain, 4 at chunk 4096 slightly slower)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
     mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
@@ -358,6 +358,7 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
+        if (std::getenv("L32_MOE_PROBE")) s += "#define MOE_PROBE 1\n";   // experiment: grouped experts without the weight decode (matrix-unit speed alone; the results are wrong)
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
         return s;
     }

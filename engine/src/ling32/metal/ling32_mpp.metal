@@ -15,6 +15,17 @@ kernel void x_to_half(device const float* x [[buffer(0)]], device half* xh [[buf
     xl[i] = half(v - float(h));
 }
 
+// 8 consecutive weights of a payload as EXACT small integers in half (S8: q, S4..S6: 2q - c) with two 8-byte threadgroup stores (dst 8-byte aligned)
+template <int CODE>
+static inline void sk_store8_half(device const uchar* pl, int idx0, threadgroup half* dst) {
+    constexpr float QC = CODE == 8 ? 0.0f : CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f;
+    constexpr float SC = CODE == 8 ? 1.0f : 2.0f;
+    float q[8];
+    sk_load8_raw<CODE>(pl, idx0, q);
+    *(threadgroup half4*)dst = half4(float4(SC * q[0] - QC, SC * q[1] - QC, SC * q[2] - QC, SC * q[3] - QC));
+    *(threadgroup half4*)(dst + 4) = half4(float4(SC * q[4] - QC, SC * q[5] - QC, SC * q[6] - QC, SC * q[7] - QC));
+}
+
 // one 64-wide output tile n0 .. n0 + TN of a TM-row tile row0 .. row0 + TM: W [n rows][K] S_K (CODE), X halves (row stride K), C float (row stride ldc)
 template <int CODE, int TM, int TN, int SG, int TERMS>
 static inline void mm_body(device const uchar* W, int nrows, device const half* xh, device const half* xl, device float* C, int ldc, int K, int row0, int n0, ushort tid,
@@ -45,10 +56,7 @@ static inline void mm_body(device const uchar* W, int nrows, device const half* 
             const int g = ks & 3;
             if (kq == 0) effs[r] = rvalid ? sk_eff(blk, g) * ESC : 0.0f;
             for (int e = 0; e < WPT; e += 8) {
-                float q[8];
-                sk_load8_raw<CODE>(blk + 6, g * 64 + kq + e, q);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) wi[r * TK + kq + e + j] = half(CODE == 8 ? q[j] : 2.0f * q[j] - QC);
+                sk_store8_half<CODE>(blk + 6, g * 64 + kq + e, wi + r * TK + kq + e);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -65,6 +73,9 @@ static inline void mm_body(device const uchar* W, int nrows, device const half* 
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(ldc, 1 << 30));
     acc.store(tC.slice(n0, row0));
 }
+#ifndef MOE_PROBE
+#define MOE_PROBE 0
+#endif
 
 // mm_body for a group of up to two TM-row tiles (rows row0 .. row0 + TM and row0 + TM .. row0 + 2 TM, n2 = 1 or 2 of them, uniform in the threadgroup) of ONE weight tile: the decoded weights
 // of every K step serve both tiles (the grouped experts are decode-bound at TM = 16)
@@ -94,15 +105,12 @@ static inline void mm_body_g(device const uchar* W, int nrows, device const half
     int colof[TM * TN / NTH];
     for (uint16_t i = 0; i < cap; ++i) { acc[i] = 0.0f; acc2[i] = 0.0f; acc3[i] = 0.0f; acc4[i] = 0.0f; colof[i] = acc.is_valid_element(i) ? int(acc.get_multidimensional_index(i)[0]) : 0; }
     for (int ks = 0; ks < K / TK; ++ks) {
-        {
+        if (!MOE_PROBE) {   // MOE_PROBE (experiment, env L32_MOE_PROBE): no weight decode
             device const uchar* blk = wrow + (ks >> 2) * SBB;
             const int g = ks & 3;
             if (kq == 0) effs[r] = rvalid ? sk_eff(blk, g) * ESC : 0.0f;
             for (int e = 0; e < WPT; e += 8) {
-                float q[8];
-                sk_load8_raw<CODE>(blk + 6, g * 64 + kq + e, q);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) wi[r * TK + kq + e + j] = half(CODE == 8 ? q[j] : 2.0f * q[j] - QC);
+                sk_store8_half<CODE>(blk + 6, g * 64 + kq + e, wi + r * TK + kq + e);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -153,10 +161,7 @@ static inline void mm_decode_(device const uchar* wrow, int ks, bool rvalid, int
     const int g = ks & 3;
     if (kq == 0) effs[r] = rvalid ? sk_eff(blk, g) * ESC : 0.0f;
     for (int e = 0; e < WPT; e += 8) {
-        float q[8];
-        sk_load8_raw<CODE>(blk + 6, g * 64 + kq + e, q);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) wi[r * TK + kq + e + j] = half(CODE == 8 ? q[j] : 2.0f * q[j] - QC);
+        sk_store8_half<CODE>(blk + 6, g * 64 + kq + e, wi + r * TK + kq + e);
     }
 }
 
