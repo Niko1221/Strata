@@ -1592,7 +1592,12 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.chunk == 0) {
+        o.chunk = default_prefill_chunk(o.device);
+        // a card budget below 30 GiB (--vram-budget-gib) is a small card for the planner: the 2048 chunk would take its activations out of an already small pool (R9700 capped to 10 GiB, tier C: 4K prefill
+        // 121 -> 84 tok/s with chunk 2048), so the chunk follows the budget as it follows the memory of a real small card
+        if (o.vram_budget_gib > 0 && o.vram_budget_gib < 30.0 && o.chunk > 1024) o.chunk = 1024;
+    }
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
