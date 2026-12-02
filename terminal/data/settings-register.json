@@ -5767,7 +5767,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dequant_bf16.cu",
-     "line": 288,
+     "line": 290,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7640,6 +7640,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/OLDER_GPUS.md:169), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DQ_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dequant_bf16.cu",
+     "line": 384,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "off unless STRATA_DQ_FAST=1: Q6_K / IQ4_XS prompt dequant to FP16 / BF16 with 16-byte stores (from android-imdad caa9b00115). Same bytes by source; GPU check: dequant_wide_parity --fast. Under retest on this tree, no speed result here yet. [engine/src/kernels/cuda/dequant_bf16.cu]",
    "retire_after": "",
    "retired_in": ""
   },

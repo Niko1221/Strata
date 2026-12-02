@@ -825,12 +825,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # native_mmvq for every type, shape, T and rows choice
     add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
     set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+  endif()
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
-    # no model; --bench adds old/new timings)
+    # no model; --bench adds old/new timings).  --fast: the STRATA_DQ_FAST kernels (Q6_K, IQ4_XS) vs the per-group ones.
     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
     target_include_directories(dequant_wide_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dequant_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME dequant_wide_parity COMMAND dequant_wide_parity)
+    add_test(NAME dequant_fast_parity COMMAND dequant_wide_parity --fast)
+    set_tests_properties(dequant_wide_parity dequant_fast_parity PROPERTIES TIMEOUT 900)
   endif()
   # programmatic dependent launch (pdl.hpp) in a captured verify-shaped chain: bitwise vs ordinary launches over
   # replays with poisoned buffers, and only kernel-to-kernel programmatic edges (GPU, synthetic, no model; the edges
