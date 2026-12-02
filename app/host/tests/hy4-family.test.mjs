@@ -145,7 +145,7 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   const guided = read('../src/components/GuidedSetup.tsx');
   const settings = read('../src/components/NativeSettings.tsx');
   const sidebar = read('../src/app/Sidebar.tsx');
-  assert.match(nc, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
+  assert.match(nc, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
   assert.match(nc, /withoutHy4Vision/);
   assert.match(bridge, /known\.vision === false && vision === true/);
   assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
