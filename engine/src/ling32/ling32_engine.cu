@@ -646,7 +646,7 @@ struct Ling32Engine::StageCtx {
             return;
         }
 #else
-        if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && E.opt.age_recent == 0 && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
+        if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && N >= E.opt.mla_exp_min_n && E.opt.age_recent == 0 && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
             gpu::mla_exp_prefill(q, static_cast<const float*>(cache[il]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
                                  E.opt.mla_exp_slab, st);
             mark(L_MLA_ATT);

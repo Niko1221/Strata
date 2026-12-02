@@ -170,7 +170,9 @@ struct RunOpts {
     int prefetch_width = -1, io_qd = 16, prefill_budget = 192;
     int force_vram_ranks = -1, force_ram_ranks = -1, force_dyn = -1, force_ring = -1;   // tests: choose the split by hand (--force-vram-ranks / -ram-ranks / -dyn-slots / -ring-slots)
     bool la_nomask = false;             // --la-nomask: lookahead ranking without the group mask
-    bool mla_expanded = false;          // --mla-prefill expanded (CUDA)
+    bool mla_expanded = false;          // --mla-prefill expanded (CUDA); on by default for sm_80+ and chunks of mla_exp_min_n tokens or more (below)
+    bool mla_prefill_set = false;       // --mla-prefill given: no default switch
+    int mla_exp_min_n = 0;              // the smallest prefill chunk that takes the expanded form (0: every prefill chunk; the default switch sets 1024)
     int mla_exp_slab = 2048;            // --mla-exp-slab N
     int mla_prefill_kernel = -1;        // --mla-prefill off|simt|tc|tcfast: the MLA kernel of prefill chunks (default: by the device, default_mla_prefill_kernel(): tc where the mma kernel is built and sm_80+, else simt)
     bool mla_kernel_set = false;        // --mla-kernel given on the command line (else a reserved context of 64K+ picks the tensor-core split kernel where it exists)
@@ -778,6 +780,7 @@ int cmd_run(const RunOpts& o) {
     if (!o.mla_kernel_set && o.mla_kernel == 1 && o.ctx >= 65536) eo.mla_kernel = default_mla_prefill_kernel(o.device);
     eo.mla_prefill_kernel = o.mla_prefill_kernel;
     eo.mla_expanded = o.mla_expanded;
+    eo.mla_exp_min_n = o.mla_exp_min_n;
     eo.mla_exp_slab = o.mla_exp_slab;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -1561,7 +1564,7 @@ int main(int argc, char** argv) {
         else if (a == "--latent") { o.latent_set = true; const std::string v = nx(); if (!latent_parse(v, &o.latent)) { std::fprintf(stderr, "strata-ling32: --latent f32|f16|q8|f16x2, not '%s'\n", v.c_str()); return 2; } }
         else if (a == "--age-mix") o.age_recent = std::atoi(nx().c_str());
         else if (a == "--latent-emul") { const std::string v = nx(); if (!emul_parse(v, &o.emul_lat, &o.emul_pe)) { std::fprintf(stderr, "strata-ling32: --latent-emul lat=f16|q8|bf16|q10|q12|q14,pe=f16|bf16, not '%s'\n", v.c_str()); return 2; } }
-        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : (v == "tc" || v == "expanded") ? 2 : v == "tcfast" ? 3 : 0; o.mla_expanded = v == "expanded"; }
+        else if (a == "--mla-prefill") { const std::string v = nx(); o.mla_prefill_kernel = v == "simt" ? 1 : (v == "tc" || v == "expanded") ? 2 : v == "tcfast" ? 3 : 0; o.mla_expanded = v == "expanded"; o.mla_prefill_set = true; }
         else if (a == "--mla-exp-slab") o.mla_exp_slab = std::atoi(nx().c_str());
         else if (a == "--mla-kernel") { o.mla_kernel_set = true; const std::string v = nx(); o.mla_kernel = v == "simt" ? 1 : v == "tc" ? 2 : v == "tcfast" ? 3 : 0; }
         else if (a == "--layers-for") o.layers_for = nx();
@@ -1586,6 +1589,10 @@ int main(int argc, char** argv) {
     }
     if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
+    if (!o.mla_prefill_set && o.mla_prefill_kernel == 2 && !o.mla_expanded) {   // NVIDIA sm_80+ (the tensor-core MLA is the default there): the expanded-form MLA for prefill chunks of 1024+ tokens (3.4x fewer flop; not bit-identical to the absorbed form, inside the golden bands)
+        const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
+        if (!(ev && ev[0] == '0')) { o.mla_expanded = true; o.mla_exp_min_n = 1024; }
+    }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
