@@ -3,7 +3,9 @@
  * Stage the DeepSeek Harness (pinned, MIT) as the installer's `harness/` folder: a pruned PRODUCTION install, built at
  * build time, so nothing is fetched or compiled on the person's PC.
  *
- *   node app/desktop/scripts/stage-harness.mjs --src <built Harness checkout> [--out app/desktop/src-tauri/resources/harness]
+ *   node app/desktop/scripts/stage-harness.mjs --src <built Harness checkout> [--out app/desktop/src-tauri/resources/harness] [--allow-other-commit]
+ *
+ * The checkout must be at the commit in app/desktop/harness-pin.json (the same on every operating system); the patch set is checked against the pin too.
  *
  * <built Harness checkout> is a clone of the pinned commit after `pnpm install --frozen-lockfile` and `pnpm run build:artifacts`
  * (see phaseA-tests/notes-split-s4a.md, step 1). The script never touches it: it runs `pnpm deploy --legacy --prod` into
@@ -32,7 +34,32 @@ if (!opt('src', process.env.STRATA_HARNESS_SRC) || !existsSync(join(src, 'apps',
   process.exit(2);
 }
 const platform = process.platform;
-const run = (cmd, argv, cwd, extra = {}) => {
+
+// --- the pin ---------------------------------------------------------------------------------------------------------------
+// Every installer (Windows, Linux AppImage, macOS DMG) ships the same Harness: the commit and the patch set in harness-pin.json.
+// 0.2.23 and 0.2.24 did not: the Windows installer carried a 2026-10-16 staging with commit null and one of three patches (#5964 and #6014,
+// both filed by Windows users, were fixed in the repo but never reached the Windows installer). The commit is decided here, before anything is
+// built: the checkout's own HEAD, which must agree with STRATA_HARNESS_COMMIT when that is set, and which must be the pinned commit unless
+// --allow-other-commit is given (a try-out of a newer Harness; its BUNDLE.json then fails tools/packaging/check_harness_bundle.py on purpose).
+const pin = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'harness-pin.json'), 'utf8'));
+let commit = null;
+{
+  const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: src, encoding: 'utf8' });
+  const head = r.status === 0 ? r.stdout.trim() : null;
+  const given = process.env.STRATA_HARNESS_COMMIT || null;
+  if (head && given && head !== given) { console.error(`STRATA_HARNESS_COMMIT ${given} is not the checkout's HEAD ${head}.`); process.exit(3); }
+  commit = head ?? given;
+  if (head) {
+    const dirty = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: src, encoding: 'utf8' });
+    if (dirty.status === 0 && dirty.stdout.trim()) console.warn('warning: the Harness checkout has uncommitted changes to tracked files; BUNDLE.json will name its HEAD anyway.');
+  }
+  if (!commit) { console.error('The Harness commit is unknown: give a git checkout or STRATA_HARNESS_COMMIT.'); process.exit(3); }
+  if (commit !== pin.commit && !args.includes('--allow-other-commit')) {
+    console.error(`Harness ${commit} is not the pinned ${pin.commit} (app/desktop/harness-pin.json). Check out the pinned commit, or pass --allow-other-commit for a try-out.`);
+    process.exit(3);
+  }
+}
+const run =(cmd, argv, cwd, extra = {}) => {
   const r = spawnSync(cmd, argv, { cwd, stdio: 'inherit', shell: false, ...extra });
   if (r.status !== 0) { console.error(`${cmd} ${argv.join(' ')} failed (${r.status ?? r.error})`); process.exit(1); }
 };
@@ -156,8 +183,8 @@ for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
   if (existsSync(join(src, name))) cpSync(join(src, name), join(out, name));
 }
 const cli = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8'));
-let commit = process.env.STRATA_HARNESS_COMMIT ?? null;
-if (!commit) { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: src, encoding: 'utf8' }); if (r.status === 0) commit = r.stdout.trim(); }
+const patchIds = patches.map(p => p.id).join(' '), pinnedIds = pin.patches.map(p => p.id).join(' ');
+if (patchIds !== pinnedIds && !args.includes('--allow-other-commit')) { console.error(`staged patches [${patchIds}] differ from the pin [${pinnedIds}] (app/desktop/harness-pin.json)`); process.exit(3); }
 function size(dir) { let t = 0, n = 0; for (const e of readdirSync(dir, { withFileTypes: true })) { const p = join(dir, e.name); if (e.isDirectory()) { const s = size(p); t += s.bytes; n += s.files; } else if (e.isFile()) { t += statSync(p).size; n++; } } return { bytes: t, files: n }; }
 const total = size(out);
 writeFileSync(join(out, 'BUNDLE.json'), JSON.stringify({
