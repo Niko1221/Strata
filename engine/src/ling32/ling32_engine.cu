@@ -1032,8 +1032,7 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
         off(opt.pdl, "--pdl");
         off(opt.mla_expanded, "--mla-prefill expanded");
         off(opt.fuse_experts, "--fuse-experts");
-        if (opt.tc_min_n > 0) { std::fprintf(stderr, "ling32: --tc (tensor-core trunk GEMM) is not available on SYCL, using the float kernels
-"); opt.tc_min_n = 0; }   // --tc-moe (grouped experts on XMX) stays
+        if (opt.tc_min_n > 0) { std::fprintf(stderr, "ling32: --tc (tensor-core trunk GEMM) is not available on SYCL, using the float kernels\n"); opt.tc_min_n = 0; }   // --tc-moe (grouped experts on XMX) stays
         if (opt.mla_kernel > 0 || opt.mla_prefill_kernel > 0) { std::fprintf(stderr, "ling32: --mla-kernel is not available on SYCL yet, using the original MLA kernel\n"); opt.mla_kernel = 0; opt.mla_prefill_kernel = 0; }
         opt.fuse_router = false;   // router_fused_ok() decides per shape; the unfused kernels first
     }
