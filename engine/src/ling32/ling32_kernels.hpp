@@ -71,8 +71,8 @@ inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const ch
     }
     check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
 }
-extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4); STRATA_L32_W2_NT
-extern int g_w2_etn;   // AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2); STRATA_L32_W2_ETN
+extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4; 0 = by the device: 4 on gfx12); STRATA_L32_W2_NT
+extern int g_w2_etn;   // AMD WMMA routed experts: pairs per tile = 16 x this (1 or 2; 0 = by the device: 2 on gfx12); STRATA_L32_W2_ETN
 extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB of the 32-token chunk fit, else 16), 16 or 32 = that chunk length
 
 // Makes `d` the current CUDA device for a scope (stage contexts and stores run on their own device).
