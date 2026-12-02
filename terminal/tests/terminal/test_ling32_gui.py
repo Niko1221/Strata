@@ -240,7 +240,8 @@ class PlatformCodes(unittest.TestCase):
         tested = self.platform([{"vendor": "amd", "vram_gb": 32.0, "usable": True, "arch": "gfx1201:sramecc-:xnack-"}], 32.0, 64.0)
         self.assertEqual((tested["backend"], tested["engine_exists"], self.codes(tested)), ("hip", True, []))
         self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 24.0, "usable": True, "arch": "gfx1100"}], 24.0, 64.0)), ["amd_compiled"])
-        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 8.0, "usable": True, "arch": "gfx1030"}], 8.0, 32.0)), ["amd_unsupported", "mtp_off_small_card"])
+        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 8.0, "usable": True, "arch": "gfx1030"}], 8.0, 32.0)), ["amd_compiled", "mtp_off_small_card"])     # the release HIP package holds code for gfx1030..1032 (ling32_family.HIP_COMPILED)
+        self.assertEqual(self.codes(self.platform([{"vendor": "amd", "vram_gb": 8.0, "usable": True, "arch": "gfx906"}], 8.0, 32.0)), ["amd_unsupported", "mtp_off_small_card"])      # no code for a Vega card
 
     def test_a_mac_keeps_everything_in_memory_and_the_advice_is_the_one_sentence(self):
         small = self.platform([{"vendor": "apple", "vram_gb": 0.0, "unified_gb": 64.0, "usable": True, "arch": "apple-gpu"}], None, 64.0, True)
