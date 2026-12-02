@@ -58478,9 +58478,9 @@
    "family": "ling-3.2-air",
    "status": "default",
    "default": "on",
-   "note": "the fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C",
+   "note": "the NVIDIA (CUDA) fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C. AMD and Mac engines get their own sets (the next entries)",
    "where": {
-    "terminal/setup.py": "\"--mla-kernel\", \"simt\""
+    "terminal/strata_control/ling32_family.py": "\"cuda\": [\"--tc\""
    }
   },
   {
@@ -58597,7 +58597,29 @@
    "default": "on (off on a card of 12 GB or less)",
    "note": "the engine's flags for the sidecar, written by serve at the start only when the file is there and the engine says mtp=1 in `--info FILE --kv`; INFO then says spec=mtp, STAT carries spec_accept, tok_per_verify and spec_k",
    "where": {
-    "terminal/serve/ling32_kind.py": "\"--spec-adaptive\""
+    "terminal/strata_control/ling32_family.py": "\"cuda\": [\"--spec\", \"mtp\", \"--spec-adaptive\"]"
+   }
+  },
+  {
+   "name": "--graph (AMD fast path)",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on for AMD (HIP) starts",
+   "note": "the AMD (HIP, Windows and Linux) engine gets only --graph besides --ctx and --chunk: the NVIDIA-tuned --tc / --tc-moe / --mla-kernel are not repeated, the engine's own choice for AMD is the measured one",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "\"hip\": [\"--graph\"]"
+   }
+  },
+  {
+   "name": "--mtp FILE --spec-k 3 (Mac)",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "default",
+   "default": "on for Mac starts",
+   "note": "the Metal engine takes the MTP sidecar as --mtp FILE --spec-k K (up to K = 3 measured); serve writes it from the run config key ling32_mtp and the config's backend, with no probe (that program has no --info --kv yet). A Mac keeps the whole model in memory: no tiers, no pictures",
+   "where": {
+    "terminal/strata_control/ling32_family.py": "\"metal\": [\"--spec-k\", \"3\"]"
    }
   }
  ]

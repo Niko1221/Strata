@@ -69,7 +69,33 @@ VISION_DEVICES = ("auto", "cpu", "gpu")
 #: the placeholder tokens the template writes for a picture: <|vision_start|> 157158, <|image_pad|> 157157, <|vision_end|> 157159.  The prompt holds ONE pad per picture; the engine reads
 #: the file, resizes it, encodes it and expands the pad to its embeddings (and puts the newline after <|vision_end|> that the model's processor adds).
 IMAGE_PAD_ID, VISION_START_ID, VISION_END_ID = 157157, 157158, 157159
-BACKENDS = ("cuda",)                  # engine backends that exist today; the others follow (HIP, Metal, SYCL: P4)
+BACKENDS = ("cuda", "hip", "metal")   # engine backends that exist: NVIDIA, AMD (HIP, Windows and Linux), Apple (Metal); no Intel (SYCL) engine yet
+#: The fast-path arguments of each engine program (the launcher writes them into the run config).  CUDA: the tuned set of the P1 / P2 measurements.  HIP: the CUDA-tuned `--tc` / `--tc-moe` /
+#: `--mla-kernel` are not repeated (the engine's own choice for AMD is the measured one: P4 ran its goldens with no flags); `--graph` is the one that was checked on HIP.  Metal (`ling32-metal`):
+#: no tiers, no tuning flags, no pictures.
+ENGINE_FLAGS = {"cuda": ["--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"], "hip": ["--graph"], "metal": []}
+#: The engine flags that turn the MTP sidecar on, besides `--mtp FILE`: the CUDA / HIP program takes `--spec mtp --spec-adaptive`; the Metal program takes `--spec-k K` (up to K = 3 measured)
+#: until its command line is aligned with the others.
+MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spec", "mtp", "--spec-adaptive"], "metal": ["--spec-k", "3"]}
+#: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it needs a 128 GB-class Mac.
+HIP_TESTED = ("gfx1151", "gfx1201")
+HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
+METAL_MIN_RAM_GIB = 96.0
+
+
+def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:
+    """The engine backend of this computer: "metal" on a Mac, "hip" with an AMD card, "sycl" for Intel (no engine), else "cuda"."""
+    return "metal" if darwin else "sycl" if sycl else "hip" if hip else "cuda"
+
+
+def hip_support(arch) -> tuple[str, str]:
+    """(level, words) of an AMD card by its gfx name (`gcnArchName`, "gfx1151" or "gfx1151:sramecc-:xnack-"): "tested", "compiled" (built for it, never run on it) or "unsupported"."""
+    name = str(arch or "").split(":")[0].lower()
+    if name in HIP_TESTED:
+        return "tested", f"{name}: tested with this model"
+    if name in HIP_COMPILED:
+        return "compiled", f"{name}: the engine is built for this card but was not run on it with this model yet"
+    return "unsupported", (f"{name or 'this AMD card'}: no tested engine build (Ling-3.2-Air ran on Radeon RX 9070 and Strix Halo class cards; older cards use slow fallback kernels or may not start)")
 
 #: file name -> (bytes, sha256)
 FILES = {
@@ -129,7 +155,7 @@ SOURCE_ENV = "STRATA_LING32_SOURCE"
 
 def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
     """The download sources in the order they are tried: the config's "ling32_source", the environment's STRATA_LING32_SOURCE (a base URL), then the shipped list (empty).  Each
-    is {"kind": "http", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Empty when nothing is configured: the family is then offered
+    is {"kind": "http" | "http-parts", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Empty when nothing is configured: the family is then offered
     only for files already on the disk.  Never raises on a bad file."""
     env = os.environ if env is None else env
     out: list[dict] = []
@@ -151,20 +177,62 @@ def _normalise(item) -> list[dict]:
         base = str(item.get("base") or "").rstrip("/")
         files = item.get("files") if isinstance(item.get("files"), dict) else {}
         if base.startswith(("http://", "https://")) or files:
-            return [{"kind": "http", "base": base, "files": files}]
+            kind = item.get("kind") if item.get("kind") in ("http", "http-parts") else "http"
+            return [{"kind": kind, "base": base, "files": files}]
         return []
     if isinstance(item, list):
         return [x for sub in item for x in _normalise(sub)]
     return []
 
 
+#: A source of kind "http-parts" holds a file bigger than `PART_BYTES` as parts (`split -b 42G`: <name>.part-aa, .part-ab, ...; the way the Hy4 family is hosted on Hugging Face, which advises about
+#: 50 GB a file); a file of at most one part is kept whole under its own name.  Setup downloads the parts one at a time and joins them, so the disk holds the file plus one part.
+PART_BYTES = 42 * 2 ** 30
+
+
+def part_count(name: str) -> int:
+    """How many parts of PART_BYTES a file has at an "http-parts" source (1: whole, no suffix)."""
+    size = size_of(name) or 0
+    return max(1, -(-size // PART_BYTES))
+
+
 def urls_for(name: str, source: dict) -> list[str]:
-    """The URLs of one file at one source."""
+    """The URLs of one file at one source (several for parts, joined in order by the downloader)."""
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
-    return [f"{base}/{name}"] if base else []
+    if not base:
+        return []
+    if source.get("kind") == "http-parts" and part_count(name) > 1:
+        return [f"{base}/{name}.part-{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(part_count(name))]
+    return [f"{base}/{name}"]
+
+
+def join_parts(parts, dst, *, keep_parts: bool = False, chunk: int = 16 << 20) -> Path:
+    """Join the downloaded parts of one file (in the order given) into `dst`: each part is appended and then removed, so the disk holds the file plus one part.  The result is written under
+    a temporary name and moved into place when every part is in, so a stop in the middle never leaves a short `dst` that looks whole."""
+    dst = Path(dst)
+    tmp = dst.with_name(dst.name + ".joining")
+    with open(tmp, "wb") as out:
+        for part in parts:
+            with open(part, "rb") as src:
+                while True:
+                    block = src.read(chunk)
+                    if not block:
+                        break
+                    out.write(block)
+            out.flush()
+            if not keep_parts:
+                try:
+                    Path(part).unlink()
+                    Path(str(part) + ".done").unlink(missing_ok=True)
+                except OSError:
+                    pass
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, dst)
+    return dst
 
 
 def mtp_pin(name: str) -> tuple[int, str] | None:

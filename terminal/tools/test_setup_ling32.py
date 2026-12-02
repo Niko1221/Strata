@@ -159,6 +159,41 @@ class Fetch(unittest.TestCase):
                 self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), True, Path(d) / "Mine.strata"))        # the person's own file: nothing is downloaded for it
             self.assertIn("not beside your file", warn.call_args[0][0])
 
+    def test_a_file_hosted_in_parts_is_downloaded_part_by_part_joined_and_checked(self):
+        blob = bytes(range(256)) * 80                                               # 20,480 bytes: three parts of 8,192 with PART_BYTES patched down
+        pin = (len(blob), hashlib.sha256(blob).hexdigest())
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: pin}), mock.patch.object(ling32_family, "PART_BYTES", 8192):
+            served = Path(d) / "served"
+            served.mkdir()
+            for i in range(3):
+                (served / f"{ling32_family.MODEL_FILE}.part-{chr(97)}{chr(97 + i)}").write_bytes(blob[i * 8192:(i + 1) * 8192])
+            self.assertEqual(ling32_family.part_count(ling32_family.MODEL_FILE), 3)
+
+            class Q(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Q, directory=str(served)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            folder = Path(d) / "models"
+            try:
+                cfg = {"ling32_source": {"kind": "http-parts", "base": f"http://127.0.0.1:{srv.server_address[1]}"}}
+                with mock.patch.dict(os.environ, {}), mock.patch.object(ling32_family, "sources", lambda env=None, cfg_=None, shipped=None: ling32_family._normalise(cfg["ling32_source"])):
+                    dst = setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, folder, False)
+                self.assertEqual(dst.read_bytes(), blob)
+                self.assertEqual(sorted(p.name for p in folder.iterdir() if ".part" in p.name), [])      # the parts are gone: the disk held the file plus one part
+            finally:
+                srv.shutdown()
+
+    def test_parts_urls_and_the_whole_file_rule(self):
+        src = {"kind": "http-parts", "base": "https://h.example/r"}
+        model = ling32_family.urls_for(ling32_family.MODEL_FILE, src)
+        self.assertEqual(len(model), 2)                                              # 86.8 GB in parts of 42 GiB
+        self.assertTrue(model[0].endswith(".part-aa") and model[1].endswith(".part-ab"))
+        self.assertEqual(ling32_family.urls_for(ling32_family.VISION_FILE, src), [f"https://h.example/r/{ling32_family.VISION_FILE}"])        # a small file stays whole
+        self.assertEqual(ling32_family.urls_for(ling32_family.MODEL_FILE, {"kind": "http", "base": "https://h.example/r"}), [f"https://h.example/r/{ling32_family.MODEL_FILE}"])
+        self.assertEqual(ling32_family._normalise({"kind": "http-parts", "base": "https://h.example/r"})[0]["kind"], "http-parts")
+        self.assertEqual(ling32_family._normalise({"kind": "nonsense", "base": "https://h.example/r"})[0]["kind"], "http")
+
     def test_a_wrong_hash_is_refused(self):
         blob = b"x" * 999
         with tempfile.TemporaryDirectory() as d, self.tiny(blob):
@@ -209,11 +244,15 @@ class Install(unittest.TestCase):
             if kw.pop("vision_beside", False):
                 (root / ling32_family.VISION_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             igpu_cap = kw.pop("igpu_cap", None)                      # a Windows integrated GPU whose engine answers --probe-cap with this many GiB
+            backend = kw.pop("backend", None)                         # "hip" / "metal": the backend the install sees (a Mac is one memory pool)
+            gfx = kw.pop("gfx", None)
             if kw.pop("mtp_beside", False):
                 (root / ling32_family.MTP_FILE).write_bytes(b"STRATA\x00\x01" + b"\x00" * 50)
             written = {}
             says = []
             gpu = {"index": 0, "name": "RTX Test", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1}
+            if gfx:
+                gpu["arch"] = gfx
             a = ns(gguf_dir=str(mine), context=kw.pop("context", 65536), model="SQ-96", rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
@@ -227,8 +266,12 @@ class Install(unittest.TestCase):
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-ling32", run_tag=lambda a, family, fam, model: fam["tag"] + model,
                            ling32_tokenizer_dir=lambda *x, **y: tok, hy4_pc=(lambda g, r: (None, float(r), True)) if igpu_cap else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [], WIN=bool(igpu_cap))
+            if backend:
+                patches["ling32_backend"] = lambda *x, **y: backend
+                if backend == "metal":
+                    patches["hy4_pc"] = lambda g, r: (None, float(r), True)
             with mock.patch.multiple(setup, **patches), mock.patch.object(ling32_fit, "probe_cap", return_value=igpu_cap):
-                rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, False, [], None, False, 8080, kw.get("ram", 64), None)
+                rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, backend == "hip", [], None, False, 8080, kw.get("ram", 64), None)
             return rc, written, says, mine
 
     def test_the_config_is_what_serve_and_the_launcher_read(self):
@@ -321,6 +364,33 @@ class Install(unittest.TestCase):
             self.assertNotIn(key, w["cfg"], vram)                                          # --mtp off wins
         _, w, _, _ = self.run_install(mtp_beside=True, igpu_cap=63.0, ram=128)             # one shared memory pool (a Strix): not a small card
         self.assertIn(key, w["cfg"])
+
+    def test_an_amd_install_writes_the_hip_flags_and_says_when_the_card_is_not_a_tested_one(self):
+        _, w, says, _ = self.run_install(backend="hip", gfx="gfx1201", vram_gb=32.0, ram=64, mtp_beside=True)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["backend"], "hip")
+        for flag in ("--tc", "--tc-moe", "--mla-kernel"):
+            self.assertNotIn(flag, cfg["args"])                                       # the NVIDIA-tuned flags stay out of an AMD run
+        self.assertIn("--graph", cfg["args"])
+        self.assertIn("--ctx", cfg["args"])
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)                              # MTP on by default there too
+        self.assertFalse(any(s.startswith("warn AMD") for s in says))
+        _, _, says, _ = self.run_install(backend="hip", gfx="gfx1100", vram_gb=24.0, ram=64)
+        self.assertTrue(any(s.startswith("warn AMD") and "not run on it" in s for s in says), says)
+        _, _, says, _ = self.run_install(backend="hip", gfx="gfx1031", vram_gb=12.0, ram=32)
+        self.assertTrue(any(s.startswith("warn AMD") and "slow fallback" in s for s in says), says)
+
+    def test_a_mac_keeps_the_whole_model_in_memory_and_a_small_one_is_refused(self):
+        _, w, says, _ = self.run_install(backend="metal", ram=128, mtp_beside=True)
+        cfg = w["cfg"]
+        self.assertEqual(cfg["backend"], "metal")
+        self.assertNotIn("--tc", cfg["args"])
+        self.assertNotIn("--graph", cfg["args"])
+        self.assertNotIn("--vision", cfg["args"])                                     # no pictures on a Mac yet
+        self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers
+        self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
+        with self.assertRaises(SystemExit):
+            self.run_install(backend="metal", ram=64)                                 # a 64 GB Mac cannot hold it
 
     def test_a_small_card_does_not_download_the_sidecar_by_default(self):
         with mock.patch.object(setup, "ling32_fetch_mtp", side_effect=AssertionError("fetched")):

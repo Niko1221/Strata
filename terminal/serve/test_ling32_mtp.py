@@ -132,6 +132,19 @@ class EngineArgs(unittest.TestCase):
             self.assertEqual(args[:6], cfg["args"])                                              # the person's and the launcher's arguments first, untouched
             self.assertNotIn("--mtp", cfg["args"])                                               # and the config itself never holds the flag
 
+    def test_the_metal_program_gets_its_own_mtp_flags_without_a_probe(self):
+        import os
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = ""                                       # an engine that would say "no MTP" to a probe: the Metal program is not asked
+            cfg = self.cfg(Path(td), backend="metal")
+            args = ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
+            at = args.index("--mtp")
+            self.assertEqual(args[at:], ["--mtp", cfg["ling32_mtp"], "--spec-k", "3"])
+            cfg2 = self.cfg(Path(td), backend="hip")
+            os.environ["LING32_MOCK_CAPS"] = "mtp=1"
+            args2 = ling32_kind.engine_args(cfg2, self.exe(Path(td)), announce=False)
+            self.assertEqual(args2[args2.index("--mtp"):], ["--mtp", cfg2["ling32_mtp"], "--spec", "mtp", "--spec-adaptive"])
+
     def test_the_capability_is_mtp_1_in_the_info_line(self):
         self.assertTrue(ling32_kind.has_mtp({"mtp": "1"}))
         self.assertFalse(ling32_kind.has_mtp({"drafter": "none"}))

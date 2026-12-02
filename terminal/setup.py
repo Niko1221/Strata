@@ -10613,7 +10613,17 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            download(urls[0], dst, name)
+            if len(urls) == 1:
+                download(urls[0], dst, name)
+            else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, joined as they come
+                parts = []
+                for j, u in enumerate(urls, 1):
+                    p = folder / f"{name}.part-{j:02d}"
+                    download(u, p, f"{name} (part {j} of {len(urls)})")
+                    parts.append(p)
+                say(f"  joining {len(parts)} parts of {name} ...")
+                ling32_family.join_parts(parts, dst)
+                mark(dst)
             ling32_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
@@ -10718,16 +10728,24 @@ def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extr
         return None
 
 
-def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None, mtp: bool = False) -> tuple[list, dict]:
+def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False, vision_device: str = "auto", gpu_cap_gib: float | None = None, mtp: bool = False,
+                       backend: str = "cuda") -> tuple[list, dict]:
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                             ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp)
-    args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), "--tc", "16", "--tc-moe", "128", "--graph", "--mla-kernel", "simt"]
+    args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), *ling32_family.ENGINE_FLAGS.get(backend, ling32_family.ENGINE_FLAGS["cuda"])]
+    if backend == "metal":                                    # no tiers on a Mac: the whole model is in memory
+        return args, adv
     args += ling32_fit.tier_args(tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
                                  ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)),
                                  cpu_coexec=getattr(a, "cpu_coexec", None) or 0, map_experts=bool(unified and adv["plan"]["mode"] == "A"))
     return args, adv
+
+
+def ling32_backend(a, hip, amd) -> str:
+    """The engine backend of this install: "metal" on a Mac, "hip" with an AMD card, "sycl" when Intel was asked for (no engine), else "cuda"."""
+    return ling32_family.backend_of(hip=bool(hip or amd), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
 
 
 def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -10744,8 +10762,16 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ling32_family.BUILD)
     ok(f"size: {model}")
     vision, vision_device = ling32_vision_choice(a)             # pictures are on by default (the Vision shard is in the download set); --vision no leaves it out
-    if hip or amd or sys.platform == "darwin" or getattr(a, "backend", None) == "sycl":
-        warn("Ling-3.2-Air runs on NVIDIA cards in this version (no AMD, Intel or Mac engine yet): the engine will not start on this PC until one exists")
+    backend = ling32_backend(a, hip, amd)
+    if backend == "sycl":
+        warn("Ling-3.2-Air has no Intel engine yet (it runs on NVIDIA, AMD and Apple Silicon): the engine will not start on this PC until one exists")
+    elif backend == "hip":
+        level, words = ling32_family.hip_support((gpu or {}).get("arch"))
+        if level != "tested":
+            warn(f"AMD {words}")
+    elif backend == "metal":
+        vision = False                                          # the Mac engine reads no pictures yet
+        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers, no pictures yet.")
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     tag = run_tag(a, family, fam, model)
     ctx = a.context or ling32_family.DEFAULT_CONTEXT
@@ -10786,7 +10812,10 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         pv = folder / ling32_family.VISION_FILE
         if not ling32_have(a, pv):
             left += (ling32_family.FILES[ling32_family.VISION_FILE][0] - (pv.with_name(pv.name + ".part").stat().st_size if pv.with_name(pv.name + ".part").is_file() else 0)) / 1e9
-    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on)
+    args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on, backend=backend)
+    if backend == "metal" and (adv["tier"] != "A" or float(ram_gib or 0.0) < ling32_family.METAL_MIN_RAM_GIB):
+        fail(f"Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB); this Mac has {float(ram_gib or 0.0):.0f} GB",
+             "it needs a Mac with 128 GB of memory (96 GB at the least, with the wired-memory limit raised)")
     say()
     say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]
@@ -10821,7 +10850,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if WIN and unified and engine_program.is_file():           # a Windows integrated GPU (Strix Halo): the engine probes how much one process can allocate for the GPU (a few seconds), the plan follows it
             cap = ling32_fit.probe_cap(engine_program)
             if cap:
-                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on)
+                args_fit, adv = ling32_engine_args(a, None, ram_gib, True, ctx, vision, vision_device, gpu_cap_gib=cap, mtp=mtp_on, backend=backend)
                 p = adv["plan"]
                 ok(f"Windows integrated GPU: a process can allocate {cap:.1f} GiB for the GPU: tier {adv['tier']}, {p['vram_gb']:.1f} GB in the card part, {p['ram_gb']:.1f} GB in RAM, {p['ssd_gb']:.1f} GB read from the SSD")
                 for w in adv["warnings"]:
@@ -10865,6 +10894,8 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": ling32_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            "thinking": getattr(a, "thinking", None) or ling32_family.DEFAULT_THINKING}
+    if backend != "cuda":
+        cfg["backend"] = backend                                # serve picks the MTP flags of the program from it
     if mtp_path is not None:
         cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_path)
     if isinstance(getattr(a, "_roles", None), dict):
