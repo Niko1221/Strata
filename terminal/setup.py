@@ -10917,7 +10917,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     elif backend == "sycl":
         level, words = ling32_family.sycl_support((gpu or {}).get("name"))
         if level != "tested":
-            warn(f"Intel Arc {words}")
+            warn(words)
         if vision_device == "auto":
             vision_device = "cpu"                             # the Intel engine reads pictures on the processor (no GPU encoder yet)
     elif backend == "hip":
