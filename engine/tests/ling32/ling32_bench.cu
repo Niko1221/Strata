@@ -106,31 +106,45 @@ int main(int argc, char** argv) {
             const int NT = 512;
             float *lg, *w1, *w2;
             int *i1, *i2;
-            CK(cudaMalloc(&lg, size_t(NT) * E * 4)); CK(cudaMalloc(&w1, size_t(NT) * top_k * 4)); CK(cudaMalloc(&w2, size_t(NT) * top_k * 4));
-            CK(cudaMalloc(&i1, size_t(NT) * top_k * 4)); CK(cudaMalloc(&i2, size_t(NT) * top_k * 4));
+            CK(cudaMalloc(&lg, size_t(NT) * E * 4)); CK(cudaMalloc(&w1, size_t(NT) * 64 * 4)); CK(cudaMalloc(&w2, size_t(NT) * 64 * 4));
+            CK(cudaMalloc(&i1, size_t(NT) * 64 * 4)); CK(cudaMalloc(&i2, size_t(NT) * 64 * 4));
+            g_alflb_look = 1;   // the test covers the lookahead lists on the parallel kernel whatever the default
             long bad = 0, total = 0;
-            for (int variant = 0; variant < 4; ++variant) {
+            const int tns[4] = {top_k, 24, 32, 64};   // the router's top 8, and the lookahead list lengths (kLookaheadTopN = 32)
+            for (int variant = 0; variant < 16; ++variant) {
+                const int tn = tns[variant / 4];
+                const int vv = variant % 4;
                 std::vector<float> h(size_t(NT) * E);
                 std::mt19937 r(100 + variant);
                 for (auto& v : h) {
                     v = -6.0f + 12.0f * ((r() & 0xFFFF) / 65535.0f);
-                    if (variant == 1) v = std::floor(v * 2.0f) / 2.0f;   // exact ties
-                    if (variant == 2) v = std::floor(v * 0.5f);         // heavy ties
+                    if (vv == 1) v = std::floor(v * 2.0f) / 2.0f;   // exact ties
+                    if (vv == 2) v = std::floor(v * 0.5f);         // heavy ties
                 }
                 CK(cudaMemcpy(lg, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
-                const int ng = variant == 3 ? 8 : 8, tg = variant == 3 ? 8 : 4;   // variant 3: all groups selectable
+                const int ng = 8, tg = vv == 3 ? 8 : 4;   // variant 3: all groups selectable
                 g_alflb_ref = 1;
-                alflb_route(lg, nullptr, bias, E, ng, tg, top_k, 2.5f, true, i1, w1, NT, 0);
+                alflb_route(lg, nullptr, bias, E, ng, tg, tn, 2.5f, true, i1, w1, NT, 0);
                 g_alflb_ref = 0;
-                alflb_route(lg, nullptr, bias, E, ng, tg, top_k, 2.5f, true, i2, w2, NT, 0);
+                alflb_route(lg, nullptr, bias, E, ng, tg, tn, 2.5f, true, i2, w2, NT, 0);
                 CK(cudaDeviceSynchronize());
-                std::vector<int> a1(size_t(NT) * top_k), a2(a1.size());
+                std::vector<int> a1(size_t(NT) * tn), a2(a1.size());
                 std::vector<float> b1(a1.size()), b2(a1.size());
                 CK(cudaMemcpy(a1.data(), i1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(a2.data(), i2, a1.size() * 4, cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(b1.data(), w1, a1.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), w2, a1.size() * 4, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < a1.size(); ++i) { ++total; if (a1[i] != a2[i] || std::memcmp(&b1[i], &b2[i], 4) != 0) ++bad; }
+                // (the one-warp reference writes weights only for the first 32 ranks: lane < top_n; the lists are compared in full, the weights of the first 32 ranks bit for bit)
+                for (size_t i = 0; i < a1.size(); ++i) { ++total; if (a1[i] != a2[i] || (static_cast<int>(i % tn) < 32 && std::memcmp(&b1[i], &b2[i], 4) != 0)) ++bad; }
             }
             std::printf("  ALF-LB parallel vs reference: %ld of %ld (expert, weight) pairs differ  %s\n", bad, total, bad == 0 ? "IDENTICAL" : "MISMATCH");
+            {   // the lookahead list (32 ranked experts, 1 token, groups masked / all selectable): the one-warp reference against the parallel kernel
+                for (int tg : {4, 8}) {
+                    g_alflb_ref = 1;
+                    const double ta = 1000.0 * time_ms([&] { alflb_route(lg, nullptr, bias, E, 8, tg, 32, 2.5f, false, i1, w1, 1, 0); }, 200);
+                    g_alflb_ref = 0;
+                    const double tb = 1000.0 * time_ms([&] { alflb_route(lg, nullptr, bias, E, 8, tg, 32, 2.5f, false, i1, w1, 1, 0); }, 200);
+                    std::printf("  ALF-LB top-32 lookahead route, %d groups (1 token): reference %7.2f us, parallel %7.2f us\n", tg, ta, tb);
+                }
+            }
             cudaFree(lg); cudaFree(w1); cudaFree(w2); cudaFree(i1); cudaFree(i2);
             if (bad) return 1;
         }

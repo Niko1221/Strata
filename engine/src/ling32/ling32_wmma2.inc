@@ -46,6 +46,17 @@ __device__ __forceinline__ void w2_bytes8(const uint8_t* pl, int idx0, uint32_t&
         b = w2_ldu32(pl + idx0 + 4);
         return;
     }
+    if (CODE == 2 || CODE == 3) {   // the MTP sidecar's experts: 2-bit planes (byte b = weights 4b .. 4b + 3, low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8]
+        const uint32_t v2 = w2_ldu32(pl + (idx0 >> 2)), c0 = v2 & 0xFFu, c1 = (v2 >> 8) & 0xFFu;   // (idx0 >> 2) is even and the superblock stride is even: within the 2-byte misalignment of w2_ldu32
+        a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
+        b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
+        if (CODE == 3) {
+            const uint32_t hb = pl[64 + (idx0 >> 3)];
+            a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
+            b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
+        }
+        return;
+    }
     const uint32_t v = w2_ldu32(pl + (idx0 >> 1));            // 8 nibbles
     const uint32_t lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
     a = __builtin_amdgcn_perm(hi, lo, 0x05010400u);          // [lo0 hi0 lo1 hi1]
@@ -74,7 +85,7 @@ __device__ __forceinline__ void w2_ints4(uint32_t w, uint32_t& h01, uint32_t& h2
         r23 = x23 + c;
     } else {
         const w2h2_t two = {static_cast<_Float16>(2.0f), static_cast<_Float16>(2.0f)}, c0 = {static_cast<_Float16>(-2048.0f), static_cast<_Float16>(-2048.0f)};
-        const _Float16 k = static_cast<_Float16>(CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f);
+        const _Float16 k = static_cast<_Float16>(CODE == 2 ? -3.0f : CODE == 3 ? -7.0f : CODE == 4 ? -15.0f : CODE == 5 ? -31.0f : -63.0f);
         const w2h2_t c1 = {k, k};
         r01 = (x01 * two + c0) + c1;   // 2 (1024 + q) - 2048 = 2 q, exact; then - K
         r23 = (x23 * two + c0) + c1;
@@ -291,7 +302,7 @@ __global__ void __launch_bounds__(128) moe_w2_kernel(const uint8_t* __restrict__
     const int first = exp_start[e] + j * (16 * NTE), nt = min(16 * NTE, exp_cnt[e] - j * (16 * NTE));
     const uint8_t* wbase = slab + (DN ? d.dn_off : rows);   // gate/up rows follow the S_xd vector (rows = 2I bytes of fp16 I)
     const int code = DN ? d.dn_code : d.gu_code;
-    if (code != CODE && !(CODE == 8 && code != 4 && code != 5 && code != 6)) return;
+    if (code != CODE && !(CODE == 8 && code != 2 && code != 3 && code != 4 && code != 5 && code != 6)) return;
     w2_expert_body<CODE, DN, MODE, NTE>(wbase, rows, K, xh, dl, dm, perm + first, nt, top_k, out);
 }
 

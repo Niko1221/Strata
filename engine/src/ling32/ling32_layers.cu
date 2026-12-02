@@ -1775,11 +1775,26 @@ void router_fused(const float* x, const float* gamma, float eps, float* cur, con
 }
 
 int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
+// the lookahead lists (top_n > 8) on the parallel kernel: +5% decode on an R9700 (HIP), -1.3..-2% on an RTX 5090 (CUDA, same ids; the one-block kernel competes with the main stream there), so it defaults
+// on for HIP only; STRATA_L32_ALFLB_LOOKAHEAD=0/1 overrides
+static int alflb_look_default() {
+    const char* e = std::getenv("STRATA_L32_ALFLB_LOOKAHEAD");
+    if (e && e[0]) return std::atoi(e) != 0;
+#if defined(STRATA_USE_HIP)
+    return 1;
+#else
+    return 0;
+#endif
+}
+int g_alflb_look = alflb_look_default();
 
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s) {
     const int ncand = topk_group * (E / n_group);
-    if (E == 512 && n_group == 8 && top_n == 8 && topk_group >= 1 && topk_group <= 4 && ncand >= top_n && !g_alflb_ref) {   // the shape of Ling-3.2-Air, verified bit-identical to the one-warp kernel (other shapes use the reference kernel)
+    // the shape of Ling-3.2-Air, verified bit-identical to the one-warp kernel (other shapes use the reference kernel): the router's top 8 and the lookahead lists (top_n up to 64: 32 ranked experts) with up
+    // to 4 selected groups.  Measured on an RTX 3060: the 32-expert lookahead route 34.6 -> 19.6 us per layer; with all 8 groups selectable (512 candidates) the rank loop is slower than the warp kernel
+    // (66 against 42 us), so that case stays on the reference kernel
+    if (E == 512 && n_group == 8 && top_n >= 1 && top_n <= (g_alflb_look ? 64 : 8) && topk_group >= 1 && topk_group <= 4 && ncand >= top_n && !g_alflb_ref) {
         alflb_par_kernel<<<N, 256, (3 * E + ncand) * sizeof(float), s>>>(logits, add_bias, sel_bias, E, n_group, topk_group, top_n, scale, weights ? 1 : 0, out_idx, out_w);
         return;
     }

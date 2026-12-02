@@ -799,7 +799,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2278,
+     "line": 2287,
      "value": "\"1\""
     }
    ],
@@ -954,7 +954,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2279,
+     "line": 2288,
      "value": "\"copy\""
     }
    ],
@@ -1791,7 +1791,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4574,
+     "line": 4585,
      "value": "\"1\""
     }
    ],
@@ -4763,7 +4763,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4572,
+     "line": 4583,
      "value": "\"1\""
     }
    ],
@@ -5387,7 +5387,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9213
+     "line": 9224
     }
    ],
    "doc_mentions": [
@@ -8965,7 +8965,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4575,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -10534,7 +10534,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4571,
+     "line": 4582,
      "value": "\"1\""
     }
    ],
@@ -10680,7 +10680,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4571,
+     "line": 4582,
      "value": "\"1\""
     }
    ],
@@ -10786,7 +10786,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4571,
+     "line": 4582,
      "value": "\"1\""
     }
    ],
@@ -10925,7 +10925,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4571,
+     "line": 4582,
      "value": "\"2\""
     }
    ],
@@ -11112,7 +11112,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4575,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -31980,7 +31980,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 373,
+     "line": 385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32013,7 +32013,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 374,
+     "line": 386,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32046,7 +32046,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 375,
+     "line": 387,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32079,7 +32079,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 376,
+     "line": 388,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32112,7 +32112,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 377,
+     "line": 389,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32145,7 +32145,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 379,
+     "line": 391,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32178,7 +32178,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 378,
+     "line": 390,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32204,6 +32204,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_ALFLB_LOOKAHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_layers.cu",
+     "line": 1785,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "81de29956d",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "81de29956d",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "=0 / =1 overrides the parallel router kernel for the lookahead lists (default: HIP 1, CUDA 0)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_BIGSLOTS",
    "backends": [
     "cuda-hip"
@@ -32211,7 +32244,7 @@
    "reads": [
     {
      "file": "engine/include/strata/ling32/ling32_tier_planner.hpp",
-     "line": 225,
+     "line": 228,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32310,7 +32343,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1086,
+     "line": 1177,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32369,6 +32402,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_H2D_GBPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 637,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fe96b81b73",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "fe96b81b73",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_KDA_SEQ2",
    "backends": [
     "cuda-hip"
@@ -32376,7 +32442,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_layers.cu",
-     "line": 1618,
+     "line": 1622,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32402,6 +32468,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_KV_FORCE_RELEASE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 608,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1ad43851dd",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1ad43851dd",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: =1 gives one chunk of 64 pool slots back at every growth step of the lazy latent KV, even when the card has room (ling32_kv_grow_regress)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_LAZY_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1ad43851dd",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1ad43851dd",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: the latent KV cache is reserved for the whole context up front again (tier B / C reserve min(ctx, 16384) rows and grow with the conversation, giving pool slots back when the card has no room; --kv-init N sets the first capacity, 0 = everything)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_LAZY_OOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 413,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1915f2e002",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "1915f2e002",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: =1 makes the first allocation after the tier store is attached fail once, so the lazy latent KV's release-pool-slots-and-retry path runs (ling32_kv_grow_regress)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_LA_DBG",
    "backends": [
     "cuda-hip"
@@ -32409,7 +32574,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 68,
+     "line": 69,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32508,7 +32673,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1627,
+     "line": 1727,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32541,7 +32706,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1626,
+     "line": 1794,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32574,7 +32739,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 63,
+     "line": 61,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32591,7 +32756,7 @@
    "first_commit": "a3af2b86f0",
    "first_date": "2026-12-02",
    "since": null,
-   "last_commit": "a3af2b86f0",
+   "last_commit": "3c4bd233ee",
    "last_date": "2026-12-02",
    "status": "rollback",
    "owner": "L32",
@@ -32607,7 +32772,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1369,
+     "line": 1522,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32640,7 +32805,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1370,
+     "line": 1523,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32673,13 +32838,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 325,
+     "line": 342,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 725,
+     "line": 806,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32712,7 +32877,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1461,
+     "line": 1628,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32738,6 +32903,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_MTP_TC_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 65,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "40e78c5df3",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "40e78c5df3",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement only: =1 runs the MTP layer's grouped tensor-core experts and the per-pair kernels on the same inputs of prefill chunks and prints the max difference over the rms of the reference (first 12 calls)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_MTP_TIER_KMAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 338,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "28f1763841",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "28f1763841",
+   "last_date": "2026-12-02",
+   "status": "research",
+   "owner": "L32",
+   "note": "N raises the cap of the adaptive MTP controller on a tier store (default 1: plain decode or K = 1; larger verify batches pull extra experts over the link)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_PF_COV",
    "backends": [
     "cuda-hip"
@@ -32745,7 +32976,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 397,
+     "line": 409,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32778,7 +33009,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 388,
+     "line": 400,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32811,7 +33042,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 398,
+     "line": 410,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32844,7 +33075,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 394,
+     "line": 406,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32877,7 +33108,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 390,
+     "line": 402,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32910,7 +33141,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 395,
+     "line": 407,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32943,7 +33174,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 392,
+     "line": 404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32976,7 +33207,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 391,
+     "line": 403,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33009,7 +33240,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 393,
+     "line": 405,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33026,11 +33257,11 @@
    "first_commit": "ff4b0431b0",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "ff4b0431b0",
-   "last_date": "2026-12-01",
-   "status": "research",
+   "last_commit": "bddbcd00fb",
+   "last_date": "2026-12-02",
+   "status": "rollback",
    "owner": "L32",
-   "note": "experts per layer prefetched for a speculative verify batch, default 0 (off), up to 64",
+   "note": "experts per layer prefetched for a speculative (MTP) verify batch of 2..16 tokens, up to 64; default 4 on CUDA (RTX 5090: 116.8 -> 121.4 tok/s with MTP, exact), 0 on HIP (not measured); =0 switches it off",
    "retire_after": "",
    "retired_in": ""
   },
@@ -33042,7 +33273,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 597,
+     "line": 609,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33056,11 +33287,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: =1 makes the tier store treat its big pinned host allocation (warm prefix, SSD ring) as refused, so the ordinary-pages fallback runs (z440 fixtures; the real trigger is the Windows driver pinning at most about half of the RAM)",
@@ -33075,7 +33306,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 598,
+     "line": 610,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33089,11 +33320,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "01cc64f36b",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "01cc64f36b",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: refuses every cudaHostRegister of the pinned-memory fallback above this many MiB, so a partly pinned warm prefix can be tested",
@@ -33108,7 +33339,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 382,
+     "line": 394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33141,7 +33372,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 409,
+     "line": 421,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33246,7 +33477,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 389,
+     "line": 401,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33272,6 +33503,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_SPEC_SPAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 1562,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "62d3d48c04",
+   "first_date": "2026-12-02",
+   "since": null,
+   "last_commit": "62d3d48c04",
+   "last_date": "2026-12-02",
+   "status": "rollback",
+   "owner": "L32",
+   "note": "=0: speculative (MTP) requests prefill through the per-chunk loop again (default with a tier store: layer-major spans, the MTP layer's cache rows follow each span)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_SPLIT",
    "backends": [
     "cuda-hip"
@@ -33279,7 +33543,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 396,
+     "line": 408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33345,7 +33609,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 400,
+     "line": 412,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33378,7 +33642,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 401,
+     "line": 413,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33411,7 +33675,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 775,
+     "line": 865,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33444,7 +33708,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 387,
+     "line": 399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33477,7 +33741,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 385,
+     "line": 412,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33896,7 +34160,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4575,
+     "line": 4586,
      "value": "\"1\""
     }
    ],
@@ -37108,7 +37372,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 12099,
+     "line": 12176,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -37748,7 +38012,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4854,
+     "line": 4865,
      "value": "\"1\""
     }
    ],
@@ -37968,7 +38232,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4574,
+     "line": 4585,
      "value": "\"1\""
     }
    ],
@@ -41312,7 +41576,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9212
+     "line": 9223
     }
    ],
    "doc_mentions": [
@@ -42758,7 +43022,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2276,
+     "line": 2285,
      "value": "\"1\""
     }
    ],
@@ -42912,7 +43176,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2275,
+     "line": 2284,
      "value": "\"1\""
     }
    ],
@@ -42998,7 +43262,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2277,
+     "line": 2286,
      "value": "\"0.0\""
     }
    ],
@@ -45349,7 +45613,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4572,
+     "line": 4583,
      "value": "\"1\""
     }
    ],
@@ -47944,7 +48208,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4576,
+     "line": 4587,
      "value": "\"1\""
     }
    ],
@@ -53217,7 +53481,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4574,
+     "line": 4585,
      "value": "\"1\""
     }
    ],
@@ -53494,7 +53758,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4574,
+     "line": 4585,
      "value": "\"1\""
     }
    ],
@@ -53704,7 +53968,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4576,
+     "line": 4587,
      "value": "\"1\""
     }
    ],
@@ -54806,7 +55070,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4146,
+     "line": 4157,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -55264,7 +55528,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9187,
+     "line": 9198,
      "value": "6"
     },
     {
@@ -55348,7 +55612,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 7685,
+     "line": 7696,
      "value": "frozenset({\"0\""
     }
    ],
@@ -56030,12 +56294,12 @@
     },
     {
      "file": "terminal/setup.py",
-     "line": 2319,
+     "line": 2328,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 4855,
+     "line": 4866,
      "value": "\"0\""
     },
     {
@@ -57445,7 +57709,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4576,
+     "line": 4587,
      "value": "\"1\""
     }
    ],
@@ -64046,7 +64310,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4575,
+     "line": 4586,
      "value": "\"1\""
     }
    ],

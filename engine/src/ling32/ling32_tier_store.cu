@@ -196,12 +196,13 @@ struct ExpertStore::Impl {
     bool ring_pageable = false;      // the same for the SSD ring
     uint64_t ring_pinned_bytes = 0;
     size_t host_bytes = 0;
+    static constexpr int kDynChunk = 64;                    // small dynamic slots are allocated in chunks of this many: the lazy latent KV gives whole tail chunks back (release_bytes)
+    std::vector<uint8_t*> dyn_chunks;                       // dyn[0, n_small): chunk c holds slots [c * kDynChunk, ...), nullptr once released
+    int dyn_dead = 0;                                       // slots of released chunks (state 4: never picked, never filled)
 #if defined(STRATA_USE_SYCL)
-    ChunkSet dyn_cs, dynbig_cs;      // whole slots per allocation (the per-allocation limit)
-    ChunkPtr dynb{&dyn_cs};
+    ChunkSet dynbig_cs;              // the big size class as a list of allocations (the per-allocation limit of Alchemist cards)
     ChunkPtr dynb_big{&dynbig_cs};   // the big size class (max_slab slots), after the small ones in the dyn[] index space
 #else
-    uint8_t* dynb = nullptr;
     uint8_t* dynb_big = nullptr;     // the big size class (max_slab slots), after the small ones in the dyn[] index space
 #endif
     int n_small = 0;                 // dyn[0, n_small): slots of slot_small bytes; dyn[n_small, size): slots of slot_bytes (n_small == dyn.size(): one size)
@@ -333,7 +334,12 @@ struct ExpertStore::Impl {
     int n_moe = 0, pf_scan = 8, hint_rank = 0;   // prefetch: rank cut-off of the predicted list, how many predicted ranks protect a resident expert from eviction
     uint64_t inflight_cap = 8ull << 20;                   // prefetch: at most this many bytes of prefetch copies unfinished (0: no limit)
     int pf_ssd_cap = 0;                                   // prefetch: at most this many SSD prefetch reads unfinished (0: no limit)   STRATA_L32_PF_SSD_INFLIGHT
-    int pf_verify = 0;                                    // experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
+#if defined(STRATA_USE_HIP)
+    int pf_verify = 0;                                    // HIP: not measured yet (L32-HIP)
+#else
+    int pf_verify = 4;                                    // CUDA: 4 experts per layer (RTX 5090, MTP K = 1 / adaptive: 116.8 -> 121.4 tok/s; 8 and 12 give the same)
+#endif
+    // pf_verify: experts per layer prefetched for a speculative verify batch (2..16 tokens, from the union of the rows); 0: none   STRATA_L32_PF_VERIFY
     std::atomic<bool> gated{false};                     // the prefetch worker waits for the compute to come within `pf_lead` layers of queued requests
     bool pf_cov = false;                                  // STRATA_L32_PF_COV=1: coverage statistics of history and of the predicted unions (also makes small batches compute predictions)
     std::vector<std::vector<int>> pred_u, hist_items;     // per MoE layer: the ranked union of the predicted lists of the last batch, the experts of the previous forward
@@ -425,27 +431,23 @@ struct ExpertStore::Impl {
             const int nbig = plan.dyn_big > 0 && plan.dyn_big < plan.dyn_slots && plan.slot_small > 0 ? plan.dyn_big : 0;
             n_small = plan.dyn_slots - nbig;
             slot_small = nbig ? plan.slot_small : slot_bytes;
-#if defined(STRATA_USE_SYCL)
-            {
-                std::vector<uint64_t> sc;
-                for (int k = 1; k <= n_small; ++k) sc.push_back(static_cast<uint64_t>(k) * slot_small);
-                if (!alloc_chunks(dyn_cs, static_cast<uint64_t>(n_small) * slot_small, sc, false, "the dynamic slots", err)) return false;
-                gpu_alloc += static_cast<uint64_t>(n_small) * slot_small;
-                if (nbig) {
-                    sc.clear();
-                    for (int k = 1; k <= nbig; ++k) sc.push_back(static_cast<uint64_t>(k) * slot_bytes);
-                    if (!alloc_chunks(dynbig_cs, static_cast<uint64_t>(nbig) * slot_bytes, sc, false, "the big dynamic slots", err)) return false;
-                    gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
-                }
+            for (int s0 = 0; s0 < n_small; s0 += kDynChunk) {
+                const size_t cb = static_cast<size_t>(std::min(kDynChunk, n_small - s0)) * slot_small;
+                uint8_t* cp = nullptr;
+                if (!cu(cudaMalloc(reinterpret_cast<void**>(&cp), cb), "cudaMalloc (dynamic slots)", err)) return false;
+                dyn_chunks.push_back(cp);
+                gpu_alloc += cb;
             }
-#else
-            if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb), static_cast<size_t>(n_small) * slot_small), "cudaMalloc (dynamic slots)", err)) return false;
-            gpu_alloc += static_cast<uint64_t>(n_small) * slot_small;
             if (nbig) {
+#if defined(STRATA_USE_SYCL)
+                std::vector<uint64_t> sc;
+                for (int k = 1; k <= nbig; ++k) sc.push_back(static_cast<uint64_t>(k) * slot_bytes);
+                if (!alloc_chunks(dynbig_cs, static_cast<uint64_t>(nbig) * slot_bytes, sc, false, "the big dynamic slots", err)) return false;
+#else
                 if (!cu(cudaMalloc(reinterpret_cast<void**>(&dynb_big), static_cast<size_t>(nbig) * slot_bytes), "cudaMalloc (big dynamic slots)", err)) return false;
+#endif
                 gpu_alloc += static_cast<uint64_t>(nbig) * slot_bytes;
             }
-#endif
             dyn.assign(static_cast<size_t>(plan.dyn_slots), Dyn{});
             for (auto& d : dyn) if (!cu(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "event", err)) return false;
         }
@@ -959,11 +961,10 @@ struct ExpertStore::Impl {
 #else
         if (vram) cudaFree(vram);
 #endif
+        for (uint8_t* cp : dyn_chunks) if (cp) cudaFree(cp);
 #if defined(STRATA_USE_SYCL)
-        for (uint8_t* b : dyn_cs.base) cudaFree(b);
         for (uint8_t* b : dynbig_cs.base) cudaFree(b);
 #else
-        if (dynb) cudaFree(dynb);
         if (dynb_big) cudaFree(dynb_big);
 #endif
         if (d_tab) cudaFree(d_tab);
@@ -984,10 +985,49 @@ struct ExpertStore::Impl {
     }
 
     // ------------------------------------------------------------------ slots (mu held)
-    uint8_t* dyn_ptr(int s) const { return s < n_small ? dynb + static_cast<size_t>(s) * slot_small : dynb_big + static_cast<size_t>(s - n_small) * slot_bytes; }
+    uint8_t* dyn_ptr(int s) const { return s < n_small ? dyn_chunks[static_cast<size_t>(s / kDynChunk)] + static_cast<size_t>(s % kDynChunk) * slot_small : dynb_big + static_cast<size_t>(s - n_small) * slot_bytes; }
     bool is_big(uint64_t bytes) const { return n_small < static_cast<int>(dyn.size()) && bytes > slot_small; }
     uint8_t* ring_ptr(int s) const { return ringb + static_cast<size_t>(s) * slot_bytes; }
     uint8_t* ring_dptr(int s) const { return (ringb_dev ? ringb_dev : ringb) + static_cast<size_t>(s) * slot_bytes; }
+
+    // lazy latent KV (the engine grows its cache and the card has no room): give whole tail chunks of small dynamic slots back, at least NEED bytes if there are that many to give (always keeping 32 slots).
+    // Called between forwards (the engine's stream is idle); the prefetch worker allocates slots under mu, and never picks a released slot (state 4).
+    size_t release_bytes(size_t need) {
+        if (dyn_chunks.empty()) return 0;
+        std::unique_lock<std::mutex> lk(mu);
+        for (int tries = 0; tries < 5000; ++tries) {   // a slot being filled by the prefetch worker is ready within microseconds
+            bool filling = false;
+            for (const Dyn& d : dyn) if (d.state == 1) { filling = true; break; }
+            if (!filling) break;
+            cv.wait_for(lk, std::chrono::milliseconds(1));
+        }
+        cudaStreamSynchronize(pf);   // prefetch copies in flight
+        size_t freed = 0;
+        for (int ci = static_cast<int>(dyn_chunks.size()) - 1; ci >= 0 && freed < need; --ci) {
+            if (!dyn_chunks[static_cast<size_t>(ci)]) continue;
+            const int s0 = ci * kDynChunk, s1 = std::min(n_small, s0 + kDynChunk);
+            if (n_small - dyn_dead - (s1 - s0) < 32) break;
+            bool busy = false;
+            for (int sl = s0; sl < s1; ++sl) if (dyn[static_cast<size_t>(sl)].state == 1) busy = true;
+            if (busy) break;
+            for (int sl = s0; sl < s1; ++sl) {
+                Dyn& d = dyn[static_cast<size_t>(sl)];
+                if (d.state == 2 && d.gi >= 0) dyn_of[static_cast<size_t>(d.gi)] = -1;
+                cudaEvent_t keep = d.ev;
+                d = Dyn{};
+                d.ev = keep;
+                d.state = 4;
+            }
+            const size_t cb = static_cast<size_t>(s1 - s0) * slot_small;
+            cudaFree(dyn_chunks[static_cast<size_t>(ci)]);
+            dyn_chunks[static_cast<size_t>(ci)] = nullptr;
+            dyn_dead += s1 - s0;
+            gpu_alloc -= cb;
+            freed += cb;
+        }
+        if (freed) std::printf("tier store: lazy KV gave %d dynamic slots (%.0f MiB) back, %d of %d small slots left\n", static_cast<int>(freed / slot_small), freed / 1048576.0, n_small - dyn_dead, n_small);
+        return freed;
+    }
 
     // A dynamic slot to fill.  demand: may take slots of the current layer's earlier passes and slots a prefetch filled for later layers; prefetch: only slots whose last user finished.
     int alloc_dyn(bool demand, int pass, cudaEvent_t* old_ev = nullptr, uint64_t need = 0, int evict_below = 1 << 30) {
@@ -997,7 +1037,7 @@ struct ExpertStore::Impl {
         const int s_lo = big ? n_small : 0, s_hi = big ? static_cast<int>(dyn.size()) : n_small;
         for (int s = s_lo; s < s_hi; ++s) {
             const Dyn& d = dyn[static_cast<size_t>(s)];
-            if (d.state == 1) continue;
+            if (d.state == 1 || d.state == 4) continue;   // loading / released (lazy KV)
             double score;
             if (d.state == 0) score = -1;
             else {
@@ -1512,7 +1552,7 @@ struct ExpertStore::Impl {
             const Ring& r = ring[static_cast<size_t>(s)];
             if (r.state == 0 || (r.state == 2 && r.tag < step) || r.state == 3) ++ringfree0;
         }
-        const int cap_dyn_later = n_small, cap_big_later = static_cast<int>(dyn.size()) - n_small;
+        const int cap_dyn_later = n_small - dyn_dead, cap_big_later = static_cast<int>(dyn.size()) - n_small;
         int cap_ring_later = static_cast<int>(ring.size());
         size_t at = 0;
         int held_ring = 0;
@@ -2099,6 +2139,7 @@ ExpertStore::~ExpertStore() { delete p_; }
 const uint8_t* const* ExpertStore::prepare(int il, int n_tokens, const int* d_ridx, int top_k, void* stream) { return p_->prepare(il, n_tokens, d_ridx, top_k, stream); }
 int ExpertStore::passes() { return p_->passes(); }
 bool ExpertStore::serves_mtp() { return p_->serves_mtp(); }
+size_t ExpertStore::release_bytes(size_t need) { return p_->release_bytes(need); }
 bool ExpertStore::cpu_pending() { return p_->cpu_pending(); }
 void ExpertStore::cpu_begin(int, int, const float* d_ah, float* d_gu, float* d_actp, float* d_ye, void*) { p_->cpu_begin(d_ah, d_gu, d_actp, d_ye); }
 void ExpertStore::cpu_after_gu(void* stream) { p_->cpu_after_gu(static_cast<cudaStream_t>(stream)); }

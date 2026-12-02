@@ -87,7 +87,7 @@ int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
     return 0;
 }
 
@@ -141,7 +141,8 @@ struct RunOpts {
     bool profile = false;               // --profile: GPU time per section
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
-    bool no_dual = false;               // --no-dual
+    bool no_dual = false;               // --no-dual (the single stream: the default of AMD with a tier store)
+    bool dual_force = false;            // --dual: the shared expert on a second stream (the default everywhere except AMD with a tier store)
     bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (the default on gfx12; --no-mla-hipx: the absorbed kernel)
     bool no_hipx = false;
     int mla_hipx_slab = 2048;
@@ -194,7 +195,8 @@ struct RunOpts {
     // speculative decoding (MTP drafting)
     bool spec = false;                  // --spec mtp
     bool spec_mtp = false;              // --spec mtp: the MTP layer of the sidecar (--mtp FILE) drafts
-    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata
+    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata (loads the sidecar whatever the card)
+    bool mtp_auto = false;              // --mtp-auto FILE: the sidecar is loaded only where it measurably pays (tier A, unified memory, tier B over a host-to-device link of 32 GB/s or more); see mtp_auto_pays
     bool spec_block_set = false;
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
     bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
@@ -204,6 +206,16 @@ struct RunOpts {
     bool hidden_decode = false;         // --hidden-decode (with --dump-hidden-jobs): the continuation rows go through the one-token decode path
     std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
+    int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
+    int kv_init_opt = -1;               // --kv-init N: lazy latent KV, initial capacity in rows (0 = reserve the whole context up front; -1 = 16384 in tier B / C, the cache then grows with the conversation and the tier store gives pool slots back); STRATA_L32_LAZY_KV=0 also switches it off
+    int kv_plan_rows = 0;               // set by make_plan: the rows make_sizes counts for the latent cache (0 = o.ctx)
+    int kv_init_rows() const {
+        const char* e = std::getenv("STRATA_L32_LAZY_KV");
+        if (e && e[0] == '0') return 0;
+        const int n = kv_init_opt >= 0 ? kv_init_opt : 16384;
+        return n > 0 && n < ctx ? n : 0;
+    }
+    int logits_rows() const { return logits_rows_opt >= 0 ? logits_rows_opt : ((serve || !genjobs.empty()) ? 32 : 0); }
     int dist_n = 0, dist_len = 4;       // --dist-test N [--dist-len L]: N sampled continuations of the first prompt, histogram of the first L tokens
 };
 
@@ -241,7 +253,12 @@ int default_prefill_chunk(int device) {
     cudaGetLastError();
     int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
 #if defined(STRATA_USE_HIP)
-    chunk = std::min(chunk, 1024);   // AMD: 1024 (the gfx12 2048 default is its own commit, pending the decode A/B)
+    // gfx12 (R9700): 2048 (the wide expert tiles of the WMMA kernels fill from about 32 pairs per expert, i.e. from 2048 tokens: 4K prefill 918 -> 1,084 tok/s, 16K 918 -> 1,095, bit-identical; the
+    // planner takes the 1.8 GiB of activations from the expert pool: decode -4 % in a short measurement, --chunk 1024 gives it back).  Other AMD cards (gfx11 iGPUs) stay at 1024: not measured.
+    {
+        const bool g12 = std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+        chunk = std::min(chunk, g12 ? 2048 : 1024);
+    }
 #endif
     return chunk;
 }
@@ -346,9 +363,10 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         int n_mla = 0;
         for (int il = 0; il < f.cfg().n_layers; ++il) n_mla += f.cfg().is_mla(il) ? 1 : 0;
         if (o.spec_mtp || !o.mtp_file.empty()) ++n_mla;
-        sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.ctx, f.cfg().kv_lora, f.cfg().rope);
+        sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.kv_plan_rows > 0 ? o.kv_plan_rows : o.ctx, f.cfg().kv_lora, f.cfg().rope);
     }
     sz.chunk = o.chunk;
+    sz.logits_rows = o.logits_rows() > 0 ? std::min(o.logits_rows(), o.chunk) : o.chunk;
     sz.vocab = f.cfg().V;
     sz.hidden = f.cfg().D;
     return sz;
@@ -360,8 +378,13 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
     TierHardware hw;
     hw.vram_bytes = vram_free;
     hw.ram_bytes = ram_avail;
-    plan = plan_tier(hw, make_request(o), rt, make_sizes(f, o));
+    // lazy latent KV: the planner counts the initial capacity only; a plan that keeps everything on the card (tier A: CUDA graphs capture the cache) is made again with the whole context
+    RunOpts po = o;
+    po.kv_plan_rows = o.kv_init_rows();
+    plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po));
+    if (plan.ok && plan.mode == TierMode::A && po.kv_plan_rows > 0) { po.kv_plan_rows = 0; plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po)); }
     if (!plan.ok) { err = plan.error; return false; }
+    plan.kv_rows = po.kv_plan_rows;
     if (o.force_vram_ranks >= 0 || o.force_ram_ranks >= 0 || o.force_dyn >= 0 || o.force_ring >= 0) {   // tests and experiments: choose the split by hand
         const int vr = o.force_vram_ranks >= 0 ? std::min(o.force_vram_ranks, rt.n_exp) : plan.vram_ranks;
         const int rr = o.force_ram_ranks >= 0 ? std::min(o.force_ram_ranks, rt.n_exp - vr) : (plan.mode == TierMode::C ? plan.ram_ranks : rt.n_exp - vr);
@@ -371,6 +394,7 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
         plan.ram_prefix_bytes = rt.bytes_of_ranks(vr + rr) - plan.vram_prefix_bytes;
         plan.ssd_bytes = rt.total - plan.vram_prefix_bytes - plan.ram_prefix_bytes;
         plan.mode = vr >= rt.n_exp ? TierMode::A : plan.ssd_bytes == 0 ? TierMode::B : TierMode::C;
+        if (plan.mode == TierMode::A) plan.kv_rows = 0;
         plan.lookahead_k = plan.mode == TierMode::A ? 0 : 4;
         plan.prefetch = plan.mode != TierMode::A && o.prefetch;
         if (o.prefetch_width < 0) plan.prefetch_width = 4;
@@ -608,7 +632,44 @@ void print_spec_stats(const SpecStats& s, double t_gen, size_t ntok) {
     std::printf("\n");
 }
 
-int cmd_run(const RunOpts& o) {
+// one pinned 256 MiB host-to-device copy, three repeats (after a warm-up), the median in GB/s (1e9 bytes per second); 0 when it cannot be measured
+double measure_h2d_gbps(int device) {
+    if (const char* ov = std::getenv("STRATA_L32_H2D_GBPS")) return std::atof(ov);   // test hook: the link figure by hand (ling32_mtp_auto_regress)
+    constexpr size_t n = 256ull << 20;
+    if (cudaSetDevice(device) != cudaSuccess) return 0.0;
+    void* h = nullptr;
+    void* d = nullptr;
+    cudaStream_t st = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    double med = 0.0;
+    if (cudaMallocHost(&h, n) == cudaSuccess && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+        std::memset(h, 1, n);
+        cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
+        cudaStreamSynchronize(st);
+        double v[3] = {0, 0, 0};
+        for (int i = 0; i < 3; ++i) {
+            cudaEventRecord(e0, st);
+            cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f) v[i] = static_cast<double>(n) / (static_cast<double>(ms) * 1e6);
+        }
+        std::sort(v, v + 3);
+        med = v[1];
+    }
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    if (st) cudaStreamDestroy(st);
+    if (d) cudaFree(d);
+    if (h) cudaFreeHost(h);
+    (void)cudaGetLastError();
+    return med;
+}
+
+int cmd_run(const RunOpts& o_in) {
+    RunOpts o = o_in;   // --mtp-auto may drop the sidecar after the plan is known
+    double h2d_gbps = 0.0;   // the measured host-to-device link (tier B / C), 0 = not measured
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports, self-check, store logs) at stderr
         std::fflush(stdout);
 #ifdef _WIN32
@@ -705,6 +766,26 @@ int cmd_run(const RunOpts& o) {
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
             tiered = plan.mode != TierMode::A;
         }
+        if (o.mtp_auto && !o.mtp_file.empty()) {   // --mtp-auto: the sidecar only where it pays (tier A, unified memory, tier B over a fast link)
+            std::string why;
+            if (tiered) h2d_gbps = measure_h2d_gbps(o.device);
+            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why);
+            if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
+            std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
+            if (!pays) {
+                o.mtp_file.clear();
+                o.spec_mtp = false;
+                o.spec = false;   // the speculative loop is the drafter's: a plain run follows
+                if (tiered) {   // the plan counted the sidecar's bytes: plan again without it
+                    RunOpts po = o;
+                    std::string perr2;
+                    if (make_plan(f, po, plan_vram, plan_ram, plan, rt, perr2)) { std::printf("%s\n", plan.describe().c_str()); tiered = plan.mode != TierMode::A; }
+                }
+            }
+        } else if (tiered && o.tier != "vram") {
+            h2d_gbps = measure_h2d_gbps(o.device);
+            std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
+        }
     }
     GpuModel M;
     LoadOptions lo;
@@ -754,6 +835,8 @@ int cmd_run(const RunOpts& o) {
     eo.clamp_after_silu = o.clamp_after;
     eo.max_ctx = o.ctx;
     eo.max_tokens = o.chunk;
+    eo.logits_rows = o.logits_rows();
+    if (tiered && plan.kv_rows > 0) eo.kv_init_ctx = plan.kv_rows;   // lazy latent KV (the plan counted only this)
     eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
     if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
@@ -761,7 +844,14 @@ int cmd_run(const RunOpts& o) {
     eo.profile = o.profile;
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
+#if defined(STRATA_USE_HIP)
+    // AMD with a tier store: the shared expert on a second stream costs four cross-stream event operations per MoE layer (about 300 per token); on the R9700 that is 30 % of the plain decode
+    // step (4K prompt, pool default: 30.4 tok/s with it, 39.5 without), the overlap with the host-side prepare() wait does not pay it back.  The single-stream order is also the reference arithmetic
+    // of --exact.  --dual brings the second stream back; the Windows iGPU keeps it until measured there.
+    eo.dual_stream = o.dual_force || (!o.no_dual && !(tiered && !igpu_zero_copy));
+#else
     eo.dual_stream = !o.no_dual;
+#endif
     eo.fuse_router = o.fuse_router;
     eo.kda_par = o.kda_par;
     eo.fuse_experts = o.fuse_experts;
@@ -882,6 +972,7 @@ int cmd_run(const RunOpts& o) {
             sc.ram_ranks = plan.ram_ranks;
             sc.ssd_ranks = std::max(0, f.cfg().n_exp - plan.vram_ranks - plan.ram_ranks);
             sc.dyn_slots = plan.dyn_slots;
+            sc.h2d_gbps = h2d_gbps;
             sc.lookahead_k = plan.lookahead_k;
             sc.prefetch = plan.prefetch;
             sc.turbo_ssd = plan.turbo_ssd;
@@ -1524,6 +1615,8 @@ int main(int argc, char** argv) {
         else if (a == "--gen") o.gen = std::atoi(nx().c_str());
         else if (a == "--ctx") o.ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
+        else if (a == "--kv-init") o.kv_init_opt = std::atoi(nx().c_str());
         else if (a == "--device") o.device = std::atoi(nx().c_str());
         else if (a == "--topk") o.topk = std::atoi(nx().c_str());
         else if (a == "--act") o.act_q8 = nx() == "q8";
@@ -1543,6 +1636,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-s8-packed") o.s8_packed = false;
         else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.mla_expanded = false; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
+        else if (a == "--dual") o.dual_force = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
         else if (a == "--moe-q8") o.moe_q8 = true;
@@ -1604,6 +1698,7 @@ int main(int argc, char** argv) {
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }
         else if (a == "--mtp") o.mtp_file = nx();
+        else if (a == "--mtp-auto") { o.mtp_file = nx(); o.mtp_auto = true; }
         else if (a == "--spec-block") { o.spec_block = std::atoi(nx().c_str()); o.spec_block_set = true; }
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--dump-hidden-jobs") o.hidden_jobs = nx();
@@ -1621,7 +1716,12 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.chunk == 0) {
+        o.chunk = default_prefill_chunk(o.device);
+        // a card budget below 30 GiB (--vram-budget-gib) is a small card for the planner: the 2048 chunk would take its activations out of an already small pool (R9700 capped to 10 GiB, tier C: 4K prefill
+        // 121 -> 84 tok/s with chunk 2048), so the chunk follows the budget as it follows the memory of a real small card
+        if (o.vram_budget_gib > 0 && o.vram_budget_gib < 30.0 && o.chunk > 1024) o.chunk = 1024;
+    }
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (!o.mla_prefill_set && o.mla_prefill_kernel == 2 && !o.mla_expanded) {   // NVIDIA sm_80+ (the tensor-core MLA is the default there): the expanded-form MLA for prefill chunks of 1024+ tokens (3.4x fewer flop; not bit-identical to the absorbed form, inside the golden bands)
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild

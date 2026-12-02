@@ -309,9 +309,10 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
+    int moe_tb = 64;   // experts with at least this many rows: full tiles of this size on the big kernels (0: off)
     int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
-    mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
+    mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_tiles2, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
     mtl::Buffer xh, xl, mpart, trace, mtp_arena;
     std::map<const void*, std::vector<size_t>> lbeg;   // build(): per tape, the index of the first dispatch of every layer (the profile of single layers)
@@ -320,6 +321,9 @@ struct Engine {
     bool mla_mmah = true;  // decode / verify attention on simdgroup matrices (8 heads per product)
     int mla_kch = 256;     // keys per split of that kernel
     bool mla_ht4 = false;  // prefill attention with 4 heads per threadgroup (measured 2.5 times slower than one head: off)
+    bool mtp_grouped = true;   // the MTP layer's experts grouped on the matrix unit in the prefill chunks
+    bool mla_dmpp = false;  // decode attention above mla_thr on the matrix unit with all 32 heads per block (mla_attn_mpps): measured +2.6 %% at 16K (noisy), equal at 32K: off
+    int mla_kcm = 256;     // keys per split of that kernel (a multiple of 128)
     int mla_thr = 8192;    // contexts (position of the first row) from which the matrix-unit decode attention is used
     float route_tol = 2e-5f;   // batches: tokens with a router near tie below this get exact logits
     bool f32_mm = true;    // that GEMV on fp32 simdgroup matrices
@@ -366,6 +370,8 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
+        if (const char* tm = std::getenv("L32_MPP_TS")) s += fmt("#define MLA_MPP_TS %d\n", std::atoi(tm));   // experiments: fp16 products of the prefill attention (scores / values)
+        if (const char* tm = std::getenv("L32_MPP_TP")) s += fmt("#define MLA_MPP_TP %d\n", std::atoi(tm));
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
         return s;
     }
@@ -395,7 +401,7 @@ struct Engine {
             const size_t Pm = N * c.top_k, rowsm = Pm + size_t(c.n_exp) * 32;
             m_pos = cx.alloc(Pm * 4);
             if (moe_mm_min > 0) {
-                m_srt = cx.alloc(rowsm * 4); m_rowexp = cx.alloc(rowsm * 4); m_tiles = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_meta = cx.alloc(256);
+                m_srt = cx.alloc(rowsm * 4); m_rowexp = cx.alloc(rowsm * 4); m_tiles = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_tiles2 = cx.alloc((Pm / 16 + c.n_exp + 8) * 8); m_meta = cx.alloc(256);
                 m_xh = cx.alloc(rowsm * D * 2); m_xl = cx.alloc(rowsm * D * 2); m_gu = cx.alloc(rowsm * 2 * c.I_moe * 4);
                 m_ah = cx.alloc(rowsm * c.I_moe * 2); m_al = cx.alloc(rowsm * c.I_moe * 2); m_ye = cx.alloc(rowsm * D * 4);
             }
@@ -403,7 +409,7 @@ struct Engine {
         const size_t kscr_per = 3 * 8 * c.hd + 2 * 8 * 8 + 8 + c.hd;
         kscr = cx.alloc(((N + 7) / 8) * c.H * kscr_per * 4);
         layer_out = cx.alloc(size_t(c.n_layers) * D * 4);
-        if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + std::min(mla_kc, mla_kch) - 1) / std::min(mla_kc, mla_kch)) * (c.kv_lora + 2) * 4);
+        if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + std::min({mla_kc, mla_kch, mla_kcm}) - 1) / std::min({mla_kc, mla_kch, mla_kcm})) * (c.kv_lora + 2) * 4);
         // RoPE table [pos][rope/2] (cos, sin), angles in double like the CUDA kernel's
         rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
         {
@@ -440,13 +446,14 @@ struct Engine {
     void warm(bool with_mtp) {
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq", "mla_prep_cache", "mla_prep_q",
                                           "mla_qabs", "mla_attn_mma", "mla_attn_part2", "mla_attn_part4", "mla_attn_combine", "mla_out2", "alflb_route2", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_u32",
-                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
+                                          "x_to_half", "moe_plan", "moe_gather", "moe_act_rows", "gemv_f32_nt", "gemv_f32_mm", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "alflb_route2x", "mla_attn_mmah", "mla_attn_mma4", "kda_chunk_seq", "kda_chunk_seq_mma"};
         for (int code : {4, 5, 6, 8}) {
             for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
             names.push_back(fmt("mm_dense_%d_2", code));
             names.push_back(fmt("mm_dense_%d_2_128", code));
         }
         for (int tm : {16, 32}) { names.push_back(fmt("moe_mm_gu_%d_2", tm)); names.push_back(fmt("moe_mm_dn_%d_2", tm)); }
+        names.push_back("moe_mm_gu_big_2"); names.push_back("moe_mm_dn_big_2");
         if (with_mtp) for (const char* n : {"gemv_sk_2_1", "gemv_sk_3_1", "mtp_cat", "argmax_rows", "topc_stage1", "topc_pick", "kda_rollback_s", "kda_rollback_h"}) names.push_back(n);
         const double t0 = now_s();
         for (auto& n : names) P(n);
@@ -564,7 +571,12 @@ struct Engine {
             if (H % 4 == 0) t.add("mla_attn_part4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc), I(0), I(hi4)}, N, H / 4, S, 256);
             else t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc)}, N, H, S, 256);
             t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4), I(mla_kc)}, N * H, 1, 1, 256);
-            if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
+            if (use_mmah && mla_dmpp && mla_mpp && H == 32 && qhb.handle) {   // pos0 >= mla_thr: split-K on the matrix unit, one block per token and split with ALL 32 heads: every cache row is read once
+                const int S3 = (max_ctx + mla_kcm - 1) / mla_kcm;
+                t.add("mla_q_halves", {B(R(qabs)), B(R(q)), B(R(qhb)), B(R(qlb))}, N * H, 1, 1, 64);
+                t.add("mla_attn_mpps", {B(R(qhb)), B(R(qlb)), B(R(cachehb, 0)), B(R(cachehb, cache_rows() * W * 2)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S3), I(mla_kcm), I(mla_thr)}, N, S3, 1, 256);
+                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S3), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kcm)}, N * H, 1, 1, 256);
+            } else if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
                 const int S2 = (max_ctx + mla_kch - 1) / mla_kch;
                 t.add("mla_attn_mmah", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S2), I(mla_kch), I(mla_thr), I(INF)}, N, H / 8, S2, 128);
                 t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kch)}, N * H, 1, 1, 256);
@@ -620,10 +632,13 @@ struct Engine {
         const bool last = !has_next;
         if (allow_grouped && moe_mm_min > 0 && N >= moe_mm_min) {   // the pairs grouped by expert, tiles of moe_tm rows on the matrix unit
             const std::string sfx = fmt("%d_%d", moe_tm, mm_terms >= 2 ? 2 : 1);
-            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64), I(moe_g)}, 1, 1, 1, 512);
+            t.add("moe_plan", {B(R(ridx)), I(P), I(moe_tm), B(R(m_srt)), B(R(m_pos)), B(R(m_rowexp)), B(R(m_tiles)), B(R(m_meta)), I(2 * c.I_moe / 64), I(D / 64), I(moe_g), B(R(m_tiles2)), I(moe_tb)}, 1, 1, 1, 512);
             t.add_ind("moe_gather", {B(R(fa)), B(R(m_srt)), B(R(m_xh)), B(R(m_xl))}, R(m_meta, 9 * 4), 256);
+            const std::string sfxb = mm_terms >= 2 ? "2" : "1";
+            if (moe_tb > 0) t.add_ind("moe_mm_gu_big_" + sfxb, {B(R(sec4b)), B(R(descb)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles2)), I(base)}, R(m_meta, 14 * 4), 128);
             t.add_ind("moe_mm_gu_" + sfx, {B(R(sec4b)), B(R(descb)), B(R(m_xh)), B(R(m_xl)), B(R(m_gu)), B(R(m_tiles)), I(base)}, R(m_meta, 3 * 4), 128);
             t.add_ind("moe_act_rows", {B(R(sec4b)), B(R(descb)), B(R(m_rowexp)), B(R(m_srt)), B(R(m_gu)), B(R(m_ah)), B(R(m_al)), I(base), Fl(limR)}, R(m_meta, 9 * 4), (c.I_moe / 128) * 32);
+            if (moe_tb > 0) t.add_ind("moe_mm_dn_big_" + sfxb, {B(R(sec4b)), B(R(descb)), B(R(m_ah)), B(R(m_al)), B(R(m_ye)), B(R(m_tiles2)), I(base)}, R(m_meta, 17 * 4), 128);
             t.add_ind("moe_mm_dn_" + sfx, {B(R(sec4b)), B(R(descb)), B(R(m_ah)), B(R(m_al)), B(R(m_ye)), B(R(m_tiles)), I(base)}, R(m_meta, 6 * 4), 128);
             t.add("moe_combine_norm", {B(R(x)), B(R(m_ye)), B(R(rw)), B(R(dlt)), B(ar(next_ln)), B(R(h)), I(last ? 0 : 1), B(R(m_pos)), I(1)}, N, 1, 1, 256);
             return;
@@ -819,9 +834,11 @@ struct Opts {
     std::string cmp_a, cmp_b, mtp;
     bool warm = false;
     int spec_k = 0;   // 0: adaptive (1..3 per cycle)
+    bool mtp_k_model = false;
     bool spec_mtp = false;   // --spec mtp: draft with the MTP layer of the sidecar (--mtp FILE)
     int cmp_n = 0;
     int moe_g = 2;
+    int moe_tb = 64;
     int mm_min = 32, mm_terms = 2, moe_mm_min = 32, moe_tm = 16, mla_kc = 256, trace_pos = -1;
     bool mm_shared = true;
     int mm_tm128 = 1 << 30;
@@ -834,6 +851,9 @@ struct Opts {
     bool mla_mpp = true;
     int mla_kch = 256;
     int mla_thr = 8192;
+    bool mla_dmpp = false;
+    bool mtp_grouped = true;
+    int mla_kcm = 256;
     bool mla_ht4 = false;
     int logits_rows = 0;
     int bench_prompt = 0;
@@ -1066,6 +1086,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; o.warm = true; }
         else if (a == "--warm") o.warm = true;
         else if (a == "--mtp") o.mtp = nx();
+        else if (a == "--mtp-k-model") o.mtp_k_model = true;   // the old modelled-price K controller (kept for comparison)
         else if (a == "--spec-k") o.spec_k = std::atoi(nx().c_str());   // alias of --spec-block (K = drafts per cycle, 1..3)
         else if (a == "--spec-block") { const int b = std::atoi(nx().c_str()); o.spec_k = std::min(3, std::max(1, b - 1)); }   // CUDA: tokens per verify block (K + 1)
         else if (a == "--spec-adaptive") {}   // accepted, no-op: the draft count is adaptive by default (spec_k 0)
@@ -1082,6 +1103,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-mm-min") o.moe_mm_min = std::atoi(nx().c_str());
         else if (a == "--moe-tm") o.moe_tm = std::atoi(nx().c_str());
         else if (a == "--moe-g") o.moe_g = std::atoi(nx().c_str());
+        else if (a == "--moe-tb") o.moe_tb = std::atoi(nx().c_str());
         else if (a == "--mla-kc") o.mla_kc = std::atoi(nx().c_str());
         else if (a == "--no-mm-shared") o.mm_shared = false;
         else if (a == "--no-mla-mma") o.mla_mma = false;
@@ -1093,6 +1115,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-mla-mpp") o.mla_mpp = false;
         else if (a == "--mla-kch") o.mla_kch = std::atoi(nx().c_str());
         else if (a == "--mla-thr") o.mla_thr = std::atoi(nx().c_str());
+        else if (a == "--dmpp") o.mla_dmpp = true;
+        else if (a == "--no-mtp-grouped") o.mtp_grouped = false;
+        else if (a == "--mla-kcm") o.mla_kcm = std::max(128, std::atoi(nx().c_str()) / 128 * 128);
         else if (a == "--mla-ht4") o.mla_ht4 = true;
         else if (a == "--logits-rows") o.logits_rows = std::atoi(nx().c_str());
         else if (a == "--mm-tm128") o.mm_tm128 = std::atoi(nx().c_str());
@@ -1228,7 +1253,7 @@ int main(int argc, char** argv) {
         cx.ggml_common_path.clear();
         E0.lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_attn.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, Engine::prelude_for(f.cfg()));
         std::vector<std::string> names = {"gemv_f32", "rmsnorm", "embed_s8k", "fwht128_rows", "swiglu_k", "kda_step_fused", "kda_prep", "kda_hist", "kda_chunk_pre", "kda_chunk_seq",
-                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
+                                          "mla_prep_cache", "mla_prep_q", "mla_qabs", "mla_attn_part2", "mla_out2", "alflb_route2", "mla_q_halves", "mla_attn_mpp", "mla_attn_mpps", "mla_attn_combine", "mla_out", "alflb_route", "moe_gu", "moe_act", "moe_dn", "moe_combine_norm", "add_rmsnorm", "copy_row_k"};
         for (int code : {4, 5, 6, 8}) for (int nt : {1, 4, 16}) names.push_back(fmt("gemv_sk_%d_%d", code, nt));
         for (auto& n : names) {
             const mtl::Pipeline& p = E0.P(n);
@@ -1246,12 +1271,13 @@ int main(int argc, char** argv) {
     std::atexit(loading_failed_note);
     if (!load_model(cx, f, m, o.prefault, err)) { g_loading = false; std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     Engine E(cx, m);
-    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
+    E.mm_min = o.mm_min; E.mm_terms = o.mm_terms; E.moe_mm_min = o.moe_mm_min; E.moe_tm = o.moe_tm; E.moe_g = std::min(4, std::max(1, o.moe_g)); E.moe_tb = o.moe_tb; E.mla_kc = o.mla_kc; E.trace_pos = o.trace_pos; E.mm_shared = o.mm_shared; E.mm_tm128 = o.mm_tm128; E.mla_mma = o.mla_mma; E.fast_f32 = o.fast_f32; E.f32_mm = o.f32_mm; E.route_tol = o.route_tol; E.kda_mma = o.kda_mma; E.mla_mmah = o.mla_mmah; E.mla_mpp = o.mla_mpp; E.mla_kch = o.mla_kch; E.mla_thr = o.mla_thr; E.mla_dmpp = o.mla_dmpp; E.mtp_grouped = o.mtp_grouped; E.mla_kcm = o.mla_kcm; E.mla_ht4 = o.mla_ht4; E.logits_rows = o.logits_rows;
     if (o.logits_rows == 0 && o.jobs.empty() && o.dump.empty()) E.logits_rows = 16;   // serving and speed runs read the last row(s) only
     if (!E.init(o.kernels, o.ctx, o.chunk, err)) { g_loading = false; std::fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "ling32-metal: engine ready, rss %.1f GiB\n", rss_gib());
     if (o.spec_mtp) {
         if (!mtp_init(E, o.mtp, o.spec_k, err)) { g_loading = false; std::fprintf(stderr, "mtp: %s\n", err.c_str()); return 1; }
+        if (o.mtp_k_model) E.mtp->mtp_kmode = 3;
         std::fprintf(stderr, "ling32-metal: rss %.1f GiB with the MTP sidecar\n", rss_gib());
     }
     if (o.warm) {
