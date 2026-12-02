@@ -141,7 +141,8 @@ struct RunOpts {
     bool profile = false;               // --profile: GPU time per section
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
-    bool no_dual = false;               // --no-dual
+    bool no_dual = false;               // --no-dual (the single stream: the default of AMD with a tier store)
+    bool dual_force = false;            // --dual: the shared expert on a second stream (the default everywhere except AMD with a tier store)
     bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (the default on gfx12; --no-mla-hipx: the absorbed kernel)
     bool no_hipx = false;
     int mla_hipx_slab = 2048;
@@ -761,7 +762,14 @@ int cmd_run(const RunOpts& o) {
     eo.profile = o.profile;
     eo.tc_min_n = o.tc_min_n;
     eo.cuda_graph = o.graph;
+#if defined(STRATA_USE_HIP)
+    // AMD with a tier store: the shared expert on a second stream costs four cross-stream event operations per MoE layer (about 300 per token); on the R9700 that is 30 % of the plain decode
+    // step (4K prompt, pool default: 30.4 tok/s with it, 39.5 without), the overlap with the host-side prepare() wait does not pay it back.  The single-stream order is also the reference arithmetic
+    // of --exact.  --dual brings the second stream back; the Windows iGPU keeps it until measured there.
+    eo.dual_stream = o.dual_force || (!o.no_dual && !(tiered && !igpu_zero_copy));
+#else
     eo.dual_stream = !o.no_dual;
+#endif
     eo.fuse_router = o.fuse_router;
     eo.kda_par = o.kda_par;
     eo.fuse_experts = o.fuse_experts;
@@ -1543,6 +1551,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-s8-packed") o.s8_packed = false;
         else if (a == "--exact") { o.graph = false; o.tc_min_n = 0; o.tc_moe_min_n = 0; o.mla_kernel = 0; o.mla_prefill_kernel = 0; o.mla_expanded = false; o.no_dual = true; o.tc_mode = 0; o.fuse_router = false; o.kda_par = false; o.s8_packed = false; o.fuse_experts = false; o.pdl = false; }   // the reference configuration of P1: float GEMV, per-pair experts, original MLA kernel
         else if (a == "--no-dual") o.no_dual = true;
+        else if (a == "--dual") o.dual_force = true;
         else if (a == "--invariance") o.invariance = std::atoi(nx().c_str());
         else if (a == "--tc-mode") o.tc_mode = std::atoi(nx().c_str());
         else if (a == "--moe-q8") o.moe_q8 = true;
