@@ -28,6 +28,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#if defined(STRATA_USE_SYCL)
+#include <unordered_map>
+#endif
 
 namespace strata::ling32 {
 
@@ -77,6 +80,89 @@ struct ChunkPtr {
             std::memcpy(cs->base[i] + (rel - cs->start[i]), src, static_cast<size_t>(k));
             rel += k; src += k; n -= k;
         }
+    }
+};
+
+// O_DIRECT reads into Level Zero host memory (sycl::malloc_host / aligned_alloc_host) fail with EFAULT (measured on the A750: the driver maps these blocks in a way get_user_pages cannot pin; ordinary
+// posix_memalign memory reads fine).  A read whose destination is USM memory therefore lands in an ordinary 4 KiB-aligned bounce buffer first and is copied into the destination by the thread that collects the
+// completion; any other destination is read directly.  The API is DirectFile's (the store only uses open / close / submit / wait / wake).
+struct SyDirectFile {
+    platform::DirectFile in;
+    struct Pend { uint64_t tag = 0; void* dst = nullptr; uint8_t* buf = nullptr; size_t cap = 0; };
+    std::mutex mu;
+    std::unordered_map<uint64_t, Pend> pend;
+    std::vector<std::pair<uint8_t*, size_t>> freel;   // pooled bounce buffers (<= 16 MiB each)
+    uint64_t next_id = 1;
+    bool bounce_all = false;                           // STRATA_SY_DIO_DIRECT=1: try the direct read into USM memory (Windows NO_BUFFERING may accept it)
+
+    SyDirectFile() { const char* e = std::getenv("STRATA_SY_DIO_DIRECT"); bounce_all = !(e && e[0] == '1'); }
+    ~SyDirectFile() { close(); }
+    bool open(const std::string& path, std::string& err) { return in.open(path, err); }
+    void close() {
+        in.close();
+        std::lock_guard<std::mutex> g(mu);
+        for (auto& f : freel) platform::DirectFile::free_aligned(f.first);
+        freel.clear();
+    }
+    void wake() { in.wake(); }
+    uint8_t* acquire(size_t len, size_t& cap) {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            size_t best = freel.size();
+            for (size_t i = 0; i < freel.size(); ++i)
+                if (freel[i].second >= len && freel[i].second <= 2 * len && (best == freel.size() || freel[i].second < freel[best].second)) best = i;
+            if (best < freel.size()) { uint8_t* p = freel[best].first; cap = freel[best].second; freel.erase(freel.begin() + static_cast<long>(best)); return p; }
+        }
+        cap = (len + 4095) / 4096 * 4096;
+        return static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(cap));
+    }
+    void release(uint8_t* p, size_t cap) {
+        std::lock_guard<std::mutex> g(mu);
+        if (cap <= (16u << 20) && freel.size() < 64) freel.emplace_back(p, cap);
+        else platform::DirectFile::free_aligned(p);
+    }
+    bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+        const bool bounce = bounce_all && strata::sy::is_usm(buffer);
+        Pend p;
+        p.tag = tag;
+        p.dst = buffer;
+        if (bounce) {
+            p.buf = acquire(length, p.cap);
+            if (!p.buf) { err = "tier store: no memory for an O_DIRECT bounce buffer"; return false; }
+        }
+        uint64_t id;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            id = next_id++;
+            pend.emplace(id, p);
+        }
+        if (!in.submit(offset, bounce ? static_cast<void*>(p.buf) : buffer, length, id, err)) {
+            std::lock_guard<std::mutex> g(mu);
+            pend.erase(id);
+            if (bounce) { platform::DirectFile::free_aligned(p.buf); }
+            return false;
+        }
+        return true;
+    }
+    int wait(platform::Completion* out, int max, int timeout_ms) {
+        const int n = in.wait(out, max, timeout_ms);
+        for (int i = 0; i < n; ++i) {
+            if (out[i].tag == platform::DirectFile::WAKE_TAG) continue;
+            Pend p;
+            {
+                std::lock_guard<std::mutex> g(mu);
+                auto it = pend.find(out[i].tag);
+                if (it == pend.end()) continue;
+                p = it->second;
+                pend.erase(it);
+            }
+            if (p.buf) {
+                if (out[i].ok && out[i].bytes) std::memcpy(p.dst, p.buf, out[i].bytes);
+                release(p.buf, p.cap);
+            }
+            out[i].tag = p.tag;
+        }
+        return n;
     }
 };
 #endif
@@ -132,7 +218,11 @@ struct ExpertStore::Impl {
     int* h_ridx = nullptr;           // pinned
     cudaStream_t pf = nullptr;
     uint64_t gpu_alloc = 0, pinned_alloc = 0;
+#if defined(STRATA_USE_SYCL)
+    SyDirectFile df;
+#else
     platform::DirectFile df;
+#endif
 
     // state (mu)
     std::mutex mu;
