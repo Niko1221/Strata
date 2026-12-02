@@ -1064,7 +1064,7 @@ static std::string kernels_dir(const std::string& req) { return req; }
 #endif
 
 // --mm-runs FILE [--vision V]: a batch of picture / text prompts in ONE process (the model is loaded once), the format of the CUDA program's --mm-runs (phaseA-tests/ling32/vision/e2e_batch.tmpl):
-//   one line per run:  tag;ids_file;backend;image[,image...];gen      backend: cpu | gpu (both the CPU encoder here) | none (text only); ids_file: comma separated token ids (one <|image_pad|> per
+//   one line per run:  tag;ids_file;backend;image[,image...];gen      backend: cpu | gpu (gpu: the Metal encoder when there is one; cpu: the CPU encoder) | none (text only); ids_file: comma separated token ids (one <|image_pad|> per
 //   picture, or the full runs); greedy decoding, stops on the end tokens.  Prints  RUN ... / GEN tag: ids / MARGIN tag: top-1 minus top-2 logit of every step / LOGITS tag: hash of the
 //   last prompt row's logits (bit patterns: equal hashes = bit-identical logits, the text-only check with and without --vision)
 static int run_mm_batch(Engine& E, const Opts& o, l32m_vis::VisionRun* vr, std::string& err) {
@@ -1103,9 +1103,10 @@ static int run_mm_batch(Engine& E, const Opts& o, l32m_vis::VisionRun* vr, std::
             }
         } else {
             if (!vr) { err = "pictures need --vision FILE"; return 1; }
+            vr->force_cpu(f[2] == "cpu");
             if (!l32m_vis::build_mm_prompt(*vr, vo, ids, D, mp, err, false)) return 1;
             t_vis = now_s() - t0;
-            std::printf("RUN %s: %zu pictures, encoder cpu, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), mp.ids.size(), t_vis);
+            std::printf("RUN %s: %zu pictures, encoder %s, %zu prompt tokens, pictures ready in %.2f s\n", tag.c_str(), vo.images.size(), (f[2] == "cpu" ? "cpu" : vr->backend()).c_str(), mp.ids.size(), t_vis);
             if (!l32m_vis::prefill_mm(E, o.chunk, mp, err)) return 1;
         }
         const double t_pre = now_s() - t0;
@@ -1184,7 +1185,8 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
 static int cmd_vision_encode(int argc, char** argv) {
     VisionRunOpts vo;
     vo.file = argv[2];
-    std::string out;
+    std::string out, kernels_arg;
+    bool compare = false, prof = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -1192,13 +1194,55 @@ static int cmd_vision_encode(int argc, char** argv) {
         else if (a == "--vision-threads") vo.threads = std::atoi(nx().c_str());
         else if (a == "--vision-max-pixels") vo.max_pixels = std::atoll(nx().c_str());
         else if (a == "--out") out = nx();
+        else if (a == "--compare") compare = true;
+        else if (a == "--prof") prof = true;
+        else if (a == "--kernels") kernels_arg = nx();
         else vo.images.push_back(a);
     }
     std::string err;
-    l32m_vis::VisionRun vr(vo);
+    std::unique_ptr<mtl::Context> cxp;
+    std::string kdir;
+    if (vo.backend != "cpu") { cxp.reset(new mtl::Context); kdir = kernels_dir(kernels_arg); }
+    l32m_vis::VisionRun vr(vo, cxp.get(), kdir);
     const double t_load = now_s();
     if (!vr.init(err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("encoder: cpu (weights read in %.2f s)\n", now_s() - t_load);
+    std::printf("encoder: %s (config read in %.2f s)\n", vr.backend().c_str(), now_s() - t_load);
+    if (prof && vr.gpu()) vr.gpu()->set_prof(true);   // GPU time per kernel of every picture (stderr)
+    if (compare) {   // the Metal encoder against the CPU one on the same pictures: relative L2 error of the residual stream after the patch embedding, blocks 0 / 13 / 26, the merger norm and the output
+        if (!vr.gpu()) { std::fprintf(stderr, "strata-ling32: --compare needs the Metal encoder\n"); return 1; }
+        VisionWeights W;
+        if (!W.load(vo.file, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+        VisionCfg c = W.c;
+        if (vo.max_pixels > 0) c.max_pixels = std::min<int64_t>(c.max_pixels, vo.max_pixels);
+        for (const std::string& img : vo.images) {
+            PreparedImage im;
+            if (!vision_prepare_file(c, img, im, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
+            VisionCheckpoints cc, cg;
+            std::vector<float> ec, eg;
+            double t0 = now_s();
+            if (!vision_encode_cpu(W, im, ec, err, vo.threads, &cc)) { std::fprintf(stderr, "strata-ling32: cpu: %s\n", err.c_str()); return 1; }
+            const double t_cpu = now_s() - t0;
+            for (int rep = 0; rep < 2; ++rep) {   // the first call loads the weights and compiles the kernels
+                t0 = now_s();
+                if (!vr.gpu()->encode(im, eg, err, &cg)) { std::fprintf(stderr, "strata-ling32: gpu: %s\n", err.c_str()); return 1; }
+                std::printf("%s: %d patches, gpu call %d: %.0f ms wall (gpu %.0f ms, host prep %.0f ms); cpu %.0f ms\n", img.c_str(), im.gh * im.gw, rep + 1, (now_s() - t0) * 1000.0, vr.gpu()->last_gpu_ms(), vr.gpu()->last_host_ms(), t_cpu * 1000.0);
+            }
+            auto rel = [](const char* nm, const std::vector<float>& a, const std::vector<float>& b) {
+                double d = 0, n = 0, mx = 0;
+                const size_t m = std::min(a.size(), b.size());
+                for (size_t i = 0; i < m; ++i) { const double e = double(a[i]) - double(b[i]); d += e * e; n += double(b[i]) * double(b[i]); mx = std::max(mx, std::fabs(e)); }
+                std::printf("  %-8s rel L2 %.3e  max abs %.3e  (%zu values%s)\n", nm, std::sqrt(d / std::max(n, 1e-30)), mx, m, a.size() != b.size() ? ", SIZES DIFFER" : "");
+            };
+            rel("embed", cg.embed, cc.embed);
+            rel("blk0", cg.blk0, cc.blk0);
+            rel("blk13", cg.blk13, cc.blk13);
+            rel("blk26", cg.blk26, cc.blk26);
+            rel("merged", cg.merged, cc.merged);
+            rel("out", eg, ec);
+            if (!out.empty()) { std::ofstream(out + ".gpu.f32", std::ios::binary).write(reinterpret_cast<const char*>(eg.data()), std::streamsize(eg.size() * 4)); std::ofstream(out + ".cpu.f32", std::ios::binary).write(reinterpret_cast<const char*>(ec.data()), std::streamsize(ec.size() * 4)); }
+        }
+        return 0;
+    }
     std::ofstream of;
     if (!out.empty()) of.open(out, std::ios::binary);
     VisionCfg c = vr.cfg();
@@ -1434,10 +1478,10 @@ int main(int argc, char** argv) {
     }
     std::unique_ptr<l32m_vis::VisionRun> vrun;   // pictures: the CPU encoder, its weights (829 MiB) read before the model so that a bad file fails fast
     if (!o.vis.file.empty() || !o.vis.images.empty()) {
-        vrun.reset(new l32m_vis::VisionRun(o.vis));
+        vrun.reset(new l32m_vis::VisionRun(o.vis, &cx, o.kernels));
         const double tv = now_s();
         if (!vrun->init(err)) { std::fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
-        std::fprintf(stderr, "ling32-metal: picture encoder: cpu, weights read in %.2f s\n", now_s() - tv);
+        std::fprintf(stderr, "ling32-metal: picture encoder: %s, config read in %.2f s\n", vrun->backend().c_str(), now_s() - tv);
     }
     Model m;
     g_ws_gib = cx.recommended_working_set() / 1073741824.0;
@@ -1466,6 +1510,12 @@ int main(int argc, char** argv) {
         E.forward(&tok0, 1, 1, err);
         E.reset();
         std::fprintf(stderr, "ling32-metal: first command buffer (wiring) %.1f s\n", now_s() - tw);
+    }
+    if (o.serve && vrun && vrun->gpu()) {   // the Metal picture encoder: weights on the GPU and kernels compiled before the first request
+        std::string verr;
+        const double tv = now_s();
+        if (vrun->gpu()->preload(verr)) std::fprintf(stderr, "ling32-metal: picture encoder ready in %.2f s, rss %.1f GiB\n", now_s() - tv, rss_gib());
+        else std::fprintf(stderr, "ling32-metal: picture encoder (Metal): %s; pictures use the CPU encoder\n", verr.c_str());
     }
     g_loading = false;       // the model and the engine buffers are made
     if (o.serve) {   // the protocol goes to a dup of stdout; everything else printed to stdout is moved to stderr
