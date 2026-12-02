@@ -32,9 +32,13 @@ static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the sta
 // shared memory of a tile: two weight stages of the LARGEST code the model's routed experts use (g_moe_max_code, 8 until the model says otherwise: Stage<4..8>), the fp16 weight tile and two activation terms (hi, lo; the 3-term mode a third);
 // the epilogue tile [TN][kCl] floats reuses the beginning of it.  With codes up to 6 a TN = 16 / 32 tile needs ~40 / 44 KiB, so two blocks share an SM.
 static std::atomic<int> g_moe_max_code{8};
+#ifndef L32_MOE_ONE
+#define L32_MOE_ONE 1   // 0: two (double-buffered) weight stages as before
+#endif
+constexpr bool moe_one_stage() { return L32_MOE_ONE != 0; }
 static size_t moe_stage_bytes(int code) { return code <= 4 ? Stage<4>::kBytes : code == 5 ? Stage<5>::kBytes : code == 6 ? Stage<6>::kBytes : Stage<8>::kBytes; }
 template <int TN>
-static size_t moe_smem_bytes(int code, int mode) { return 2 * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
+static size_t moe_smem_bytes(int code, int mode) { return (moe_one_stage() ? 1 : 2) * moe_stage_bytes(code) + (kTm + ((mode & 1) ? 3 : 2) * TN) * kLd * 2 + TN * 4; }
 static int tn_for(int P, int n_exp) {
 #if defined(STRATA_USE_HIP)
     (void)P; (void)n_exp;
@@ -84,7 +88,8 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(const int* __restrict__
 template <int CODE, bool DN, int MODE, int TN>
 __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K, const float* __restrict__ x, float* __restrict__ out, const int* pairs, int nt, int top_k, int row0, uint8_t* smem) {
     constexpr int SB = Stage<CODE>::kBytes;
-    constexpr int NST = Stage<CODE>::kStages;
+    constexpr bool kOne = moe_one_stage();   // one weight stage: three blocks of a TN = 32 tile fit the 100 KB of an SM (two stages: two), the other blocks hide the wait for the next superblock
+    constexpr int NST = kOne ? 1 : Stage<CODE>::kStages;
     uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
     __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTm * kLd;
@@ -129,11 +134,15 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     cp_async_commit();
     fetch_x(0, xc);
     for (int sb = 0; sb < nsb; ++sb) {
-        if (sb + 1 < nsb) {
+        if (!kOne && sb + 1 < nsb) {
             stage_issue<CODE>(stg[(sb + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
+            if (kOne && sb > 0) {   // the single stage is free again: the last group of the previous superblock ended with a __syncthreads after its last read of it
+                stage_issue<CODE>(stg[0], wbase, row0, rows, nsb, sb, tid);
+                cp_async_commit();
+            }
             cp_async_wait<0>();
         }
         __syncthreads();

@@ -203,13 +203,18 @@ __global__ void embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int
 // out[t][r] (+)= sum_k W[r][k] * x[t][k] with the S_K weights decoded to fp16 tiles and the float activations rounded to fp16 (fp32 accumulate).
 // Block: 64 weight rows x 64 tokens, K in groups of 64 (one S_K scale per row and group), 4 warps, each 16 rows x 64 tokens with wmma 16x16x16.
 constexpr int kTcM = 64, kTcN = 64, kTcLd = 72;
+// the double-buffered block of S6 / S8 needs 54 / 62 KB of shared memory: only one block of 4 warps per SM on a device with 100 KB per SM (sm_120 / sm_121); with ONE stage it needs 41 / 45 KB and two blocks
+// share an SM (the other block hides the wait for the next superblock).  Numerics are unchanged: the same decode and MMA sequence. 
+template <int CODE>
+constexpr bool tc_one_stage() { return CODE >= 6; }
 
 #if !defined(STRATA_USE_HIP)   // the CUDA kernel (PTX mma); AMD uses ling32_wmma2.inc
 template <int CODE, int MODE>
 __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride, int accumulate) {
     extern __shared__ __align__(128) uint8_t smem[];
     constexpr int SB = Stage<CODE>::kBytes;
-    constexpr int NST = Stage<CODE>::kStages;
+    constexpr bool kOneStage = tc_one_stage<CODE>();   // S6 / S8: one weight stage, so that two blocks fit the 100 KB of a GB10 / consumer-Blackwell SM (the double-buffered S8 block needs 62 KB: 4 warps per SM)
+    constexpr int NST = kOneStage ? 1 : Stage<CODE>::kStages;
     uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
     __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
     __half* Xh = Ws + kTcM * kTcLd;
@@ -242,11 +247,15 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
     cp_async_commit();
     fetch_x(0, xc);
     for (int sb = 0; sb < nsb; ++sb) {
-        if (sb + 1 < nsb) {
+        if (!kOneStage && sb + 1 < nsb) {
             stage_issue<CODE>(stg[(sb + 1) & 1], W, row0, rows, nsb, sb + 1, tid);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
+            if (kOneStage && sb > 0) {   // the single stage is free again: the last group of the previous superblock ended with a __syncthreads after its last read of it
+                stage_issue<CODE>(stg[0], W, row0, rows, nsb, sb, tid);
+                cp_async_commit();
+            }
             cp_async_wait<0>();
         }
         __syncthreads();
@@ -514,8 +523,8 @@ static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, in
     launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
     return;
 #else
-    constexpr size_t smem = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4;   // two stages, the weight tile, the hi / lo (/ mid) activation tiles   // static_assert below: the epilogue tile fits the staging area
-    static_assert(2 * Stage<CODE>::kBytes >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area");
+    constexpr size_t smem = (tc_one_stage<CODE>() ? 1 : 2) * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
+    static_assert((tc_one_stage<CODE>() ? 1 : 2) * Stage<CODE>::kBytes + kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area (and the weight tile behind it, free by then)");
     static std::atomic<unsigned> attr_done{0};   // one bit per device: the attribute is per device
     int dev = 0;
     cudaGetDevice(&dev);
