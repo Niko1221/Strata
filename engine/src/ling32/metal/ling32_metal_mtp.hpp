@@ -139,7 +139,7 @@ static void mtp_pass(Engine& E, Engine::Tape& t, int N, Ref X, int trunk, Ref to
     t.add("mtp_cat", {Engine::B(E.R(R.mE)), Engine::B(X), Engine::B(E.ar(E.m.final_norm)), Engine::B(E.ar(M.enorm)), Engine::B(E.ar(M.hnorm)), Engine::B(E.R(R.mcat)), Engine::I(trunk)}, N, 1, 1, 256);
     E.gemv(t, M.eh, E.R(R.mcat), N, E.R(E.x), D, false);
     const bool sg = E.allow_grouped;
-    E.allow_grouped = false;
+    E.allow_grouped = E.mtp_grouped ? sg : false;   // the sidecar's S2 / S3 experts on the matrix unit too (grouped by expert) for the prefill chunks
     E.posr = posref;
     t.add("add_rmsnorm", {Engine::B(E.R(E.x)), Engine::B(E.R(E.dlt)), Engine::B(E.ar(M.L.in_ln)), Engine::B(E.R(E.h)), Engine::I(0)}, N, 1, 1, 256);
     E.mla_block(t, M.L.mla, R.mcache, R.mcacheh, N);
@@ -291,6 +291,9 @@ static bool spec_start(Engine& E, const std::vector<int>& prompt, int chunk, int
             build_prefill_chunk(E, it->second, len, last ? 1 : 0, cnt);
         }
         E.cx.run_graph(it->second);
+        if (at == resume_from && cnt > 0) {   // experiment (env L32_MTP_DUMP=FILE): the MTP layer's output rows of the first chunk, to compare two builds / paths
+            if (const char* dp = std::getenv("L32_MTP_DUMP")) { if (FILE* df = std::fopen(dp, "wb")) { std::fwrite(R.mout.as<float>(), 4, size_t(cnt) * D, df); std::fclose(df); } }
+        }
         E.pos_ += len;
         if (last) {
             if (smp && smp->temperature > 0) { SparseDist d0; make_dist(E.logits_row(0), E.c.V, *smp, d0); first = sample_dist(d0, smp->rng, -1); }
