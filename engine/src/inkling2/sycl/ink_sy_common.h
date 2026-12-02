@@ -719,6 +719,94 @@ inline void transcode_mx8_expert_to_sf4(const uint8_t* raw_mx8, uint32_t orig_dn
     std::memcpy(out_sf4, hdr, 16u);
 }
 
+// Host-side fast GGUF Q8_0 (type 8) -> SF4 Coda expert transcoder for --turbo mode (UD-Q4_K_XL L20..L23: -1.90 GiB VRAM, 2.0x MoE BW!):
+inline float encode_q8_0_mat_to_sf4(
+    const uint8_t* q8_base, int rows, int cols, bool split_gu_to_ilv,
+    float scale_even, float scale_odd, uint8_t* sf4_pb, uint8_t* sf4_sb) {
+    const int n_blk32 = cols >> 5;
+    const int n_blk16 = cols >> 4;
+    const size_t rb = (size_t)n_blk32 * 34u;
+    const int half_rows = rows >> 1;
+    float gmax = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        const int src_r = split_gu_to_ilv ? (((r & 1) ? half_rows : 0) + (r >> 1)) : r;
+        const float ext_sc = (r & 1) ? scale_odd : scale_even;
+        const uint8_t* wr = q8_base + (size_t)src_r * rb;
+        for (int b32 = 0; b32 < n_blk32; ++b32) {
+            const uint8_t* blk = wr + (size_t)b32 * 34u;
+            const float d = std::fabs(h2f_bits(ld16(blk)) * ext_sc);
+            if (d == 0.0f) continue;
+            int m_q = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int aq = std::abs((int)(int8_t)blk[2 + j]);
+                if (aq > m_q) m_q = aq;
+            }
+            const float bmax = d * (float)m_q;
+            if (bmax > gmax) gmax = bmax;
+        }
+    }
+    const float outer = (gmax > 0.0f) ? (gmax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_6outer = (gmax > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+
+    for (int r = 0; r < rows; ++r) {
+        const int src_r = split_gu_to_ilv ? (((r & 1) ? half_rows : 0) + (r >> 1)) : r;
+        const float ext_sc = (r & 1) ? scale_odd : scale_even;
+        const uint8_t* wr = q8_base + (size_t)src_r * rb;
+        uint8_t* p_dst = sf4_pb + (size_t)r * (cols >> 1);
+        uint8_t* s_dst = sf4_sb + (size_t)r * n_blk16;
+        for (int b16 = 0; b16 < n_blk16; ++b16) {
+            const uint8_t* blk = wr + (size_t)(b16 >> 1) * 34u;
+            const float d = h2f_bits(ld16(blk)) * ext_sc;
+            const int8_t* qp = reinterpret_cast<const int8_t*>(blk + 2 + (b16 & 1) * 16);
+            float wf[16];
+            float bmax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float v = (float)qp[j] * d;
+                wf[j] = v;
+                const float av = std::fabs(v);
+                if (av > bmax) bmax = av;
+            }
+            const uint8_t sc_u8 = (bmax > 0.0f) ? f32_to_e4m3(bmax * inv_6outer) : 0u;
+            s_dst[b16] = sc_u8;
+            const float sc_eff = e4m3_to_f32(sc_u8) * outer;
+            const float inv_sc = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+            uint8_t* pb = p_dst + b16 * 8;
+            for (int j2 = 0; j2 < 8; ++j2) {
+                const float v0 = wf[2 * j2 + 0] * inv_sc;
+                const float v1 = wf[2 * j2 + 1] * inv_sc;
+                const float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                const uint32_t m0 = (a0 < 0.25f) ? 0u : (a0 < 0.75f) ? 1u : (a0 < 1.25f) ? 2u : (a0 < 1.75f) ? 3u
+                                  : (a0 < 2.50f) ? 4u : (a0 < 3.50f) ? 5u : (a0 < 5.00f) ? 6u : 7u;
+                const uint32_t m1 = (a1 < 0.25f) ? 0u : (a1 < 0.75f) ? 1u : (a1 < 1.25f) ? 2u : (a1 < 1.75f) ? 3u
+                                  : (a1 < 2.50f) ? 4u : (a1 < 3.50f) ? 5u : (a1 < 5.00f) ? 6u : 7u;
+                const uint32_t n0 = ((v0 < 0.0f) ? 8u : 0u) | m0;
+                const uint32_t n1 = ((v1 < 0.0f) ? 8u : 0u) | m1;
+                pb[j2] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+    }
+    return outer;
+}
+
+inline void transcode_gguf_q8_0_expert_to_sf4(const uint8_t* raw_gguf, uint32_t orig_dn_off, uint8_t* out_sf4) {
+    constexpr uint32_t kSf4DnOff = 2986000u;
+    uint32_t flags = 0;
+    float gate_sc = 1.0f, up_sc = 1.0f, dn_sc = 1.0f;
+    std::memcpy(&flags, raw_gguf + 12, 4);
+    std::memcpy(&gate_sc, raw_gguf + 16, 4);
+    std::memcpy(&up_sc, raw_gguf + 20, 4);
+    std::memcpy(&dn_sc, raw_gguf + 24, 4);
+    const bool ilv = (flags & 1u) != 0;
+    const float gu_outer = encode_q8_0_mat_to_sf4(
+        raw_gguf + 32u, 2304, 2304, !ilv, gate_sc, up_sc,
+        out_sf4 + 16u, out_sf4 + 16u + 2654208u);
+    const float dn_outer = encode_q8_0_mat_to_sf4(
+        raw_gguf + orig_dn_off, 2304, 1152, false, dn_sc, dn_sc,
+        out_sf4 + kSf4DnOff, out_sf4 + kSf4DnOff + 1327104u);
+    const float hdr[4] = {gu_outer, 1.0f, dn_outer, 1.0f};
+    std::memcpy(out_sf4, hdr, 16u);
+}
+
 // ---- Format IDs & Manifest ----
 enum InkFmt : int32_t {
     FMT_S2 = 2, FMT_S3 = 3, FMT_S4 = 4, FMT_S5 = 5, FMT_S6 = 6, FMT_S8 = 8,
@@ -1726,17 +1814,35 @@ struct InkSyclModel {
         const bool force_sk_tc = (std::getenv("INK_SYCL_FORCE_SK_TRANSCODE") && std::atoi(std::getenv("INK_SYCL_FORCE_SK_TRANSCODE")) != 0);
         std::vector<strata::artifact::StrataExpertEntry> adj_dir = mf.expert_directory();
         std::vector<uint8_t> native_gguf(adj_dir.size(), 0);
+        std::vector<uint8_t> gguf_q8_to_sf4(adj_dir.size(), 0);
+        std::vector<uint32_t> orig_dn_off_di(adj_dir.size(), 0);
         size_t n_native_gguf = 0;
+        size_t n_coda_q8_sf4 = 0;
+        size_t coda_q8_saved_bytes = 0;
         if (mf.kind == ink2::ModelSourceKind::Gguf && mf.gguf_adapter) {
             const size_t h_sz = (size_t)man.c.hidden;
             const size_t i_sz = (size_t)man.c.inter;
+            const bool allow_coda_q8_sf4 = acfg.fast && h_sz == 2304 && i_sz == 1152 &&
+                                           !env_truthy_arc("STRATA_INK_NO_TURBO_CODA_SF4");
+            constexpr uint32_t kSf4ExpertBytes = 4478992u;
+            constexpr uint32_t kSf4DnOff = 2986000u;
             for (size_t i = 0; i < adj_dir.size(); ++i) {
                 auto& e = adj_dir[i];
                 if (e.gu_code_id != FMT_GGUF_RAW && e.dn_code_id != FMT_GGUF_RAW) continue;
                 const int il = (int)(i / (size_t)man.c.n_experts);
                 if (il < 0 || il >= (int)mf.gguf_adapter->layers.size()) continue;
                 const auto& lm = mf.gguf_adapter->layers[il];
-                if (!force_sk_tc && gguf_type_has_sycl_kernel(lm.gu_type) && gguf_type_has_sycl_kernel(lm.dn_type)) {
+                if (allow_coda_q8_sf4 && il >= man.c.core_end && lm.gu_type == 8u && lm.dn_type == 8u &&
+                    e.body_bytes > kSf4ExpertBytes) {
+                    gguf_q8_to_sf4[i] = 1;
+                    orig_dn_off_di[i] = e.dn_offset;
+                    coda_q8_saved_bytes += (e.body_bytes - kSf4ExpertBytes);
+                    e.gu_code_id = FMT_SF4;
+                    e.dn_code_id = FMT_SF4;
+                    e.dn_offset  = kSf4DnOff;
+                    e.body_bytes = kSf4ExpertBytes;
+                    ++n_coda_q8_sf4;
+                } else if (!force_sk_tc && gguf_type_has_sycl_kernel(lm.gu_type) && gguf_type_has_sycl_kernel(lm.dn_type)) {
                     native_gguf[i] = 1;
                     ++n_native_gguf;
                 } else {
@@ -1750,6 +1856,10 @@ struct InkSyclModel {
                     e.body_bytes = body_b;
                 }
             }
+            if (n_coda_q8_sf4 > 0) {
+                fprintf(stderr, "[ink_sycl_intelarc] transcoding %zu GGUF Q8_0 Coda experts -> SF4 in --turbo (saves %.1f MiB VRAM)\n",
+                        n_coda_q8_sf4, (double)coda_q8_saved_bytes / 1048576.0);
+            }
             if (n_native_gguf > 0) {
                 fprintf(stderr, "[ink_sycl] native lossless GGUF_RAW SG16+XMX kernels active for %zu/%zu experts (zero S_K transcode)\n",
                         n_native_gguf, adj_dir.size());
@@ -1757,6 +1867,16 @@ struct InkSyclModel {
         }
         auto read_expert_sy = [&](size_t di, std::vector<uint8_t>& out_b,
                                   uint32_t& out_dn, uint8_t& out_gu, uint8_t& out_dnc, std::string& lerr) -> bool {
+            if (di < gguf_q8_to_sf4.size() && gguf_q8_to_sf4[di]) {
+                std::vector<uint8_t> raw_tmp;
+                if (!mf.read_expert_body(di, raw_tmp, lerr)) return false;
+                out_b.resize(adj_dir[di].body_bytes);
+                transcode_gguf_q8_0_expert_to_sf4(raw_tmp.data(), orig_dn_off_di[di], out_b.data());
+                out_dn  = adj_dir[di].dn_offset;
+                out_gu  = adj_dir[di].gu_code_id;
+                out_dnc = adj_dir[di].dn_code_id;
+                return true;
+            }
             if (di < native_gguf.size() && native_gguf[di]) {
                 if (!mf.read_expert_body(di, out_b, lerr)) return false;
                 out_dn  = adj_dir[di].dn_offset;

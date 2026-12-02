@@ -1755,13 +1755,18 @@ struct InkSyRunner {
 
             const uint8_t gu_f_l = (ip < (int)layer_gu_fmt.size()) ? layer_gu_fmt[ip] : 0;
             const uint8_t dn_f_l = (ip < (int)layer_dn_fmt.size()) ? layer_dn_fmt[ip] : 0;
+            const uint32_t g_gt_l = (ip < (int)layer_gguf_gu_type.size()) ? layer_gguf_gu_type[ip] : 0;
+            const uint32_t g_dt_l = (ip < (int)layer_gguf_dn_type.size()) ? layer_gguf_dn_type[ip] : 0;
             const bool any_gguf_l = (gu_f_l == FMT_GGUF_RAW || dn_f_l == FMT_GGUF_RAW);
 #if INK_SY_HAS_JOINT_MATRIX
-            const bool exact_xmx_moe = !acfg.fast && is_bmg_gpu() && b70_k && M >= 64 && !any_gguf_l &&
+            const bool gguf_bm128_ok = !any_gguf_l ||
+                                       ((gu_f_l != FMT_GGUF_RAW || b70_gguf_gu_xmx_supported(g_gt_l)) &&
+                                        (dn_f_l != FMT_GGUF_RAW || b70_gguf_dn_xmx_supported(g_dt_l)));
+            const bool exact_xmx_moe = !acfg.fast && is_bmg_gpu() && b70_k && M >= 64 && gguf_bm128_ok &&
                                        !use_bf16_sc && !env_truthy_arc("STRATA_INK_NO_EXACT_XMX");
-            const bool exact_bm128 = exact_xmx_moe && M >= 128;
-            const bool fast_bm128_f16 = acfg.fast && acfg.use_joint_matrix_xmx && is_bmg_gpu() && b70_k && M >= 128 &&
-                                        !any_gguf_l && !use_bf16_sc;
+            const bool exact_bm128 = exact_xmx_moe && (M >= 128 || any_gguf_l);
+            const bool fast_bm128_f16 = acfg.fast && acfg.use_joint_matrix_xmx && is_bmg_gpu() && b70_k &&
+                                        (M >= 128 || (M >= 64 && any_gguf_l)) && gguf_bm128_ok && !use_bf16_sc;
 #else
             const bool exact_xmx_moe = false;
             const bool exact_bm128 = false;
@@ -1887,23 +1892,44 @@ struct InkSyRunner {
                 const InkSyExpertDev* ex_layer = mod->expert_dev + (size_t)ip * c.n_experts;
                 const uint8_t gu_f = gu_f_l;
                 const uint8_t dn_f = dn_f_l;
-                const uint32_t g_gt = (ip < (int)layer_gguf_gu_type.size()) ? layer_gguf_gu_type[ip] : 0;
-                const uint32_t g_dt = (ip < (int)layer_gguf_dn_type.size()) ? layer_gguf_dn_type[ip] : 0;
-                const bool gguf_gu_xm_ok = (g_gt == 21u || g_gt == 22u || g_gt == 17u || g_gt == 16u || g_gt == 19u ||
-                                            g_gt == 42u || g_gt == 18u || g_gt == 12u || g_gt == 13u || g_gt == 14u ||
-                                            g_gt == 23u || g_gt == 20u || g_gt == 8u  || g_gt == 2u  || g_gt == 39u);
-                const bool gguf_dn_xm_ok = (g_dt == 42u || g_dt == 20u || g_dt == 8u || g_dt == 2u || g_dt == 39u);
+                const uint32_t g_gt = g_gt_l;
+                const uint32_t g_dt = g_dt_l;
+                const bool gguf_gu_xm_ok = b70_gguf_gu_xmx_supported(g_gt);
+                const bool gguf_dn_xm_ok = b70_gguf_dn_xmx_supported(g_dt);
                 const bool allow_gguf_xm = b70_k && (gu_f == FMT_GGUF_RAW && dn_f == FMT_GGUF_RAW && gguf_gu_xm_ok && gguf_dn_xm_ok);
                 if (fast_bm128_f16) {
                     half* x_in_f16 = reinterpret_cast<half*>(b_wo);
                     k_b70_f32_to_f16_sg16(Q(), b_mlp_in, x_in_f16, (size_t)M * D);
-                    k_moe_plan_active_sg16(Q(), b_topk_idx, P, 1, b_moe_bk, b_moe_pairs, ex_layer, false);
-                    k_b70_jm_moe_gu_bm128_sg16<false, true, true>(Q(), ex_layer, x_in_f16, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h);
-                    k_b70_jm_moe_dn_bm128_sg16<false, true>(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp);
+                    k_moe_plan_active_sg16(Q(), b_topk_idx, P, 1, b_moe_bk, b_moe_pairs, ex_layer, any_gguf_l);
+                    if (gu_f == FMT_GGUF_RAW) {
+                        b70_dispatch_jm_moe_gu_gguf_bm128<true, true>(
+                            Q(), g_gt, ex_layer, x_in_f16, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, iq_grid_table_dev());
+                    } else {
+                        k_b70_jm_moe_gu_bm128_sg16<false, true, true>(Q(), ex_layer, x_in_f16, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h);
+                    }
+                    if (dn_f == FMT_GGUF_RAW) {
+                        b70_dispatch_jm_moe_dn_gguf_bm128<true, true>(
+                            Q(), g_dt, ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp, iq_grid_table_dev());
+                    } else {
+                        k_b70_jm_moe_dn_bm128_sg16<false, true>(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp);
+                    }
                 } else if (exact_bm128) {
                     static const bool moe_2term = env_truthy_arc("STRATA_INK_MOE_2TERM");
-                    k_moe_plan_active_sg16(Q(), b_topk_idx, P, 1, b_moe_bk, b_moe_pairs, ex_layer, false);
-                    if (moe_2term) {
+                    k_moe_plan_active_sg16(Q(), b_topk_idx, P, 1, b_moe_bk, b_moe_pairs, ex_layer, any_gguf_l);
+                    if (any_gguf_l) {
+                        if (gu_f == FMT_GGUF_RAW) {
+                            b70_dispatch_jm_moe_gu_gguf_bm128<false, false>(
+                                Q(), g_gt, ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, iq_grid_table_dev());
+                        } else {
+                            k_b70_jm_moe_gu_bm128_sg16<false, false>(Q(), ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h);
+                        }
+                        if (dn_f == FMT_GGUF_RAW) {
+                            b70_dispatch_jm_moe_dn_gguf_bm128<false, false>(
+                                Q(), g_dt, ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp, iq_grid_table_dev());
+                        } else {
+                            k_b70_jm_moe_dn_bm128_sg16<false, false>(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp);
+                        }
+                    } else if (moe_2term) {
                         k_b70_jm_moe_gu_bm128_sg16<true, false>(Q(), ex_layer, b_mlp_in, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h);
                         k_b70_jm_moe_dn_bm128_sg16<true, false>(Q(), ex_layer, b_topk_w, b_moe_bk, b_moe_pairs, max_xm_tiles, b_moe_h, b_moe_yp);
                     } else {
@@ -1997,7 +2023,11 @@ struct InkSyRunner {
                 const uint32_t g_gt = (ip < (int)layer_gguf_gu_type.size()) ? layer_gguf_gu_type[ip] : 0;
                 const uint32_t g_dt = (ip < (int)layer_gguf_dn_type.size()) ? layer_gguf_dn_type[ip] : 0;
                 bool gu_done = false;
-                const bool use_gguf_dp4a = acfg.fast && M <= 16 && env_truthy_arc("STRATA_INK_GGUF_DP4A");
+                // On Xe2 (bmg_g31), Exact-SG32 FP32 FMA beats Q8_1 dp4a by 11%-32% on IQ* & Q4_K while avoiding
+                // 2 extra quant_q8_1 launches per layer; Q6_K (type 14) is 1.17x faster on dp4a at M<=16.
+                const bool use_gguf_dp4a = acfg.fast && M <= 16 &&
+                                           (env_truthy_arc("STRATA_INK_GGUF_DP4A") ||
+                                            (!env_truthy_arc("STRATA_INK_NO_GGUF_DP4A") && g_gt == 14u));
                 if (gu_f == FMT_GGUF_RAW && g_gt != 0) {
                     if (use_gguf_dp4a) {
                         gu_done = b70_dispatch_moe_gu_gguf_dp4a(g_gt, ex_layer, b_mlp_in, b_gguf_xq,
