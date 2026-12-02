@@ -98,7 +98,7 @@ export function SettingsUpdates() {
   </>;
 }
 
-/** "Strata 0.2.23 · Engine 0.1.70 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
+/** "Strata 0.2.24 · Engine 0.1.72 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
     const native = useNative();
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
