@@ -11045,6 +11045,10 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         args += ["--vision", str(vis_path)]
         if vision_device in ("gpu", "cpu"):
             args += ["--vision-device", vision_device]
+        planned = ((adv.get("plan") or {}).get("vision") or {}).get("device")
+        args = ling32_family.with_pixel_cap(args, backend, planned if vision_device == "auto" else vision_device)     # the CPU encoder: a big picture is downscaled to about 1 MP
+        if ling32_family.VISION_PIXELS_FLAG in args:
+            say("  " + ling32_family.CPU_ENCODER_NOTE)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
     mtp_path = None
     if mtp_on:                                                   # optional: serve turns the key into `--mtp FILE --spec mtp --spec-adaptive` (the flags stay out of the arguments)

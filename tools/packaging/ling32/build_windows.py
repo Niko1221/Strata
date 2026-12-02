@@ -153,10 +153,12 @@ def main(argv=None) -> int:
         if a.backend == "sycl":
             sbin = Path(a.oneapi) / "compiler" / "latest" / "bin"
             # the Unified Runtime loads its Level Zero adapter by name at run time (not an import of the exe): copy it, and the loader pieces it needs, beside the program
-            for pattern in ("ur_adapter_level_zero*.dll", "ur_loader.dll", "ur_win_proxy_loader.dll", "umf*.dll"):
+            for pattern in ("ur_*.dll", "umf*.dll"):
                 for dll in sorted(sbin.glob(pattern)):
+                    if dll.stem.lower().endswith("d"):                   # the debug builds (ur_adapter_level_zerod.dll, umfd.dll ...) need the debug C runtime: never shipped
+                        continue
                     shutil.copy2(dll, stage / dll.name)
-            search = ["--search", str(sbin)]
+            search = ["--search", str(sbin), "--search", str(Path(a.oneapi) / "tcm" / "latest" / "bin")]       # libhwloc-15.dll (the Unified Memory Framework needs it) is the Thread Composability Manager's
         else:
             search = ["--search", str(Path(a.rocm) / "bin")] if a.backend == "hip" else ["--search", str(Path(root) / "bin"), "--search", str(Path(root) / "bin" / "x64")]
         for d in vc_redist_dirs(a.vcvars):

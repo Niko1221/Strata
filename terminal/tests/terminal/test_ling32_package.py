@@ -118,6 +118,54 @@ class Package(unittest.TestCase):
             (folder / "licenses" / "rocm-hip.txt").unlink()                                 # a package that lost a notice fails verify_pkg
             self.assertTrue(any("rocm-hip.txt" in p for p in verify_pkg.check(folder, run=False)))
 
+    def test_the_checked_in_oneapi_licence_sets_are_complete_and_match_their_recorded_hashes(self):
+        import hashlib
+        import lib_notices
+        sources = (PACK / "notices" / "intel-oneapi" / "SOURCES.txt").read_text(encoding="utf-8")
+        for plat, folder in lib_notices.INTEL_SETS.items():
+            files = lib_notices.intel_license_files(plat)
+            names = {p.name for p in files}
+            for need in ("intel-oneapi-license.htm", "intel-oneapi-compiler-third-party-programs.txt", "intel-oneapi-openmp-third-party-programs.txt", "intel-oneapi-umf-license.txt",
+                         "intel-oneapi-umf-third-party-programs.txt", "intel-oneapi-tcm-license.txt", "intel-oneapi-tcm-third-party-programs.txt"):
+                self.assertIn(need, names, folder)
+            self.assertTrue(any(n.startswith("intel-oneapi-compiler-license.") for n in names), folder)
+            for p in files:
+                data = p.read_bytes()
+                self.assertGreater(len(data), 1000, p.name)                                 # a real text, not a stub
+                self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {p.name}", sources, f"{folder}/{p.name} is not the file SOURCES.txt records")
+
+    def test_a_sycl_package_carries_the_oneapi_licence_texts_and_verify_pkg_requires_them(self):
+        import lib_notices
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = stage(Path(td) / "stage")
+            for name in ("libsycl.so.9", "libur_adapter_level_zero.so.0", "libumf.so.1", "libhwloc.so.15"):
+                (src / name).write_bytes(b"lib" * 40)
+            (Path(td) / "out").mkdir()
+            folder = package_engine.build(src, backend="sycl", version=V, target="linux-x86_64", out=Path(td) / "out", entry=EXE, archs=("intel-arc", "bmg_g31"), shape="ling32", include=["licenses/*"])
+            held = {f["path"] for f in json.loads((folder / "engine-component.json").read_text())["files"]}
+            for p in lib_notices.intel_license_files("linux"):
+                self.assertIn(f"licenses/{p.name}", held)                                    # copied from the checked-in set, whatever the build machine has
+            self.assertIn("licenses/intel-oneapi.txt", held)
+            self.assertFalse([p for p in verify_pkg.check(folder, run=False) if "oneAPI" in p or "intel-oneapi" in p], verify_pkg.check(folder, run=False))
+            (folder / "licenses" / "intel-oneapi-umf-license.txt").unlink()                  # a SYCL package that lost one text fails verify_pkg
+            self.assertTrue(any("intel-oneapi-umf-license.txt" in p for p in verify_pkg.check(folder, run=False)))
+
+    def test_a_windows_oneapi_library_brings_the_windows_set(self):
+        import lib_notices
+        self.assertEqual(lib_notices.intel_platform(["sycl8.dll", "ur_loader.dll"]), "windows")
+        self.assertEqual(lib_notices.intel_platform(["libsycl.so.9"]), "linux")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            staging = Path(td)
+            (staging / "sycl8.dll").write_bytes(b"x" * 20)
+            entries = [{"path": "sycl8.dll", "sha256": "0", "bytes": 20}]
+            added = lib_notices.ensure(staging, entries, entrypoint=EXE, backend="sycl")
+            have = {a["path"] for a in added}
+            for p in lib_notices.intel_license_files("windows"):
+                self.assertIn(f"licenses/{p.name}", have)
+            self.assertIn("licenses/intel-oneapi-compiler-license.rtf", have)
+            (staging / "licenses" / "intel-oneapi-tcm-license.txt").unlink()
+            self.assertTrue(any("intel-oneapi-tcm-license.txt" in m for m in lib_notices.missing(staging, EXE)))
+
     def test_a_library_no_rule_knows_stops_the_packaging(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             src = stage(Path(td) / "stage")

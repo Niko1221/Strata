@@ -64,6 +64,24 @@ def rule_for(name: str):
     return None
 
 
+#: The Intel oneAPI licence texts a package must carry when it bundles one of the oneAPI runtime libraries (the "intel-oneapi.txt" rule): the toolkit licence, the compiler runtime's licence and
+#: third-party notices (DPC++, OpenMP), the Unified Memory Framework's and the Thread Composability Manager's (hwloc).  Checked in unmodified (notices/intel-oneapi/SOURCES.txt names where each
+#: set came from): a package never depends on the build machine having them.  The set of the package's platform: Windows (a .dll bundled) or Linux.
+INTEL_NOTICE = "intel-oneapi.txt"
+INTEL_SETS = {"windows": "intel-oneapi/windows-2026.2", "linux": "intel-oneapi/linux-2026.1"}
+
+
+def intel_platform(names) -> str:
+    """"windows" when one of the library names is a .dll, else "linux"."""
+    return "windows" if any(str(n).lower().endswith(".dll") for n in names) else "linux"
+
+
+def intel_license_files(platform: str) -> list[Path]:
+    """The checked-in licence texts of `platform`'s oneAPI set, by name (empty when the folder is missing: the caller refuses)."""
+    folder = NOTICES / INTEL_SETS[platform]
+    return sorted(p for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     h.update(path.read_bytes())
@@ -94,6 +112,7 @@ def ensure(staging: Path, files: list[dict], entrypoint: str = "", backend: str 
     held = {f["path"] for f in files}
     added: list[dict] = []
     refuse: list[str] = []
+    intel_libs: list[str] = []
 
     def put(name: str) -> None:
         rel = f"licenses/{name}"
@@ -118,6 +137,22 @@ def ensure(staging: Path, files: list[dict], entrypoint: str = "", backend: str 
             refuse.append(f"{rel}: no licence notice is defined for this library (add a rule to tools/packaging/lib_notices.py and the text to tools/packaging/notices/)")
         elif notices and not any(f"licenses/{n}" in held for n in notices):
             put(notices[0])
+        if notices and INTEL_NOTICE in notices:
+            intel_libs.append(rel)
+    if intel_libs:                                                                   # an oneAPI runtime library is bundled: the licence texts of its set are required
+        plat = intel_platform(intel_libs)
+        texts = intel_license_files(plat)
+        if not texts:
+            refuse.append(f"tools/packaging/notices/{INTEL_SETS[plat]}/ has no Intel oneAPI licence texts (see notices/intel-oneapi/SOURCES.txt)")
+        for src in texts:
+            rel = f"licenses/{src.name}"
+            if rel in held:
+                continue
+            dest = staging / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+            held.add(rel)
+            added.append({"path": rel, "sha256": _sha256(dest), "bytes": dest.stat().st_size})
     if backend == "cuda" or links_cuda(staging, files, entrypoint):                  # static CUDA linking: the NVIDIA notice belongs in the package like for a bundled DLL
         put(CUDA_NOTICE)
     put(STATIC)
@@ -130,6 +165,7 @@ def missing(folder: Path, entrypoint: str = "") -> list[str]:
     """For an existing package or staging folder (read only): one line per bundled library whose notice file is not in <folder>/licenses/, or that no rule knows."""
     lic = folder / "licenses"
     problems = []
+    intel_libs: list[str] = []
     for p in sorted(folder.rglob("*")):
         if not p.is_file() or p.name == entrypoint or not is_library(p.name):
             continue
@@ -139,6 +175,12 @@ def missing(folder: Path, entrypoint: str = "") -> list[str]:
             problems.append(f"{rel}: no licence notice is defined for this library")
         elif notices and not any((lic / n).is_file() for n in notices):
             problems.append(f"{rel}: licenses/{notices[0]} is missing")
+        if notices and INTEL_NOTICE in notices:
+            intel_libs.append(rel)
+    if intel_libs:                                                                   # a bundled oneAPI runtime library: every licence text of the platform's set must be there too
+        for src in intel_license_files(intel_platform(intel_libs)) or [Path("(no checked-in set)")]:
+            if not (lic / src.name).is_file() or (lic / src.name).stat().st_size == 0:
+                problems.append(f"licenses/{src.name} (an Intel oneAPI licence text, required with a bundled oneAPI library) is missing")
     return problems
 
 

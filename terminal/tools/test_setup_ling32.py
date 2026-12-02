@@ -451,6 +451,24 @@ class Install(unittest.TestCase):
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
         self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
 
+    def test_the_cpu_picture_encoder_gets_the_one_megapixel_cap_and_the_gpu_encoder_does_not(self):
+        def cap(**kw):
+            _, w, says, _ = self.run_install(vision_beside=True, **kw)
+            args = w["cfg"]["args"]
+            return (args[args.index("--vision-max-pixels") + 1] if "--vision-max-pixels" in args else None), says
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
+            self.assertEqual(cap(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0)[0], "1000000")      # Intel: no GPU encoder yet
+        self.assertEqual(cap(vram_gb=12.0)[0], "1000000")                                                      # a card under 24 GiB: the engine picks the CPU encoder
+        self.assertEqual(cap(vram_gb=32.0, vision="cpu")[0], "1000000")                                         # any --vision-device cpu
+        self.assertIsNone(cap(vram_gb=32.0)[0])                                                                # CUDA with the GPU encoder: uncapped
+        self.assertIsNone(cap(vram_gb=12.0, vision="gpu")[0])                                                  # the person asked for the GPU encoder
+        self.assertIsNone(cap(backend="hip", gfx="gfx1201", vram_gb=32.0)[0])                                  # HIP GPU encoder: uncapped
+        value, says = cap(vram_gb=12.0)
+        self.assertTrue(any("downscaled to about 1 megapixel" in s for s in says))                             # said once, in plain words
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "metal"), ["--vision", "v", "--vision-max-pixels", "1000000"])             # Metal: setup keeps pictures off until its engine reads them; serve caps them from then on
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v", "--vision-max-pixels", "5"], "metal"), ["--vision", "v", "--vision-max-pixels", "5"])
+        self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "metal"), ["--ctx", "1"])                  # no pictures, no cap
+
     def test_an_intel_arc_install_with_mtp_on_asks_for_it_and_an_untested_card_gets_one_line(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
             rc, w, says, _ = self.run_install(backend="sycl", gpu_name="Intel Arc A750", vram_gb=8.0, mtp_beside=True, mtp="on")

@@ -120,6 +120,17 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             if p.is_file():
                 problems += elf_check.problems(p)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
+    if component.backend == "sycl":                                                         # an Intel package: the oneAPI licence texts are required whatever else is checked (never "when the build machine had them")
+        plat = "windows" if component.platform.startswith("windows") else "linux"
+        texts = lib_notices.intel_license_files(plat)
+        if not texts:
+            problems.append(f"notice: tools/packaging/notices/{lib_notices.INTEL_SETS[plat]}/ has no Intel oneAPI licence texts")
+        for src in texts:
+            have = folder / "licenses" / src.name
+            if not have.is_file() or have.stat().st_size == 0:
+                problems.append(f"notice: licenses/{src.name} (Intel oneAPI licence text) is missing from the SYCL package")
+        if not (folder / "licenses" / lib_notices.INTEL_NOTICE).is_file():
+            problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} is missing from the SYCL package")
     if not run:
         problems += version_problems(folder, component, None, source_version())
     if run and exe.is_file():

@@ -146,6 +146,33 @@ class EngineArgs(unittest.TestCase):
             args2 = ling32_kind.engine_args(cfg2, self.exe(Path(td)), announce=False)
             self.assertEqual(args2[args2.index("--mtp"):], ["--mtp", cfg2["ling32_mtp"], "--spec", "mtp", "--spec-adaptive"])
 
+    def test_a_cpu_encoder_backend_downscales_big_pictures_to_one_megapixel(self):
+        import os
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            os.environ["LING32_MOCK_CAPS"] = "images=1"
+            vis = str(Path(td) / "Ling-3.2-Air-Vision.strata")
+
+            def args_for(backend, extra=()):
+                cfg = self.cfg(Path(td), **({"backend": backend} if backend else {}))
+                cfg["args"] = [*cfg["args"], "--vision", vis, *extra]
+                cfg.pop("ling32_mtp")
+                return ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False)
+            for backend in ("metal", "sycl"):
+                a = args_for(backend)
+                self.assertEqual(a[a.index("--vision-max-pixels"):], ["--vision-max-pixels", "1000000"], backend)
+            a = args_for("cuda", ["--vision-device", "cpu"])                                      # any --vision-device cpu
+            self.assertEqual(a[a.index("--vision-max-pixels") + 1], "1000000")
+            for backend in ("cuda", "hip", None):                                                  # the GPU encoder stays uncapped (the model's own limit)
+                self.assertNotIn("--vision-max-pixels", args_for(backend), backend)
+            self.assertNotIn("--vision-max-pixels", args_for("cuda", ["--vision-device", "gpu"]))
+            a = args_for("metal", ["--vision-max-pixels", "2000000"])                              # the person's own cap wins, no second one
+            self.assertEqual(a.count("--vision-max-pixels"), 1)
+            self.assertEqual(a[a.index("--vision-max-pixels") + 1], "2000000")
+            cfg = self.cfg(Path(td), backend="metal")                                              # pictures off: nothing to cap
+            self.assertNotIn("--vision-max-pixels", ling32_kind.engine_args(cfg, self.exe(Path(td)), announce=False))
+            os.environ["LING32_MOCK_CAPS"] = ""                                                    # an engine that reads no pictures: the picture flags go, the cap never comes
+            self.assertNotIn("--vision-max-pixels", args_for("metal"))
+
     def test_the_capability_is_mtp_1_in_the_info_line(self):
         self.assertTrue(ling32_kind.has_mtp({"mtp": "1"}))
         self.assertFalse(ling32_kind.has_mtp({"drafter": "none"}))
