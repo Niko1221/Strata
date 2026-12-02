@@ -6,7 +6,7 @@ Hakua 0.10.0 adds a Settings editor for private `SOUL.md` and `MEMORY.md` profil
 
 The desktop and Terminal product version is 0.10.0. The Control package is 0.7.1 because this release includes a backward-compatible fix in its private-memory request path. The separately versioned CUDA engine remains 0.9.0.
 
-Build, installed file inventory, user-data preservation, download checksums and publication status will be added to the versioned record after release.
+The Windows x64 NSIS installer (`Strata-0.10.0-windows-x64-setup.exe`, SHA-256 `c68504f8ed457b2a1ef176b1db5dd1cc7fb19934b65152831a3f20c4aa069242`) and offline bundle (`Strata-0.10.0-windows-x64.tar.7z`, SHA-256 `0e006be2bb89d6e2cf0b8a1393206a03856950955dab8399537ce270dbc74a12`) passed `verify-release.mjs` (`Hakua 0.10.0, engine 0.9.0, Control 0.7.1`), `7z t` archive integrity, host TypeScript typecheck, and 30/30 passing Windows unit tests (2 POSIX-only skipped) across memory documents and scoped Agent recall. A silent per-user overwrite install updated `%LOCALAPPDATA%\Programs\Strata` to `0.10.0` (Control `0.7.1`, RustXNG `0.40.1`), preserved `app-settings.json` and `shell-prefs.json` byte-for-byte, and passed all 13/13 isolated installed-app self-test steps. The installer and CUDA components remain unsigned (`releaseQualified=false`). See [the 0.10.0 release log](../_docs/2026-12-03_hakua-v0100-release_Antigravity.md).
 
 ## 0.9.0 Windows integration
 

@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0" width="900">
+</p>
+
 # Hakua / Strata 0.10.0
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[English](README.md) · [日本語](README.ja.md) · **简体中文** · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-此版本合并了官方 Strata 0.2.24，加入工作区搜索、本地 SQLite 记忆和可视化浏览器。记忆与浏览器可分别开启。归档的对话默认保留，可在设置中选择七天后自动删除。CUDA 引擎支持 Hy4-Flash GGUF 和 Inkling KV 缓存扩展。
+**0.10.0 新功能**：在 **设置 → 上下文与记忆 → 记忆文档** 中管理私有的 `SOUL.md` 与 `MEMORY.md`（支持拖放预览、保存、编辑与删除，每个文件最高 64 KiB UTF-8，本地聊天与本地原生智能体各读取前 4,000 字符）；并在 Hakua 记忆聊天中支持按轮次选择工作区读取 Agent memory（与 Hakua 摘要保存独立管理）。
+
+此版本同时承接官方 Strata 0.2.24（工作区搜索、本地 SQLite 记忆、可视化浏览器、默认保留归档对话）与 CUDA 0.9.0 引擎（Hy4-Flash GGUF 与 Inkling KV 缓存扩展）。
 
 Hakua / Strata 是 [Niko1221/Strata](https://github.com/Niko1221/Strata) 面向 Windows 的分支，可使用本地模型聊天、编写代码和执行智能体任务。对于兼容的混合专家模型，原生引擎可将专家权重分配到显存、系统内存和 SSD。
 

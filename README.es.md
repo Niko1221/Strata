@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0" width="900">
+</p>
+
 # Hakua / Strata 0.10.0
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · **Español** · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-Esta versión integra Strata 0.2.24. Incorpora búsqueda en el espacio de trabajo, memoria local SQLite y un navegador visual. La memoria y el navegador se activan por separado. Los chats archivados se conservan de forma predeterminada. El motor CUDA admite Hy4-Flash en formato GGUF y la ampliación de la caché KV de Inkling.
+**Novedades en 0.10.0:** Gestiona `SOUL.md` y `MEMORY.md` desde **Configuración → Contexto y memoria → Documentos de memoria** (arrastrar y soltar, revisar borrador, hasta 64 KiB UTF-8 por archivo y hasta 4.000 caracteres por archivo en chats y agentes locales), y permite por turno la lectura de notas de un espacio de trabajo desde la memoria del agente en el chat de Hakua.
+
+Esta versión mantiene Strata 0.2.24 (búsqueda en el espacio de trabajo, memoria local SQLite, navegador visual y chats archivados conservados por defecto) junto con el motor CUDA 0.9.0 (Hy4-Flash GGUF y caché KV de Inkling).
 
 Hakua / Strata es la bifurcación para Windows de [Niko1221/Strata](https://github.com/Niko1221/Strata) para ejecutar modelos locales en chat, programación y agentes, distribuyendo expertos MoE entre VRAM, RAM y SSD.
 

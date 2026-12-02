@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0" width="900">
+</p>
+
 # Hakua / Strata 0.10.0
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · **Français** · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-Cette version intègre Strata 0.2.24. Elle ajoute la recherche dans l’espace de travail, la mémoire SQLite locale et le navigateur visuel. La mémoire et le navigateur s’activent séparément. Les discussions archivées sont conservées par défaut. Le moteur CUDA prend en charge Hy4-Flash au format GGUF et le cache KV extensible d’Inkling.
+**Nouveautés 0.10.0 :** Gérez vos fichiers privés `SOUL.md` et `MEMORY.md` dans **Paramètres → Contexte et mémoire → Documents de mémoire** (glisser-déposer, prévisualisation, jusqu’à 64 Kio UTF-8 chacun, jusqu’à 4 000 caractères transmis aux chats et agents locaux) et autorisez tour par tour la lecture ciblée de la mémoire d’agent d’un espace de travail depuis le chat Hakua.
+
+Cette version reprend Strata 0.2.24 (recherche dans l’espace de travail, mémoire SQLite locale, navigateur visuel, discussions archivées conservées par défaut) et le moteur CUDA 0.9.0 (Hy4-Flash GGUF et cache KV Inkling).
 
 Hakua / Strata est la branche Windows de [Niko1221/Strata](https://github.com/Niko1221/Strata) pour exécuter des modèles locaux en chat, programmation et tâches d’agent, avec répartition des experts MoE entre VRAM, RAM et SSD.
 

@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0" width="900">
+</p>
+
 # Hakua / Strata 0.10.0
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · **Polski**
 
-Wydanie zawiera zmiany ze Strata 0.2.24. Dodano wyszukiwanie w obszarze roboczym, lokalną pamięć SQLite i przeglądarkę wizualną. Pamięć i przeglądarkę można włączyć osobno. Zarchiwizowane rozmowy są domyślnie zachowywane. Silnik CUDA obsługuje Hy4-Flash w formacie GGUF i rozszerzanie pamięci podręcznej KV modelu Inkling.
+**Nowości w 0.10.0:** Zarządzaj prywatnymi dokumentami `SOUL.md` i `MEMORY.md` w **Ustawienia → Kontekst i pamięć → Dokumenty pamięci** (przeciągnij i upuść, podgląd szkicu, do 64 KiB UTF-8 każdy, do 4 000 znaków dla lokalnych czatów i agentów) oraz włączaj dla wybranej tury odczyt notatek z pamięci agenta wybranego obszaru roboczego w czacie Hakua.
+
+Wydanie kontynuuje zmiany ze Strata 0.2.24 (wyszukiwanie w obszarze roboczym, lokalna pamięć SQLite, przeglądarka wizualna, zachowywanie zarchiwizowanych rozmów) oraz silnik CUDA 0.9.0 (Hy4-Flash GGUF i pamięć KV Inkling).
 
 Hakua / Strata to przeznaczona dla systemu Windows gałąź [Niko1221/Strata](https://github.com/Niko1221/Strata) do uruchamiania lokalnych modeli w czacie, programowaniu i zadaniach agentowych, z rozmieszczaniem ekspertów MoE między VRAM, RAM i SSD.
 

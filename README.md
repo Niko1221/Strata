@@ -1,35 +1,75 @@
-# Hakua / Strata 0.10.0
+<p align="center">
+  <img src="docs/media/hakua-v0100-release-cute.jpg" alt="Hakua / Strata v0.10.0 — SOUL.md & MEMORY.md Profile Document Editor, Scoped Agent Recall, Strata 0.2.24 + CUDA, RustXNG v0.40.1" width="900">
+</p>
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+<h1 align="center">Hakua / Strata 0.10.0</h1>
 
-Run supported language models locally on Windows. Use the desktop app for chat, attach local files, or give an agent access to a workspace and the tools you select. For setup from a shell, use the [Terminal guide](docs/TERMINAL.md).
+<p align="center">
+  <b>Local AI for Windows — private memory documents, scoped workspace recall, CUDA engines, and local web search in one desktop app.</b>
+</p>
 
-## Install or update
+<p align="center">
+  <a href="https://github.com/zapabob/Strata/releases/tag/v0.10.0"><img src="https://img.shields.io/badge/release-v0.10.0-a78bfa?style=flat-square" alt="Release v0.10.0"></a>
+  <a href="https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe"><img src="https://img.shields.io/badge/Windows_x64-setup.exe-0ab887?style=flat-square" alt="Download Windows x64 installer"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-60a5fa?style=flat-square" alt="MIT License"></a>
+  <a href="https://github.com/RustXNG/RustXNG"><img src="https://img.shields.io/badge/RustXNG-v0.40.1-f97316?style=flat-square" alt="RustXNG v0.40.1"></a>
+</p>
 
-Finish active requests, quit Strata from the tray and run the per-user Windows x64 installer. This unsigned release uses manual app updates. The offline bundle includes the native CUDA components. Download model weights separately. [Windows installer](https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe) · [Offline bundle and SHA-256 checksums](https://github.com/zapabob/Strata/releases/tag/v0.10.0) · [Installation guide](docs/HAKUA_INSTALL.md)
+<p align="center">
+  <b>English</b> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.pt-BR.md">Português</a> ·
+  <a href="README.pl.md">Polski</a>
+</p>
 
-## Changes in 0.10.0
+---
 
-Manage `SOUL.md` and `MEMORY.md` from Settings → Context and memory. Drop either file into the editor, review the draft, then save it to Strata's private profile copy. You can create, edit and delete either document. The files are UTF-8 and limited to 64 KiB each. Local chats and local native-agent requests receive up to 4,000 characters from each file.
+**Hakua / Strata** is a Windows-focused fork of [Niko1221/Strata](https://github.com/Niko1221/Strata). Run supported local language models in a desktop app for chat, local file analysis, and tool-using agents — with your persona, memory, skills, and web search all kept under your control. Prefer the shell? See the [Terminal guide](docs/TERMINAL.md).
 
-Agent memory can now be read from Hakua's in-app memory chat. Enable it in Settings → Tools, choose a workspace and opt in for each turn. Hakua memory summaries have a separate save choice, and the two stores keep their own records.
+## What's New in 0.10.0
 
-This build carries forward [Strata 0.2.24](https://github.com/Niko1221/Strata/releases/tag/v0.2.24), including workspace search, local SQLite memory and visual browser support. Archived chats remain available by default. Settings → Tools offers seven-day retention as an option.
+| Feature | Highlights |
+| --- | --- |
+| **`SOUL.md` & `MEMORY.md` Editor** | Manage private persona (`SOUL.md`) and reference notes (`MEMORY.md`) in **Settings → Context and memory → Memory documents**. Drag and drop either file, review the draft, and save to Strata's private profile copy (UTF-8, up to 64 KiB each; up to 4,000 characters each provided to local chats and local native-agent requests). |
+| **Scoped Agent Memory Recall** | Read workspace notes from **Agent memory** directly inside Hakua's in-app memory chat. Enable Agent memory in **Settings → Tools**, pick a registered workspace, and opt in per turn. Hakua summary saving remains a separate toggle, and the two stores keep independent records. |
+| **Strata 0.2.24 + CUDA 0.9.0** | Carries forward [Strata 0.2.24](https://github.com/Niko1221/Strata/releases/tag/v0.2.24) (workspace search, local SQLite memory, visual browser with separate toggles, archived chats retained by default with optional 7-day auto-delete), plus the CUDA 0.9.0 Hy4-Flash GGUF path and updated Inkling2 KV selection/growth. |
+| **Control 0.7.1 & RustXNG 0.40.1** | Backward-compatible Control 0.7.1 update for the private-memory request path, bundled with SHA-256 verified **RustXNG v0.40.1** local web search. |
 
-The CUDA engine adds the Hy4-Flash GGUF path and updated Inkling KV selection and growth. Model availability depends on the component, format and hardware. Consult the [model catalogue](docs/MODELS.md) and [release verification](docs/HAKUA_RELEASE.md) before choosing a configuration.
+## Install or Overwrite-Update (Windows x64)
 
-## Hakua features
+1. Finish any active generation requests and **quit Strata from the system tray**.
+2. Run the per-user installer with your usual Windows account — your model library, profiles, settings, and chat history stay in place.
+3. Verify downloads against `SHA256SUMS.txt`. This unsigned release uses manual app updates via GitHub Releases; model weights are downloaded separately.
 
-### Memory documents
+- **[Windows x64 Installer (`Strata-0.10.0-windows-x64-setup.exe`)](https://github.com/zapabob/Strata/releases/download/v0.10.0/Strata-0.10.0-windows-x64-setup.exe)**
+- **[Offline Bundle (`Strata-0.10.0-windows-x64.tar.7z`) & SHA-256 Checksums](https://github.com/zapabob/Strata/releases/tag/v0.10.0)** *(includes the setup installer and native CUDA 0.9.0 components)*
+- **[Windows Installation Guide](docs/HAKUA_INSTALL.md)** · **[Model Catalogue](docs/MODELS.md)** · **[Release Verification Record](docs/HAKUA_RELEASE.md)**
 
-Drop `SOUL.md` (persona) and `MEMORY.md` (reference notes) into Settings → Context and memory → Memory documents. Review each draft and save it. Names are case-insensitive. Create, edit and delete operate on the Strata profile copy. The editor stores up to 64 KiB of UTF-8 per file. Local chats and agent requests to a local native model use up to 4,000 characters from each.
+## Key Hakua Features
 
-### Agent memory in Hakua chat
+### Memory Documents (`SOUL.md` & `MEMORY.md`)
 
-Enable Agent memory in Settings → Tools. In the Hakua memory chat, choose a registered workspace and allow a read for that turn. Hakua may use matching workspace notes to answer. Choose separately whether Hakua saves a summary. Each store manages its own records and deletions.
+Open **Settings → Context and memory → Memory documents** to create, edit, review, or delete `SOUL.md` (persona) and `MEMORY.md` (reference notes). Drag-and-drop is case-insensitive and edits only Strata's private profile copy (up to 64 KiB UTF-8 per file; up to 4,000 characters from each injected into local chats and local native-agent requests).
 
-### Models and tools
+### Scoped Agent Memory in Hakua Chat
 
-Use the Models screen to select a native model, import a compatible local file or connect an Inkling2-OS endpoint. Hakua retains dedicated model profiles, GPU-role selection, the optional Inkling loop guard and per-model settings. In Skills, import or edit a procedure, enable learning, or let the agent find saved skills on demand. [Workflow guide](docs/WORKFLOW_SKILLS.md)
+Turn on **Agent memory** in **Settings → Tools**. Inside Hakua's memory chat, select a registered workspace and opt in to allow a read for that turn so Hakua can reference matching workspace notes. Choose separately whether Hakua saves a turn summary; each store manages its own records and deletions.
 
-Web search can use the bundled RustXNG 0.40.1 service. It runs locally and sends queries to enabled providers. Credit goes to sahenjp and the RustXNG contributors. The package includes the corresponding AGPL source. Strata uses the MIT licence. Model weights and third-party components have their own terms. [RustXNG project](https://github.com/RustXNG/RustXNG) · [RustXNG source mirror](https://gitlab.com/sahenjp/rustxng-mirror) · [Strata licence](LICENSE)
+### Models, Engines & Workflow Skills
+
+- **Models & Hardware**: Choose a native model, import a compatible local `.strata` or `.gguf` file, or connect an **Inkling2-OS** endpoint from the **Models** screen. Retains dedicated model profiles, GPU-role selection, per-model context settings, and the opt-in Inkling loop guard.
+- **Skills & Learning**: In **Skills**, import or edit `SKILL.md` procedures, enable workflow learning from completed tasks, or let the agent discover saved skills on demand. [Workflow guide](docs/WORKFLOW_SKILLS.md)
+
+### Tribute & Attribution to RustXNG
+
+Web search can run locally via the bundled **RustXNG v0.40.1** meta-search service (built from GitLab and SHA-256 verified, sending queries only to the providers you enable). Heartfelt credit and thanks to **sahenjp** and the RustXNG contributors. The release package includes the corresponding AGPL-3.0-or-later source archive.
+
+- [RustXNG Project](https://github.com/RustXNG/RustXNG) · [RustXNG Source Mirror](https://gitlab.com/sahenjp/rustxng-mirror) · [Strata MIT License](LICENSE)
+
+---
+
+<sub>Component versions: Desktop & Terminal `0.10.0` · Control `0.7.1` · CUDA Engine `0.9.0` · RustXNG `0.40.1`. Strata is MIT-licensed; model weights and third-party components carry their own licenses. See [docs/HAKUA_RELEASE.md](docs/HAKUA_RELEASE.md) for verification scope and limits.</sub>
