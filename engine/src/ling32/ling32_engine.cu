@@ -331,18 +331,25 @@ struct Ling32Engine::StageCtx {
     double m_slope[10] = {};
     int m_cal_ctx = 64;
     int m_force_k = -1;   // calibration: the K every cycle uses
+    // Tier store (decode over the host-to-device link): a verify row touches more distinct experts and every one is a demand miss, so the verify cost grows steeply with K (RTX 5090 + PF_VERIFY 4, real text,
+    // fixed K: 1 -> 121.3, 2 -> 115.3, 3 -> 96, 4 -> 81 tok/s) while the start-up calibration (a 40-token synthetic request that mostly hits the pool) prices the 3..5-row verifies far too low and the adaptive
+    // controller then picks K = 3..4 (112 tok/s at --chunk 256, below plain decode).  The adaptive controller therefore chooses between plain decode and K = 1 only there (STRATA_L32_MTP_TIER_KMAX=N raises the cap).
+    int k_cap() const {
+        static const int v = [] { const char* e = std::getenv("STRATA_L32_MTP_TIER_KMAX"); return e && e[0] ? std::max(1, std::atoi(e)) : 1; }();
+        return tier_store ? std::min(sB, v) : sB;
+    }
     int mtp_select_k() {
         if (m_force_k >= 0) return std::min(m_force_k, sB);
         if (!sp.adaptive) return sB;
         if (sp.mtp_calibrate)
-            for (int K = 0; K <= sB; ++K)
+            for (int K = 0; K <= k_cap(); ++K)
                 if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
         const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
         const double dctx = std::max(0, E.pos_ - m_cal_ctx);   // positions beyond the calibration context
         const double base1 = cal ? plain_cost_ms() + m_slope[1] * dctx : 1.0;   // what K = 0 really costs: a plain step (with prefetch) when it was measured, never more than the 1-row cycle
         double best = 1.0, prod = 1.0, toks = 1.0, cost1 = 1.0;
         int bk = 0;
-        for (int K = 1; K <= sB; ++K) {
+        for (int K = 1; K <= k_cap(); ++K) {
             prod *= m_alpha[K - 1];
             toks += prod;
             const double cost = cal && msv(K + 1) > 0 ? (msv(K + 1) + m_slope[K + 1] * dctx) / base1 : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
@@ -362,7 +369,7 @@ struct Ling32Engine::StageCtx {
         if (!(sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0)) return false;
         double prod = 1.0, toks = 1.0;
         const float prior[9] = {0.85f, 0.65f, 0.50f, 0.40f, 0.30f, 0.30f, 0.30f, 0.30f, 0.30f};
-        for (int K = 1; K <= sB; ++K) {
+        for (int K = 1; K <= k_cap(); ++K) {
             prod *= prior[K - 1];
             toks += prod;
             if (msv(K + 1) > 0 && toks / (msv(K + 1) / plain_cost_ms()) > 1.0) return false;
@@ -1770,7 +1777,7 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + static_cast<int>((i * 2654435761u) % 20000u);
     const int chunk = std::min<int>(I.Nmax, 64);
     std::vector<int> com;
-    for (int K = 0; K <= I.sB; ++K) {
+    for (int K = 0; K <= I.k_cap(); ++K) {   // (a tier store only ever runs K <= 1: the other verify lengths are not calibrated)
         I.m_force_k = K;
         int first = 0;
         bool ok = spec_start(prompt.data(), static_cast<int>(prompt.size()), chunk, first, err);
