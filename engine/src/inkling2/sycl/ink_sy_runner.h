@@ -535,10 +535,12 @@ struct InkSyRunner {
         b_logits = dalloc<float>((size_t)std::min(max_batch, 64) * c.vocab_padded);
         b_argmax = dalloc<int>(MB); b_taps4 = dalloc<float>(4 * MB * D);
         xq_s8_dev = dalloc<int8_t>(MB * 9216); xsc_dev = dalloc<float>(MB);
-        xq3_s8_dev = dalloc<int8_t>(3ul * MB * D); xsc3_dev = dalloc<float>(3ul * MB);
-        b_attn_sk_m = dalloc<float>(16ul * 24 * 64);
-        b_attn_sk_l = dalloc<float>(16ul * 24 * 64);
-        b_attn_sk_o = dalloc<float>(16ul * 24 * 64 * 128);
+        if (b70_kernels_enabled()) {   // the B70 kernel set only: other cards keep the int-0225 device footprint (the hybrid expert cache is sized from what is left)
+            xq3_s8_dev = dalloc<int8_t>(3ul * MB * D); xsc3_dev = dalloc<float>(3ul * MB);
+            b_attn_sk_m = dalloc<float>(16ul * 24 * 64);
+            b_attn_sk_l = dalloc<float>(16ul * 24 * 64);
+            b_attn_sk_o = dalloc<float>(16ul * 24 * 64 * 128);
+        }
         b_tail_stats = dalloc<uint64_t>((size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW);
         dzero(b_tail_stats, (size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW * sizeof(uint64_t));
 #if INK_SY_HAS_JOINT_MATRIX
