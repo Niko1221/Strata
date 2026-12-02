@@ -1,12 +1,12 @@
-# Intel Arc on Linux
+# Intel Arc on Linux and Windows
 
-Strata runs on Intel Arc cards on Linux through its own engine ported to SYCL (Intel oneAPI). This page is for people with
+Strata runs on Intel Arc cards on Linux (and natively on Windows for `strata-inkling`) through its SYCL (Intel oneAPI) backends. This page is for people with
 an Arc A-series (Alchemist) or B-series (Battlemage) card. It covers the released Terminal route, what you need, how to
 build the engine from source, and which cards were tested. The port's workflow and measurements are in [INTEL.md](INTEL.md).
 
-maxfridbe wrote the port in [#423](https://github.com/Niko1221/Strata/pull/423). The code is in `sycl/`. Intel Arc is an
-official platform since 0.1.40.2. The maintainers test on an Arc Pro B70 (32 GB, `xe` driver) and an Arc A750 (8 GB, `i915`
-driver); results from other cards are community reports. The Mac and Windows builds have no Intel engine.
+maxfridbe wrote the port in [#423](https://github.com/Niko1221/Strata/pull/423). The code is in `sycl/` and `engine/src/inkling2/sycl/`. Intel Arc is an
+official platform since 0.1.40.2. The maintainers test on an Arc Pro B70 (32 GB), two Arc Pro B65 cards, and an Arc A750 (8 GB);
+results from other cards are community reports. The Mac build has no Intel engine; see [Windows (`strata-inkling`)](#windows) for native Windows builds.
 
 ## Quick start
 
@@ -174,7 +174,7 @@ Things that matter on an Arc (details in [INTEL.md](INTEL.md)):
 Two cards on `xe` (2x Arc Pro B70, IQ3_S, 0.1.44): `--layer-split auto` picked a split at about 11 tok/s where
 `--layer-split 30` ran about 54. The auto choice now prefers the split with the most VRAM headroom (above).
 
-**Not tested by anyone:** Windows (no native build path), Arc on WSL2 with the current engine, integrated Intel GPUs other than
+**Not tested by anyone:** `engine/sycl` (`strata` Qwen engine) natively on Windows, Arc on WSL2 with the current engine, integrated Intel GPUs other than
 the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-the-b390-panther-lake)), and pictures on a Battlemage card with a GPU
 reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.md](INTEL.md#pictures-on-an-arc).
 
@@ -206,10 +206,31 @@ RAM. On Linux the engine plans such a GPU as one pool of memory with the system 
 
 ## Windows
 
-There is no Windows path. `setup --backend sycl` on Windows stops and points here. oneAPI exists for Windows, but
-`engine/sycl/CMakeLists.txt` uses GCC-style flags (`-mavx512f`, `-fp-model=precise`, `-qmkl`) and the runner is a bash/Docker script.
-Nobody has tried a native build. WSL2 with an Arc was used by one tester (the B580 row above), but setup cannot detect the card
-there, because it reads `/sys/class/drm`, which WSL2 does not have.
+`strata-inkling` (`engine/src/inkling2`) builds and runs natively on Windows 11 with Visual Studio 2022 Build Tools and the Intel oneAPI DPC++ compiler (`icx` 2026.1 or newer, plus `ocloc` for Battlemage AOT targets). No oneMKL installation is needed (`-DSTRATA_SYCL_NO_ONEMKL=ON`): all dense, MoE (`.strata` SQ-20 and GGUF `IQ3_S` / `GSQ-RCO` / `UD-Q4_K_XL`), FlashPrefill, Split-K FlashDecoding, and VNNI `joint_matrix` XMX kernels are native `SG16` / `SG32` SYCL.
+
+From a Developer Command Prompt with oneAPI `setvars.bat` initialized:
+
+```bat
+cmake -S engine\src\inkling2 -B build-sycl-win -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx ^
+  -DSTRATA_ENABLE_SYCL=ON -DSTRATA_SYCL_NO_ONEMKL=ON ^
+  "-DSTRATA_SYCL_TARGETS=spir64,intel_gpu_bmg_g21,intel_gpu_bmg_g31"
+cmake --build build-sycl-win --target strata-inkling
+```
+
+Running on Windows:
+
+- Always set `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` so SYCL selects the discrete Arc GPU over Level Zero.
+- In zero-oneMKL builds on Battlemage, `UR_LOADER_USE_LEVEL_ZERO_V2=1` (immediate command lists) and SYCL `command_graph` decode replay are enabled automatically unless overridden.
+- For DFlash 2 speculative decoding, set `STRATA_INK_DRAFTER=dflash2` and pass `--draft dflash2` (or `--draft on`).
+- Default mode is 100% lossless/exact (with 22-bit 2-term Ozaki XMX prefill at `M >= 1024`, 2,048-entry SWA ring, and 0-ULP speculative verify parity); pass `--turbo` (`STRATA_INK_INTELARC=1` + `STRATA_INK_TAIL_SKIP=turbo`) to opt into `Q8_ROW` trunk compaction, load-time `MX8 -> SF4` Coda transcoding, Hybrid KV (`40` lossless FP16 SWA visits + `8` `FP8_E4M3` global visits), VNNI `joint_matrix` INT8/FP16 XMX prefill, and router tail-skip.
+- Every prefill and long-context attention launch is sub-chunked well below the ~2 s Windows GPU TDR limit so long contexts run without device resets or host spill.
+- **Measured on one Arc Pro B70 32 GB (Windows 11, `Inkling-2-Mini SQ-20 v2`, `--max-context 131072`, all 3,072 experts in VRAM, zero spill):**
+  - **Lossless Default (`dflash2`):** `509.6 tok/s` prompt / `99.4 tok/s` gen at 4K; `474.4` / `64.1 tok/s` at 32K; `416.4` / `59.5 tok/s` at 64K; `336.1` / `57.5 tok/s` (`35.9` plain) at 128K (`0-ULP` `--spec-check 64`, `100%` Top-1 `--ring-check 128`).
+  - **Opt-in `--turbo` (`dflash2`):** `1,544.0 tok/s` prompt / `110.7 tok/s` gen (`71.3` real prose) at 4K; `1,134.0` / `73.8 tok/s` at 32K; `869.9` / `58.3 tok/s` at 64K; `597.7` / `56.9 tok/s` (`35.3` plain) at 128K (`21.17 GiB` peak VRAM, `10.0 GiB` free headroom).
+
+Note: `setup --backend sycl` and the older `engine/sycl` (`strata`) target still only support Linux. WSL2 with an Arc was used by one tester (the B580 row above), though `setup` cannot detect `/sys/class/drm` inside WSL2.
 
 ## Reporting a problem
 

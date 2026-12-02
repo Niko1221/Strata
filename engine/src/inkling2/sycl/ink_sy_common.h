@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -575,17 +576,37 @@ inline float e2m1_lut(uint32_t nib) {
 }
 
 inline float e4m3_to_f32(uint32_t c) {
+    const uint32_t s = (c & 0x80u) << 24;
     const uint32_t mag = c & 0x7Fu;
-    if (mag == 0x7Fu) return 0.0f;
-    const uint32_t exp = mag >> 3;
-    const uint32_t man = mag & 7u;
-    float v;
-    if (exp == 0u) {
-        v = (float)man * (1.0f / 512.0f);
-    } else {
-        v = sycl::bit_cast<float>(((exp + 120u) << 23) | (man << 20));
+    const uint32_t norm_bits = s | ((mag + 960u) << 20);
+    const uint32_t sub_bits = sycl::bit_cast<uint32_t>((float)mag * (1.0f / 512.0f)) | s;
+    const uint32_t bits = (mag == 0x7Fu) ? 0u : ((mag >= 8u) ? norm_bits : sub_bits);
+    return sycl::bit_cast<float>(bits);
+}
+
+inline uint8_t f32_to_e4m3(float x) {
+    if (!sycl::isfinite(x)) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float ax = sycl::fabs(x);
+    if (ax >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (ax < (1.0f / 1024.0f)) return sign;
+    if (ax < (1.0f / 64.0f)) {
+        const int m = (int)sycl::rint(ax * 512.0f);
+        if (m <= 0) return sign;
+        if (m >= 8) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)m);
     }
-    return (c & 0x80u) ? -v : v;
+    const uint32_t bits = sycl::bit_cast<uint32_t>(ax);
+    int exp = (int)((bits >> 23) & 0xFFu) - 120;  // 127 - 7
+    uint32_t mant = (bits >> 20) & 0x7u;
+    const uint32_t rem = bits & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant & 1u))) {
+        ++mant;
+        if (mant == 8u) { mant = 0u; ++exp; }
+    }
+    if (exp <= 0) return sign;
+    if (exp >= 15 && (exp > 15 || mant >= 7u)) return (uint8_t)(sign | 0x7Eu);
+    return (uint8_t)(sign | ((uint32_t)exp << 3) | mant);
 }
 
 inline float ue8m0_to_f32(uint32_t e) {
@@ -599,6 +620,83 @@ inline float situ_act(float g, float u) {
     const float g_act = 4.0f * sycl::tanh(sycl::clamp(g * 0.25f, -15.0f, 15.0f)) * sig;
     const float u_act = 25.0f * sycl::tanh(sycl::clamp(u * 0.04f, -15.0f, 15.0f));
     return g_act * u_act;
+}
+
+// Host-side fast MX8 -> SF4 expert transcoder for --turbo mode (L20..L23 Coda: -1.80 GiB VRAM, 2.0x MoE BW!):
+inline float encode_mx8_mat_to_sf4(
+    const uint8_t* mx8_w, const uint8_t* mx8_s, int rows, int cols,
+    uint8_t* sf4_pb, uint8_t* sf4_sb) {
+    const int n_blk32 = cols >> 5;
+    const int n_blk16 = cols >> 4;
+    float gmax = 0.0f;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = mx8_w + (size_t)r * cols;
+        const uint8_t* sr = mx8_s + (size_t)r * n_blk32;
+        for (int b32 = 0; b32 < n_blk32; ++b32) {
+            const float sc = ue8m0_to_f32(sr[b32]);
+            if (sc == 0.0f) continue;
+            uint32_t m_b = 0;
+            const uint8_t* wp = wr + b32 * 32;
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t m = wp[j] & 0x7Fu;
+                if (m != 0x7Fu && m > m_b) m_b = m;
+            }
+            const float bmax = e4m3_to_f32(m_b) * sc;
+            if (bmax > gmax) gmax = bmax;
+        }
+    }
+    const float outer = (gmax > 0.0f) ? (gmax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_6outer = (gmax > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* wr = mx8_w + (size_t)r * cols;
+        const uint8_t* sr = mx8_s + (size_t)r * n_blk32;
+        uint8_t* p_dst = sf4_pb + (size_t)r * (cols >> 1);
+        uint8_t* s_dst = sf4_sb + (size_t)r * n_blk16;
+        for (int b16 = 0; b16 < n_blk16; ++b16) {
+            const float sc32 = ue8m0_to_f32(sr[b16 >> 1]);
+            const uint8_t* wp = wr + b16 * 16;
+            float wf[16];
+            float bmax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float v = e4m3_to_f32(wp[j]) * sc32;
+                wf[j] = v;
+                const float av = std::fabs(v);
+                if (av > bmax) bmax = av;
+            }
+            const uint8_t sc_u8 = (bmax > 0.0f) ? f32_to_e4m3(bmax * inv_6outer) : 0u;
+            s_dst[b16] = sc_u8;
+            const float sc_eff = e4m3_to_f32(sc_u8) * outer;
+            const float inv_sc = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+            uint8_t* pb = p_dst + b16 * 8;
+            for (int j2 = 0; j2 < 8; ++j2) {
+                const float v0 = wf[2 * j2 + 0] * inv_sc;
+                const float v1 = wf[2 * j2 + 1] * inv_sc;
+                const float a0 = std::fabs(v0), a1 = std::fabs(v1);
+                const uint32_t m0 = (a0 < 0.25f) ? 0u : (a0 < 0.75f) ? 1u : (a0 < 1.25f) ? 2u : (a0 < 1.75f) ? 3u
+                                  : (a0 < 2.50f) ? 4u : (a0 < 3.50f) ? 5u : (a0 < 5.00f) ? 6u : 7u;
+                const uint32_t m1 = (a1 < 0.25f) ? 0u : (a1 < 0.75f) ? 1u : (a1 < 1.25f) ? 2u : (a1 < 1.75f) ? 3u
+                                  : (a1 < 2.50f) ? 4u : (a1 < 3.50f) ? 5u : (a1 < 5.00f) ? 6u : 7u;
+                const uint32_t n0 = ((v0 < 0.0f) ? 8u : 0u) | m0;
+                const uint32_t n1 = ((v1 < 0.0f) ? 8u : 0u) | m1;
+                pb[j2] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+    }
+    return outer;
+}
+
+inline void transcode_mx8_expert_to_sf4(const uint8_t* raw_mx8, uint32_t orig_dn_off, uint8_t* out_sf4) {
+    constexpr uint32_t kSf4DnOff = 2986000u;
+    const float gu_outer = encode_mx8_mat_to_sf4(
+        raw_mx8, raw_mx8 + 5308416u, 2304, 2304,
+        out_sf4 + 16u, out_sf4 + 16u + 2654208u);
+    const uint8_t* dn_w = raw_mx8 + orig_dn_off;
+    const float dn_outer = encode_mx8_mat_to_sf4(
+        dn_w, dn_w + 2654208u, 2304, 1152,
+        out_sf4 + kSf4DnOff, out_sf4 + kSf4DnOff + 1327104u);
+    const float hdr[4] = {gu_outer, 1.0f, dn_outer, 1.0f};
+    std::memcpy(out_sf4, hdr, 16u);
 }
 
 // ---- Format IDs & Manifest ----
@@ -1151,6 +1249,38 @@ struct InkSyclModel {
                 for (int e = 0; e < man.c.n_experts; ++e) order.push_back((uint16_t)(l * man.c.n_experts + e));
         }
 
+        // Optional --turbo Coda MX8 -> SF4 load-time transcode (saves 1.80 GiB VRAM & 2.0x Coda MoE memory traffic!)
+        constexpr uint32_t kSf4ExpertBytes = 4478992u;
+        constexpr uint32_t kSf4DnOff = 2986000u;
+        std::vector<uint8_t> transcode_sf4(n_total, 0);
+        std::vector<uint32_t> orig_body_bytes(n_total, 0);
+        std::vector<uint32_t> orig_dn_offset(n_total, 0);
+        int n_transcoded_coda = 0;
+        size_t coda_saved_bytes = 0;
+        if (acfg.fast && man.c.hidden == 2304 && man.c.inter == 1152 &&
+            !env_truthy_arc("STRATA_INK_NO_TURBO_CODA_SF4")) {
+            for (size_t gid = 0; gid < n_total; ++gid) {
+                auto& e = ents_by_gid[gid];
+                if (e.gu_code_id == FMT_MX8 && e.dn_code_id == FMT_MX8 &&
+                    e.dn_offset >= 5308416u + 165888u &&
+                    e.body_bytes >= e.dn_offset + 2654208u + 82944u) {
+                    transcode_sf4[gid] = 1;
+                    orig_body_bytes[gid] = e.body_bytes;
+                    orig_dn_offset[gid] = e.dn_offset;
+                    coda_saved_bytes += (e.body_bytes - kSf4ExpertBytes);
+                    e.body_bytes = kSf4ExpertBytes;
+                    e.dn_offset = kSf4DnOff;
+                    e.gu_code_id = FMT_SF4;
+                    e.dn_code_id = FMT_SF4;
+                    ++n_transcoded_coda;
+                }
+            }
+            if (n_transcoded_coda > 0) {
+                fprintf(stderr, "[ink_sycl_intelarc] transcoding %d MX8 Coda experts -> SF4 in --turbo (saves %.1f MiB VRAM)\n",
+                        n_transcoded_coda, (double)coda_saved_bytes / 1048576.0);
+            }
+        }
+
         // 3. Auto-compute VRAM expert budget (and optional Dual-GPU EP on 2 Intel Arc GPUs!)
         const size_t gpu_mem = dev_caps().global_mem;
         const size_t base_reserve = gpu_mem >= (24ull << 30) ? (2560ull << 20)
@@ -1310,39 +1440,70 @@ struct InkSyclModel {
                     host_exp_slabs.push_back(slab);
                 }
                 size_t off = 0;
-                for (size_t j = start; j < i; ++j) {
-                    const size_t gid = gids[j];
-                    const auto& e = ents_by_gid[gid];
-                    if (mode == 1 || mode == 2) {
-                        buf.resize(e.body_bytes);
-                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) || std::fread(buf.data(), 1, e.body_bytes, fp) != e.body_bytes) {
+                constexpr size_t kBatch = 16;
+                std::vector<std::vector<uint8_t>> raw_batch(kBatch), sf4_batch(kBatch);
+                for (size_t j0 = start; j0 < i; j0 += kBatch) {
+                    const size_t cnt = std::min(kBatch, i - j0);
+                    bool any_tc = false;
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t gid = gids[j0 + k];
+                        const auto& e = ents_by_gid[gid];
+                        const size_t disk_b = transcode_sf4[gid] ? (size_t)orig_body_bytes[gid] : (size_t)e.body_bytes;
+                        if (mode == 0 && !transcode_sf4[gid]) continue;
+                        raw_batch[k].resize(disk_b);
+                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) ||
+                            std::fread(raw_batch[k].data(), 1, disk_b, fp) != disk_b) {
                             err = "short read expert body"; return false;
                         }
+                        if (transcode_sf4[gid]) {
+                            sf4_batch[k].resize(e.body_bytes);
+                            any_tc = true;
+                        }
+                    }
+                    if (any_tc) {
+                        std::vector<std::thread> workers;
+                        workers.reserve(cnt);
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const size_t gid = gids[j0 + k];
+                            if (!transcode_sf4[gid]) continue;
+                            workers.emplace_back([&, k, gid]() {
+                                transcode_mx8_expert_to_sf4(raw_batch[k].data(), orig_dn_offset[gid], sf4_batch[k].data());
+                            });
+                        }
+                        for (auto& th : workers) th.join();
+                    }
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t gid = gids[j0 + k];
+                        const auto& e = ents_by_gid[gid];
+                        const uint8_t* src_p = transcode_sf4[gid] ? sf4_batch[k].data() : raw_batch[k].data();
                         if (mode == 1) {
-                            h2d(slab + off, buf.data(), e.body_bytes);
-                            wait();
+                            h2d(slab + off, src_p, e.body_bytes);
+                        } else if (mode == 2) {
+                            q_peer->memcpy(slab + off, src_p, e.body_bytes);
                         } else {
-                            q_peer->memcpy(slab + off, buf.data(), e.body_bytes).wait();
+                            if (transcode_sf4[gid]) {
+                                std::memcpy(slab + off, src_p, e.body_bytes);
+                            } else {
+                                if (!seek_abs(fp, secs[4].file_offset + e.body_offset) ||
+                                    std::fread(slab + off, 1, e.body_bytes, fp) != e.body_bytes) {
+                                    err = "short read host expert body"; return false;
+                                }
+                            }
+                            host_body_ptrs[gid] = slab + off;
                         }
-                    } else {
-                        if (!seek_abs(fp, secs[4].file_offset + e.body_offset) || std::fread(slab + off, 1, e.body_bytes, fp) != e.body_bytes) {
-                            err = "short read host expert body"; return false;
+                        expert_body_bytes[gid] = e.body_bytes;
+                        max_expert_bytes = std::max<size_t>(max_expert_bytes, e.body_bytes);
+                        if (mode == 2) {
+                            h_ed[gid] = InkSyExpertDev{nullptr, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
+                            h_ed_g1[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
+                        } else {
+                            h_ed[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, (uint8_t)(mode == 1 ? 1 : 0), 0};
                         }
-                        host_body_ptrs[gid] = slab + off;
+                        off += ((e.body_bytes + 4095) / 4096) * 4096;
                     }
-                    expert_body_bytes[gid] = e.body_bytes;
-                    max_expert_bytes = std::max<size_t>(max_expert_bytes, e.body_bytes);
-                    if (mode == 2) {
-                        // GPU 1 owns this expert: GPU 0 descriptor has nullptr body_ptr & in_vram=2 so GPU0 & CPU skip it!
-                        h_ed[gid] = InkSyExpertDev{nullptr, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
-                        h_ed_g1[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, 2, 0};
-                    } else {
-                        h_ed[gid] = InkSyExpertDev{slab + off, e.dn_offset, e.gu_code_id, e.dn_code_id, (uint8_t)(mode == 1 ? 1 : 0), 0};
-                    }
-                    off += ((e.body_bytes + 4095) / 4096) * 4096;
+                    if (mode == 1) wait();
+                    else if (mode == 2) q_peer->wait();
                 }
-                if (mode == 1) wait();
-                else if (mode == 2) q_peer->wait();
             }
             return true;
         };

@@ -229,9 +229,9 @@ inline IntelArcCfg probe_intelarc_card(const sycl::device& dev, int ordinal) {
     if (cfg.fast) {
         cfg.use_joint_matrix_xmx = cfg.is_bmg && cfg.has_xmx && !env_truthy_arc("STRATA_SYCL_NO_XMX") && !env_truthy_arc("INK_SYCL_NO_XMX");
         cfg.use_q8_trunk = !env_truthy_arc("STRATA_INK_INTELARC_NO_Q8_TRUNK");
-        // On Battlemage B70 (31.2 GiB), keep FP16 KV and F32 ShortConv in --turbo for tight ~1e-3 KLD unless explicitly requested!
+        // On Battlemage B70 (31.2 GiB), enable Hybrid FP8 Global KV + FP16 SWA-1024 KV automatically at long context in --turbo!
         if (cfg.is_bmg) {
-            cfg.use_fp8_kv_auto = env_truthy_arc("STRATA_INK_INTELARC_FP8_KV");
+            cfg.use_fp8_kv_auto = !env_truthy_arc("STRATA_INK_INTELARC_NO_FP8_KV");
             cfg.use_bf16_sconv = env_truthy_arc("STRATA_INK_INTELARC_BF16_SCONV");
         } else {
             cfg.use_fp8_kv_auto = !env_truthy_arc("STRATA_INK_INTELARC_NO_FP8_KV");

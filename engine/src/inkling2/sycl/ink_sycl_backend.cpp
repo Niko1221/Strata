@@ -93,14 +93,18 @@ public:
         }
         ink_sycl::apply_gpu_index(opts.gpu_index, opts.gpus);
         const auto& acfg = ink_sycl::arc_cfg();
+        const int par = std::max(1, std::min(64, opts.parallel));
+        const int ctx = std::max(256, opts.max_ctx);
         kv_dtype_ = opts.kv_dtype;
-        if (acfg.fast && acfg.use_fp8_kv_auto && opts.kv_dtype_auto) {
+        if (acfg.fast && acfg.use_fp8_kv_auto && opts.kv_dtype_auto &&
+            (!acfg.is_bmg || ctx >= 16384 || ink_sycl::env_truthy_arc("STRATA_INK_INTELARC_FP8_KV"))) {
             kv_dtype_ = KvDtype::FP8_E4M3;
         }
         const bool want_fp8_kv = (kv_dtype_ == KvDtype::FP8_E4M3);
-        const int par = std::max(1, std::min(64, opts.parallel));
-        const int ctx = std::max(256, opts.max_ctx);
         effective_chunk_ = (acfg.active && opts.chunk_auto) ? acfg.effective_chunk : 0;
+        if (effective_chunk_ == 0 && opts.chunk_auto && ink_sycl::is_bmg_gpu() && ctx >= 16384 && par == 1) {
+            effective_chunk_ = 2048;
+        }
         if (effective_chunk_ > 2048 && ctx > 131072) effective_chunk_ = 2048;
         const int run_chunk = (effective_chunk_ > 0) ? effective_chunk_ : opts.chunk;
         const int batch_cap = std::max(256, std::max(run_chunk, par));
@@ -362,7 +366,7 @@ public:
                                  float temperature, int top_k, float top_p, float min_p,
                                  uint64_t rng_seed, uint64_t rng_offset,
                                  int32_t* out_emitted, int* out_drafted, std::string& err) override {
-        if (!runner_.use_dflash2 || !ink_sycl::arc_cfg().active) return 0;
+        if (!runner_.use_dflash2 || !(ink_sycl::arc_cfg().active || ink_sycl::is_bmg_gpu())) return 0;
         // the shared hook passes a (seed, offset) pair; the runner takes one 64-bit step seed
         const uint64_t step_seed = rng_seed ^ (rng_offset * 0x9e3779b97f4a7c15ull);
         const int r = runner_.dflash2_spec_step_sampled(
