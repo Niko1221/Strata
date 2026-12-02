@@ -676,6 +676,15 @@ class ConvCacheLog:
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+    # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
+    # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
+    INK_PARK = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens parked in host RAM \(([\d.]+) MiB; (\d+) parked, ([\d.]+) of ([\d.]+) MiB\)")
+    INK_BACK = re.compile(r"\[ink-serve\] slot \d+: parked conversation of (\d+) tokens put back \((\d+) parked, ([\d.]+) MiB\)")
+    INK_DROP = re.compile(r"\[ink-serve\] parked conversation of (\d+) tokens dropped")
+    INK_NOFIT = re.compile(r"\[ink-serve\] a conversation of \d+ tokens \([\d.]+ MiB\) does not fit the [\d.]+ MiB slot cache")
+    INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
+    INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
+    INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -683,8 +692,10 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
+        self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None}
+                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -699,6 +710,47 @@ class ConvCacheLog:
         st["refused"][reason] = st["refused"].get(reason, 0) + 1
         st["refused_total"] += 1
         st["last_refused"] = reason
+
+    def _ink_line(self, line: str, now: float) -> None:
+        """One line of strata-inkling's serve loop (see INK_*): the same card, the same counters."""
+        st = self.state
+        m = self.INK_PARK.search(line)
+        if m:
+            st["parked"], st["bytes"] = int(m.group(3)), int(float(m.group(4)) * 1048576)
+            if not self.after_write:                     # with the disk layer on, the write line already counted this park
+                st["parks"] += 1
+            self.after_write = False
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
+            return
+        m = self.INK_BACK.search(line)
+        if m:
+            st["parked"], st["bytes"] = int(m.group(2)), int(float(m.group(3)) * 1048576)
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m.group(1)), now
+            return
+        if self.INK_DROP.search(line):
+            st["evictions"] += 1
+            return
+        if self.INK_NOFIT.search(line):
+            self._refused("budget")
+            return
+        m = self.INK_DISK_ON.search(line)
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"], st["disk_cap_mib"] = True, int(m.group(1)), float(m.group(2)), float(m.group(3))
+            return
+        m = self.INK_DISK_WRITE.search(line)
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"], st["disk_cap_mib"] = True, int(m.group(2)), float(m.group(3)), float(m.group(4))
+            st["disk_writes"] += 1
+            st["parks"] += 1
+            self.after_write = True
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
+            return
+        m = self.INK_DISK_READ.search(line)
+        if m:
+            st["disk_reads"] += 1
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
 
     def _poll(self, path, start) -> dict:
         if not path or start is None:
@@ -721,6 +773,9 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "[ink-serve]" in line:
+                self._ink_line(line, now)
+                continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
