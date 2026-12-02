@@ -334,6 +334,7 @@ from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
+from serve import status_page  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
@@ -8356,8 +8357,32 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif path == "/status":
+            elif path in ("/status", "/pancake", "/status.json"):
+                # the project status page (serve/status_page.py): a browser asking for /status (Accept: text/html, or
+                # ?html=1) and /pancake get the page, drawn on the server so it reads with JavaScript off; with an API
+                # key set, the values only for a request that carries it.  /status.json is its data.  Plain /status stays
+                # the API's JSON.  All of it behind the Host check (parse_request); the page's own routes also refuse a
+                # request that names another web page's Origin when there is no key, as /v1 does.
+                html_page = path == "/pancake" or (path == "/status" and status_page.wants_html(
+                    self.headers.get("Accept", ""), urlsplit(self.path).query))
+                if (html_page or path == "/status.json") and self._foreign_page(body=False):
+                    return
+                if html_page:
+                    auth = self.headers.get("Authorization", "")
+                    given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+                    body = status_page.page(svc, not svc.api_key or matched_key(given, svc.api_key) is not None)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", PAGE_CSP)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if not self._authorized():                  # #212: it shows the end of the last answer
+                    return
+                if path == "/status.json":
+                    self._json(200, status_page.build(svc))
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
