@@ -102,6 +102,22 @@ With a peer, the prompt path keeps the MMQ path (the fused int8 prompt path is n
 is manual (`--peer-reserve-mib`, `--peer-slots`). With the same expert set split across the two cards, generated tokens are
 byte-identical to the single-GPU run under the exactness gate.
 
+
+### Direct flag and autonomous window (experimental, off by default; PR #7310)
+
+Two switches for `--peer-device` decode on cards without peer-to-peer. Both are off unless set; with neither set the engine runs the
+path it always did (same tokens, same speed).
+
+| Setting | Effect | Answers |
+|---|---|---|
+| `STRATA_PEER_DIRECT_SIGNAL=1` | When the host has nothing left to do for a layer (no CPU expert, no skipped expert, no helper), the peer card raises the layer's flag itself through a mapped host word, instead of the host raising it after the peer's rows land. | **Exact**: the same tokens as without it. On the rigs measured (2x RTX 5080 and 2x RTX 4090 on PCIe 4.0 x16) it gave no speed; the PR's author saw a gain on a PCIe 4.0 x2 second card under Windows. |
+| `STRATA_PEER_AUTONOMOUS=1` | A whole verify window runs with no host in it: the second card polls the doorbell word the main card rings and plans its own experts from a device copy of its residency table. | **Exact only when every expert is on one of the two cards.** When some are on neither card the engine switches the mode off (one log line) and the host computes them. It also stays off unless the main card is sm_120 (it did not start on 2x RTX 4090, sm_89). |
+| `STRATA_PEER_AUTONOMOUS_LOSSY=1` | Keeps the autonomous window on when experts are on neither card. Those experts are **left out** of the window (their rows are stale or zero), so the answers change, and a repeat of the same prompt can differ. It is faster for that reason. | **Changes answers.** Not measured for quality; a research switch. |
+| `STRATA_PEER_AUTONOMOUS_FORCE=1` | Runs the autonomous window on a main card that is not sm_120 (and on HIP). For testers: on 2x RTX 4090 the start did not return. | |
+
+With `STRATA_ADAPT_OVERLAP=1` the autonomous window would not wait for the adaptive copies to land (the host loop that waits is not in it), so
+the engine refuses `STRATA_PEER_AUTONOMOUS` then, with one log line, and runs the normal peer path; `STRATA_PEER_AUTONOMOUS_FORCE=1` does not override this one. `--spec` and the usual peer flags are unchanged. Release of a stuck window: the stall watchdog frees the doorbell word
+as it frees the other waits; a killed engine leaves no memory behind (checked with SIGKILL and SIGTERM).
 ## The resident RAM mode with the helper caches
 
 `--resident-experts` (the low-RAM mode) works with the helper caches. The experts a helper holds are left out of the RAM copy,

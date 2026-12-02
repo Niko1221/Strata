@@ -20,6 +20,12 @@ with a measured row ever gets it.
 same name, a model with expert formats other than SF4/MX8): one line `COMPACT refused: ...` and the whole device runs the old path, exactly as with `STRATA_INK_SM120=0`. The 5090's FP8 cache checks its own room the
 same way and runs the BF16 / Q8_ROW GEMMs when it has none.
 
+**COMPACT_HYBRID with every expert on the card.** A pack whose experts are not all SF4 / MX8 (SQ-15) is refused by COMPACT, but
+`STRATA_INK_SM120_COMPACT_HYBRID=1` still builds the compact trunk, and on a 16 GB card all 3,072 SQ-15 experts then fit. With one
+slot, an FP8 K/V (`--kv fp8`), `--kv-offload auto` and no drafter, the K/V sizing then uses a reserve measured for that layout
+(519 MiB at max_batch 256, `strata/core/ink_kv_reserve.hpp`) instead of the shipped one, so most of the K/V stays on the card; the log
+says `compact sizing (compact trunk, all experts resident)`. RTX 5080, Windows, SQ-15, 32K: 16K-prompt decode 56.7 -> 85.5 tok/s.
+
 ## Switches (environment, read once per card)
 
 | Variable | Effect |
