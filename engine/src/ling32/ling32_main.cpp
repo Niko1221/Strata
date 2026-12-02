@@ -87,7 +87,7 @@ int cmd_info_kv(const std::string& file) {
     Ling32File f;
     std::string err;
     if (!f.open(file, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp
+    std::printf("arch=ling32 layers=%d vocab=%d drafter=none mtp=1 mtp_auto=1 images=1 tiers=A,B,C\n", f.cfg().n_layers, f.cfg().V);   // mtp=1: this engine takes --mtp FILE --spec mtp; mtp_auto=1: and --mtp-auto FILE
     return 0;
 }
 
@@ -195,7 +195,8 @@ struct RunOpts {
     // speculative decoding (MTP drafting)
     bool spec = false;                  // --spec mtp
     bool spec_mtp = false;              // --spec mtp: the MTP layer of the sidecar (--mtp FILE) drafts
-    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata
+    std::string mtp_file;               // --mtp FILE: Ling-3.2-Air-MTP.strata (loads the sidecar whatever the card)
+    bool mtp_auto = false;              // --mtp-auto FILE: the sidecar is loaded only where it measurably pays (tier A, unified memory, tier B over a host-to-device link of 32 GB/s or more); see mtp_auto_pays
     bool spec_block_set = false;
     int spec_block = 8;                 // --spec-block N: slots drafted per cycle (<= 8)
     bool spec_adaptive = false;         // --spec-adaptive: the guide's EMA controller picks K_max (0..--spec-block) per cycle
@@ -626,7 +627,44 @@ void print_spec_stats(const SpecStats& s, double t_gen, size_t ntok) {
     std::printf("\n");
 }
 
-int cmd_run(const RunOpts& o) {
+// one pinned 256 MiB host-to-device copy, three repeats (after a warm-up), the median in GB/s (1e9 bytes per second); 0 when it cannot be measured
+double measure_h2d_gbps(int device) {
+    if (const char* ov = std::getenv("STRATA_L32_H2D_GBPS")) return std::atof(ov);   // test hook: the link figure by hand (ling32_mtp_auto_regress)
+    constexpr size_t n = 256ull << 20;
+    if (cudaSetDevice(device) != cudaSuccess) return 0.0;
+    void* h = nullptr;
+    void* d = nullptr;
+    cudaStream_t st = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    double med = 0.0;
+    if (cudaMallocHost(&h, n) == cudaSuccess && cudaMalloc(&d, n) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+        std::memset(h, 1, n);
+        cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
+        cudaStreamSynchronize(st);
+        double v[3] = {0, 0, 0};
+        for (int i = 0; i < 3; ++i) {
+            cudaEventRecord(e0, st);
+            cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, st);
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f) v[i] = static_cast<double>(n) / (static_cast<double>(ms) * 1e6);
+        }
+        std::sort(v, v + 3);
+        med = v[1];
+    }
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    if (st) cudaStreamDestroy(st);
+    if (d) cudaFree(d);
+    if (h) cudaFreeHost(h);
+    (void)cudaGetLastError();
+    return med;
+}
+
+int cmd_run(const RunOpts& o_in) {
+    RunOpts o = o_in;   // --mtp-auto may drop the sidecar after the plan is known
+    double h2d_gbps = 0.0;   // the measured host-to-device link (tier B / C), 0 = not measured
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports, self-check, store logs) at stderr
         std::fflush(stdout);
 #ifdef _WIN32
@@ -722,6 +760,26 @@ int cmd_run(const RunOpts& o) {
             std::printf("%s\n", plan.describe().c_str());
             for (const auto& n : plan.notes) std::printf("  note: %s\n", n.c_str());
             tiered = plan.mode != TierMode::A;
+        }
+        if (o.mtp_auto && !o.mtp_file.empty()) {   // --mtp-auto: the sidecar only where it pays (tier A, unified memory, tier B over a fast link)
+            std::string why;
+            if (tiered) h2d_gbps = measure_h2d_gbps(o.device);
+            const bool pays = mtp_auto_pays(tiered ? plan.mode : TierMode::A, integrated, h2d_gbps, &why);
+            if (tiered) std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
+            std::printf("MTP sidecar (--mtp-auto): %s: %s\n", pays ? "loaded" : "not loaded (--mtp FILE forces it)", why.c_str());
+            if (!pays) {
+                o.mtp_file.clear();
+                o.spec_mtp = false;
+                o.spec = false;   // the speculative loop is the drafter's: a plain run follows
+                if (tiered) {   // the plan counted the sidecar's bytes: plan again without it
+                    RunOpts po = o;
+                    std::string perr2;
+                    if (make_plan(f, po, plan_vram, plan_ram, plan, rt, perr2)) { std::printf("%s\n", plan.describe().c_str()); tiered = plan.mode != TierMode::A; }
+                }
+            }
+        } else if (tiered && o.tier != "vram") {
+            h2d_gbps = measure_h2d_gbps(o.device);
+            std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
         }
     }
     GpuModel M;
@@ -909,6 +967,7 @@ int cmd_run(const RunOpts& o) {
             sc.ram_ranks = plan.ram_ranks;
             sc.ssd_ranks = std::max(0, f.cfg().n_exp - plan.vram_ranks - plan.ram_ranks);
             sc.dyn_slots = plan.dyn_slots;
+            sc.h2d_gbps = h2d_gbps;
             sc.lookahead_k = plan.lookahead_k;
             sc.prefetch = plan.prefetch;
             sc.turbo_ssd = plan.turbo_ssd;
@@ -1634,6 +1693,7 @@ int main(int argc, char** argv) {
         else if (a == "--layers-for") o.layers_for = nx();
         else if (a == "--spec") { const std::string v = nx(); if (v == "dfly") { std::fprintf(stderr, "strata-ling32: --spec dfly was removed: the speculative drafter is the MTP layer (--mtp Ling-3.2-Air-MTP.strata --spec mtp)\n"); return 2; } o.spec = v == "mtp"; o.spec_mtp = v == "mtp"; }
         else if (a == "--mtp") o.mtp_file = nx();
+        else if (a == "--mtp-auto") { o.mtp_file = nx(); o.mtp_auto = true; }
         else if (a == "--spec-block") { o.spec_block = std::atoi(nx().c_str()); o.spec_block_set = true; }
         else if (a == "--genjobs") o.genjobs = nx();
         else if (a == "--dump-hidden-jobs") o.hidden_jobs = nx();
