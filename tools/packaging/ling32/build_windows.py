@@ -100,6 +100,8 @@ def main(argv=None) -> int:
             os.environ[key] = str(rocm)
         os.environ["PATH"] = str(rocm / "bin") + os.pathsep + str(rocm / "lib" / "llvm" / "bin") + os.pathsep + os.environ.get("PATH", "")
         clang = next((c for c in (rocm / "lib" / "llvm" / "bin" / "amdclang++.exe", rocm / "lib" / "llvm" / "bin" / "clang++.exe") if c.is_file()), None)
+        bitcode = rocm / "lib" / "llvm" / "amdgcn" / "bitcode"           # the clang of this SDK does not find its own device library without the paths (the Linux build passes them the same way)
+        os.environ["HIPFLAGS"] = f"--rocm-path={rocm.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}"
         cfg = ["-DLING32_VENDORED_ZSTD=ON", "-DLING32_HIP=ON", f"-DLING32_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}",
                f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}"] + ([f"-DCMAKE_HIP_COMPILER={clang.as_posix()}"] if clang else [])
         arch_args = [item for x in archs for item in ("--arch", x)]
