@@ -95,6 +95,48 @@ void launch_gemv_code(const uint8_t* W, int rows, int K, const void* act, bool q
 }
 
 // ------------------------------------------------------------------------------------------------ float matrices, norms, embedding
+// NR weight rows per warp for batches (L32-SPARK): the activation block of a token group is read once for NR rows instead of once per row (the 4096-token router gate was L2-bound at 1.2 TFLOP/s).
+// Per output the arithmetic is the one of gemv_f32_kernel below, statement for statement (lane-strided float4 steps, the same expression, the same xor-shuffle reduction): bit-identical results.
+template <int NT, int NR>
+__global__ void __launch_bounds__(128) gemv_f32_rows_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * NR;
+    if (row0 >= rows) return;
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT;
+    float acc[NR][NT];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    const float4* wr[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) wr[r] = reinterpret_cast<const float4*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * K);
+    for (int i = lane; i < (K >> 2); i += 32) {
+        float4 w[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) w[r] = wr[r][i];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t0 + t >= N) break;
+            const float4 xv = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K)[i];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) acc[r][t] += w[r].x * xv.x + w[r].y * xv.y + w[r].z * xv.z + w[r].w * xv.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+        }
+    if (lane == 0)
+#pragma unroll
+        for (int r = 0; r < NR; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (row0 + r < rows && t0 + t < N) out[static_cast<size_t>(t0 + t) * rows + row0 + r] = acc[r][t];
+}
+
 template <int NT>
 __global__ void __launch_bounds__(128) gemv_f32_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -515,9 +557,14 @@ void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool 
     }
 }
 
+static bool gemv_f32_rows_on() {   // STRATA_L32_GATE_ROWS=0 turns the row-blocked batch kernel off (A/B); on by default, bit-identical to gemv_f32_kernel
+    static const bool on = [] { const char* e = std::getenv("STRATA_L32_GATE_ROWS"); return !(e && e[0] == '0'); }();
+    return on;
+}
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
     if (N <= 1) gemv_f32_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N <= 4) gemv_f32_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(W, rows, K, x, N, out);
+    else if (N >= 64 && rows % 4 == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 4><<<dim3((rows + 15) / 16, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
     else gemv_f32_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
 }
 
