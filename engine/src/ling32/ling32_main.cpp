@@ -142,7 +142,8 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
-    bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (opt-in)
+    bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (the default on gfx12; --no-mla-hipx: the absorbed kernel)
+    bool no_hipx = false;
     int mla_hipx_slab = 2048;
     bool tier_grouped = false;          // --tier-tc-moe (now the default; kept as a no-op flag)
     bool no_tier_tc = false;            // --no-tier-tc-moe: per-pair experts in the tiers (the old behaviour)
@@ -1523,6 +1524,7 @@ int main(int argc, char** argv) {
         else if (a == "--tier-tc-moe") o.tier_grouped = true;
         else if (a == "--no-tier-tc-moe") o.no_tier_tc = true;
         else if (a == "--mla-hipx") o.mla_hipx = true;
+        else if (a == "--no-mla-hipx") o.no_hipx = true;
         else if (a == "--mla-hipx-slab") o.mla_hipx_slab = std::atoi(nx().c_str());
         else if (a == "--span") o.span = true;
         else if (a == "--no-span") o.no_span = true;
@@ -1599,6 +1601,13 @@ int main(int argc, char** argv) {
         if (o.vram_budget_gib > 0 && o.vram_budget_gib < 30.0 && o.chunk > 1024) o.chunk = 1024;
     }
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
+#if defined(STRATA_USE_HIP)
+    {   // gfx12: the expanded-form WMMA MLA for prefill chunks is the default (owner decision 2026-12-02, after the R9700 goldens); gfx11 and the other AMD cards keep the absorbed kernel
+        cudaDeviceProp dpx{};
+        if (!o.no_hipx && cudaGetDeviceProperties(&dpx, o.device) == cudaSuccess && std::strncmp(dpx.gcnArchName, "gfx12", 5) == 0) o.mla_hipx = true;
+        cudaGetLastError();
+    }
+#endif
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
