@@ -249,11 +249,25 @@ struct Ling32Engine::StageCtx {
     int kCalSkip = 2, kCalNeed = 6;   // samples skipped / needed per verify length; fewer under a tier store (the calibration there costs seconds per sample)
     double m_plain_ms = 0;            // a plain decode step (forward() of one token, with the lookahead prefetch), measured on the synthetic request; 0: not measured
     bool plain_enabled = true;        // STRATA_L32_MTP_PLAIN=0 switches the plain path off
+    bool kCalMedian = false;          // under a tier store: the steady samples of a verify length are few (3), so the table takes their median (one slow streamed cycle must not set the K policy for the whole process)
+    double m_samp[10][8] = {};
+    // a plain decode step is a subset of a K = 0 cycle (the same trunk pass plus top-k, accept and the MTP update), so a measured plain step above the 1-row cycle is a measurement artefact
+    // (cold or unrepresentative expert traffic of the synthetic request): the K = 0 price is then the 1-row cycle, which is what the controller used before the plain path existed
+    double plain_cost_ms() const { return m_plain_ms > 0 && m_ms[1] > 0 ? std::min(m_plain_ms, m_ms[1]) : (m_plain_ms > 0 ? m_plain_ms : m_ms[1]); }
     void mtp_cycle_time(int N, int Knext, double ms) {
         if (N < 1 || N > 9 || N - 1 != Knext || m_ms_n[N] >= kCalNeed) return;   // the table is frozen once complete: K decisions (and so seeded sampling) do not depend on later timings
         const int n = m_ms_n[N]++;
 
         if (n < kCalSkip) return;
+        if (kCalMedian && n - kCalSkip < 8) {
+            const int k = n - kCalSkip + 1;
+            m_samp[N][k - 1] = ms;
+            double t[8];
+            for (int i = 0; i < k; ++i) t[i] = m_samp[N][i];
+            std::sort(t, t + k);
+            m_ms[N] = (k & 1) ? t[k / 2] : 0.5 * (t[k / 2 - 1] + t[k / 2]);
+            return;
+        }
         m_ms[N] = (n == kCalSkip) ? ms : (m_ms[N] * (n - kCalSkip) + ms) / (n - kCalSkip + 1);
     }
     // L32-LONG: the cycle times above are measured at the context of the calibration (about 60 positions).  The attention part of a verify of N rows grows with the context (N times the work of one
@@ -270,7 +284,7 @@ struct Ling32Engine::StageCtx {
                 if (m_ms_n[K + 1] < kCalNeed && !(K == 0 && sB < 1)) return K;   // explore: every verify length gets its steady-state samples
         const bool cal = sp.mtp_calibrate && m_ms_n[1] >= kCalNeed && m_ms[1] > 0;
         const double dctx = std::max(0, E.pos_ - m_cal_ctx);   // positions beyond the calibration context
-        const double base1 = cal ? (m_plain_ms > 0 ? m_plain_ms : m_ms[1]) + m_slope[1] * dctx : 1.0;   // what K = 0 really costs: a plain step (with prefetch) when it was measured
+        const double base1 = cal ? plain_cost_ms() + m_slope[1] * dctx : 1.0;   // what K = 0 really costs: a plain step (with prefetch) when it was measured, never more than the 1-row cycle
         double best = 1.0, prod = 1.0, toks = 1.0, cost1 = 1.0;
         int bk = 0;
         for (int K = 1; K <= sB; ++K) {
@@ -296,7 +310,7 @@ struct Ling32Engine::StageCtx {
         for (int K = 1; K <= sB; ++K) {
             prod *= prior[K - 1];
             toks += prod;
-            if (m_ms[K + 1] > 0 && toks / (m_ms[K + 1] / m_plain_ms) > 1.0) return false;
+            if (m_ms[K + 1] > 0 && toks / (m_ms[K + 1] / plain_cost_ms()) > 1.0) return false;
         }
         return true;
     }
@@ -1308,8 +1322,9 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         for (int j = 0; j < 10; ++j) { I.m_ms[j] = 0; I.m_ms_n[j] = 0; }
         I.m_plain_ms = 0;
         { const char* e = std::getenv("STRATA_L32_MTP_PLAIN"); I.plain_enabled = !(e && e[0] == '0'); }
-        if (provider_) { I.kCalSkip = 1; I.kCalNeed = 3; }   // tier store: every sample is a streamed cycle; 2 steady samples per verify length are enough to tell the lengths apart
-        else { I.kCalSkip = 2; I.kCalNeed = 6; }
+        for (int j = 0; j < 10; ++j) for (int k = 0; k < 8; ++k) I.m_samp[j][k] = 0;
+        if (provider_) { I.kCalSkip = 1; I.kCalNeed = 4; I.kCalMedian = true; }   // tier store: every sample is a streamed cycle; 3 steady samples per verify length, the median is the table entry
+        else { I.kCalSkip = 2; I.kCalNeed = 6; I.kCalMedian = false; }
         plain_on_ = false;
         for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
         I.m_probe = 0;
@@ -1616,7 +1631,7 @@ std::string Ling32Engine::mtp_controller_report() const {
     char b[400];
     std::string s = "MTP controller: slot acceptance EMA";
     for (int j = 0; j < I.sB; ++j) { std::snprintf(b, sizeof b, " %.2f", I.m_alpha[j]); s += b; }
-    if (I.m_plain_ms > 0) { std::snprintf(b, sizeof b, "; plain decode step %.1f ms%s", I.m_plain_ms, I.mtp_plain_wins() ? " (requests run plain: no K >= 1 beats it)" : ""); s += b; }
+    if (I.m_plain_ms > 0) { std::snprintf(b, sizeof b, "; plain decode step %.1f ms (K = 0 priced at %.1f ms)%s", I.m_plain_ms, I.plain_cost_ms(), I.mtp_plain_wins() ? " (requests run plain: no K >= 1 beats it)" : ""); s += b; }
     s += "; steady cycle ms by verify rows";
     for (int n = 1; n <= I.sB + 1; ++n) { std::snprintf(b, sizeof b, " %d:%.1f(%d)", n, I.m_ms[n], I.m_ms_n[n]); s += b; }
     for (int n = 1; n <= I.sB + 1; ++n)
