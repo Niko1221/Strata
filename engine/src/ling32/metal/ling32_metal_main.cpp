@@ -309,7 +309,7 @@ struct Engine {
     Cfg c;
     int lib = -1;
     int D, C, Nmax, max_ctx;
-    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights; 3 and 4 measured: no gain, 4 at chunk 4096 slightly slower)
+    int moe_g = 2;   // tiles of one expert per threadgroup (they share the decoded weights)
     int moe_mm_min = 0, moe_tm = 16;   // N >= moe_mm_min: routed experts grouped by expert on the matrix unit
     mtl::Buffer m_srt, m_pos, m_rowexp, m_tiles, m_meta, m_xh, m_xl, m_gu, m_ah, m_al, m_ye;
     int mm_min = 0, mm_terms = 2;   // N >= mm_min: dense S_K matrices on the neural-accelerator matmul (0 = never)
@@ -366,7 +366,6 @@ struct Engine {
                  c.H * c.hd, c.kv_lora, c.nope, c.rope, c.vhead);
         s += fmt("#define L32_E %d\n#define L32_TOPK %d\n#define L32_I %d\n#define L32_NGROUP %d\n#define L32_TOPKG %d\n", c.n_exp, c.top_k, c.I_moe, c.n_group, c.topk_group);
         s += fmt("#define L32_EPS %.9ef\n#define L32_KDA_LB %.9ef\n#define L32_SCALE %.9ef\n", c.eps, c.kda_lower_bound, c.routed_scale);
-        if (std::getenv("L32_MOE_PROBE")) s += "#define MOE_PROBE 1\n";   // experiment: grouped experts without the weight decode (matrix-unit speed alone; the results are wrong)
         if (const char* kb = std::getenv("L32_MPP_KB")) s += fmt("#define MLA_MPP_KB %d\n", std::atoi(kb));   // keys per block of the matrix-unit prefill attention (experiments)
         return s;
     }
@@ -564,11 +563,11 @@ struct Engine {
             const int hi4 = use_mmah ? mla_thr : INF;
             if (H % 4 == 0) t.add("mla_attn_part4", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc), I(0), I(hi4)}, N, H / 4, S, 256);
             else t.add("mla_attn_part2", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S), I(mla_kc)}, N, H, S, 256);
-            t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4)}, N * H, 1, 1, 256);
+            t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S), B(posr.b ? posr : R(pos)), I(0), I(hi4), I(mla_kc)}, N * H, 1, 1, 256);
             if (use_mmah) {   // pos0 >= mla_thr: 8 heads per matrix product, a cache tile is read for 8 heads
                 const int S2 = (max_ctx + mla_kch - 1) / mla_kch;
                 t.add("mla_attn_mmah", {B(R(qabs)), B(R(q)), B(R(cacheb)), B(posr.b ? posr : R(pos)), B(R(mpart)), Fl(asc), I(S2), I(mla_kch), I(mla_thr), I(INF)}, N, H / 8, S2, 128);
-                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF)}, N * H, 1, 1, 256);
+                t.add("mla_attn_combine", {B(R(mpart)), B(R(ctx)), I(S2), B(posr.b ? posr : R(pos)), I(mla_thr), I(INF), I(mla_kch)}, N * H, 1, 1, 256);
             }
         } else {
             if (mla_mpp && H == 32 && qhb.handle) {   // matrix unit: one threadgroup per token, 32 heads x 64 keys per product, halves hi / lo
@@ -1170,6 +1169,28 @@ int main(int argc, char** argv) {
                     std::printf("empty dispatch chain: n %4d barrier %d: %.3f ms = %.2f us per dispatch\n", n, barrier, best * 1e3, best * 1e6 / n);
                 }
             }
+        }
+        if (std::getenv("BENCH_DEC")) {   // the packed-bit weight decode against the reference decode, on random payloads: every half bit pattern must be equal
+            mtl::Buffer pb = cx.alloc(512), ob = cx.alloc(32 * 8 * 2), nb = cx.alloc(32 * 8 * 2);
+            uint32_t s = 12345;
+            int bad_total = 0;
+            for (int code : {4, 5, 6, 8}) {
+                mtl::Pipeline p = cx.pipeline(lib, fmt("dec_check_%d", code));
+                int bad = 0;
+                for (int trial = 0; trial < 200; ++trial) {
+                    for (size_t i = 0; i < pb.bytes; ++i) { s = s * 1664525u + 1013904223u; pb.as<uint8_t>()[i] = uint8_t(s >> 24); }
+                    mtl::Dispatch d;
+                    d.p = &p;
+                    d.args = {mtl::Arg::B(pb), mtl::Arg::B(ob), mtl::Arg::B(nb)};
+                    d.grid[0] = 1; d.tg[0] = 32;
+                    std::vector<mtl::Dispatch> ds(1, d);
+                    cx.run_graph(ds);
+                    for (int i = 0; i < 32 * 8; ++i) bad += ob.as<uint16_t>()[i] != nb.as<uint16_t>()[i];
+                }
+                std::printf("dec_check code %d: %d mismatching halves of %d\n", code, bad, 200 * 32 * 8);
+                bad_total += bad;
+            }
+            std::printf("dec_check: %s\n", bad_total == 0 ? "PASS (bit-identical)" : "FAIL");
         }
         if (std::getenv("BENCH_MM")) {   // the dense matrix-unit GEMM: speed with and without the weight decoder (probe), tiles of 64 and 128 tokens
             const int rows = 20480, K = 2560, Nt = 2048;

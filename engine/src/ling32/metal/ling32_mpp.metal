@@ -15,7 +15,9 @@ kernel void x_to_half(device const float* x [[buffer(0)]], device half* xh [[buf
     xl[i] = half(v - float(h));
 }
 
-// 8 consecutive weights of a payload as EXACT small integers in half (S8: q, S4..S6: 2q - c) with two 8-byte threadgroup stores (dst 8-byte aligned)
+// 8 consecutive weights of a payload as EXACT small integers in half (S8: q, S4..S6: 2q - c) with two 8-byte threadgroup stores (dst 8-byte aligned).
+// The version in use: bits -> float -> half (vector stores).  The packed-bit version below is bit-identical but measured no faster (8K prompt reading, 5 pairs: 913.0 vs 923.2 tok/s): the expert
+// decode is bound by reading the weights from memory (about 1.9 GB per layer and chunk), not by the instructions.
 template <int CODE>
 static inline void sk_store8_half(device const uchar* pl, int idx0, threadgroup half* dst) {
     constexpr float QC = CODE == 8 ? 0.0f : CODE == 4 ? 15.0f : CODE == 5 ? 31.0f : 63.0f;
@@ -25,6 +27,53 @@ static inline void sk_store8_half(device const uchar* pl, int idx0, threadgroup 
     *(threadgroup half4*)dst = half4(float4(SC * q[0] - QC, SC * q[1] - QC, SC * q[2] - QC, SC * q[3] - QC));
     *(threadgroup half4*)(dst + 4) = half4(float4(SC * q[4] - QC, SC * q[5] - QC, SC * q[6] - QC, SC * q[7] - QC));
 }
+// Packed-bit version: a pair of weights is built as one half2 straight from the bits.  The half 1024 + q (q < 1024) has the bit pattern 0x6400 | q, so OR-ing the 4..6 bit value into the low
+// bits of each 16-bit lane of 0x64006400 gives (1024 + q0, 1024 + q1); minus 1024 is exact, 2q - c in half is exact (small integers).  S8 (signed bytes): lane = 0x6400 | (byte ^ 0x80),
+// minus 1152.  About 3 integer / half2 operations per weight instead of 10-14 (shift, mask, int -> float, float fma, float -> half).  The values are the same integers: bit-identical.
+template <int CODE>
+static inline void sk_store8_half_packed(device const uchar* pl, int idx0, threadgroup half* dst) {
+    constexpr half QCh = CODE == 4 ? half(15.0f) : CODE == 5 ? half(31.0f) : half(63.0f);
+    half2 r[4];
+    if (CODE == 8) {
+        device const ushort* p = (device const ushort*)(pl + idx0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint x = uint(p[i]) ^ 0x8080u;
+            const uint w = 0x64006400u | (x & 0xFFu) | ((x & 0xFF00u) << 8);
+            r[i] = as_type<half2>(w) - half2(1152.0h);
+        }
+    } else {
+        device const ushort* p = (device const ushort*)(pl + (idx0 >> 1));
+        const uint v = uint(p[0]) | (uint(p[1]) << 16);
+        uint hb = 0;
+        if (CODE == 5) hb = uint(pl[128 + (idx0 >> 3)]);
+        if (CODE == 6) hb = uint(*(device const ushort*)(pl + 128 + (idx0 >> 2)));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint w = 0x64006400u | ((v >> (8 * k)) & 0xFu) | (((v >> (8 * k + 4)) & 0xFu) << 16);
+            if (CODE == 5) w |= (((hb >> (2 * k)) & 1u) << 4) | (((hb >> (2 * k + 1)) & 1u) << 20);
+            if (CODE == 6) w |= (((hb >> (4 * k)) & 3u) << 4) | (((hb >> (4 * k + 2)) & 3u) << 20);
+            const half2 q = as_type<half2>(w) - half2(1024.0h);
+            r[k] = fma(q, half2(2.0h), half2(-QCh));
+        }
+    }
+    *(threadgroup half4*)dst = half4(r[0], r[1]);
+    *(threadgroup half4*)(dst + 4) = half4(r[2], r[3]);
+}
+// unit check of the two versions on a random payload (BENCH_DEC): thread t decodes the 8 weights idx0 = 8 t; out_old / out_new = the half bit patterns.  grid 1 x 32 threads
+template <int CODE>
+kernel void dec_check(device const uchar* pl [[buffer(0)]], device ushort* out_old [[buffer(1)]], device ushort* out_new [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+    threadgroup half tmp[8 * 32];
+    if (t >= 32) return;
+    sk_store8_half<CODE>(pl, int(t) * 8, tmp + t * 8);
+    for (int j = 0; j < 8; ++j) out_old[t * 8 + j] = as_type<ushort>(tmp[t * 8 + j]);
+    sk_store8_half_packed<CODE>(pl, int(t) * 8, tmp + t * 8);
+    for (int j = 0; j < 8; ++j) out_new[t * 8 + j] = as_type<ushort>(tmp[t * 8 + j]);
+}
+template [[host_name("dec_check_4")]] kernel decltype(dec_check<4>) dec_check<4>;
+template [[host_name("dec_check_5")]] kernel decltype(dec_check<5>) dec_check<5>;
+template [[host_name("dec_check_6")]] kernel decltype(dec_check<6>) dec_check<6>;
+template [[host_name("dec_check_8")]] kernel decltype(dec_check<8>) dec_check<8>;
 
 // one 64-wide output tile n0 .. n0 + TN of a TM-row tile row0 .. row0 + TM: W [n rows][K] S_K (CODE), X halves (row stride K), C float (row stride ldc)
 template <int CODE, int TM, int TN, int SG, int TERMS>

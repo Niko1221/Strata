@@ -364,14 +364,7 @@ kernel void mla_attn_mmah(device const float* qabs [[buffer(0)]], device const f
     const ulong hstride = (ulong)S * (L32_KVL + 2);
     threadgroup float Ss[8 * KB], Dm[64], Os[4 * 64], mrow[8], lrow[8], corr[8];
     threadgroup int changed;
-    if (j_lo >= L) {   // an empty split
-        for (int r = 0; r < 8; ++r) {
-            device float* po = pbase + r * hstride;
-            for (int k = int(tid); k < L32_KVL; k += 128) po[k] = 0.0f;
-            if (tid == 0) { po[L32_KVL] = -FLT_MAX; po[L32_KVL + 1] = 0.0f; }
-        }
-        return;
-    }
+    if (j_lo >= L) return;   // an empty split: nothing written
     device const float* qb = qabs + ((ulong)t * L32_H + h0) * L32_KVL;
     device const float* qr = q + ((ulong)t * L32_H + h0) * (L32_NOPE + L32_ROPE) + L32_NOPE;
     if (tid < 8) { mrow[tid] = -FLT_MAX; lrow[tid] = 0.0f; }
