@@ -2,8 +2,8 @@
 //
 // Same arithmetic idea as the CUDA kernels of ling32_moe_tc.cu (exact weights, hi + lo activations, group scale on the fp32 sums):
 //   * a tile is up to 16 (token, expert) pairs of ONE expert against 128 weight rows per work-group; the work-group walks the K dimension superblock by superblock;
-//   * the weights of each 64-group of a superblock are decoded (16-bit loads) to fp16 integers (2q - (2^b - 1) for S2..S6, int8
-//     for S8: exact) in the VNNI-2 packed layout of the B operand (the group scale carries the factor 1/2 of the S2..S6 codes);
+//   * the weights of each 64-group of a superblock are decoded (16-bit loads) to fp16 integers (q - kHalf for S2..S6, int8
+//     for S8: exact) in the VNNI-2 packed layout of the B operand (exact);
 //   * the activations of the group are scaled per pair by a power of two that brings the group maximum to [2^10, 2^11), split into fp16 hi + lo (so x = (hi + lo) * 2^-e to ~22 bits) and stored row-major as the A operand;
 //   * per group a fresh fp32 accumulator gets  sum_k q[row][k] * (hi + lo)[pair][k]  from 2 x 4 DPAS steps (K = 16 each) and is merged into the fp32 running total with the factor eff[row] * 2^-e[pair].
 // Shapes: Battlemage (and PVC / Lunar Lake / Panther Lake) run joint_matrix with 16-wide sub-groups, A 8x16, B 16x16, C 8x16; Alchemist (acm_g10 / g11 / g12) with 8-wide sub-groups, B 16x8, C 8x8.
@@ -83,46 +83,73 @@ struct Smem {
     }
 };
 
-inline uint32_t pack2(uint16_t lo, uint16_t hi) { return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16); }
-
-// 8 weights idx0 .. idx0 + 7 (idx0 % 8 == 0) of a superblock payload (pl even-aligned: 16-bit loads from global memory, the rows stay in cache) as 4 packed fp16 pairs: 2q - (2^b - 1) for S2..S6, int8 for S8 (exact in fp16)
+// 8 weights idx0 .. idx0 + 7 (idx0 % 8 == 0) of a superblock payload (pl even-aligned: 16-bit loads from global memory, the rows stay in cache) as 4 packed fp16 pairs holding q - kHalf (S2..S6) or the
+// int8 q (S8), exact in fp16.  Two weights per step in the two 16-bit lanes of a word: the integer field is placed in the mantissa of a half that has a fixed exponent (512 + q for the half-integer codes: the
+// mantissa step is 0.5 there, so the field 2q gives 512 + q; 1024 + 128 + q for S8: the field q ^ 0x80 = q + 128) and one packed half subtraction of the constant (512 + kHalf, 1152) leaves the weight.
+// the 16-bit words of the payload that the 8 weights idx0 .. idx0 + 7 need (pl even-aligned, 16-bit global loads): S8 4 words of q, S2 the word of 2-bit fields, S3 that + the word holding the
+// high-bit byte, S4 two words of nibbles, S5 / S6 two words of nibbles + the word with the high bits.  All the loads of a thread are issued before any of them is used.
 template <int CODE>
-inline void decode8(const uint8_t* pl, int idx0, uint32_t out[4]) {
+inline void load_raw(const uint8_t* pl, int idx0, uint32_t r[4]) {
     auto rd16 = [&](int off) -> uint32_t { return *reinterpret_cast<const uint16_t*>(pl + off); };
-    int q[8];
+    r[0] = r[1] = r[2] = r[3] = 0;
     if (CODE == 8) {
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t v = rd16(idx0 + 2 * i);
-            q[2 * i] = static_cast<int8_t>(v & 0xFFu);
-            q[2 * i + 1] = static_cast<int8_t>(v >> 8);
-        }
+        for (int i = 0; i < 4; ++i) r[i] = rd16(idx0 + 2 * i);
     } else if (CODE == 2 || CODE == 3) {
-        const uint32_t v = rd16(idx0 >> 2);
-        for (int j = 0; j < 8; ++j) q[j] = (v >> (2 * j)) & 3u;
-        if (CODE == 3) {
-            const uint32_t hb = pl[64 + (idx0 >> 3)];
-            for (int j = 0; j < 8; ++j) q[j] |= ((hb >> j) & 1u) << 2;
-        }
+        r[0] = rd16(idx0 >> 2);
+        if (CODE == 3) r[1] = rd16((64 + (idx0 >> 3)) & ~1);
     } else {
-        const uint32_t v0 = rd16(idx0 >> 1), v1 = rd16((idx0 >> 1) + 2);
-        for (int j = 0; j < 4; ++j) {
-            q[j] = (v0 >> (4 * j)) & 15u;
-            q[4 + j] = (v1 >> (4 * j)) & 15u;
-        }
-        if (CODE == 5) {
-            const uint32_t hb = pl[128 + (idx0 >> 3)];
-            for (int j = 0; j < 8; ++j) q[j] |= ((hb >> j) & 1u) << 4;
-        } else if (CODE == 6) {
-            const uint32_t h = rd16(128 + (idx0 >> 2));
-            for (int j = 0; j < 8; ++j) q[j] |= ((h >> (2 * j)) & 3u) << 4;
-        }
+        r[0] = rd16(idx0 >> 1);
+        r[1] = rd16((idx0 >> 1) + 2);
+        if (CODE == 5) r[2] = rd16((128 + (idx0 >> 3)) & ~1);
+        else if (CODE == 6) r[2] = rd16(128 + (idx0 >> 2));
     }
-    constexpr int kC = CODE == 2 ? 3 : CODE == 3 ? 7 : CODE == 4 ? 15 : CODE == 5 ? 31 : 63;
-    uint16_t h[8];
-    for (int j = 0; j < 8; ++j) h[j] = sy::f2h(static_cast<float>(CODE == 8 ? q[j] : 2 * q[j] - kC));
-    for (int j = 0; j < 4; ++j) out[j] = pack2(h[2 * j], h[2 * j + 1]);
 }
 
+template <int CODE>
+inline void decode_raw(const uint32_t r[4], int idx0, uint32_t out[4]) {
+    using h2 = sycl::vec<sycl::half, 2>;
+    constexpr float kBase = CODE == 8 ? 1152.0f : 512.0f + sy::Sk<CODE>::kHalf;
+    const h2 cst(static_cast<sycl::half>(kBase), static_cast<sycl::half>(kBase));
+    auto fin = [&](uint32_t w) -> uint32_t {   // w: two integer fields (lo lane, hi lane at bit 16)
+        const uint32_t u = CODE == 8 ? ((w ^ 0x00800080u) | 0x64006400u) : ((w << 1) | 0x60006000u);
+        const h2 r = sycl::bit_cast<h2>(u) - cst;
+        return sycl::bit_cast<uint32_t>(r);
+    };
+    if (CODE == 8) {
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = r[i];
+            out[i] = fin((v & 0xFFu) | ((v & 0xFF00u) << 8));
+        }
+    } else if (CODE == 2 || CODE == 3) {
+        const uint32_t v = r[0];
+        const uint32_t hb = CODE == 3 ? ((r[1] >> (8 * ((idx0 >> 3) & 1))) & 0xFFu) : 0u;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t t = v >> (4 * i);
+            uint32_t w = (t & 3u) | ((t & 0xCu) << 14);
+            if (CODE == 3) {
+                const uint32_t t2 = hb >> (2 * i);
+                w |= ((t2 & 1u) << 2) | ((t2 & 2u) << 17);
+            }
+            out[i] = fin(w);
+        }
+    } else {
+        const uint32_t va = r[0], vb = r[1];
+        const uint32_t hb = CODE == 5 ? ((r[2] >> (8 * ((idx0 >> 3) & 1))) & 0xFFu) : 0u;
+        const uint32_t hh = CODE == 6 ? r[2] : 0u;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t t = (i < 2 ? va : vb) >> (8 * (i & 1));
+            uint32_t w = (t & 0xFu) | ((t & 0xF0u) << 12);
+            if (CODE == 5) {
+                const uint32_t t2 = hb >> (2 * i);
+                w |= ((t2 & 1u) << 4) | ((t2 & 2u) << 19);
+            } else if (CODE == 6) {
+                const uint32_t t2 = hh >> (4 * i);
+                w |= ((t2 & 3u) << 4) | ((t2 & 0xCu) << 18);
+            }
+            out[i] = fin(w);
+        }
+    }
+}
 
 // phase A of one 64-group: weights of the 128 rows into sB, per-row scale into sEff, the activations of the TN pairs split into sXh / sXl and the pair scales into sIsc
 template <int CODE, bool DN, int TN>
@@ -130,13 +157,19 @@ inline void phase_a(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, 
     constexpr int SBB = sy::Sk<CODE>::kBytes;
     const int tid = b.tid();
     if (!(dbg & 1)) {
-        for (int c = 0; c < kBmr * 8 / kWg; ++c) {
-            const int chunk = tid + c * kWg, r = chunk >> 3, q8 = chunk & 7;
+        constexpr int NC = kBmr * 8 / kWg;
+        uint32_t raw[NC][4];
+        const int q8 = tid & 7;   // kWg is a multiple of 8: every chunk of this thread has the same q8
+        for (int c = 0; c < NC; ++c) {   // all loads first (the stores to shared memory below would otherwise keep the next load from being issued early)
+            const int r = (tid + c * kWg) >> 3;
             const int grow = row0 + r < rows ? row0 + r : row0;
-            const uint8_t* pl = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB + 6;
+            load_raw<CODE>(wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB + 6, g * 64 + q8 * 8, raw[c]);
+        }
+        uint32_t* sB32 = reinterpret_cast<uint32_t*>(sm.sB);
+        for (int c = 0; c < NC; ++c) {
+            const int r = (tid + c * kWg) >> 3;
             uint32_t wq[4];
-            decode8<CODE>(pl, g * 64 + q8 * 8, wq);
-            uint32_t* sB32 = reinterpret_cast<uint32_t*>(sm.sB);
+            decode_raw<CODE>(raw[c], g * 64 + q8 * 8, wq);
             for (int j = 0; j < 4; ++j) sB32[(q8 * 4 + j) * (kLdb / 2) + r] = wq[j];
         }
     }
@@ -144,7 +177,7 @@ inline void phase_a(const sy::Blk& b, Smem& sm, const uint8_t* wbase, int rows, 
         const int grow = row0 + tid < rows ? row0 + tid : row0;
         const uint8_t* rb = wbase + (static_cast<size_t>(grow) * nsb + sb) * SBB;
         const float Dh = sy::h2f(static_cast<uint16_t>(*reinterpret_cast<const uint16_t*>(rb)));
-        sm.sEff[tid] = (row0 + tid < rows) ? Dh * (static_cast<float>(rb[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f) : 0.0f;
+        sm.sEff[tid] = (row0 + tid < rows) ? Dh * (static_cast<float>(rb[2 + g]) / 255.0f) : 0.0f;
     }
     if (!(dbg & 2)) {
         const int kk8 = (tid & 7) * 8;
