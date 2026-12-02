@@ -1,4 +1,5 @@
 libamd_comgr.so.3 / amd_comgr*.dll, libLLVM.so.*, libclang-cpp.so.*: the AMD Code Object Manager and the LLVM / Clang libraries it is built on
+Source: https://github.com/ROCm/llvm-project/blob/43215c73116c/amd/comgr/LICENSE.txt  (llvm-project pin of TheRock a898cf24215b; identical to the SDK's share/doc/amd_comgr/LICENSE.txt)
 
 This engine package carries unmodified copies of the AMD COMGR library and of the LLVM and Clang shared libraries of the ROCm SDK it was built with.  The HIP runtime loads them at
 start (code objects, JIT).  The Comgr project and the LLVM libraries are under the Apache License v2.0 with LLVM Exceptions; the full text and the notices of the projects whose code is

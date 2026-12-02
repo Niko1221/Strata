@@ -56,6 +56,20 @@ class Rules(unittest.TestCase):
         self.assertIn("Zstandard", static)
         self.assertIn("stb_image", static)
 
+    def test_no_notice_is_left_open_and_the_upstream_ones_name_their_source(self):
+        n = lib_notices.NOTICES
+        for f in sorted(n.glob("*.txt")):
+            self.assertNotIn("OPEN:", f.read_text(encoding="utf-8"), f.name)
+        for name in ("rocm-hip", "rocm-comgr-llvm", "rocm-rocr", "rocm-rocprofiler-register", "rocm-kpack", "rocm-math-libs", "rocm-sysdeps", "libhwloc", "nvidia-cuda-runtime"):
+            head = (n / f"{name}.txt").read_text(encoding="utf-8").split("\n\n", 1)[0]
+            self.assertIn("Source: ", head, name)
+        sysdeps = (n / "rocm-sysdeps.txt").read_text(encoding="utf-8")
+        for word in ("zlib 1.3.2", "bzip2 1.0.8", "Zstandard 1.5.7", "xz 5.8.1", "elfutils 0.192", "numactl 2.0.19", "libdrm 2.4.127", "GNU LESSER GENERAL PUBLIC LICENSE", "Permission is hereby granted"):
+            self.assertIn(word, sysdeps)
+        self.assertIn("hwloc", (n / "libhwloc.txt").read_text(encoding="utf-8"))
+        self.assertIn("Redistribution and use", (n / "libhwloc.txt").read_text(encoding="utf-8"))
+        self.assertIn("Attachment A", (n / "nvidia-cuda-runtime.txt").read_text(encoding="utf-8"))
+
     def test_a_library_nobody_knows_has_no_rule(self):
         self.assertIsNone(lib_notices.rule_for("libmystery.so.1"))
         self.assertEqual(lib_notices.rule_for("libstrata_kq.so"), ())          # the engine's own library: no third-party notice
