@@ -10863,8 +10863,8 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
 
 
 def ling32_backend(a, hip, amd) -> str:
-    """The engine backend of this install: "metal" on a Mac, "hip" with an AMD card, "sycl" when Intel was asked for (no engine), else "cuda"."""
-    return ling32_family.backend_of(hip=bool(hip or amd), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    """The engine backend of this install: "metal" on a Mac, "hip" when the AMD cards were chosen (not merely present: a PC with an NVIDIA card and an AMD integrated GPU runs CUDA unless asked otherwise), "sycl" when Intel was asked for (no engine), else "cuda"."""
+    return ling32_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
 
 
 def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
