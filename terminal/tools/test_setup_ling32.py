@@ -391,6 +391,9 @@ class Install(unittest.TestCase):
         self.assertIn(ling32_family.MTP_CONFIG_KEY, cfg)
         with self.assertRaises(SystemExit):
             self.run_install(backend="metal", ram=64)                                 # a 64 GB Mac cannot hold it
+        with self.assertRaises(SystemExit):
+            self.run_install(backend="metal", ram=96)                                 # nor a 96 GB Mac (L32-METAL: 81.5 GiB of buffers against a working-set limit of about 80 percent of RAM)
+        self.assertEqual(ling32_family.METAL_MIN_RAM_GIB, 120.0)
 
     def test_a_small_card_does_not_download_the_sidecar_by_default(self):
         with mock.patch.object(setup, "ling32_fetch_mtp", side_effect=AssertionError("fetched")):

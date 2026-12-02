@@ -80,7 +80,7 @@ MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spe
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it needs a 128 GB-class Mac.
 HIP_TESTED = ("gfx1151", "gfx1201")
 HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
-METAL_MIN_RAM_GIB = 96.0
+METAL_MIN_RAM_GIB = 120.0      # a 128 GB Mac (the engine holds 91.4 GiB at 128K context and chunk 4096 on the 107.5 GiB Metal working-set limit, L32-METAL, m1002); a 96 GB Mac cannot hold the 81.5 GiB of model buffers inside its limit
 
 
 def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:
