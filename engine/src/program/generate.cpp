@@ -19708,9 +19708,18 @@ int main(int argc, char** argv) {
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
+                        // [giphoo] #7648: STRATA_SESSION_PARTIAL - hand the read this prompt, so it can read only the part
+                        // of the archive a restore at the common prefix needs (a short borrower of a long archive reads
+                        // its prefix, not the whole file)
+                        std::vector<int32_t> partial_prompt;
+                        if (strata::core::session_partial_enabled()) {
+                            partial_prompt.reserve((size_t) n);
+                            for (size_t pi = 0; pi < (size_t) n; ++pi) partial_prompt.push_back((int32_t) ids[pi]);
+                        }
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why,
+                                              partial_prompt.empty() ? nullptr : &partial_prompt))
                             from_ssd = true;
                         else
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
@@ -19727,6 +19736,13 @@ int main(int argc, char** argv) {
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        // [giphoo] #7648: a PARTIAL read mounts a live state at its own depth (the checkpoint chosen for
+                        // this prompt), and there is no checkpoint of exactly that length to ask the restore for: the
+                        // depth is the image's own.  A read of the whole archive keeps the match's accounting.
+                        if ((int64_t) incoming->live.ids.size() < (int64_t) sp_tokens) {
+                            taken.tokens = (int64_t) incoming->live.ids.size();
+                            taken.live = true;
+                        }
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", sp_tokens, why.c_str());

@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_partial.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <new>
 #include <unordered_map>
 #include <optional>
@@ -1173,6 +1175,19 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     return ok;
 }
 } // namespace
+
+// The partial read's module (#7648): v1 only, read-only, STRATA_SESSION_PARTIAL gated.
+#include "conversation_partial.inc"
+
+// The public entry: part of a session file, up to the checkpoint chosen for this prompt.
+bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, const std::vector<int32_t>& prompt,
+                              SavedConversation& out, size_t& bytes, std::string& error,
+                              const SessionReadLimits& limits) {
+    const auto fits = [&limits](uint64_t need, std::string& why) {
+        return !limits.admit || limits.admit(need, why);
+    };
+    return session_partial_read_prefix_v1(path, id, prompt, out, bytes, error, limits, fits, nullptr, nullptr, nullptr);
+}
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);

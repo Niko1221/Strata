@@ -15,6 +15,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_partial.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -388,6 +389,55 @@ public:
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// [giphoo] #7648: the same read, but when \p partial_prompt is given and STRATA_SESSION_PARTIAL=1, only the part of
+    /// the archive a restore at the prompt's common prefix needs (the checkpoint at or below it, K/V truncated): a short
+    /// borrower of a long archive reads its prefix instead of the whole file.  nullptr reads the whole file, as before.
+    bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
+                     std::string& error, const std::vector<int32_t>* partial_prompt) {
+        if (partial_prompt == nullptr || partial_prompt->empty() || !session_partial_enabled())
+            return take_serial(serial, id, limits, out, error);
+        std::filesystem::path f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+            f = entries_[i].file;
+            if (ns_.persistent()) {
+                entries_[i].used = ++tick_;
+                std::error_code ec;
+                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
+            } else {
+                budget_.drop(entries_[i].bytes);
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            }
+        }
+        const bool keep = persistent_now();
+        SavedConversation image;
+        size_t read = 0;
+        std::string why;
+        bool ok = false;
+        try {
+            ok = session_file_read_prefix(f.string(), id, *partial_prompt, image, read, why, limits);
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, "strata serve: conversation cache: partial read threw (%s); reading the whole archive\n", x.what());
+            ok = false;
+        }
+        if (!ok) {   // the partial read answers "no" for a file it cannot serve in part: the whole file it is
+            image = SavedConversation{};
+            read = 0;
+            why.clear();
+            ok = session_file_read(f.string(), id, image, read, why, limits);
+        }
+        if (!keep) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+            std::filesystem::remove(meta_path(f), ec);
+        }
+        if (!ok) { error = why; return false; }
+        out = std::move(image);
+        return true;
+    }
+
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;

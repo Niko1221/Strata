@@ -241,6 +241,11 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
+/// Read PART of a session file (#7648): the meta, the checkpoint chosen for \p prompt and the K/V up to it.  Opt-in
+/// under STRATA_SESSION_PARTIAL; the whole-file read below is what runs otherwise.
+bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, const std::vector<int32_t>& prompt,
+                              SavedConversation& out, size_t& bytes, std::string& error, const SessionReadLimits& limits);
+
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
