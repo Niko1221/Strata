@@ -369,6 +369,7 @@ class Install(Base):
             installed = self.ensure()
         self.assertIsNotNone(installed)
         before = tree(self.comp / "shapes" / SHAPE)
+        self.server.requests.clear()                                      # (the first run fetched the package: only the second run's requests count)
         self.publish("0.1.60", shape="q4_mid", sequence=2)               # the feed is readable, but it lists another shape only (an entry that lands later: e.g. Intel)
         lines = []
         with mock.patch.object(shape_engine, "_test_start", side_effect=AssertionError("nothing is installed or started")):

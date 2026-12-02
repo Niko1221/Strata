@@ -631,8 +631,13 @@ class FamilyData(unittest.TestCase):
         self.assertEqual(ling32_family.sources(env={}, cfg={"ling32_source": "ftp://x"}), [])
         shipped = (Path(__file__).resolve().parents[2] / "data" / "ling32-sources.json").read_text(encoding="utf-8")
         self.assertIn('"released": false', shipped)                                        # the release switch: not released, so the prepared sources are ignored
+        hf_base = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"       # the one prepared source: the (private until the release) Hugging Face repo, no key or other host
+        self.assertEqual(shipped.count(hf_base), 1)
+        body = shipped.lower().replace(hf_base.lower(), "").replace('"http-parts"', "").replace('"note"', "")
+        import json as _json
+        self.assertEqual(_json.loads(shipped)["sources"], [{"kind": "http-parts", "base": hf_base}])
         for secret in ("http", "key", "token", "secret"):
-            self.assertNotIn(f'"{secret}', shipped.lower().replace('"note"', ""))
+            self.assertNotIn(f'"{secret}', body)
 
     def test_local_files_need_the_pinned_size(self):
         with tempfile.TemporaryDirectory() as d:
