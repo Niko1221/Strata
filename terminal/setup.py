@@ -10859,7 +10859,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
     args_fit, adv = ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision, vision_device, mtp=mtp_on, backend=backend)
     if backend == "metal" and (adv["tier"] != "A" or float(ram_gib or 0.0) < ling32_family.METAL_MIN_RAM_GIB):
         fail(f"Ling-3.2-Air on a Mac keeps the whole model in memory (about 84 GiB); this Mac has {float(ram_gib or 0.0):.0f} GB",
-             "it needs a Mac with 128 GB of memory (96 GB at the least, with the wired-memory limit raised)")
+             f"it needs a Mac with {ling32_family.metal_min_ram_words()} of memory (the engine holds about 91 GiB at the default 128K context; a 96 GB Mac cannot)")
     say()
     say(f"  Memory plan for this PC: tier {adv['tier']} ({ling32_fit.TIER_WORDS[adv['tier']]}), {adv['speed']}" if adv["tier"] else f"  Memory plan for this PC: {adv['speed']}")
     p = adv["plan"]

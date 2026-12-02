@@ -9,7 +9,8 @@
 # VERSION is required: it is the package version (the feed's engine version), not read from the program (`strata-ling32 --version` prints its own).
 # The package lands in $OUT (default ./out-ling32-<variant>) as <version>-<platform>-<backend>[-<variant>]; the engine is the shape `ling32` (its own component strata-ling32).
 #
-# ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
+# The program's RUNPATH is $ORIGIN (the libraries beside it), never the build machine's toolkit folder: a PC with only the driver must find the bundled runtime (verify_pkg.py checks it).
+# JOBS limits the parallel compile jobs (default: all cores).  ARCHS (CUDA) defaults to "75;80;86;89;120": Turing (sm_75, SIMT kernels, real run on a 2080 Ti: L32-SMALL) and Ampere and newer.  Only sm_75, sm_86 and sm_120 have run the real model; the others are compiled
 # only: say so in the release notes or take them out (ARCHS=...).  HIP_ARCHS defaults to "gfx1151;gfx1201", the two the model ran on; gfx1100 .. gfx1103 compile but were not run.
 set -eu
 backend=${BACKEND:-cuda}
@@ -39,7 +40,7 @@ case "$backend" in
     archs=${ARCHS:-75;80;86;89;120}
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
-    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-}
+    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF ${STRATA_CMAKE_EXTRA:-}
     label="$variant"; tag_id="cuda"; libsearch=${LIBSEARCH:-${CUDA_HOME:-/usr/local/cuda}/lib64}
     arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
     arch_args="$arch_args --arch compute_$last"
@@ -49,7 +50,7 @@ case "$backend" in
   hip)
     variant=""
     hip_archs=${HIP_ARCHS:-gfx1151;gfx1201}
-    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_HIP_ARCH=$hip_archs" ${STRATA_CMAKE_EXTRA:-}
+    cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_HIP=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_HIP_ARCH=$hip_archs" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF ${STRATA_CMAKE_EXTRA:-}
     libsearch=${LIBSEARCH:-${ROCM_PATH:-/opt/rocm}/lib}
     arch_args=""; for a in $(echo "$hip_archs" | tr ';,' '  '); do arch_args="$arch_args --arch $a"; done
     driver_args=""
@@ -59,7 +60,7 @@ case "$backend" in
 esac
 out=${OUT:-$repo/out-ling32-${variant:-$backend}}
 
-cmake --build "$build" --target strata-ling32 -j "$(nproc)"
+cmake --build "$build" --target strata-ling32 -j "${JOBS:-$(nproc)}"
 exe=$(find "$build" -maxdepth 2 -name strata-ling32 -type f | head -1)
 [ -n "$exe" ] || { echo "build_linux.sh: strata-ling32 was not built in $build" >&2; exit 1; }
 

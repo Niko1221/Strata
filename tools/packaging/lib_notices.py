@@ -44,6 +44,11 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("libz.so*",), ("libz.txt",)),
 ]
 LIB_PATTERNS = ("*.so", "*.so.*", "*.dll", "*.dylib")
+#: A program that links the NVIDIA CUDA runtime or cuBLAS STATICALLY (the default of CUDA 13: no cudart DLL / .so is bundled) carries NVIDIA code all the same and needs the NVIDIA
+#: notice like a package with the DLL.  Detected two ways: the package is a CUDA one (backend "cuda"), or the engine's own programs hold the CUDA runtime's name ("cudart") - the HIP, SYCL and Metal programs hold none (checked on the 0.2.24 packages: engine and Inkling).
+CUDA_MARKERS = (b"cudart",)        # not the driver library names: the SYCL engine holds the string libcuda.so (device library probing) and bundles no NVIDIA code
+CUDA_NOTICE = "nvidia-cuda-runtime.txt"
+SKIP_SUFFIXES = (".json", ".txt", ".md", ".py", ".sh", ".h", ".hpp", ".co", ".hsaco", ".bc")
 
 
 def is_library(name: str) -> bool:
@@ -65,9 +70,27 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def ensure(staging: Path, files: list[dict], entrypoint: str = "") -> list[dict]:
+def links_cuda(staging: Path, files: list[dict], entrypoint: str = "") -> bool:
+    """True when one of the engine's own programs (the entrypoint and the other `strata*` files) holds a CUDA marker string: it links the CUDA runtime, statically or not."""
+    for f in files:
+        name = Path(f["path"]).name
+        low = name.lower()
+        if low.endswith(SKIP_SUFFIXES) or "/" in f["path"] and not f["path"].startswith("bin/"):
+            continue
+        if name != entrypoint and not low.startswith(("strata", "libstrata")):
+            continue
+        try:
+            data = (staging / f["path"]).read_bytes()
+        except OSError:
+            continue
+        if any(m in data for m in CUDA_MARKERS):
+            return True
+    return False
+
+
+def ensure(staging: Path, files: list[dict], entrypoint: str = "", backend: str = "") -> list[dict]:
     """Check every bundled library of `files` (manifest entries: path, sha256, bytes) against RULES and copy the notice files the package does not hold yet into
-    staging/licenses/.  Returns the manifest entries of the files it added; raises SystemExit (refuse to package) when a library has no rule or its notice is missing."""
+    staging/licenses/ (the NVIDIA notice also for a CUDA package without a CUDA DLL: `backend`, or a CUDA marker in the engine's own programs).  Returns the manifest entries of the files it added; raises SystemExit (refuse to package) when a library has no rule or its notice is missing."""
     held = {f["path"] for f in files}
     added: list[dict] = []
     refuse: list[str] = []
@@ -95,6 +118,8 @@ def ensure(staging: Path, files: list[dict], entrypoint: str = "") -> list[dict]
             refuse.append(f"{rel}: no licence notice is defined for this library (add a rule to tools/packaging/lib_notices.py and the text to tools/packaging/notices/)")
         elif notices and not any(f"licenses/{n}" in held for n in notices):
             put(notices[0])
+    if backend == "cuda" or links_cuda(staging, files, entrypoint):                  # static CUDA linking: the NVIDIA notice belongs in the package like for a bundled DLL
+        put(CUDA_NOTICE)
     put(STATIC)
     if refuse:
         raise SystemExit("refusing to package: a bundled library has no licence notice:\n  " + "\n  ".join(refuse))

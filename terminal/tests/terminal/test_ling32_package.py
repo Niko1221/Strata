@@ -120,6 +120,19 @@ class Package(unittest.TestCase):
                 package_engine.build(src, backend="cuda", version="9.9.9", target=PC, out=Path(td) / "out", entry=EXE, archs=("sm_86",), variant="cuda13", shape="ling32", include=["licenses/*"])
             self.assertIn("libmystery.so.1", str(caught.exception))
 
+    def test_a_linux_package_with_a_build_machine_runpath_fails_verify_pkg(self):
+        """The rule itself lives in tools/packaging/elf_check.py (package_engine.py refuses such a package; test_engine_runpath.py); verify_pkg.py checks a finished package with it."""
+        from test_engine_runpath import elf_with
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = Path(td) / "pkg"
+            folder.mkdir()
+            (folder / "licenses").mkdir()
+            (folder / "licenses" / "NOTICE-ling32.txt").write_text("MIT")
+            (folder / "strata-ling32").write_bytes(elf_with(["/usr/local/cuda-13.0/targets/sbsa-linux/lib"]))
+            self.assertEqual(len(verify_pkg.elf_check.problems(folder / "strata-ling32")), 1)
+            (folder / "strata-ling32").write_bytes(elf_with(["$ORIGIN"]))
+            self.assertEqual(verify_pkg.elf_check.problems(folder / "strata-ling32"), [])
+
     def test_the_scripts_exist_and_name_the_ling_shape(self):
         sh = (PACK / "ling32" / "build_linux.sh").read_text(encoding="utf-8")
         py = (PACK / "ling32" / "build_windows.py").read_text(encoding="utf-8")

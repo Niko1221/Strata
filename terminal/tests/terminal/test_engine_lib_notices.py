@@ -96,6 +96,35 @@ class Packaging(unittest.TestCase):
             self.assertIn("licenses/strata-static-components.txt", names)
             self.assertEqual(lib_notices.missing(folder, EXE), [])              # and a finished package passes the read-only check
 
+    def package_as(self, td, backend, program, extra_libs=()):
+        src = Path(td) / "src"
+        src.mkdir()
+        (src / EXE).write_bytes(program)
+        for name in extra_libs:
+            (src / name).write_bytes(b"lib-" * 40)
+        out = Path(td) / "out"
+        out.mkdir()
+        folder = package_engine.build(src, backend, "9.9.9", HERE, out, archs=("sm_86" if backend == "cuda" else "gfx1201",), variant="cuda13" if backend == "cuda" else "",
+                                      **({} if backend == "cuda" else {"shape": "hy4", "entry": EXE}))        # a custom shape runner: no hipBLASLt tuning check
+        return {f["path"] for f in json.loads((folder / "engine-component.json").read_text())["files"]}
+
+    def test_a_cuda_package_carries_the_nvidia_notice_even_when_cudart_is_linked_statically(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            names = self.package_as(td, "cuda", b"engine-" * 40)                    # no CUDA DLL / .so bundled (CUDA 13 links the runtime statically)
+            self.assertIn("licenses/nvidia-cuda-runtime.txt", names)
+            self.assertIn("licenses/strata-static-components.txt", names)
+
+    def test_a_program_with_a_cuda_marker_gets_it_whatever_the_backend_says(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            self.assertIn("licenses/nvidia-cuda-runtime.txt", self.package_as(td, "hip", b"engine-" * 40 + b"cudart64_13.dll"))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            self.assertNotIn("licenses/nvidia-cuda-runtime.txt", self.package_as(td, "hip", b"engine-" * 40 + b"libcuda.so nvcuda.dll"))       # the driver library names alone are not NVIDIA code in the package
+
+    def test_a_hip_package_without_cuda_has_no_nvidia_notice(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            names = self.package_as(td, "hip", b"engine-" * 40 + b"hipErrorInvalidDevice")
+            self.assertNotIn("licenses/nvidia-cuda-runtime.txt", names)
+
     def test_a_library_without_a_rule_stops_the_packaging(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with self.assertRaises(SystemExit) as caught:

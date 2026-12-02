@@ -505,6 +505,16 @@ class FamilyData(unittest.TestCase):
             with mock.patch.dict(ling32_family.MTP_PINS, {}, clear=True):               # nothing pinned: used where it is
                 self.assertEqual(ling32_family.find_mtp(model).name, ling32_family.MTP_FILE)
 
+    def test_the_mac_memory_floor_is_one_constant_and_the_texts_follow_it(self):
+        self.assertEqual(ling32_family.METAL_MIN_RAM_GIB, 120.0)                         # owner decision pending (recommended 128 GB, 2026-12-02)
+        self.assertEqual(ling32_family.metal_min_ram_words(), "128 GB")
+        with mock.patch.object(ling32_family, "METAL_MIN_RAM_GIB", 96.0):
+            self.assertEqual(ling32_family.metal_min_ram_words(), "96 GB")
+            apple = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=96, vendor="apple"))
+            self.assertIn("96 GB", apple)
+        apple = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=128, vendor="apple"))
+        self.assertIn("128 GB", apple)
+
     def test_nothing_is_published_by_default(self):
         self.assertEqual(ling32_family.sources(env={}), [])
         got = ling32_family.sources(env={"STRATA_LING32_SOURCE": "https://example.invalid/m/"})

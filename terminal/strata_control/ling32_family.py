@@ -80,7 +80,12 @@ MTP_ENGINE_FLAGS = {"cuda": ["--spec", "mtp", "--spec-adaptive"], "hip": ["--spe
 #: AMD cards by gfx name: run in P4 (goldens, speed) / compiled only / anything else.  A Mac keeps the whole model in memory (about 84 GiB resident, P6: no tiers), so it needs a 128 GB-class Mac.
 HIP_TESTED = ("gfx1151", "gfx1201")
 HIP_COMPILED = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150")
-METAL_MIN_RAM_GIB = 96.0
+METAL_MIN_RAM_GIB = 120.0      # owner decision pending (recommended 128 GB, 2026-12-02): the minimum RAM a Mac needs, as the OS reports it (a 128 GB Mac shows 128 GiB).  L32-METAL measured 91.4 GiB resident at 128K context and chunk 4096 (m1002, Metal working-set limit 107.5 GiB); the model buffers alone are 81.5 GiB, which a 96 GB Mac cannot hold.  One constant: setup.py and the launcher read it
+
+
+def metal_min_ram_words() -> str:
+    """The Mac memory class in words ("128 GB"), from METAL_MIN_RAM_GIB rounded up to a multiple of 16: the texts of the launcher and the installer say it, so changing the constant changes them."""
+    return f"{-(-int(METAL_MIN_RAM_GIB) // 16) * 16} GB"
 
 
 def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -> str:

@@ -29,6 +29,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 
 import binary_deps  # noqa: E402
 import lib_notices  # noqa: E402
+import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
 GGML_MARKERS = (b"ggml_", b"GGML_ASSERT", b"ggml-cpu", b"llama_model_load")
@@ -80,6 +81,10 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
     notice = folder / "licenses" / "NOTICE-ling32.txt"
     if not notice.is_file() or "MIT" not in notice.read_text(encoding="utf-8", errors="replace"):
         problems.append("licenses/NOTICE-ling32.txt is missing or does not name the MIT sidecar")
+    if component.platform.startswith("linux"):                                              # every ELF of a Linux package looks for its libraries beside itself ($ORIGIN)
+        for p in sorted(folder.rglob("*")):
+            if p.is_file():
+                problems += elf_check.problems(p)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
     if run and exe.is_file():
         env = dict(os.environ)
