@@ -87,6 +87,7 @@ public:
     void reset();                       // empty context: position 0, zero KDA state and conv history
     void fake_context(int n);           // L32-LONG: position n with zeroed caches and state, no prefill (decode-cost studies only)
     int pos() const { return pos_; }
+    bool tiered() const { return provider_ != nullptr; }   // an expert store is attached (Mode B / C): prefill goes layer-major (forward_span)
     int checkpoint_pos() const { return ckpt_pos_; }   // the position of the last checkpoint() (-1: none)
     // Runs `ids[0..N)` at positions pos .. pos+N-1.  The logits of the LAST n_logits of them (0: none) go to `logits` [n_logits][V].
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err);

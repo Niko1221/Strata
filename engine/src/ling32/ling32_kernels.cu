@@ -16,6 +16,8 @@
 #include <cstdlib>
 
 namespace strata::ling32::gpu {
+int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? std::atoi(e) : 0; }();
+int g_w2_etn = [] { const char* e = std::getenv("STRATA_L32_W2_ETN"); return e ? std::atoi(e) : 0; }();
 
 #define L32_CHECK(call)                                                                                    \
     do {                                                                                                   \

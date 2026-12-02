@@ -429,7 +429,7 @@ struct Ling32Engine::StageCtx {
             if (mla_ws_bytes && !cu(cudaMalloc(&mla_ws, mla_ws_bytes), "cudaMalloc (MLA split-K scratch)", err)) return false;
         }
 #if defined(STRATA_USE_HIP)
-        if (o.mla_hipx && o.latent == LatentFmt::F32 && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
+        if (o.mla_hipx && (o.latent == LatentFmt::F32 || o.latent == LatentFmt::F16X2) && gpu::mla_exph_ok(c.nope, c.rope, c.vhead, c.kv_lora)) {
             hx_ws_bytes = gpu::mla_exph_workspace_bytes(static_cast<int>(N), c.H, o.mla_hipx_slab);
             if (!cu(cudaMalloc(&hx_ws, hx_ws_bytes), "cudaMalloc (expanded MLA workspace)", err)) return false;
             hx_wk.assign(c.n_layers, nullptr);
@@ -637,8 +637,8 @@ struct Ling32Engine::StageCtx {
         if (E.opt.age_recent > 0)
             gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
 #if defined(STRATA_USE_HIP)
-        if (hx_ws && N > E.opt.kda_seq_max_n && il < c.n_layers && hx_wk[il] && E.opt.latent == LatentFmt::F32 && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
-            gpu::mla_exph_prefill(q, static_cast<const float*>(cache[il]), W, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
+        if (hx_ws && N > E.opt.kda_seq_max_n && il < c.n_layers && hx_wk[il] && (E.opt.latent == LatentFmt::F32 || E.opt.latent == LatentFmt::F16X2) && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
+            gpu::mla_exph_prefill(q, cache[il], E.opt.latent == LatentFmt::F16X2 ? 2 * W : W, E.opt.latent == LatentFmt::F16X2 ? 3 : 0, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
             mark(L_MLA_ATT);
             Act o = make_act(av, N, H * c.vhead, false, 0);
             gemv(M.dense, o, N, x, D, true);
@@ -1019,6 +1019,12 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
             opt.tc_min_n = 0;
             opt.tc_moe_min_n = 0;
         }
+        // gfx12 (RDNA4): wider token tiles for the WMMA kernels, bit-identical to the narrow ones (a pair / token never shares an accumulator with another): 64 tokens per block of the trunk GEMM and
+        // 32 pairs per tile of the routed experts (an expert slab / weight fragment is decoded half as often).  +20 % prefill on the R9700.  gfx11 (16-half fragments) keeps the narrow tiles; the env switches win.
+        if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
+            if (gpu::g_w2_nt == 0) gpu::g_w2_nt = 4;     // 0 = not set by the env or a config part
+            if (gpu::g_w2_etn == 0) gpu::g_w2_etn = 2;
+        }
     }
 #endif
     gpu::g_tc_min_n = opt.tc_min_n;
@@ -1173,7 +1179,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     if (N < 1) { err = "forward_span: N must be >= 1"; return false; }
     if (n_logits > N) n_logits = N;
     const int sub = opt.max_tokens;
-    const bool carry = N > sub && !spec_on_ && !opt.capture && n_logits <= sub;
+    const bool carry = !spec_on_ && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
         for (int t0 = 0; t0 < N; t0 += sub) {
             const int n = std::min(sub, N - t0);

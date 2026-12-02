@@ -72,7 +72,7 @@ __global__ void mla_exph_qsplit_kernel(const float* __restrict__ q, __half* __re
 // ---------------------------------------------------------------------------------------------------------------- projection of a slab of keys
 // grid (S / 64, H), 256 threads (8 waves).  C[n][key] = sum_k W[n][k] c[key][k]: A = the fp16 weights (M = n, 256 rows of the head: wk_b rows 0..127, then wv_b rows), B = the latent rows (N = keys), so the
 // accumulator element i of a lane is output row n = ..., key = lane % 16 (a store of a half-wave covers 16 consecutive keys: the transposed V is written coalesced).  Each wave owns 32 weight rows.
-__global__ void __launch_bounds__(256) mla_exph_proj_kernel(const float* __restrict__ cache, int lat_stride, const uint16_t* __restrict__ wk16, const uint16_t* __restrict__ wv16,
+__global__ void __launch_bounds__(256) mla_exph_proj_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, const uint16_t* __restrict__ wk16, const uint16_t* __restrict__ wv16,
                                                             __half* __restrict__ Khi, __half* __restrict__ Klo, __half* __restrict__ Vthi, __half* __restrict__ Vtlo, int S, int k0, int nvalid) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Ah = reinterpret_cast<__half*>(smem_raw);   // [64][72] hi plane of the latent rows
@@ -87,17 +87,33 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const float* __restr
         for (int n = 0; n < 4; ++n) { accA[m][n] = wzero(); accX[m][n] = wzero(); }
     for (int kc = 0; kc < kR / 64; ++kc) {
         __syncthreads();
-        for (int u = tid; u < kPBM * 16; u += 256) {   // 64 keys x 64 floats
-            const int key = u >> 4, c4 = u & 15;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (kb + key < nvalid) v = *reinterpret_cast<const float4*>(cache + static_cast<size_t>(k0 + kb + key) * lat_stride + kc * 64 + c4 * 4);
-            __half hi[4], lo[4];
-            split1(v.x, hi[0], lo[0]);
-            split1(v.y, hi[1], lo[1]);
-            split1(v.z, hi[2], lo[2]);
-            split1(v.w, hi[3], lo[3]);
+        if (cfmt == 3) {   // the f16x2 cache already holds the hi / lo planes of the rows: row = [hi[W] | lo[W]] halves, W = lat_stride / 2 = 576
+            const __half* cache = static_cast<const __half*>(cache_v);
+            for (int u = tid; u < kPBM * 16; u += 256) {   // 64 keys x 64 values (4 per thread, 8 bytes per plane)
+                const int key = u >> 4, c4 = u & 15;
+                uint2 hv = make_uint2(0u, 0u), lv = make_uint2(0u, 0u);
+                if (kb + key < nvalid) {
+                    const __half* row = cache + static_cast<size_t>(k0 + kb + key) * lat_stride + kc * 64 + c4 * 4;
+                    hv = *reinterpret_cast<const uint2*>(row);
+                    lv = *reinterpret_cast<const uint2*>(row + lat_stride / 2);
+                }
+                *reinterpret_cast<uint2*>(Ah + key * kPS + c4 * 4) = hv;
+                *reinterpret_cast<uint2*>(Al + key * kPS + c4 * 4) = lv;
+            }
+        } else {
+            const float* cache = static_cast<const float*>(cache_v);
+            for (int u = tid; u < kPBM * 16; u += 256) {   // 64 keys x 64 floats
+                const int key = u >> 4, c4 = u & 15;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (kb + key < nvalid) v = *reinterpret_cast<const float4*>(cache + static_cast<size_t>(k0 + kb + key) * lat_stride + kc * 64 + c4 * 4);
+                __half hi[4], lo[4];
+                split1(v.x, hi[0], lo[0]);
+                split1(v.y, hi[1], lo[1]);
+                split1(v.z, hi[2], lo[2]);
+                split1(v.w, hi[3], lo[3]);
 #pragma unroll
-            for (int e = 0; e < 4; ++e) { Ah[key * kPS + c4 * 4 + e] = hi[e]; Al[key * kPS + c4 * 4 + e] = lo[e]; }
+                for (int e = 0; e < 4; ++e) { Ah[key * kPS + c4 * 4 + e] = hi[e]; Al[key * kPS + c4 * 4 + e] = lo[e]; }
+            }
         }
         for (int u = tid; u < 256 * 8; u += 256) {     // 256 weight rows x 64 halves
             const int n = u >> 3, c8 = u & 7;
@@ -146,8 +162,21 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const float* __restr
 }
 
 // the rope part of the keys: k_pe (shared by all heads) split into the planes at columns 128..191; keys beyond nvalid are zero.  grid (S / 32, H), 256 threads
-__global__ void mla_exph_rope_kernel(const float* __restrict__ cache, int lat_stride, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
+__global__ void mla_exph_rope_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
     const int h = blockIdx.y, key = blockIdx.x * 32 + (threadIdx.x >> 3), jp = threadIdx.x & 7;
+    const size_t o = (static_cast<size_t>(h) * S + key) * kQK + kNope + jp * 8;
+    if (cfmt == 3) {   // planes straight from the cache: k_pe values are at columns kR .. kR + 63 of each plane
+        uint4 hv = make_uint4(0u, 0u, 0u, 0u), lv = hv;
+        if (key < nvalid) {
+            const __half* row = static_cast<const __half*>(cache_v) + static_cast<size_t>(k0 + key) * lat_stride + kR + jp * 8;
+            hv = *reinterpret_cast<const uint4*>(row);
+            lv = *reinterpret_cast<const uint4*>(row + lat_stride / 2);
+        }
+        *reinterpret_cast<uint4*>(Khi + o) = hv;
+        *reinterpret_cast<uint4*>(Klo + o) = lv;
+        return;
+    }
+    const float* cache = static_cast<const float*>(cache_v);
     float x[8];
 #pragma unroll
     for (int e = 0; e < 8; ++e) x[e] = 0.0f;
@@ -156,7 +185,6 @@ __global__ void mla_exph_rope_kernel(const float* __restrict__ cache, int lat_st
         const float4 a = *reinterpret_cast<const float4*>(src), b = *reinterpret_cast<const float4*>(src + 4);
         x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w; x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
     }
-    const size_t o = (static_cast<size_t>(h) * S + key) * kQK + kNope + jp * 8;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         __half hi, lo;
@@ -360,7 +388,7 @@ void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_
 }
 
 // q [N][H][192] (nope then rope), cache fp32 [kv][lat_stride] (c 512 then k_pe 64), out [N][H][128] (already times sigmoid(gate)).  pos0 = cache position of token 0; the keys are 0 .. pos0 + N - 1.
-void mla_exph_prefill(const float* q, const float* cache, int lat_stride, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
+void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfmt, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
                       size_t ws_bytes, int slab, cudaStream_t s) {
     if (slab <= 0 || (slab % kPBM) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA slab must be a multiple of 64\n"); std::abort(); }
     char* p = static_cast<char*>(ws);
@@ -381,8 +409,8 @@ void mla_exph_prefill(const float* q, const float* cache, int lat_stride, const 
     const int total = pos0 + N;
     for (int k0 = 0; k0 < total; k0 += slab) {
         const int nvalid = std::min(slab, total - k0);
-        mla_exph_proj_kernel<<<dim3(slab / kPBM, H), 256, proj_smem, s>>>(cache, lat_stride, wk16, wv16, Khi, Klo, Vthi, Vtlo, slab, k0, nvalid);
-        mla_exph_rope_kernel<<<dim3(slab / 32, H), 256, 0, s>>>(cache, lat_stride, Khi, Klo, slab, k0, nvalid);
+        mla_exph_proj_kernel<<<dim3(slab / kPBM, H), 256, proj_smem, s>>>(cache, lat_stride, cfmt, wk16, wv16, Khi, Klo, Vthi, Vtlo, slab, k0, nvalid);
+        mla_exph_rope_kernel<<<dim3(slab / 32, H), 256, 0, s>>>(cache, lat_stride, cfmt, Khi, Klo, slab, k0, nvalid);
         mla_exph_attn_kernel<<<dim3((N + 16 * kWarps - 1) / (16 * kWarps), H), 32 * kWarps, kAttnSmem, s>>>(Qhi, Qlo, Khi, Klo, Vthi, Vtlo, Oacc, ML, N, H, pos0, k0, slab, nvalid, k0 == 0 ? 1 : 0, scale);
         check_cuda(cudaGetLastError(), "mla_exph slab launch");
     }

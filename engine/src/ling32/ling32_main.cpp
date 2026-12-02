@@ -142,10 +142,13 @@ struct RunOpts {
     int tc_min_n = 16;                  // --tc N (0 = off): trunk projections of batches of >= N tokens on the tensor cores (exact integer weights, group-scaled hi/lo activations)
     bool graph = true;                  // CUDA graph per step (--no-graph)
     bool no_dual = false;               // --no-dual
-    bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (opt-in)
+    bool mla_hipx = false;              // --mla-hipx [--mla-hipx-slab N]: AMD expanded-form WMMA MLA kernel for prefill chunks (the default on gfx12; --no-mla-hipx: the absorbed kernel)
+    bool no_hipx = false;
     int mla_hipx_slab = 2048;
-    bool tier_grouped = false;          // --tier-tc-moe: grouped tensor-core experts also in tier B / C (L32-PREFILL)
-    bool span = false;                  // --span: layer-major prefill (forward_span) in jobs mode; --span-max N tokens per span
+    bool tier_grouped = false;          // --tier-tc-moe (now the default; kept as a no-op flag)
+    bool no_tier_tc = false;            // --no-tier-tc-moe: per-pair experts in the tiers (the old behaviour)
+    bool span = false;                  // --span: layer-major prefill (forward_span), the default with a tier store (--no-span: the chunk loop); --span-max N tokens per span
+    bool no_span = false;
     int span_max = 32768;
     bool fuse_router = true;            // --no-fuse-router
     bool kda_par = true;                // --no-kda-par
@@ -238,7 +241,12 @@ int default_prefill_chunk(int device) {
     cudaGetLastError();
     int chunk = gib >= 70.0 ? 4096 : gib >= 30.0 ? 2048 : 1024;   // measured on the PRO 6000: 4096 prefills ~5 % faster than 2048 (the expert weights are streamed once per chunk) at twice the activation memory
 #if defined(STRATA_USE_HIP)
-    chunk = std::min(chunk, 1024);
+    // gfx12 (R9700): 2048 (the wide expert tiles of the WMMA kernels fill from about 32 pairs per expert, i.e. from 2048 tokens: 4K prefill 918 -> 1,084 tok/s, 16K 918 -> 1,095, bit-identical; the
+    // planner takes the 1.8 GiB of activations from the expert pool: decode -4 % in a short measurement, --chunk 1024 gives it back).  Other AMD cards (gfx11 iGPUs) stay at 1024: not measured.
+    {
+        const bool g12 = std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
+        chunk = std::min(chunk, g12 ? 2048 : 1024);
+    }
 #endif
     return chunk;
 }
@@ -337,6 +345,7 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         trunk += kv.second.bytes;
     }
     sz.trunk_bytes = trunk + 56ull * 1048576ull;
+    if (o.mla_hipx) sz.trunk_bytes += 256ull * 1048576ull;   // the expanded-form MLA (--mla-hipx): fp16 copies of wk_b / wv_b (7 layers) and the slab / query / state workspace
     sz.lookahead_bytes = static_cast<uint64_t>(51.25 * 1048576.0);
     {   // the latent cache of every MLA layer (7 in Ling-3.2-Air; the MTP layer adds one when the drafter is loaded) at the chosen precision
         int n_mla = 0;
@@ -449,7 +458,7 @@ bool is_stop(const RunOpts& o, int t) { return std::find(o.stop.begin(), o.stop.
 // prefill `ids` in chunks; the logits of the last token (and all of them when `all` is given)
 bool prefill(Ling32Engine& E, const RunOpts& o, const std::vector<int>& ids, std::vector<float>* all, std::vector<float>* last, std::string& err) {
     const int V = E.model().cfg.V;
-    if (o.span && !all && last) {   // layer-major spans of up to span_max tokens (multiples of the chunk: the same chunk boundaries as below)
+    if ((o.span || (E.tiered() && !o.no_span)) && !all && last) {   // layer-major spans of up to span_max tokens (multiples of the chunk: the same chunk boundaries as below)
         const size_t smax = std::max<size_t>(o.chunk, (static_cast<size_t>(o.span_max) / o.chunk) * o.chunk);
         for (size_t t0 = 0; t0 < ids.size(); t0 += smax) {
             const int n = static_cast<int>(std::min<size_t>(smax, ids.size() - t0));
@@ -743,7 +752,7 @@ int cmd_run(const RunOpts& o) {
     eo.tc_moe_min_n = o.tc_moe_min_n;
     eo.mla_hipx = o.mla_hipx;
     eo.mla_hipx_slab = o.mla_hipx_slab;
-    eo.tier_grouped = o.tier_grouped || std::getenv("STRATA_L32_TIER_GROUPED") != nullptr;
+    eo.tier_grouped = !o.no_tier_tc && std::getenv("STRATA_L32_TIER_GROUPED_OFF") == nullptr;   // default ON: the tiers run the same grouped tensor-core experts as a resident model (--no-tier-tc-moe: the per-pair kernels)
 #if !defined(STRATA_USE_HIP)
     {   // Turing (sm_75): the tensor-core kernels (mma.sync m16n8k16, ldmatrix, cp.async) exist from sm_80 and compile to nothing below it, so they must never run there: every path that uses them is
         // switched to its SIMT kernel (what --exact selects); the decode kernels are the same on every card
@@ -1209,9 +1218,11 @@ int cmd_run(const RunOpts& o) {
                 else if (part == "before") e2.clamp_after_silu = false;
                 else if (part == "lanomask") e2.lookahead_group_mask = false;
                 else if (part == "kdaseq") e2.kda_chunked = false;
+                else if (part == "nt2" || part == "nt4") gpu::g_w2_nt = part[2] - '0';   // AMD trunk GEMM: 32 / 64 tokens per block
+                else if (part == "etn1" || part == "etn2") gpu::g_w2_etn = part[3] - '0';   // AMD experts: tiles of 16 / 32 pairs
                 else if (part == "hx" || part == "nohx") e2.mla_hipx = part == "hx";   // expanded-form WMMA MLA on / off
                 else if (part == "ttc" || part == "nottc") e2.tier_grouped = part == "ttc";   // grouped tensor-core experts in the tiers on / off
-                else if (part == "span" || part == "nospan") o2.span = part == "span";   // layer-major prefill on / off
+                else if (part == "span" || part == "nospan") { o2.span = part == "span"; o2.no_span = part == "nospan"; }   // layer-major prefill on / off
                 else if (part == "sh0" || part == "sh1") { if (store) store->set_span_hint(part == "sh1"); }   // next-layer hint of the span off / on
                 else if (part == "q8") e2.act_q8 = true;
                 else if (part.size() >= 2 && part[0] == 'w' && std::isdigit(static_cast<unsigned char>(part[1]))) { if (store) store->set_prefetch_width(std::atoi(part.c_str() + 1)); }   // w8: prefetch width
@@ -1518,9 +1529,12 @@ int main(int argc, char** argv) {
         else if (a == "--tc") o.tc_min_n = std::atoi(nx().c_str());
         else if (a == "--tc-moe") o.tc_moe_min_n = std::atoi(nx().c_str());
         else if (a == "--tier-tc-moe") o.tier_grouped = true;
+        else if (a == "--no-tier-tc-moe") o.no_tier_tc = true;
         else if (a == "--mla-hipx") o.mla_hipx = true;
+        else if (a == "--no-mla-hipx") o.no_hipx = true;
         else if (a == "--mla-hipx-slab") o.mla_hipx_slab = std::atoi(nx().c_str());
         else if (a == "--span") o.span = true;
+        else if (a == "--no-span") o.no_span = true;
         else if (a == "--span-max") o.span_max = std::atoi(nx().c_str());
         else if (a == "--map-experts") o.map_experts = true;
         else if (a == "--lock-mapped") o.lock_mapped = true;
@@ -1587,12 +1601,24 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
-    if (o.chunk == 0) o.chunk = default_prefill_chunk(o.device);
+    if (o.chunk == 0) {
+        o.chunk = default_prefill_chunk(o.device);
+        // a card budget below 30 GiB (--vram-budget-gib) is a small card for the planner: the 2048 chunk would take its activations out of an already small pool (R9700 capped to 10 GiB, tier C: 4K prefill
+        // 121 -> 84 tok/s with chunk 2048), so the chunk follows the budget as it follows the memory of a real small card
+        if (o.vram_budget_gib > 0 && o.vram_budget_gib < 30.0 && o.chunk > 1024) o.chunk = 1024;
+    }
     if (o.mla_prefill_kernel < 0) o.mla_prefill_kernel = default_mla_prefill_kernel(o.device);
     if (!o.mla_prefill_set && o.mla_prefill_kernel == 2 && !o.mla_expanded) {   // NVIDIA sm_80+ (the tensor-core MLA is the default there): the expanded-form MLA for prefill chunks of 1024+ tokens (3.4x fewer flop; not bit-identical to the absorbed form, inside the golden bands)
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
         if (!(ev && ev[0] == '0')) { o.mla_expanded = true; o.mla_exp_min_n = 1024; }
     }
+#if defined(STRATA_USE_HIP)
+    {   // gfx12: the expanded-form WMMA MLA for prefill chunks is the default (owner decision 2026-12-02, after the R9700 goldens); gfx11 and the other AMD cards keep the absorbed kernel
+        cudaDeviceProp dpx{};
+        if (!o.no_hipx && cudaGetDeviceProperties(&dpx, o.device) == cudaSuccess && std::strncmp(dpx.gcnArchName, "gfx12", 5) == 0) o.mla_hipx = true;
+        cudaGetLastError();
+    }
+#endif
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {
