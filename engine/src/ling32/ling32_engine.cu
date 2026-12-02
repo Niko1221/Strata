@@ -253,9 +253,36 @@ struct Ling32Engine::StageCtx {
     double m_samp[10][8] = {};
     // a plain decode step is a subset of a K = 0 cycle (the same trunk pass plus top-k, accept and the MTP update), so a measured plain step above the 1-row cycle is a measurement artefact
     // (cold or unrepresentative expert traffic of the synthetic request): the K = 0 price is then the 1-row cycle, which is what the controller used before the plain path existed
-    double plain_cost_ms() const { return m_plain_ms > 0 && m_ms[1] > 0 ? std::min(m_plain_ms, m_ms[1]) : (m_plain_ms > 0 ? m_plain_ms : m_ms[1]); }
+    // Online table (greedy requests under a tier store only).  The calibration runs a 40-token synthetic request: on a card whose pool is large against that request's footprint its cycles hit the pool
+    // and cost the same for 1 to 4 rows, while the cycles of real text miss more the more rows they verify (measured: A4000 pool 2042 slots, table within 10 % of the real cost; R9700 / RTX 5090 pool
+    // 5342 slots: rows 4-5 priced 37 ms against 56-70 ms real).  So the greedy requests learn the real cost: every steady cycle (and every plain step) moves its entry of m_ms_g / m_plain_g, which start
+    // as the calibrated table.  The ids of a greedy request do not depend on K (every fixed-K arm of the A4000 run equals the plain ids), so learning cannot change an output; sampled requests keep the
+    // frozen table (m_ms), so a seeded run does not depend on the requests before it.  STRATA_L32_MTP_ONLINE=0 switches it off.
+    bool tier_store = false;
+    bool online_ok = true;
+    double m_ms_g[10] = {};
+    double m_plain_g = 0;
+    int g_cycles = 0;   // cycles of the current request (the first ones are cold and are not learned from)
+    bool g_on() const { return online_ok && tier_store && sp.adaptive && sp.temp == 0.0f && m_force_k < 0 && m_ms_g[1] > 0; }
+    double msv(int n) const { return g_on() ? m_ms_g[n] : m_ms[n]; }
+    static void ema(double& est, double ms) {
+        if (est <= 0 || ms <= 0) return;
+        ms = std::min(std::max(ms, 0.5 * est), 2.5 * est);   // one stalled cycle must not move an entry by more than 15 % x 1.5
+        est = 0.85 * est + 0.15 * ms;
+    }
+    double plain_cost_ms() const {
+        const bool g = g_on();
+        const double pl = g ? m_plain_g : m_plain_ms, r1 = g ? m_ms_g[1] : m_ms[1];
+        return pl > 0 && r1 > 0 ? std::min(pl, r1) : (pl > 0 ? pl : r1);
+    }
     void mtp_cycle_time(int N, int Knext, double ms) {
-        if (N < 1 || N > 9 || N - 1 != Knext || m_ms_n[N] >= kCalNeed) return;   // the table is frozen once complete: K decisions (and so seeded sampling) do not depend on later timings
+        if (N < 1 || N > 9) return;
+        if (g_on()) ++g_cycles;
+        if (N - 1 == Knext && m_ms_n[N] >= kCalNeed) {   // the calibrated table is frozen once complete; the online copy follows the real cycles
+            if (g_on() && g_cycles > 2) ema(m_ms_g[N], ms);
+            return;
+        }
+        if (N - 1 != Knext || m_ms_n[N] >= kCalNeed) return;
         const int n = m_ms_n[N]++;
 
         if (n < kCalSkip) return;
@@ -290,7 +317,7 @@ struct Ling32Engine::StageCtx {
         for (int K = 1; K <= sB; ++K) {
             prod *= m_alpha[K - 1];
             toks += prod;
-            const double cost = cal && m_ms[K + 1] > 0 ? (m_ms[K + 1] + m_slope[K + 1] * dctx) / base1 : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
+            const double cost = cal && msv(K + 1) > 0 ? (msv(K + 1) + m_slope[K + 1] * dctx) / base1 : sp.mtp_verify_cost[std::min(K + 1, 8)] + K * sp.mtp_step_cost;
             if (K == 1) cost1 = cost;
             const double sp_up = toks / cost;
             if (sp_up > best) { best = sp_up; bk = K; }
@@ -310,7 +337,7 @@ struct Ling32Engine::StageCtx {
         for (int K = 1; K <= sB; ++K) {
             prod *= prior[K - 1];
             toks += prod;
-            if (m_ms[K + 1] > 0 && toks / (m_ms[K + 1] / plain_cost_ms()) > 1.0) return false;
+            if (msv(K + 1) > 0 && toks / (msv(K + 1) / plain_cost_ms()) > 1.0) return false;
         }
         return true;
     }
@@ -1321,6 +1348,11 @@ bool Ling32Engine::spec_init(const SpecParams& p, std::string& err) {
         I.mtp_on = true;
         for (int j = 0; j < 10; ++j) { I.m_ms[j] = 0; I.m_ms_n[j] = 0; }
         I.m_plain_ms = 0;
+        for (int j = 0; j < 10; ++j) I.m_ms_g[j] = 0;
+        I.m_plain_g = 0;
+        I.g_cycles = 0;
+        I.tier_store = provider_ != nullptr;
+        { const char* e = std::getenv("STRATA_L32_MTP_ONLINE"); I.online_ok = !(e && e[0] == '0'); }
         { const char* e = std::getenv("STRATA_L32_MTP_PLAIN"); I.plain_enabled = !(e && e[0] == '0'); }
         for (int j = 0; j < 10; ++j) for (int k = 0; k < 8; ++k) I.m_samp[j][k] = 0;
         if (provider_) { I.kCalSkip = 1; I.kCalNeed = 4; I.kCalMedian = true; }   // tier store: every sample is a streamed cycle; 3 steady samples per verify length, the median is the table entry
@@ -1351,6 +1383,7 @@ bool Ling32Engine::spec_start(const int* prompt, int n, int chunk, int& first_to
     // every request starts the K controller from the same priors: seeded sampling must not depend on the requests before it
     for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
     I.m_probe = 0;
+    I.g_cycles = 0;
     plain_on_ = I.mtp_plain_wins();
     I.upd_hook = !plain_on_;
     int last_n = 0;
@@ -1458,6 +1491,7 @@ bool Ling32Engine::plain_cycle(std::vector<int>& committed, std::string& err) {
     sstats_.k_used[0]++;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     sstats_.verify_ms += last_forward_ms;
+    if (I.g_on() && ++I.g_cycles > 2) StageCtx::ema(I.m_plain_g, last_forward_ms);   // the real price of a plain step (online table, greedy requests under a tier store)
     return true;
 }
 
@@ -1604,6 +1638,9 @@ bool Ling32Engine::spec_calibrate(std::string& err) {
     sstats_ = SpecStats{};
     for (int j = 0; j < 9; ++j) I.m_alpha[j] = j == 0 ? 0.85f : j == 1 ? 0.65f : j == 2 ? 0.50f : j == 3 ? 0.40f : 0.30f;
     I.m_probe = 0;
+    for (int n = 0; n < 10; ++n) I.m_ms_g[n] = I.m_ms[n];   // the online table starts as the calibrated one
+    I.m_plain_g = I.m_plain_ms;
+    I.g_cycles = 0;
     I.spec.set_sampling(I.sp.temp, I.sp.top_p, I.sp.top_k, I.sp.seed);   // the Philox stream of the first request starts at zero
     return true;
 }
@@ -1634,6 +1671,12 @@ std::string Ling32Engine::mtp_controller_report() const {
     if (I.m_plain_ms > 0) { std::snprintf(b, sizeof b, "; plain decode step %.1f ms (K = 0 priced at %.1f ms)%s", I.m_plain_ms, I.plain_cost_ms(), I.mtp_plain_wins() ? " (requests run plain: no K >= 1 beats it)" : ""); s += b; }
     s += "; steady cycle ms by verify rows";
     for (int n = 1; n <= I.sB + 1; ++n) { std::snprintf(b, sizeof b, " %d:%.1f(%d)", n, I.m_ms[n], I.m_ms_n[n]); s += b; }
+    if (I.tier_store && I.online_ok && I.m_ms_g[1] > 0) {   // what greedy requests have learned from their own cycles
+        s += "; learned for greedy requests (plain";
+        std::snprintf(b, sizeof b, " %.1f), rows", I.m_plain_g);
+        s += b;
+        for (int n = 1; n <= I.sB + 1; ++n) { std::snprintf(b, sizeof b, " %d:%.1f", n, I.m_ms_g[n]); s += b; }
+    }
     for (int n = 1; n <= I.sB + 1; ++n)
         if (I.prof_n[n]) {
             std::snprintf(b, sizeof b, "\n  GPU ms per cycle, %d verify rows (%ld cycles): verify+accept+rollback %.2f, MTP update pass %.2f, draft chain %.2f", n, I.prof_n[n], I.prof_verify[n] / I.prof_n[n], I.prof_update[n] / I.prof_n[n], I.prof_draft[n] / I.prof_n[n]);
