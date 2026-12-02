@@ -337,3 +337,146 @@ kernel void moe_act_rows(device const uchar* sec4 [[buffer(0)]], device const Ex
         al[at] = half(v[i] - float(h));
     }
 }
+
+// ------------------------------------------------------------------------------------------------ prefill attention on the matrix unit (fp16 hi / lo, 3 products per fp32-like product)
+// Q rows (token t, head h) = row t * H + h of [qabs 512 | rope part of q 64] as halves qh (hi) and ql (lo = remainder).  grid N * H, 64 threads
+kernel void mla_q_halves(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device half* qh [[buffer(2)]], device half* ql [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE;
+    for (int k = int(tid); k < W; k += 64) {
+        const float v = k < L32_KVL ? qabs[(ulong)row * L32_KVL + k] : q[(ulong)row * (L32_NOPE + L32_ROPE) + L32_NOPE + (k - L32_KVL)];
+        const half hv = half(v);
+        qh[(ulong)row * W + k] = hv;
+        ql[(ulong)row * W + k] = half(v - float(hv));
+    }
+}
+
+// One threadgroup (8 simdgroups) = ONE token with all its H = 32 heads (32 rows): the keys are shared by the heads, so every key tile is used by 32 rows.
+//   S = Q K^T over the 576 dims (9 steps of 64, products Qh Kh + Qh Kl + Ql Kh), online softmax in threadgroup memory (P scaled by 4096 so that the halves do not lose the small weights),
+//   O += P V (V = the first 512 dims of the key rows, 4 column groups of 128 dims, the same 3 products), O stays in the registers of the matrix unit (cooperative tensors).
+// kh / kl: the latent cache rows as halves (hi, lo), row stride 576.  grid N, 256 threads
+#ifndef MLA_MPP_KB
+#define MLA_MPP_KB 128
+#endif
+kernel void mla_attn_mpp(device const half* qh [[buffer(0)]], device const half* ql [[buffer(1)]], device const half* kh [[buffer(2)]], device const half* kl [[buffer(3)]],
+                         device const int* d_pos0 [[buffer(4)]], device float* ctx [[buffer(5)]], constant float& scale [[buffer(6)]],
+                         uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE, KB = MLA_MPP_KB, KPT = MLA_MPP_KB / 8, TM = 32, SGN = 8, NTH = SGN * 32, DC = 128, NDS = W / 64;
+    constexpr float PSC = 4096.0f;
+    threadgroup float Ss[TM * KB];
+    threadgroup half* Ph = (threadgroup half*)Ss;   // P (hi, lo halves) overwrites S in place (every thread has read its scores into registers before the barrier)
+    threadgroup half* Pl = Ph + TM * KB;
+    threadgroup float mrow[TM], lrow[TM], corr[TM];
+    threadgroup int changed;
+    const int lim = *d_pos0 + int(t);               // the last key this token sees
+    const int nkb = (lim + KB) / KB;                // blocks of 64 keys
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQh((device half*)qh, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQl((device half*)ql, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tKh((device half*)kh, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tKl((device half*)kl, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(Ss, dextents<int32_t, 2>(KB, TM));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tPh(Ph, dextents<int32_t, 2>(KB, TM));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tPl(Pl, dextents<int32_t, 2>(KB, TM));
+    constexpr auto descS = matmul2d_descriptor(TM, KB, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto descP = matmul2d_descriptor(TM, DC, KB, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descS, execution_simdgroups<SGN>> opS;
+    matmul2d<descP, execution_simdgroups<SGN>> opP;
+    auto tAq0 = tQh.slice<64, TM>(0, int(t) * TM);
+    auto tBk0 = tKh.slice<64, KB>(0, 0);
+    auto tAp0 = tPh.slice<KB, TM>(0, 0);
+    auto tBv0 = tKh.slice<DC, KB>(0, 0);
+    auto S = opS.get_destination_cooperative_tensor<decltype(tAq0), decltype(tBk0), float>();
+    auto O0 = opP.get_destination_cooperative_tensor<decltype(tAp0), decltype(tBv0), float>();
+    auto O1 = opP.get_destination_cooperative_tensor<decltype(tAp0), decltype(tBv0), float>();
+    auto O2 = opP.get_destination_cooperative_tensor<decltype(tAp0), decltype(tBv0), float>();
+    auto O3 = opP.get_destination_cooperative_tensor<decltype(tAp0), decltype(tBv0), float>();
+    const uint16_t capS = S.get_capacity(), capO = O0.get_capacity();
+    int rowO[TM * DC / NTH], colO[TM * DC / NTH];
+    for (uint16_t i = 0; i < capO; ++i) {
+        O0[i] = 0.0f; O1[i] = 0.0f; O2[i] = 0.0f; O3[i] = 0.0f;
+        rowO[i] = O0.is_valid_element(i) ? int(O0.get_multidimensional_index(i)[1]) : 0;
+        colO[i] = O0.is_valid_element(i) ? int(O0.get_multidimensional_index(i)[0]) : 0;
+    }
+    if (tid < TM) { mrow[tid] = -FLT_MAX; lrow[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int k0 = kb * KB;
+        for (uint16_t i = 0; i < capS; ++i) S[i] = 0.0f;
+        for (int ds = 0; ds < NDS; ++ds) {
+            auto aH = tQh.slice<64, TM>(ds * 64, int(t) * TM);
+            auto aL = tQl.slice<64, TM>(ds * 64, int(t) * TM);
+            auto bH = tKh.slice<64, KB>(ds * 64, k0);
+            auto bL = tKl.slice<64, KB>(ds * 64, k0);
+            opS.run(aH, bH, S);
+            opS.run(aH, bL, S);
+            opS.run(aL, bH, S);
+        }
+        S.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {   // online softmax: 8 threads per row, 8 keys each
+            const int r = int(tid) >> 3, c0 = (int(tid) & 7) * KPT;
+            float sv[KPT];
+            float mb = -FLT_MAX;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) {
+                sv[j] = (k0 + c0 + j <= lim) ? Ss[r * KB + c0 + j] * scale : -INFINITY;
+                mb = max(mb, sv[j]);
+            }
+            for (ushort o = 4; o >= 1; o >>= 1) mb = max(mb, simd_shuffle_xor(mb, o));
+            threadgroup_barrier(mem_flags::mem_threadgroup);   // all scores are in registers: P may overwrite S
+            const float mold = mrow[r];
+            const float mnew = max(mold, mb);
+            float ps = 0.0f;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) {
+                const float p = exp(sv[j] - mnew);
+                ps += p;
+                const half hp = half(p * PSC);
+                Ph[r * KB + c0 + j] = hp;
+                Pl[r * KB + c0 + j] = half(p * PSC - float(hp));
+            }
+            for (ushort o = 4; o >= 1; o >>= 1) ps += simd_shuffle_xor(ps, o);
+            if ((tid & 7) == 0) {
+                const float cr = exp(mold - mnew);
+                corr[r] = cr;
+                lrow[r] = lrow[r] * cr + ps;
+                mrow[r] = mnew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int ch = 0;
+            for (int r = 0; r < TM; ++r) ch |= corr[r] != 1.0f;
+            changed = ch;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (changed) {
+            for (uint16_t i = 0; i < capO; ++i) {
+                const float cr = corr[rowO[i]];
+                O0[i] *= cr; O1[i] *= cr; O2[i] *= cr; O3[i] *= cr;
+            }
+        }
+        {
+            auto pH = tPh.slice<KB, TM>(0, 0);
+            auto pL = tPl.slice<KB, TM>(0, 0);
+            auto v0H = tKh.slice<DC, KB>(0 * DC, k0);  auto v0L = tKl.slice<DC, KB>(0 * DC, k0);
+            opP.run(pH, v0H, O0); opP.run(pH, v0L, O0); opP.run(pL, v0H, O0);
+            auto v1H = tKh.slice<DC, KB>(1 * DC, k0);  auto v1L = tKl.slice<DC, KB>(1 * DC, k0);
+            opP.run(pH, v1H, O1); opP.run(pH, v1L, O1); opP.run(pL, v1H, O1);
+            auto v2H = tKh.slice<DC, KB>(2 * DC, k0);  auto v2L = tKl.slice<DC, KB>(2 * DC, k0);
+            opP.run(pH, v2H, O2); opP.run(pH, v2L, O2); opP.run(pL, v2H, O2);
+            auto v3H = tKh.slice<DC, KB>(3 * DC, k0);  auto v3L = tKl.slice<DC, KB>(3 * DC, k0);
+            opP.run(pH, v3H, O3); opP.run(pH, v3L, O3); opP.run(pL, v3H, O3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < capO; ++i) {
+        if (!O0.is_valid_element(i)) continue;
+        const float inv = 1.0f / (PSC * lrow[rowO[i]]);
+        device float* out = ctx + ((ulong)t * TM + rowO[i]) * L32_KVL + colO[i];
+        out[0 * DC] = O0[i] * inv;
+        out[1 * DC] = O1[i] * inv;
+        out[2 * DC] = O2[i] * inv;
+        out[3 * DC] = O3[i] * inv;
+    }
+}
