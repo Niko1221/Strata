@@ -24,6 +24,7 @@ int main() {
                     v = nd(g);
                     if (mode >= 1) v = std::round(v * 2.0f) * 0.5f;
                     if (mode == 2) v = -std::fabs(v);
+                    v += 0.0f;   // -0 becomes +0 (the kernel orders -0 below +0 by their keys, the host sort calls them equal)
                 }
                 float* dx = nullptr; float* dv = nullptr; int* di = nullptr;
                 cudaMalloc(&dx, x.size() * 4);
