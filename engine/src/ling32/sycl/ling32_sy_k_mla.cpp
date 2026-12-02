@@ -67,21 +67,21 @@ RopeTab& rope_table(double theta, int rope, int rope_f32, int max_ctx) {
     auto it = tabs.find(key);
     if (it != tabs.end()) return it->second;
     RopeTab t;
-    t.npos = max_ctx + kRopeMargin;
+    t.npos = max_ctx + 2 * kRopeMargin;   // positions -kRopeMargin .. max_ctx + kRopeMargin - 1 (picture positions can be negative after a rope delta)
     const int np = rope / 2;
     std::vector<float> h(static_cast<size_t>(t.npos) * np * 2);
     for (int j = 0; j < np; ++j) {
         if (rope_f32) {
             const float inv = 1.0f / std::pow(static_cast<float>(theta), static_cast<float>(2 * j) / static_cast<float>(rope));
             for (int p = 0; p < t.npos; ++p) {
-                const float a = static_cast<float>(p) * inv;
+                const float a = static_cast<float>(p - kRopeMargin) * inv;
                 h[(static_cast<size_t>(p) * np + j) * 2] = std::cos(a);
                 h[(static_cast<size_t>(p) * np + j) * 2 + 1] = std::sin(a);
             }
         } else {
             const double inv = std::pow(theta, -2.0 * j / static_cast<double>(rope));
             for (int p = 0; p < t.npos; ++p) {
-                const double a = std::fmod(static_cast<double>(p) * inv, 6.283185307179586);
+                const double a = std::fmod(static_cast<double>(p - kRopeMargin) * inv, 6.283185307179586);
                 h[(static_cast<size_t>(p) * np + j) * 2] = std::cos(static_cast<float>(a));
                 h[(static_cast<size_t>(p) * np + j) * 2 + 1] = std::sin(static_cast<float>(a));
             }
@@ -116,7 +116,7 @@ void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, 
         const int rtext = pos + (d_rdelta ? *d_rdelta : 0);
         auto rpos = [&](int j) { return d_mpos ? d_mpos[t * 3 + (j < 24 ? (j % 2 == 0 ? 1 : 2) : 0)] : rtext; };
         auto cossin = [&](int j, float& c, float& sn) {
-            int p = rpos(j);
+            int p = rpos(j) + kRopeMargin;
             p = p < 0 ? 0 : (p >= npos ? npos - 1 : p);
             c = tab[(static_cast<size_t>(p) * np + j) * 2];
             sn = tab[(static_cast<size_t>(p) * np + j) * 2 + 1];
