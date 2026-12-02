@@ -1629,7 +1629,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+#if FNX_SM75_MEMORY
+    // Both cards slice the same layer. Once both finish, its input buffer can
+    // serve the next layer without holding extra groups beside pinned experts.
+    const int ahead = env_int("FNX_STATIC_EXPERTS", 0) ? 1 : 3;
+    Stager st(g, stage_groups(g), NCARD, ahead);
+#else
     Stager st(g, stage_groups(g), NCARD);
+#endif
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
@@ -1639,7 +1646,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
-                st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+                st.abort("card " + std::to_string(c) + ": " + errs[c]);   // wake consumers with the original error
             }
         });
     for (auto& t : th) t.join();

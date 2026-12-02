@@ -101,7 +101,8 @@ Start the split engine explicitly with `--split-engine on`. The following switch
 
 * `FNX_STATIC_EXPERTS=1 FNX_ARENA=0` keeps each hot routed expert in VRAM and stores only the cold experts in pinned host memory.
   `FNX_EXPERT_RAM_GIB` controls the placement target for the cold weights across the model. Reducing it uses more VRAM.
-  The loader still needs working RAM for the current tensors and the rest of the runtime. Insufficient pinned RAM or VRAM causes loading to fail.
+  The loader stages one layer group at a time. Allow additional RAM for conversion buffers and the rest of the runtime.
+  Insufficient pinned RAM or VRAM causes loading to fail.
 * `FNX_PLE_DIRECT=1` reads PLE rows from their GGUF shard as needed. `FNX_PLE_CACHE_ROWS` sets the row cache limit
   (default 1,048,576). A value of zero disables row caching and trades memory for repeated file reads.
 * With fixed experts, `FNX_PF_DECODE_CACHE=1` lets single-lane decode use idle prompt staging buffers as additional
