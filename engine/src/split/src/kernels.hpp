@@ -247,6 +247,8 @@ void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
                      void* st, const int* cells, const int* n_cells, int card);
 #if FNX_SM75_COMPUTE
+void moe_gu_sm75(const DW& w, size_t stride, const Job* jobs, const int* njobs, int cap, const void* x,
+                 float* out, void* stream, const Q8S& shared_down, int ffs, const float* shared_gu, float* shared_out);
 void moe_down_tc_sm75(const DW& w, size_t stride, const Job* jobs, const int* njobs, int cap,
                       const float* gu, float* out, void* stream);
 void attn_warps_single(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& pages,
