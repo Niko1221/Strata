@@ -719,11 +719,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         const double t0 = now_s();
         std::vector<uint8_t> bytes;
         std::string derr;
+        char who[24] = "";      // a conversation held in the RAM park cache has no slot (slot < 0)
+        if (slot >= 0) std::snprintf(who, sizeof who, "slot %d: ", slot);
         if (st.serialize(bytes) && conv_disk.save(prefix, pics, bytes.data(), bytes.size(), derr))
-            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", slot, prefix.size(), why,
+            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", who, prefix.size(), why,
                          bytes.size() / 1048576.0, now_s() - t0, conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0);
         else
-            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %zu tokens not written to the conversation cache (%s)%s%s\n", slot, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
+            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n", who, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
     };
     auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
     auto park_make_room = [&](size_t need) {
