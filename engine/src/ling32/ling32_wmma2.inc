@@ -156,7 +156,7 @@ __device__ __forceinline__ void w2_core(const uint8_t* __restrict__ W, int rows,
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) cg[t][nt] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll W2_SUNROLL
+#pragma unroll (NT >= 4 ? 2 : W2_SUNROLL)
             for (int s = 0; s < 4; ++s) {
                 const int kk = g * 64 + s * 16;
                 const wfrag_t a0 = w2_afrag<CODE>(blk0, kk, lane), a1 = w2_afrag<CODE>(blk1, kk, lane);
