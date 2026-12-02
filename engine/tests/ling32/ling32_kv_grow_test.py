@@ -78,7 +78,7 @@ def main():
             return 1
         res[name] = r
         print("%-14s dump %s, %d ids, %d growth messages, %d slot releases" % (name, r[0], len(r[1]), r[2], r[3]))
-        if lazy and r[2] < 2:
+        if lazy and r[2] < (1 if name.endswith("_oom") else 2):   # the layer-major prefill of the genjobs leg grows once for the whole span
             print("FAIL: %s: the cache did not grow twice (%d messages): the test does not exercise growth" % (name, r[2]))
             return 1
         if not lazy and r[2] != 0:
