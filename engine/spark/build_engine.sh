@@ -23,8 +23,6 @@ vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
 jobs=${JOBS:-$(nproc)}
 py=${PYTHON:-python3}
 cmake=${CMAKE:-cmake}
-llama=${STRATA_GGML_DIR:-}     # an override: a llama.cpp checkout to take ggml from (kept for two releases); empty: the vendored engine/third_party/strata-ggml
-ggml=""; [ -z "$llama" ] || ggml="-DSTRATA_GGML_DIR=$llama"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64) ;;
@@ -52,7 +50,7 @@ cd "$repo"
 "$cmake" -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $ggml ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
 # without llama.cpp's MMQ, as the x86 release builds since 0.2.14 (the MMQ build path left the tree in 0.2.16).
 # Such a build turns Strata's fused prompt kernels on for every layer they cover (engine/src/prefill/prefill.cpp, own_only_switches.hpp), on the
 # GB10 too: IQ3_S, UD-IQ4_XS and UD-Q4_K_XL ran 48 of 48 layers on them on a GB10 (par/RESULTS-SPARK-R1.md, 11-14 / 11-15), the rest
@@ -66,7 +64,7 @@ targets=$(engine_targets "$cmake" "$build")
 "$cmake" --build "$build" --target $targets -j "$jobs"
 
 if [ "${BUILD_VISION:-1}" = 1 ]; then
-  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source, STRATA_GGML_DIR does not reach it
+  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake

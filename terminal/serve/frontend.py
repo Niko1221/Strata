@@ -182,15 +182,24 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
+EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+              "no_think": None,
+              "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
+              "maximum": "max"}
+_OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
-    global _FAMILY
+    global _FAMILY, _OFF_KWARGS
     _FAMILY = family
+    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "hy4-flash":
+        EFFORT.update(EFFORT_HY4_FLASH)
+        return
     if family == "hy4":
         from serve import hy4_dialect
         EFFORT.update(hy4_dialect.EFFORT)
@@ -207,7 +216,7 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
-        return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else {"enable_thinking": False}
+        return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else dict(_OFF_KWARGS)
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
@@ -219,7 +228,7 @@ def effort_kwargs(value) -> dict:
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
-    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+    return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
 
 #: Claude Code's default thinking budget on /v1/messages (`thinking: {type: enabled, budget_tokens: 31999}`; its maximum output tokens, 32,000, less one). Only this exact
@@ -235,6 +244,11 @@ def budget_effort(tokens) -> dict:
         return {}
     level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
     return {"reasoning_effort": level}
+
+
+def thinking_enabled(kwargs: dict) -> bool:
+    """The parser's initial state must match the model's rendered generation prefix."""
+    return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
 def _has_image(content) -> bool:
@@ -739,9 +753,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         raise ValueError("chat_template_kwargs must be an object")
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
+            kwargs = dict(_OFF_KWARGS)
         elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
+        kwargs = dict(_OFF_KWARGS)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -942,7 +958,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if bt == CLIENT_DEFAULT_THINKING_BUDGET:
             req["strata_default_thinking_budget"] = True       # #7133: Claude Code's own default, not a number somebody chose (Service.reasoning_budget caps only this one)
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
-        kwargs["enable_thinking"] = False
+        kwargs.update(_OFF_KWARGS)
     elif effort:
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
@@ -954,7 +970,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # and allow a few dozen tokens, which the model otherwise spent thinking and answered with no text at all.
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
-        kwargs["enable_thinking"] = False
+        kwargs.update(_OFF_KWARGS)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -2807,8 +2823,13 @@ class OutputParser:
                         and not after.startswith(FUNC_START)):
                     self.unread += 1
                 if kind in ("param", "json", "missing"):
-                    if i and self.buf[:i].strip():
-                        out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                    raw_lead = self.buf[:i]
+                    if i and raw_lead.strip():
+                        stripped = raw_lead.rstrip("\n")
+                        self._json_lead = raw_lead[len(stripped):] if kind == "json" else ""
+                        out.append(Event("content", self._track(stripped)))
+                    else:
+                        self._json_lead = raw_lead if kind == "json" else ""
                     rest = self.buf[i + len(CALL_START):]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
@@ -2878,8 +2899,10 @@ class OutputParser:
                 if i < 0:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
+                    self.unread += 1
+                    out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]

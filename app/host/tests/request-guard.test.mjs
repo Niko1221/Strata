@@ -191,3 +191,24 @@ test('the served page markup keeps the token slot and the server routes ask for 
   assert.match(server, /guard\.refusal\(req, path, method\)/);
   assert.doesNotMatch(server, /access-control-allow-origin', '\*'/, 'no blanket CORS in the host');
 });
+
+test('#7425/#7426: /v1/* accepts host.docker.internal with Serving API key or STRATA_ALLOW_DOCKER_HOST=1 while /api/* stays loopback-only', () => {
+  const req = (headers, method = 'POST') => ({ method, headers });
+  const keyGuard = createRequestGuard({
+    port: 47831,
+    bind: '127.0.0.1',
+    env: { STRATA_PACKAGED: '1' },
+    allowV1Auth: r => r.headers?.authorization === 'Bearer sk-strata-test',
+  });
+  assert.equal(keyGuard.refusal(req({ host: 'host.docker.internal:47831', authorization: 'Bearer sk-strata-test' }), '/v1/chat/completions', 'POST'), null);
+  assert.equal(keyGuard.refusal(req({ host: 'host.docker.internal:47831' }), '/v1/chat/completions', 'POST')?.code, 'bad-host');
+  assert.equal(keyGuard.refusal(req({ host: 'host.docker.internal:47831', authorization: 'Bearer sk-strata-test' }), '/api/state', 'GET')?.code, 'bad-host');
+
+  const dockerOptIn = createRequestGuard({
+    port: 47831,
+    bind: '127.0.0.1',
+    env: { STRATA_PACKAGED: '1', STRATA_ALLOW_DOCKER_HOST: '1' },
+  });
+  assert.equal(dockerOptIn.refusal(req({ host: 'host.docker.internal:47831' }, 'GET'), '/v1/models', 'GET'), null);
+  assert.equal(dockerOptIn.refusal(req({ host: 'host.docker.internal:47831' }, 'GET'), '/api/models', 'GET')?.code, 'bad-host');
+});
