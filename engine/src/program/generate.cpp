@@ -21099,8 +21099,18 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
+                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
+                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
+                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
+                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -21126,6 +21136,7 @@ int main(int argc, char** argv) {
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
             }
             if (incoming) {
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
