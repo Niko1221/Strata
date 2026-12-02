@@ -1392,7 +1392,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
                 }
                 if (rq.is_solo || !rq.admitted) {
-                    const double ppts = step_ms > 0.0 ? (prefill_fed[s] * 1000.0 / step_ms) : 0.0;
+                    const int fed_tot = std::max(0, rq.prefill_pos - rq.reused_tokens);
+                    const double ppts = rq.prompt_ms > 0.0 ? (fed_tot * 1000.0 / rq.prompt_ms) : 0.0;
                     proto("PP %d %d %.1f %.1f", rq.prefill_pos, rq.prompt_len, rq.prompt_ms, ppts);
                 }
             }
