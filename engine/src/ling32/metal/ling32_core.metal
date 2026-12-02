@@ -854,3 +854,10 @@ kernel void copy_row_k(device const float* src [[buffer(0)]], device float* dst 
 kernel void copy_u32(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (int(i) < n) dst[i] = src[i];
 }
+
+// pictures (Engine::forward_mm): the rows of x whose flag is set take the picture embedding (fp32 [N][L32_D]) instead of the token embedding.  grid N, 256 threads
+kernel void embed_override(device const float* emb [[buffer(0)]], device const uchar* flag [[buffer(1)]], device float* x [[buffer(2)]],
+                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (flag[t] == 0) return;
+    for (int i = int(tid); i < L32_D; i += 256) x[(ulong)t * L32_D + i] = emb[(ulong)t * L32_D + i];
+}
