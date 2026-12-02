@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request

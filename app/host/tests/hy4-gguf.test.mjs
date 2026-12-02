@@ -80,7 +80,7 @@ test('the host sets up a GGUF build with the engine step, no drafting plan, and 
   assert.match(control, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily/, 'the same job makes sure the Strata engine is there');
   assert.match(control, /args\.contextChosen===true\?\{\}:\{context:undefined\}/, 'no context chosen: the engine\'s own fit');
   assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/, 'no Qwen draft pack is planned for a GGUF build');
-  assert.match(control, /isHy4Gguf\(cfg\)\?withoutHy4GgufDrafting\(cfg\.args\):withoutDraftLayer\(cfg\.args\)/);
+  assert.match(control, /&&isHy4Gguf\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
   assert.match(control, /if\(isHy4Gguf\(config\)\)return asked\|\|shard\?/, 'a missing picture reader is not fetched as a .strata file');
   assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/, 'the Qwen environment switches do not apply to it');
 });
@@ -104,7 +104,8 @@ test('the strings of the GGUF versions are in all ten languages with the same pl
 test('the Models page shows the GGUF RAM warning and its own Context memory choice (INT8 or FP16)', () => {
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /const isGgufSelected = selectedFamily\?\.family === HY4_FAMILY && selectedSize\?\.format === 'gguf'/);
-  assert.match(models, /KV_GGUF_CHOICES/);
+  assert.match(models, /\{tr\(isGgufSelected \? <div className="native-field-grid" data-single><label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Context memory"\)\} value=\{kv === 'fp16' \? 'fp16' : 'int8'\} options=\{KV_GGUF_CHOICES/);
+  assert.equal(models.split('ariaLabel={tr("Native KV format")}').length, 2, 'the Flash-Next select is still the only one of its kind');
   assert.match(models, /selectedSize\?\.hy4\?\.fit\?\.level === 'tight'/);
   assert.match(models, /This build wants about \{0\} GB of RAM and this PC has \{1\} GB/);
 });

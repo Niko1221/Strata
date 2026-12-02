@@ -178,6 +178,18 @@ class Plan(unittest.TestCase):
         self.assertEqual(out[0]["bytes"], 101_480_367_104)
 
 
+class AppConfig(unittest.TestCase):
+    def test_effort_position_end_is_not_sent_to_the_hy4_gguf_engine(self):
+        """The app's Load writes effort_position "end" for every model; the Strata engine knows --tail-role-token, but its Hy4-Flash GGUF engine has no trailing effort turn."""
+        from serve import server
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "strata"
+            exe.write_bytes(b"\0--tail-role-token\0")
+            tok = types.SimpleNamespace(encode=lambda text, parse_special=False: [7])
+            self.assertEqual(server.effort_end_args({"effort_position": "end"}, str(exe), tok), ["--tail-role-token", "7"])        # a Qwen config: as before
+            self.assertIsNone(server.effort_end_args({"effort_position": "end", "arch": "hy4-flash"}, str(exe), tok))
+
+
 class EngineWords(unittest.TestCase):
     def test_the_installed_engine_without_the_marker_is_named_in_the_setup_refusal(self):
         self.assertIn("CUDA 13", hy4_flash.NO_GGUF_CUDA12)
