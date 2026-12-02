@@ -5,7 +5,13 @@
 #include "strata/platform/direct_file.hpp"
 #include "ling32_cpu_expert.hpp"
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #endif
 #include <algorithm>
@@ -57,6 +63,10 @@ struct ExpertStore::Impl {
     uint8_t* vram = nullptr;
     uint8_t* host = nullptr;         // warm prefix, pinned
     bool host_registered = false;    // Windows HIP: VirtualAlloc + cudaHostRegister instead of cudaHostAlloc
+    bool host_pageable = false;      // cudaHostAlloc was refused: `host` is ordinary pages, its front host_pinned_bytes registered with cudaHostRegister (see host_region)
+    uint64_t host_pinned_bytes = 0;
+    bool ring_pageable = false;      // the same for the SSD ring
+    uint64_t ring_pinned_bytes = 0;
     size_t host_bytes = 0;
     uint8_t* dynb = nullptr;
     uint8_t* dynb_big = nullptr;     // the big size class (max_slab slots), after the small ones in the dyn[] index space
@@ -327,13 +337,18 @@ struct ExpertStore::Impl {
             if (!so.quiet) std::printf("tier store: warm prefix allocated and registered in %.2f s\n", now_s() - tw0);
         }
 #else
-        if (rp && !cu(cudaHostAlloc(reinterpret_cast<void**>(&host), rp, cudaHostAllocPortable), "cudaHostAlloc (warm prefix in RAM)", err)) return false;
+        if (rp) {
+            const std::vector<uint64_t> cuts = warm_cuts();
+            host = host_region(rp, "the warm prefix in RAM", &cuts, 0, host_pinned_bytes, host_pageable, err);
+            if (!host) return false;
+        }
 #endif
         host_bytes = rp;
-        pinned_alloc += rp;
+        pinned_alloc += host_pageable ? host_pinned_bytes : rp;
         if (plan.ring_slots > 0) {
-            if (!cu(cudaHostAlloc(reinterpret_cast<void**>(&ringb), static_cast<size_t>(plan.ring_slots) * slot_bytes, cudaHostAllocPortable), "cudaHostAlloc (ring)", err)) return false;
-            pinned_alloc += static_cast<uint64_t>(plan.ring_slots) * slot_bytes;
+            ringb = host_region(static_cast<uint64_t>(plan.ring_slots) * slot_bytes, "the SSD ring", nullptr, slot_bytes, ring_pinned_bytes, ring_pageable, err);
+            if (!ringb) return false;
+            pinned_alloc += ring_pageable ? ring_pinned_bytes : static_cast<uint64_t>(plan.ring_slots) * slot_bytes;
             {
                 void* dp = nullptr;
                 ringb_dev = cudaHostGetDevicePointer(&dp, ringb, 0) == cudaSuccess && dp ? static_cast<uint8_t*>(dp) : ringb;
@@ -432,7 +447,7 @@ struct ExpertStore::Impl {
             for (int l = 0; l < n_moe_l; ++l) {
                 const int gi = l * E + order[static_cast<size_t>(l)][static_cast<size_t>(r)];
                 const ExpertDesc& d = ed[static_cast<size_t>(gi)];
-                if (!(d.off >= vp && d.off + d.body_bytes <= vp + rp)) continue;
+                if (!in_warm(gi)) continue;
                 if (is_big(d.body_bytes)) { if (pick_big.size() < n_big_slots) pick_big.push_back(gi); }
                 else if (pick.size() < static_cast<size_t>(n_small)) pick.push_back(gi);
             }
@@ -537,7 +552,7 @@ struct ExpertStore::Impl {
         for (int k = 0; ok && k < 24; ++k) {
             const int gi = static_cast<int>((static_cast<int64_t>(n_gi) * k) / 24 + (k * 7) % 11);
             const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
-            const bool in_v = off + bytes <= vp, in_h = !in_v && off >= vp && off + bytes <= vp + rp;
+            const bool in_v = off + bytes <= vp, in_h = !in_v && in_warm(gi);
             if (!in_v && !in_h) continue;
             if (!df.submit(sec4_off + off, tmp, static_cast<uint32_t>(bytes), 7, err)) { ok = false; break; }
             int n = 0;
@@ -551,6 +566,86 @@ struct ExpertStore::Impl {
         platform::DirectFile::free_aligned(tmp);
         if (ok && !so.quiet) std::printf("tier store: verified %d slabs of the card / RAM tiers against the file\n", checked);
         return ok;
+    }
+
+    // Is the slab of table entry gi in the RAM tier (the warm prefix region of the pinned block)?  The model's slabs (gi < n_gi) lie in [vp, vp + rp_file) of the file; the MTP sidecar's (gi >= n_gi)
+    // were appended with their offsets shifted to vp + rp_file and lie in [vp + rp_file, vp + rp).  The two ranges overlap in the offset space, so one range test for both took a MODEL slab on the SSD whose file offset
+    // fell behind the warm prefix for a RAM-resident one (tier C with the sidecar loaded: "slab N differs from the file after the fill (RAM)", or wrong expert data at run time).
+    bool in_warm(int gi) const {
+        const ExpertDesc& d = ed[static_cast<size_t>(gi)];
+        return d.off >= vp && d.off + d.body_bytes <= vp + (gi >= n_gi ? rp : rp_file);
+    }
+
+    // Slab ends (relative to the start of the warm prefix) of every expert whose slab lies in it, sorted: the border between the pinned and the ordinary part of a partly pinned prefix is put
+    // on one of them, so that no copy straddles it.
+    std::vector<uint64_t> warm_cuts() const {
+        std::vector<uint64_t> v;
+        for (size_t g = 0; g < ed.size(); ++g)
+            if (in_warm(static_cast<int>(g))) v.push_back(ed[g].off + ed[g].body_bytes - vp);
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        return v;
+    }
+
+    // A big host region (the warm prefix, the SSD ring): pinned memory (cudaHostAlloc) when the system gives it.  Windows page-locks only part of the RAM for the GPU (the driver stops at about half of it, and the
+    // commit limit is RAM + page file): above that cudaHostAlloc fails with "out of memory" (measured: 34 GiB on a 63 GB PC).  Then the region is ordinary pages (VirtualAlloc / aligned malloc) and the largest
+    // front part the system accepts is registered with cudaHostRegister, as ONE range cut at `cuts` (slab ends) or a multiple of `unit`, so that no copy straddles the border; the rest stays unpinned (copies from it
+    // are staged by the driver: slower, still correct).  One log line says what happened.  Returns null only when even ordinary pages cannot be had.
+    uint8_t* host_region(uint64_t bytes, const char* what, const std::vector<uint64_t>* cuts, uint64_t unit, uint64_t& pinned, bool& pageable, std::string& err) {
+        constexpr uint64_t kGiBh = 1ull << 30;
+        // test hooks (fixtures are far below the real limits): STRATA_L32_PIN_FAIL=1 refuses the cudaHostAlloc, STRATA_L32_PIN_LIMIT_MIB=N refuses every registration above N MiB
+        const bool force_fail = [] { const char* e = std::getenv("STRATA_L32_PIN_FAIL"); return e && e[0] == '1'; }();
+        const uint64_t limit_mib = [] { const char* e = std::getenv("STRATA_L32_PIN_LIMIT_MIB"); return e ? static_cast<uint64_t>(std::max(0, std::atoi(e))) : 0ull; }();
+        const uint64_t min_pin = (force_fail || limit_mib) ? (1ull << 20) : kGiBh;
+        void* p = nullptr;
+        const cudaError_t e = force_fail ? cudaErrorMemoryAllocation : cudaHostAlloc(&p, static_cast<size_t>(bytes), cudaHostAllocPortable);
+        if (e == cudaSuccess) { pinned = bytes; pageable = false; return static_cast<uint8_t*>(p); }
+        (void)cudaGetLastError();
+        const std::string why = cudaGetErrorString(e);
+#if defined(_WIN32)
+        p = VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        if (posix_memalign(&p, 1u << 21, static_cast<size_t>(bytes)) != 0) p = nullptr;
+#endif
+        if (!p) {
+            err = std::string("tier store: not enough memory for ") + what + " (" + std::to_string(bytes / kGiBh) + " GiB): the pinned allocation was refused (" + why + ") and ordinary pages are not available either";
+            return nullptr;
+        }
+        pageable = true;
+        pinned = 0;
+        uint64_t cand = bytes;
+        for (int tries = 0; tries < 24 && cand >= min_pin; ++tries) {
+            uint64_t c = cand;
+            if (cuts) {
+                const auto it = std::upper_bound(cuts->begin(), cuts->end(), c);
+                c = it == cuts->begin() ? 0 : *(it - 1);
+            } else if (unit) {
+                c = c / unit * unit;
+            }
+            if (c < min_pin) break;
+            const bool refused = limit_mib && c > (limit_mib << 20);
+            if (!refused && cudaHostRegister(p, static_cast<size_t>(c), cudaHostRegisterPortable) == cudaSuccess) { pinned = c; break; }
+            (void)cudaGetLastError();
+            cand = c - std::max<uint64_t>(c / 8, min_pin / 4);
+        }
+        std::printf("tier store: the system refused %.2f GiB of pinned memory for %s (%s); ordinary pages instead, %.2f GiB of the front pinned by registration, %.2f GiB unpinned (copies from the unpinned part are staged by the driver: slower, still correct)\n",
+                    bytes / double(kGiBh), what, why.c_str(), pinned / double(kGiBh), (bytes - pinned) / double(kGiBh));
+        if (so.zero_copy) {
+            so.zero_copy = false;   // slabs are never read in place from a region that is not fully pinned
+            std::printf("tier store: reads in place are off (the %s is not fully pinned)\n", what);
+        }
+        return static_cast<uint8_t*>(p);
+    }
+
+    static void free_host_region(uint8_t* p, bool pageable, uint64_t pinned) {
+        if (!p) return;
+        if (!pageable) { cudaFreeHost(p); return; }
+        if (pinned) cudaHostUnregister(p);
+#if defined(_WIN32)
+        VirtualFree(p, 0, MEM_RELEASE);
+#else
+        std::free(p);
+#endif
     }
 
     ~Impl() {
@@ -577,9 +672,9 @@ struct ExpertStore::Impl {
             VirtualFree(host, 0, MEM_RELEASE);
         }
 #else
-        if (host) cudaFreeHost(host);
+        free_host_region(host, host_pageable, host_pinned_bytes);
 #endif
-        if (ringb) cudaFreeHost(ringb);
+        free_host_region(ringb, ring_pageable, ring_pinned_bytes);
         if (h_ridx) cudaFreeHost(h_ridx);
         for (auto* t : h_tab) cudaFreeHost(t);
         df.close();
@@ -688,7 +783,7 @@ struct ExpertStore::Impl {
         if (rp == 0) return;
         for (int g = 0; g < n_gi_all; ++g) {
             const ExpertDesc& d = ed[static_cast<size_t>(g)];
-            if (d.off < vp || d.off + d.body_bytes > vp + rp) continue;
+            if (!in_warm(g)) continue;
             RamSlot s;
             s.host_off = d.off - vp;
             s.bytes = static_cast<uint32_t>(d.body_bytes);
@@ -841,7 +936,7 @@ struct ExpertStore::Impl {
             if (ad_c0.size() != ngi) {
                 ad_c0.assign(ngi, 0.f); ad_c1.assign(ngi, 0.f); ad_t.assign(ngi, 0); ad_h0.assign(ngi, -1000000); ad_h1.assign(ngi, -1000000);
                 ad_cap = 0;
-                for (size_t g = 0; g < ngi; ++g) if (ed[g].off >= vp && ed[g].off + ed[g].body_bytes <= vp + rp) ++ad_cap;
+                for (size_t g = 0; g < ngi; ++g) if (in_warm(static_cast<int>(g))) ++ad_cap;
                 ad_thr[0] = ad_thr[1] = 1e30; ad_thr_at = -1000000;
             }
             const long long now_t = static_cast<long long>(S.tokens);
@@ -867,7 +962,7 @@ struct ExpertStore::Impl {
                 const size_t g = abase + static_cast<size_t>(it.eid);
                 const bool noncard = ed[g].off + ed[g].body_bytes > vp;
                 if (noncard && ad_thr_at > 0) {
-                    const bool in_ram = ed[g].off >= vp && ed[g].off + ed[g].body_bytes <= vp + rp;
+                    const bool in_ram = in_warm(static_cast<int>(g));
                     ++S.ad_uses;
                     if (in_ram) ++S.ad_static_ram;
                     for (int w = 0; w < 2; ++w) if (dec(g, w) >= ad_thr[w] && ad_thr[w] > 0) ++S.ad_adapt[w];
@@ -1492,7 +1587,7 @@ struct ExpertStore::Impl {
                 const uint64_t off = ed[static_cast<size_t>(gi)].off, bytes = ed[static_cast<size_t>(gi)].body_bytes;
                 if (off + bytes <= vp) { ++S.pf_skipped_resident; continue; }
                 if (dyn_of[static_cast<size_t>(gi)] >= 0) { ++S.pf_skipped_resident; continue; }
-                const bool in_host = off >= vp && off + bytes <= vp + rp;
+                const bool in_host = in_warm(gi);
                 if (in_host) {
                     const int ds = alloc_dyn(false, 0, nullptr, bytes, r.evict_below);
                     if (ds < 0) { ++S.pf_no_slot; break; }
