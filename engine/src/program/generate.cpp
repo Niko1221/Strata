@@ -5218,6 +5218,14 @@ int main(int argc, char** argv) {
             o.lookup_max_t = fix.lookup_max_t;
         }
     }
+    {
+        const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, strata::core::Dflash2Drafter::kRows);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d\n",
+                         strata::core::Dflash2Drafter::kRows, o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
+        }
+    }
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
