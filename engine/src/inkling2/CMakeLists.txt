@@ -315,4 +315,8 @@ if(STRATA_INK_BUILD_PREFIX_TESTS)
   add_test(NAME ink_shared_prefix COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_shared_prefix.py $<TARGET_FILE:ink_prefix_mock>)
   set_tests_properties(ink_shared_prefix PROPERTIES TIMEOUT 30)
+  add_executable(ink_conv_disk_test ink_conv_disk_test.cpp)
+  target_link_libraries(ink_conv_disk_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_conv_disk COMMAND ink_conv_disk_test)
+  set_tests_properties(ink_conv_disk PROPERTIES TIMEOUT 30)
 endif()
