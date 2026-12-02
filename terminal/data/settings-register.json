@@ -32310,7 +32310,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1113,
+     "line": 1172,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32365,6 +32365,39 @@
    "status": "rollback",
    "owner": "L32",
    "note": "=0: the router gate of prefill chunks uses the one-row float GEMV again (the row-blocked version is bit-identical, 4 rows per warp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_H2D_GBPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 632,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "test hook: replaces the measured host-to-device link (GB/s) that --mtp-auto and the serve INFO line use (ling32_mtp_auto_regress)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32442,7 +32475,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 212,
+     "line": 213,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32607,7 +32640,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1657,
+     "line": 1717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32772,13 +32805,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 336,
+     "line": 337,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 743,
+     "line": 801,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33576,7 +33609,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 802,
+     "line": 860,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
