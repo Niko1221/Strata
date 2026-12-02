@@ -405,3 +405,26 @@ test('#5923: a reply streamed for a minute into a 1 MB chat writes about 12 MB (
   await streamFor(t, w2, small, 3);
   assert.ok(tr2.puts >= 2, `a small chat saves about once a second (${tr2.puts} saves in 3 s)`);
 });
+
+test('#7435: 15-30s streaming checkpoints pass durable:false and turn-end flush upgrades to durable:true', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const big = chat('big7435', 20, 50_000);
+  const calls = [];
+  const transport = {
+    rev: 0,
+    async put(id, text, baseRev, opts) {
+      calls.push({ id, bytes: text.length, durable: opts?.durable !== false });
+      return { rev: ++this.rev, conflict: false };
+    },
+    async remove() {},
+  };
+  const writer = createSessionWriter({ transport, delayMs: 15_000, maxDelayMs: 30_000 });
+  writer.adopt(big, 1);
+  const last = await streamFor(t, writer, big, 60);
+  assert.ok(calls.length <= 4, `60s of streaming produced ${calls.length} checkpoints (expected <= 4)`);
+  assert.ok(calls.length >= 1, 'at least one checkpoint fired');
+  assert.ok(calls.every(c => c.durable === false), 'all scheduled checkpoints use durable:false');
+  writer.schedule([{ ...last, messages: [...last.messages.slice(0, -1), { ...last.messages.at(-1), content: last.messages.at(-1).content + 'done.', streaming: false }] }]);
+  await writer.flush();
+  assert.equal(calls.at(-1).durable, true, 'turn-end flush persists durably');
+});

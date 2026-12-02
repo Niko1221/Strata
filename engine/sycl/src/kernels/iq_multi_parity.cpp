@@ -123,7 +123,7 @@ std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
     return v;
 }
 
-#include "iq2xs_host_tables.inc"
+#include "iq2xs_host_tables_gen.inc"
 // IQ2_XS decoded on the CPU from ggml's tables (dequantize_row_iq2_xs), a reference independent of the GPU dequantizer
 std::vector<float> host_iq2_xs(const std::vector<uint8_t>& w, size_t n) {
     std::vector<float> y(n);

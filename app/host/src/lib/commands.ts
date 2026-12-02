@@ -93,6 +93,8 @@ export function handleAppShortcut(e: KeyboardEvent) {
     }
     return;
   }
+  // Never override native text undo/redo while focused inside an input or composer (#7390).
+  if (typing && (e.key === 'z' || e.key === 'Z' || e.key === 'y' || e.key === 'Y') && !e.altKey) return;
   const command = getCommands().find(c => bindingEqual(c.binding??null,eventBinding(e)));
   if (command) { e.preventDefault(); runCommand(command); }
 }
