@@ -465,9 +465,10 @@ class Install(unittest.TestCase):
         self.assertIsNone(cap(backend="hip", gfx="gfx1201", vram_gb=32.0)[0])                                  # HIP GPU encoder: uncapped
         value, says = cap(vram_gb=12.0)
         self.assertTrue(any("downscaled to about 1 megapixel" in s for s in says))                             # said once, in plain words
-        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "metal"), ["--vision", "v", "--vision-max-pixels", "1000000"])             # Metal: setup keeps pictures off until its engine reads them; serve caps them from then on
-        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v", "--vision-max-pixels", "5"], "metal"), ["--vision", "v", "--vision-max-pixels", "5"])
-        self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "metal"), ["--ctx", "1"])                  # no pictures, no cap
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "sycl"), ["--vision", "v", "--vision-max-pixels", "1000000"])             # Metal: setup keeps pictures off until its engine reads them; serve caps them from then on
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v", "--vision-max-pixels", "5"], "sycl"), ["--vision", "v", "--vision-max-pixels", "5"])
+        self.assertEqual(ling32_family.with_pixel_cap(["--vision", "v"], "metal"), ["--vision", "v"])                # the Mac encodes on the GPU: no cap
+        self.assertEqual(ling32_family.with_pixel_cap(["--ctx", "1"], "sycl"), ["--ctx", "1"])                  # no pictures, no cap
 
     def test_an_intel_arc_install_with_mtp_on_asks_for_it_and_an_untested_card_gets_one_line(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
@@ -607,7 +608,7 @@ class Install(unittest.TestCase):
         self.assertNotIn("--tc", cfg["args"])
         self.assertNotIn("--graph", cfg["args"])
         self.assertIn("--vision", cfg["args"])                                        # the Metal engine reads pictures (images=1): on by default, as everywhere
-        self.assertEqual(cfg["args"][cfg["args"].index("--vision-max-pixels") + 1], "1000000")      # on the processor: big pictures are downscaled to about 1 MP until the Metal GPU encoder lands
+        self.assertNotIn("--vision-max-pixels", cfg["args"])                          # the Metal engine encodes on the GPU: no pixel cap
         self.assertTrue(any("Memory plan for this Mac" in x for x in says))
         _, w2, _, _ = self.run_install(backend="metal", ram=128, vision="no")
         self.assertNotIn("--vision", w2["cfg"]["args"])                              # --vision no leaves the shard out here too

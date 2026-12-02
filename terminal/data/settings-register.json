@@ -32848,7 +32848,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1182,
+     "line": 1192,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32914,7 +32914,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 638,
+     "line": 647,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -32980,7 +32980,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 608,
+     "line": 464,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/ling32/ling32_engine.cu",
+     "line": 703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33013,7 +33019,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 213,
+     "line": 221,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33046,7 +33052,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 413,
+     "line": 489,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33178,7 +33184,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 1732,
+     "line": 1744,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33211,7 +33217,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 774,
+     "line": 783,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33225,11 +33231,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "875d0ec86a",
+   "first_date": "2026-12-02",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "875d0ec86a",
+   "last_date": "2026-12-02",
    "status": "research",
    "owner": "L32",
    "note": "test hook: replaces the card-expert count (pool slots + card prefix) below which --mtp-auto leaves the sidecar out in tier B (default 4500; 0: off; ling32_mtp_auto_regress)",
@@ -33244,7 +33250,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1794,
+     "line": 1899,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33310,7 +33316,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1522,
+     "line": 1627,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33343,7 +33349,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1523,
+     "line": 1628,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33376,13 +33382,13 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 343,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 809,
+     "line": 818,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33415,7 +33421,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1628,
+     "line": 1733,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33540,6 +33546,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_PF_K",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 410,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f0586e6c71",
+   "first_date": "2026-12-03",
+   "since": null,
+   "last_commit": "f0586e6c71",
+   "last_date": "2026-12-03",
+   "status": "research",
+   "owner": "L32",
+   "note": "measurement: which lookahead predictor (2 or 4; 1 needs the k1 config) drives the prefetch in a genjobs run (0: the mode own: B k=4)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_PF_LEAD",
    "backends": [
     "cuda-hip"
@@ -33580,7 +33619,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 410,
+     "line": 411,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33811,7 +33850,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 609,
+     "line": 610,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33844,7 +33883,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 610,
+     "line": 611,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -33903,6 +33942,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L32_REGROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_main.cpp",
+     "line": 217,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "tier B / C pool regrow after prefill (L32-SMALL): 1 = the activation scratch sized for the prefill chunk is given back to the expert pool for decode and taken again for the next prompt (default off; --regrow on; ids identical)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L32_REGROW_RESERVE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ling32/ling32_tier_store.cu",
+     "line": 745,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "192",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "L32",
+   "note": "regrow: megabytes of the prefill scratch kept after the prompt (the decode need); default from the planner (L32-SMALL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L32_ROUTE_TRACE",
    "backends": [
     "cuda-hip"
@@ -33910,7 +34015,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 421,
+     "line": 422,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34048,7 +34153,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 1562,
+     "line": 1667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34114,7 +34219,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 877,
+     "line": 887,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34180,7 +34285,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 412,
+     "line": 413,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34213,7 +34318,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 413,
+     "line": 414,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34246,7 +34351,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_main.cpp",
-     "line": 868,
+     "line": 878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34312,7 +34417,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_engine.cu",
-     "line": 412,
+     "line": 488,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67343,8 +67448,8 @@
    "kind": "engine-flag",
    "family": "ling-3.2-air",
    "status": "default",
-   "default": "1000000 on a backend that reads pictures on the processor (Metal, SYCL, any --vision-device cpu, a card under 24 GiB); off on the GPU encoder (CUDA, HIP)",
-   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for Metal, SYCL and --vision-device cpu; a value the person gives wins. The Mac drops the cap when its GPU encoder lands",
+   "default": "1000000 on a backend that reads pictures on the processor (SYCL, any --vision-device cpu, a card under 24 GiB, an engine that says vision=cpu); off on a GPU encoder (CUDA, HIP, Metal)",
+   "note": "big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for SYCL and --vision-device cpu (or when the engine's --info --kv line says vision=cpu); a value the person gives wins. The Mac engine encodes on the GPU now (a full-HD photo 2 s instead of 22 s), so the Mac has no cap",
    "where": {
     "terminal/strata_control/ling32_family.py": "VISION_PIXELS_FLAG",
     "terminal/serve/ling32_kind.py": "with_pixel_cap"

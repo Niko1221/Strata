@@ -10852,7 +10852,7 @@ def ling32_engine_args(a, vram_gib, ram_gib, unified, ctx, vision: bool = False,
     """The engine arguments of a Ling-3.2-Air start and the plan they come from: the fast path (explicit, so a start never depends on a default that may move), the context and
     chunk, then the person's tier choices as flags (ling32_fit.tier_args: nothing for `auto`: the engine plans by itself with the same rule).  Returns (args, advise()'s dict)."""
     adv = ling32_fit.advise(vram_gib, ram_gib, unified=unified, tier=getattr(a, "tier", None) or "auto", vram_budget_gib=getattr(a, "vram_budget_gib", None) or 0.0,
-                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp)
+                            ram_budget_gib=getattr(a, "ram_budget_gib", None) or 0.0, turbo_ssd=bool(getattr(a, "turbo_ssd", False)), ctx=ctx, vision=vision, vision_device=vision_device, gpu_cap_gib=gpu_cap_gib, mtp=mtp, backend=backend)
     args = ["--ctx", str(ctx), "--chunk", str(adv["plan"]["chunk"]), *ling32_family.ENGINE_FLAGS.get(backend, ling32_family.ENGINE_FLAGS["cuda"])]
     if backend == "metal":                                    # no tiers on a Mac: the whole model is in memory
         return args, adv
@@ -10933,7 +10933,7 @@ def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adop
         if level != "tested":
             warn(f"AMD {words}")
     elif backend == "metal":
-        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers; pictures are read on the processor (a big picture is downscaled to about 1 megapixel).")
+        say("  Mac engine: the whole model stays in memory (about 84 GiB), no tiers; pictures are read on the graphics processor.")
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     tag = run_tag(a, family, fam, model)
     ctx = a.context or ling32_family.DEFAULT_CONTEXT

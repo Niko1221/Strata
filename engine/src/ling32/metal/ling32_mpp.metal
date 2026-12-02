@@ -477,7 +477,9 @@ kernel void moe_act_rows(device const uchar* sec4 [[buffer(0)]], device const Ex
 // ------------------------------------------------------------------------------------------------ prefill attention on the matrix unit (fp16 hi / lo, 3 products per fp32-like product)
 // Q rows (token t, head h) = row t * H + h of [qabs 512 | rope part of q 64] as halves qh (hi) and ql (lo = remainder).  grid N * H, 64 threads
 kernel void mla_q_halves(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device half* qh [[buffer(2)]], device half* ql [[buffer(3)]],
+                         device const int* d_pos0 [[buffer(4)]], constant int& absmin [[buffer(5)]], constant int& Nq [[buffer(6)]],
                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;   // the expanded-form kernels handle this chunk
     constexpr int W = L32_KVL + L32_ROPE;
     for (int k = int(tid); k < W; k += 64) {
         const float v = k < L32_KVL ? qabs[(ulong)row * L32_KVL + k] : q[(ulong)row * (L32_NOPE + L32_ROPE) + L32_NOPE + (k - L32_KVL)];
@@ -505,7 +507,9 @@ kernel void mla_q_halves(device const float* qabs [[buffer(0)]], device const fl
 #endif
 kernel void mla_attn_mpp(device const half* qh [[buffer(0)]], device const half* ql [[buffer(1)]], device const half* kh [[buffer(2)]], device const half* kl [[buffer(3)]],
                          device const int* d_pos0 [[buffer(4)]], device float* ctx [[buffer(5)]], constant float& scale [[buffer(6)]],
+                         constant int& absmin [[buffer(7)]], constant int& Nq [[buffer(8)]],
                          uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq <= absmin) return;   // the expanded-form kernels handle this chunk
     constexpr int W = L32_KVL + L32_ROPE, KB = MLA_MPP_KB, KPT = MLA_MPP_KB / 8, TM = 32, SGN = 8, NTH = SGN * 32, DC = 128, NDS = W / 64;
     constexpr float PSC = 4096.0f;
     threadgroup float Ss[TM * KB];
@@ -787,5 +791,207 @@ kernel void mla_attn_mpps(device const half* qh [[buffer(0)]], device const half
         device float* po = part + (((ulong)t * TM + tid) * NSP + sp) * (L32_KVL + 2);
         po[L32_KVL] = mrow[tid];
         po[L32_KVL + 1] = lrow[tid];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ EXPANDED-form MLA attention for prompt chunks (the design of the CUDA engine's ling32_mla_exp.cu)
+// The absorbed form (mla_attn_mpp) costs 2 x (576 + 512) flops per (query, key, head).  The latent cache is projected ONCE per chunk into per-head keys K_nope = c . wk_b^T (128 wide) and values V = c . wv_b^T (128 wide);
+// attention then runs with 192-deep scores (128 nope + the 64 rope dims of the shared k_pe, read straight from the cache) and a 128-wide value: 2 x (192 + 128) = 640 flops (3.4 x fewer) plus the projection (about 13 %).
+// The same function of the same inputs (re-associated).  Precision: every product is the three-term fp16 split (hi * hi + hi * lo + lo * hi, fp32 accumulation) as in mla_attn_mpp; the bf16 projection weights are
+// converted once to fp16 x 256 (exact), so a projection term has two products (c_hi w, c_lo w), scaled back by 1/256.  Used while pos0 + N <= cap (the workspace holds the keys / values of the whole context, [H][cap][128]
+// hi / lo planes each); longer contexts keep the absorbed kernels (they exit when pos0 + N <= absmin, these exit when pos0 + N > cap).
+
+kernel void bf16_to_f16s(device const ushort* src [[buffer(0)]], device half* dst [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (int(i) >= n) return;
+    dst[i] = half(bf16f_(src[i]) * 256.0f);
+}
+
+// q [N * H][192] (fp32, rope part already rotated) -> hi / lo halves in the layout [H][NR][192] (a head's tokens are contiguous rows).  grid N * H, 64 threads
+kernel void mla_q_halves_e(device const float* q [[buffer(0)]], device half* qh [[buffer(1)]], device half* ql [[buffer(2)]], constant int& NR [[buffer(3)]], device const int* d_pos0 [[buffer(4)]],
+                           constant int& cap [[buffer(5)]], constant int& Nq [[buffer(6)]], uint th [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (*d_pos0 + Nq > cap) return;
+    constexpr int QD = L32_NOPE + L32_ROPE;
+    const int t = int(th) / L32_H, h = int(th) % L32_H;
+    const ulong r = (ulong)h * NR + t;
+    for (int d = int(tid); d < QD; d += 64) {
+        const float v = q[(ulong)th * QD + d];
+        const half hv = half(v);
+        qh[r * QD + d] = hv;
+        ql[r * QD + d] = half(v - float(hv));
+    }
+}
+
+// K_nope / V of the keys [64 kt, 64 kt + 64) of head h: acc = c . W^T over the 512 latent dims (c hi / lo from the cache halves, W = fp16 x 256), stored as hi / lo planes [h][key][128].  grid (cap / 64, H, 2), 128 threads
+kernel void mla_proj_kv(device const half* ch [[buffer(0)]], device const half* cl [[buffer(1)]], device const half* wk16 [[buffer(2)]], device const half* wv16 [[buffer(3)]],
+                        device half* Kh [[buffer(4)]], device half* Kl [[buffer(5)]], device half* Vh [[buffer(6)]], device half* Vl [[buffer(7)]], device const int* d_pos0 [[buffer(8)]],
+                        constant int& Nq [[buffer(9)]], constant int& cap [[buffer(10)]], uint3 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE, DN = 128;
+    const int key0 = int(gid.x) * 64, h = int(gid.y), which = int(gid.z);
+    if (*d_pos0 + Nq > cap || key0 >= *d_pos0 + Nq) return;
+    device half* w = (device half*)((which == 0 ? wk16 : wv16) + (ulong)h * DN * L32_KVL);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tAh((device half*)ch, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tAl((device half*)cl, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tW(w, dextents<int32_t, 2>(L32_KVL, DN));
+    constexpr auto desc = matmul2d_descriptor(64, DN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = tAh.slice<64, 64>(0, key0);
+    auto b0 = tW.slice<64, DN>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t capA = acc.get_capacity();
+    for (uint16_t i = 0; i < capA; ++i) acc[i] = 0.0f;
+    for (int ds = 0; ds < L32_KVL / 64; ++ds) {
+        auto aH = tAh.slice<64, 64>(ds * 64, key0);
+        auto aL = tAl.slice<64, 64>(ds * 64, key0);
+        auto bW = tW.slice<64, DN>(ds * 64, 0);
+        op.run(aH, bW, acc);
+        op.run(aL, bW, acc);
+    }
+    device half* oh = which == 0 ? Kh : Vh;
+    device half* ol = which == 0 ? Kl : Vl;
+    for (uint16_t i = 0; i < capA; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const int row = int(acc.get_multidimensional_index(i)[1]), col = int(acc.get_multidimensional_index(i)[0]);
+        const float v = acc[i] * (1.0f / 256.0f);
+        const half hv = half(v);
+        const ulong at = ((ulong)h * cap + key0 + row) * DN + col;
+        oh[at] = hv;
+        ol[at] = half(v - float(hv));
+    }
+}
+
+// The attention: one threadgroup (8 simdgroups) = 64 query rows (tokens t0 .. t0 + 63) of ONE head; keys in blocks of 64: S = Q K^T over 192 dims (the 128 nope dims from the projected keys, the 64 rope dims from the cache
+// halves), online softmax in threadgroup memory (P x 4096 as in mla_attn_mpp), O += P V (128 wide, one cooperative tensor).  out av[t][h][128] = O / l * sigmoid(gate).  grid (ceil(N / 64), H), 256 threads
+kernel void mla_attn_exp(device const half* qh [[buffer(0)]], device const half* ql [[buffer(1)]], device const half* Kh [[buffer(2)]], device const half* Kl [[buffer(3)]],
+                         device const half* Vh [[buffer(4)]], device const half* Vl [[buffer(5)]], device const half* ch [[buffer(6)]], device const half* cl [[buffer(7)]],
+                         device const int* d_pos0 [[buffer(8)]], device const float* gate [[buffer(9)]], device float* av [[buffer(10)]], constant float& scale [[buffer(11)]],
+                         constant int& Nq [[buffer(12)]], constant int& NR [[buffer(13)]], constant int& cap [[buffer(14)]],
+                         uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int W = L32_KVL + L32_ROPE, QD = L32_NOPE + L32_ROPE, KB = 64, KPT = KB / 4, TM = 64, SGN = 8, NTH = SGN * 32, DC = 128;
+    constexpr float PSC = 4096.0f;
+    const int pos0 = *d_pos0;
+    if (pos0 + Nq > cap) return;
+    const int t0 = int(gid.x) * 64, h = int(gid.y);
+    threadgroup float Ss[TM * KB];
+    threadgroup half* Ph = (threadgroup half*)Ss;   // P (hi, lo halves) overwrites S in place (every thread has read its scores into registers before the barrier)
+    threadgroup half* Pl = Ph + TM * KB;
+    threadgroup float mrow[TM], lrow[TM], corr[TM];
+    threadgroup int changed;
+    const int maxlim = pos0 + min(t0 + TM - 1, Nq - 1);   // the last key any row of this tile sees
+    const int nkb = (maxlim + KB) / KB;
+    const int qrow = h * NR + t0;                          // the first query row of this tile in qh / ql
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQh((device half*)qh, dextents<int32_t, 2>(QD, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQl((device half*)ql, dextents<int32_t, 2>(QD, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tKh((device half*)Kh, dextents<int32_t, 2>(DC, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tKl((device half*)Kl, dextents<int32_t, 2>(DC, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tVh((device half*)Vh, dextents<int32_t, 2>(DC, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tVl((device half*)Vl, dextents<int32_t, 2>(DC, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tCh((device half*)ch, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tCl((device half*)cl, dextents<int32_t, 2>(W, 1 << 30));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(Ss, dextents<int32_t, 2>(KB, TM));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tPh(Ph, dextents<int32_t, 2>(KB, TM));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tPl(Pl, dextents<int32_t, 2>(KB, TM));
+    constexpr auto descS = matmul2d_descriptor(TM, KB, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto descP = matmul2d_descriptor(TM, DC, KB, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descS, execution_simdgroups<SGN>> opS;
+    matmul2d<descP, execution_simdgroups<SGN>> opP;
+    auto tAq0 = tQh.slice<64, TM>(0, qrow);
+    auto tBk0 = tKh.slice<64, KB>(0, 0);
+    auto tAp0 = tPh.slice<KB, TM>(0, 0);
+    auto tBv0 = tVh.slice<DC, KB>(0, 0);
+    auto S = opS.get_destination_cooperative_tensor<decltype(tAq0), decltype(tBk0), float>();
+    auto O = opP.get_destination_cooperative_tensor<decltype(tAp0), decltype(tBv0), float>();
+    const uint16_t capS = S.get_capacity(), capO = O.get_capacity();
+    int rowO[TM * DC / NTH], colO[TM * DC / NTH];
+    for (uint16_t i = 0; i < capO; ++i) {
+        O[i] = 0.0f;
+        rowO[i] = O.is_valid_element(i) ? int(O.get_multidimensional_index(i)[1]) : 0;
+        colO[i] = O.is_valid_element(i) ? int(O.get_multidimensional_index(i)[0]) : 0;
+    }
+    if (tid < TM) { mrow[tid] = -FLT_MAX; lrow[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int hrow = h * cap;   // the first row of head h in the key / value planes
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int k0 = kb * KB;
+        for (uint16_t i = 0; i < capS; ++i) S[i] = 0.0f;
+        for (int ds = 0; ds < 2; ++ds) {   // the nope dims: projected keys
+            auto aH = tQh.slice<64, TM>(ds * 64, qrow);
+            auto aL = tQl.slice<64, TM>(ds * 64, qrow);
+            auto bH = tKh.slice<64, KB>(ds * 64, hrow + k0);
+            auto bL = tKl.slice<64, KB>(ds * 64, hrow + k0);
+            opS.run(aH, bH, S);
+            opS.run(aH, bL, S);
+            opS.run(aL, bH, S);
+        }
+        {   // the rope dims: the shared k_pe, the columns 512 .. 575 of the cache halves
+            auto aH = tQh.slice<64, TM>(2 * 64, qrow);
+            auto aL = tQl.slice<64, TM>(2 * 64, qrow);
+            auto bH = tCh.slice<64, KB>(L32_KVL, k0);
+            auto bL = tCl.slice<64, KB>(L32_KVL, k0);
+            opS.run(aH, bH, S);
+            opS.run(aH, bL, S);
+            opS.run(aL, bH, S);
+        }
+        S.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {   // online softmax: 4 threads per row, 16 keys each
+            const int r = int(tid) >> 2, c0 = (int(tid) & 3) * KPT;
+            const int lim = pos0 + t0 + r;                // the last key this row sees
+            const bool rok = t0 + r < Nq;
+            float sv[KPT];
+            float mb = -FLT_MAX;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) {
+                sv[j] = (rok && k0 + c0 + j <= lim) ? Ss[r * KB + c0 + j] * scale : -INFINITY;
+                mb = max(mb, sv[j]);
+            }
+            for (ushort o = 2; o >= 1; o >>= 1) mb = max(mb, simd_shuffle_xor(mb, o));
+            threadgroup_barrier(mem_flags::mem_threadgroup);   // all scores are in registers: P may overwrite S
+            const float mold = mrow[r];
+            const float mnew = max(mold, mb);
+            float ps = 0.0f;
+#pragma unroll
+            for (int j = 0; j < KPT; ++j) {
+                const float p = exp(sv[j] - mnew);
+                ps += p;
+                const half hp = half(p * PSC);
+                Ph[r * KB + c0 + j] = hp;
+                Pl[r * KB + c0 + j] = half(p * PSC - float(hp));
+            }
+            for (ushort o = 2; o >= 1; o >>= 1) ps += simd_shuffle_xor(ps, o);
+            if ((tid & 3) == 0) {
+                const float cr = exp(mold - mnew);
+                corr[r] = cr;
+                lrow[r] = lrow[r] * cr + ps;
+                mrow[r] = mnew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int ch2 = 0;
+            for (int r = 0; r < TM; ++r) ch2 |= corr[r] != 1.0f;
+            changed = ch2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (changed) {
+            for (uint16_t i = 0; i < capO; ++i) O[i] *= corr[rowO[i]];
+        }
+        {
+            auto pH = tPh.slice<KB, TM>(0, 0);
+            auto pL = tPl.slice<KB, TM>(0, 0);
+            auto vH = tVh.slice<DC, KB>(0, hrow + k0);
+            auto vL = tVl.slice<DC, KB>(0, hrow + k0);
+            opP.run(pH, vH, O);
+            opP.run(pH, vL, O);
+            opP.run(pL, vH, O);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < capO; ++i) {
+        if (!O.is_valid_element(i)) continue;
+        const int t = t0 + rowO[i];
+        if (t >= Nq) continue;
+        const float inv = 1.0f / (PSC * lrow[rowO[i]]);
+        const int th = t * L32_H + h;
+        av[(ulong)th * DC + colO[i]] = O[i] * inv * sigmoidf_(gate[th]);
     }
 }

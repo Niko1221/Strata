@@ -209,6 +209,14 @@ struct RunOpts {
     int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
     int kv_init_opt = -1;               // --kv-init N: lazy latent KV, initial capacity in rows (0 = reserve the whole context up front; -1 = 16384 in tier B / C, the cache then grows with the conversation and the tier store gives pool slots back); STRATA_L32_LAZY_KV=0 also switches it off
     int kv_plan_rows = 0;               // set by make_plan: the rows make_sizes counts for the latent cache (0 = o.ctx)
+    int regrow_opt = -1;                // --regrow on|off: scratch regrow (the activation scratch of a chunk only while a prompt is prefilled, the memory goes back to the expert pool for decode); -1 = STRATA_L32_REGROW (default off), tier B / C with lazy KV only
+    int decode_rows_opt = 64;           // --decode-rows N: rows of the always-resident scratch set of scratch regrow
+    bool regrow_plan = false;           // set by make_plan: make_sizes counts decode_rows_opt rows of activation scratch instead of the chunk
+    bool regrow() const {
+        if (regrow_opt >= 0) return regrow_opt > 0 && kv_init_rows() > 0 && chunk > decode_rows_opt;
+        const char* e = std::getenv("STRATA_L32_REGROW");
+        return e && e[0] == '1' && kv_init_rows() > 0 && chunk > decode_rows_opt;
+    }
     int kv_init_rows() const {
         const char* e = std::getenv("STRATA_L32_LAZY_KV");
         if (e && e[0] == '0') return 0;
@@ -366,8 +374,8 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
         if (o.spec_mtp || !o.mtp_file.empty()) ++n_mla;
         sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.kv_plan_rows > 0 ? o.kv_plan_rows : o.ctx, f.cfg().kv_lora, f.cfg().rope);
     }
-    sz.chunk = o.chunk;
-    sz.logits_rows = o.logits_rows() > 0 ? std::min(o.logits_rows(), o.chunk) : o.chunk;
+    sz.chunk = o.regrow_plan ? std::min(o.chunk, o.decode_rows_opt) : o.chunk;   // scratch regrow: the plan counts the decode set only; a prompt takes pool chunks back while it is prefilled
+    sz.logits_rows = o.logits_rows() > 0 ? std::min(o.logits_rows(), static_cast<int>(sz.chunk)) : static_cast<int>(sz.chunk);
     sz.vocab = f.cfg().V;
     sz.hidden = f.cfg().D;
     return sz;
@@ -382,8 +390,9 @@ bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64
     // lazy latent KV: the planner counts the initial capacity only; a plan that keeps everything on the card (tier A: CUDA graphs capture the cache) is made again with the whole context
     RunOpts po = o;
     po.kv_plan_rows = o.kv_init_rows();
+    po.regrow_plan = o.regrow();
     plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po));
-    if (plan.ok && plan.mode == TierMode::A && po.kv_plan_rows > 0) { po.kv_plan_rows = 0; plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po)); }
+    if (plan.ok && plan.mode == TierMode::A && po.kv_plan_rows > 0) { po.kv_plan_rows = 0; po.regrow_plan = false; plan = plan_tier(hw, make_request(o), rt, make_sizes(f, po)); }   // tier A keeps everything (and the CUDA graphs): no regrow
     if (!plan.ok) { err = plan.error; return false; }
     plan.kv_rows = po.kv_plan_rows;
     if (o.force_vram_ranks >= 0 || o.force_ram_ranks >= 0 || o.force_dyn >= 0 || o.force_ring >= 0) {   // tests and experiments: choose the split by hand
@@ -840,6 +849,7 @@ int cmd_run(const RunOpts& o_in) {
     eo.max_tokens = o.chunk;
     eo.logits_rows = o.logits_rows();
     if (tiered && plan.kv_rows > 0) eo.kv_init_ctx = plan.kv_rows;   // lazy latent KV (the plan counted only this)
+    if (tiered && plan.kv_rows > 0 && o.regrow()) { eo.scratch_regrow = true; eo.decode_rows = o.decode_rows_opt; }   // the plan counted decode_rows rows of scratch only
     eo.lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
     if (tiered) { eo.lookahead_ks = (o.lookahead || o.coverage) ? 3 : (plan.lookahead_k == 4 ? 2 : 1); eo.lookahead_stats = o.lookahead; }
     eo.lookahead_group_mask = !o.la_nomask;
@@ -1622,6 +1632,8 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
         else if (a == "--logits-rows") o.logits_rows_opt = std::atoi(nx().c_str());
         else if (a == "--kv-init") o.kv_init_opt = std::atoi(nx().c_str());
+        else if (a == "--regrow") { const std::string v = nx(); o.regrow_opt = (v == "on" || v == "1") ? 1 : 0; }
+        else if (a == "--decode-rows") o.decode_rows_opt = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--device") o.device = std::atoi(nx().c_str());
         else if (a == "--topk") o.topk = std::atoi(nx().c_str());
         else if (a == "--act") o.act_q8 = nx() == "q8";
