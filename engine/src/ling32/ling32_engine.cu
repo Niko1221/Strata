@@ -1011,6 +1011,12 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
             opt.tc_min_n = 0;
             opt.tc_moe_min_n = 0;
         }
+        // gfx12 (RDNA4): wider token tiles for the WMMA kernels, bit-identical to the narrow ones (a pair / token never shares an accumulator with another): 64 tokens per block of the trunk GEMM and
+        // 32 pairs per tile of the routed experts (an expert slab / weight fragment is decoded half as often).  +20 % prefill on the R9700.  gfx11 (16-half fragments) keeps the narrow tiles; the env switches win.
+        if (wmma && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) {
+            if (!std::getenv("STRATA_L32_W2_NT")) gpu::g_w2_nt = 4;
+            if (!std::getenv("STRATA_L32_W2_ETN")) gpu::g_w2_etn = 2;
+        }
     }
 #endif
     gpu::g_tc_min_n = opt.tc_min_n;
