@@ -733,9 +733,13 @@ fell from ~105 tok/s in the morning to 12-19 by the afternoon for three stacked 
 `max_tokens: 65536` (turns of 5,824-15,592 tokens, a 15K answer taking 19 minutes at 13 tok/s and blocking the single
 slot); the engine had aged (private 59 GiB, commit 75.6 of 78.3 GiB, prefill down to ~209 tok/s); and the 2 GiB
 conversation cache refused the 2,527 MiB snapshot (`skip parking (snapshot 2527 MiB exceeds available budget)`), with
-128 evictions and `reused_kv_bytes=0`, so turns re-read their context. Restarting with `--conversation-cache-mib 4096`
-(128K context, kv 32768) put commit at 52.1 GiB and a 20K prompt at 16.6 s to first token and 68.7 tok/s. Cap clients
-at 4,096-8,192 output tokens and keep the cache budget above the largest conversation's snapshot.
+128 evictions and `reused_kv_bytes=0`, so turns re-read their context. Restarting (128K context, kv 32768,
+`--conversation-cache-mib 2048`) put commit at 52.1 GiB and a 20K prompt at 16.6 s to first token and 68.7 tok/s, and
+the 2 GiB cache then parked two conversations of 1.33 GB with no eviction and no `skip parking`. Cap clients at
+4,096-8,192 output tokens and keep the cache budget above the largest conversation's snapshot: the 2,527 MiB one needs
+4096. **The launcher runs `args_written`, not `args`**, so an edit to `args` alone changes nothing - a config was edited
+to 4096 and the engine ran at 2048 for a day. The engine's start line and `/metrics` `engine.conversation_cache_mib` are
+the check.
 
 **Two conversation-cache flags are missing from the SYCL port.** `--conversation-cache-min-tokens` and
 `--conversation-cache-park-gain` exist in the shared `src/` engine and in upstream's docs, but not in this engine, which
