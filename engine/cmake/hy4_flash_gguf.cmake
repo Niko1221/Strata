@@ -73,6 +73,11 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
     endif()
     target_include_directories(strata_hy4_flash SYSTEM PRIVATE "${STRATA_HY4_CCCL_INCLUDE_DIR}")
   endif()
+  if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    # CCCL requires MSVC's conforming preprocessor; forward it only for these CUDA users.
+    set_property(SOURCE src/hy4flash_gguf/vision_gguf.cu src/hy4flash_gguf/gpu_sampler.cu
+                 APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+  endif()
   target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/vision_gguf.cu)
   target_link_libraries(strata_hy4_flash PRIVATE CUDA::cublas)
   target_compile_definitions(strata_hy4_flash PRIVATE STRATA_HY4_FLASH_VISION=1)
