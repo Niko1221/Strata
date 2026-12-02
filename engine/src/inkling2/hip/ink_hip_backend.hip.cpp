@@ -8648,7 +8648,28 @@ private:
                     r9700::k_r9700_loop_ctrl_down3_wmma<<<dim3(1, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, ic3, im3, wd, gt3, B, D);
                     r9700::k_r9700_loop_ctrl_up3_wmma<<<dim3((D + 63) / 64, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, gt3, wg, wf, dst_p, B, D);
                 } else {
-                    if (B >= 32) {
+                    static const bool halo_ctrl3_swa = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_CTRL3_SWA", true);
+                    if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_ctrl3_swa &&
+                        is_swa && ip > 0 && B >= 32 && all_bf && c_.gate_rank == 64 && (D & 3) == 0 &&
+                        mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                        float* ic1 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                        float* im3 = ic1 + B;
+                        float* gt3 = im3 + 3 * B;
+                        Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
+                        k1_loop_ctrl_rms3_swa_halo<<<B, 256, 0, stream_>>>(in0, msgs, ic1, im3, B, D);
+                        k1_loop_ctrl_down3_swa_wmma_halo<<<dim3(1, (B + 63) / 64), 128, 0, stream_>>>(
+                            in0, msgs, ic1, im3, wd, gt3, B, D);
+                        // Run j=2, j=1, j=0 so in0 is read before being overwritten!
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in2, msgs, 4, 2, gt3 + static_cast<size_t>(2) * B * 64,
+                            bf16_ptr(c2 + ".gain_weight"), bf16_ptr(c2 + ".forget_weight"), B, D, in0);
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in1, msgs, 4, 1, gt3 + static_cast<size_t>(1) * B * 64,
+                            bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c1 + ".forget_weight"), B, D, in0);
+                        k1_loop_ctrl_up_wmma_fused<<<dim3((D + 63) / 64, (B + 63) / 64), 128, 0, stream_>>>(
+                            in0, msgs, 4, 0, gt3,
+                            bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c0 + ".forget_weight"), B, D, in0);
+                    } else if (B >= 32) {
                         const float* src0 = (ip > 0) ? in0 : cur;
                         const float* src1 = (ip > 0) ? (is_swa ? in0 : in1) : cur;
                         const float* src2 = (ip > 0) ? (is_swa ? in0 : in2) : cur;
@@ -8669,8 +8690,27 @@ private:
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -8761,15 +8801,23 @@ private:
                         launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, k_raw, v_raw, B, tot_n, D, q_dim, r_dim, kv_dim);
                     } else {
                         const int qrg_n = 2 * q_dim + r_dim;
-                        launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim);
+                        const int8_t* xq3 = halo_qkv_pre_quant ? reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr) : nullptr;
+                        const float*  xd3 = halo_qkv_pre_quant ? reinterpret_cast<const float*>(sc_act_d_.dev_ptr) : nullptr;
+                        launch_halo_q8_row_qkvrg_prefill(
+                            w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim,
+                            xq3, xd3);
                         launch_halo_q8_row_gemm_prefill(
                             w_q8 + static_cast<size_t>(qrg_n) * D,
                             w_sc + static_cast<size_t>(qrg_n),
-                            k_in, k_raw, B, kv_dim, D);
+                            k_in, k_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(B) * D) : nullptr,
+                            xd3 ? (xd3 + B) : nullptr);
                         launch_halo_q8_row_gemm_prefill(
                             w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
                             w_sc + static_cast<size_t>(qrg_n + kv_dim),
-                            v_in, v_raw, B, kv_dim, D);
+                            v_in, v_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(2) * B * D) : nullptr,
+                            xd3 ? (xd3 + 2 * B) : nullptr);
                     }
                 } else {
                     const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
@@ -12468,8 +12516,27 @@ private:
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
@@ -12547,15 +12614,23 @@ private:
                         launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, k_raw, v_raw, B, tot_n, D, q_dim, r_dim, kv_dim);
                     } else {
                         const int qrg_n = 2 * q_dim + r_dim;
-                        launch_halo_q8_row_qkvrg_prefill(w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim);
+                        const int8_t* xq3 = halo_qkv_pre_quant ? reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr) : nullptr;
+                        const float*  xd3 = halo_qkv_pre_quant ? reinterpret_cast<const float*>(sc_act_d_.dev_ptr) : nullptr;
+                        launch_halo_q8_row_qkvrg_prefill(
+                            w_q8, w_sc, q_in, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim,
+                            xq3, xd3);
                         launch_halo_q8_row_gemm_prefill(
                             w_q8 + static_cast<size_t>(qrg_n) * D,
                             w_sc + static_cast<size_t>(qrg_n),
-                            k_in, k_raw, B, kv_dim, D);
+                            k_in, k_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(B) * D) : nullptr,
+                            xd3 ? (xd3 + B) : nullptr);
                         launch_halo_q8_row_gemm_prefill(
                             w_q8 + static_cast<size_t>(qrg_n + kv_dim) * D,
                             w_sc + static_cast<size_t>(qrg_n + kv_dim),
-                            v_in, v_raw, B, kv_dim, D);
+                            v_in, v_raw, B, kv_dim, D,
+                            xq3 ? (xq3 + static_cast<size_t>(2) * B * D) : nullptr,
+                            xd3 ? (xd3 + 2 * B) : nullptr);
                     }
                 } else {
                     const int8_t* w_q8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
@@ -13757,10 +13832,14 @@ private:
 
     void launch_halo_q8_row_gemm_prefill(
         const int8_t* W_q8, const float* W_sc,
-        const float* X, float* Y, int M, int N, int K) {
-        int8_t* xq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
-        float*  xd = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
-        k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(X, xq, xd, M, K);
+        const float* X, float* Y, int M, int N, int K,
+        const int8_t* pre_xq = nullptr, const float* pre_xd = nullptr) {
+        const int8_t* xq = pre_xq ? pre_xq : reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr);
+        const float*  xd = pre_xd ? pre_xd : reinterpret_cast<const float*>(sc_act_d_.dev_ptr);
+        if (!pre_xq) {
+            k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(
+                X, reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr), reinterpret_cast<float*>(sc_act_d_.dev_ptr), M, K);
+        }
         const int m_npu = npu_.choose_npu_rows(M);
         const int m_gpu = M - m_npu;
         const bool npu_on = (m_npu > 0) && npu_.start_async(stream_, W_q8, W_sc, xq, xd, m_gpu, m_npu, N, K);
@@ -13784,10 +13863,14 @@ private:
         const int8_t* W_q8, const float* W_sc,
         const float* X,
         float* q_out, float* r_out, float* g_out, float* k_out, float* v_out,
-        int M, int N, int K, int q_dim, int r_dim, int kv_dim) {
-        int8_t* xq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
-        float*  xd = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
-        k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(X, xq, xd, M, K);
+        int M, int N, int K, int q_dim, int r_dim, int kv_dim,
+        const int8_t* pre_xq = nullptr, const float* pre_xd = nullptr) {
+        const int8_t* xq = pre_xq ? pre_xq : reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr);
+        const float*  xd = pre_xd ? pre_xd : reinterpret_cast<const float*>(sc_act_d_.dev_ptr);
+        if (!pre_xq) {
+            k_quant_f32_to_q8_row<<<M, 256, 0, stream_>>>(
+                X, reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr), reinterpret_cast<float*>(sc_act_d_.dev_ptr), M, K);
+        }
         const int m_npu = npu_.choose_npu_rows(M);
         const int m_gpu = M - m_npu;
         const bool npu_on = (m_npu > 0) && npu_.start_async(stream_, W_q8, W_sc, xq, xd, m_gpu, m_npu, N, K);
@@ -15035,8 +15118,27 @@ private:
                 }
             }
 
+            bool halo_qkv_pre_quant = false;
+            static const bool halo_norm_q8_fuse = strata::inkling2::hip::detail::env_truthy("STRATA_INK_HALO_FUSED_NORM_Q8", true);
+            const bool can_halo_norm_q8_3 = (halo_norm_q8_fuse && !attn_norm_done &&
+                halo_ && !halo_->cfg.exact_mode && !exact_rows_ && halo_->cfg.trunk_q8 && B >= 64 &&
+                (D & 63) == 0 && (has_msgs || !is_swa) &&
+                ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready && halo_->q8_qkvrg[ip].row_ready &&
+                sc_act_q8_.bytes >= static_cast<size_t>(3) * B * D &&
+                sc_act_d_.bytes >= static_cast<size_t>(3) * B * sizeof(float));
             if (!attn_norm_done) {
-                if (has_msgs && r9700_qkv_nq) {
+                if (can_halo_norm_q8_3) {
+                    MutFPtr3 io_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    k_rms_norm_quant_q8_row3_halo<<<dim3(3, B), 256, 0, stream_>>>(
+                        io_p, nw_p,
+                        reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                        reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                        B, D, c_.rms_eps);
+                    halo_qkv_pre_quant = true;
+                } else if (has_msgs && r9700_qkv_nq) {
                     int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
                     float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
                     float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
