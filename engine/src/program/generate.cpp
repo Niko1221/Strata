@@ -127,6 +127,7 @@
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
+#include "strata/program/kmiss_tier.hpp"   // STRATA_ADAPT_KMISS (LEADS.md Z14, MOD_PLAN item 14)
 #include "strata/program/prompt_tail.hpp"   // STRATA_PROMPT_TAIL (LEADS.md Part Q2)
 #include "strata/program/swap_budget.hpp"   // STRATA_ADAPT_SWAPS_AUTO (MOD_PLAN item 53)
 #include "strata/program/req_timeline.hpp"   // STRATA_REQ_TIMELINE (request-path timeline, log only)
@@ -15630,10 +15631,18 @@ int main(int argc, char** argv) {
             const int c = sbud.on() ? sbud.swaps() : o.adapt_swaps;
             return tail_cap > 0 ? std::min(c, tail_cap) : c;
         };
+        // MOD_PLAN item 14, STRATA_ADAPT_KMISS=k,W (opt-in, placement only: outputs unchanged): admission by recent misses
+        // instead of the decayed usage gain - a missing expert enters once it missed in k of the last W rounds (W <= 8),
+        // replacing the resident expert unused for the longest.  Ported from the old line (b5f1842f0, a12ccb425).
+        strata::program::KMissTier kmiss = strata::program::KMissTier::from_env();
+        if (kmiss.on() && o.adapt_every > 0 && o.adapt_swaps > 0)
+            std::fprintf(stderr, "strata serve: STRATA_ADAPT_KMISS=%d,%d: the tier admits an expert after %d misses in %d "
+                                 "rounds and evicts the least recently routed\n", kmiss.k(), kmiss.w(), kmiss.k(), kmiss.w());
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             sbud.round(o.adapt_every);
+            if (kmiss.on()) kmiss.observe(usage_snap, host_res.data());   // the counts grown since the last round's end
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -15647,6 +15656,18 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
+                if (kmiss.on()) {
+                    kmiss.select(l, g.n_expert, u, r, [&](int32_t e) {
+                        return !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
+                               !(fetched && srcp->pinned(l, e));
+                    }, cand, vict);
+                    if (!pinned_pair.empty())   // the pinned pairs are never victims (as in the default rule)
+                        vict.erase(std::remove_if(vict.begin(), vict.end(), [&](const std::pair<float, int32_t>& v) {
+                            return pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) v.second] != 0; }), vict.end());
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i) swaps.push_back({cand[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
@@ -15660,6 +15681,11 @@ int main(int argc, char** argv) {
                     if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
+            }
+            if (kmiss.on()) {   // the round ends: the decayed counts are the next round's baseline
+                std::vector<float> nxt = usage_snap;
+                for (float& v : nxt) v *= o.adapt_decay;
+                kmiss.end_round(nxt);
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > swap_cap()) swaps.resize((size_t) swap_cap());
@@ -15925,6 +15951,12 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
                 const int32_t* r = a_res.data() + l * g.n_expert;
+                if (kmiss.on()) {   // item 14: k-th-miss admission (kmiss_tier.hpp), the same rule as the blocking tier
+                    kmiss.select(l, g.n_expert, u, r, [&](int32_t e) { return !helper_holds(l, e); }, cand, vict);
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    for (size_t i = 0; i < nc; ++i) all.push_back({cand[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    continue;
+                }
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
@@ -16089,11 +16121,13 @@ int main(int argc, char** argv) {
                     ++a_rounds;
                     a_t0 = Clock::now();
                     sbud.round(o.adapt_every);
+                    if (kmiss.on()) kmiss.observe(drive.d.usage, host_res.data());   // (as in adapt(): before the decay)
                     a_usage = drive.d.usage;
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    if (kmiss.on()) kmiss.end_round(drive.d.usage);
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();

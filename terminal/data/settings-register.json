@@ -589,6 +589,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_KMISS",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/kmiss_tier.hpp",
+     "line": 20,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-01",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "program/adapt",
+   "note": "k,W: the adaptive tier admits an expert after k misses in the last W rounds (W <= 8), evicts the least recently routed; placement only (exact); ported from the old line (b5f1842f0, a12ccb425); spec 537",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_LAG",
    "backends": [
     "cuda-hip",
