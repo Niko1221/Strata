@@ -449,6 +449,9 @@ struct GpuPlanSink {
     /// prompt, batch and pipelined window): off.  Verifier::run sets it around its own pool call only.
     int ecap = -1;
     int ecap_first = 1;
+    /// pancake STRATA_PCIE_OFF (verify.cpp set_pcie_off, opt-in): the window graphs have no PCIe path, so the pool never
+    /// plans a PCIe group (counts[2] stays 0): a miss the PCIe share would have taken stays a CPU miss.  False: as upstream.
+    bool no_pcie = false;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

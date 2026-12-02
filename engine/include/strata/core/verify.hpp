@@ -466,6 +466,13 @@ public:
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
     void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
+    /// pancake STRATA_PCIE_OFF=1 (opt-in; fork 89da64b93, Strata-rdna3): the host-planned window graph leaves the PCIe share's
+    /// path out (no flag-B wait, no staging copy / rebase, no empty PCIe grouped launch), and the plan sink tells the pool
+    /// never to plan a PCIe group (GpuPlanSink::no_pcie), so nothing the path would have computed is lost.  The engine sets
+    /// it only with an explicit --pcie-frac 0 on one GPU (no PcieAuto, no PCIe balance, no layer split, peer or helper
+    /// GPUs).  Before the first window (the graphs are captured with it).
+    void set_pcie_off(bool off) { pcie_off_ = off; sink_.no_pcie = off; }
+    bool pcie_off() const { return pcie_off_; }
     bool device_hits_active() const {
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
@@ -644,6 +651,7 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
+    bool pcie_off_ = false;               ///< pancake set_pcie_off: the window graphs have no PCIe share path
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)

@@ -41203,6 +41203,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_OFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15142,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "pancake, exact: =1 with an explicit --pcie-frac 0 leaves the PCIe share's path out of the host-planned verify window graph (no flag-B wait, no staging copy / rebase, no empty PCIe grouped launch per layer) and makes the pool refuse any PCIe group (GpuPlanSink::no_pcie); refused with the reason unless: --pcie-frac exactly 0, no PcieAuto, no STRATA_PCIE_BALANCE, one GPU, and upstream's plain-window rule (no layer split, peer or helper GPUs, --spec-split, --adapt-async, --pipeline-windows, --batch, STRATA_ADAPT_OVERLAP, an expert cache with a residency table); a request's pcie_frac is held at 0 meanwhile; fork 89da64b93 (from Strata-rdna3, Junjie Li), on by default in the fork with --pcie-frac 0 (STRATA_PCIE_OFF=0 turned it off there: ledger rows of kept presets mean =1 here); no T-id of its own (T-197 / T-268 presets); not measured on v0.2.23",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_SHARE_MAX",
    "backends": [
     "cuda-hip"

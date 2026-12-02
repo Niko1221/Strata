@@ -15267,6 +15267,32 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; fork 89da64b93 from Strata-rdna3, in every kept preset with --pcie-frac 0):
+        // the verify windows leave the PCIe share's path out (no flag-B wait, no staging copy, no empty PCIe launch per layer).
+        // Safe only while the pool can never plan a PCIe group (expert_pool_dispatch_multi: kind 1 needs m > 0, m needs
+        // pcie_num > 0 or the PCIe balance model on).  So it is taken only with an EXPLICIT --pcie-frac 0 (pcie_num 0 now),
+        // no PcieAuto (the only later writer of pcie_num but a request's own share, which is held at 0 below), no
+        // STRATA_PCIE_BALANCE, one GPU and the plain serial windows upstream's own device-hit rule asks for (fetch_off:
+        // no layer split, peer or helper GPUs, --spec-split, --adapt-async, --pipeline-windows, --batch, ADAPT_OVERLAP);
+        // and the plan sink makes the pool refuse any PCIe group (GpuPlanSink::no_pcie) whatever happens later.
+        // Refused otherwise, with the reason.  Before the first window: the graphs are captured with it.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto || pcie_auto.on ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : n_stages != 1 || !o.layer_split.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's "
+                                     "path (a request's pcie_frac is held at 0)\n");
+            } else {
+                std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
+        }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
@@ -21663,7 +21689,17 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            // (pancake STRATA_PCIE_OFF: the windows have no PCIe path, so a request's own share is held at 0; the plan sink refuses
+            // a PCIe group anyway)
+            if (ver.pcie_off() && req_pcie_frac != 0.0) {
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "strata serve: STRATA_PCIE_OFF=1: a request's pcie_frac=%.2f is not applied (no PCIe path in "
+                                         "the verify windows)\n", req_pcie_frac);
+                }
+            }
+            drive.d.pcie_num = ver.device_hits_active() || ver.pcie_off() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -24862,6 +24898,25 @@ int main(int argc, char** argv) {
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+        }
+        // pancake STRATA_PCIE_OFF=1 (opt-in, exact; the serve loop's rule above): an explicit --pcie-frac 0 on one GPU, no PCIe
+        // balance, the plain windows upstream's device-hit rule asks for (fetch_off); pcie_num stays 0 in this loop, and the plan
+        // sink refuses any PCIe group (GpuPlanSink::no_pcie).  Before the first window.
+        if (const char* po = std::getenv("STRATA_PCIE_OFF"); po != nullptr && std::atoi(po) != 0) {
+            const char* why = !pcie_given || o.pcie_frac != 0.0 ? "it needs an explicit --pcie-frac 0"
+                            : o.pcie_frac_auto ? "PcieAuto refines the share"
+                            : ver.pcie_balance_on() ? "STRATA_PCIE_BALANCE is on"
+                            : !o.layer_split.empty() || !stages.empty() ? "a layer split"
+                            : o.peer_device >= 0 ? "--peer-device"
+                            : fetch_off != nullptr ? fetch_off
+                            : drive.d.pcie_num != 0 ? "the PCIe share is not 0"
+                            : nullptr;
+            if (why == nullptr) {
+                ver.set_pcie_off(true);
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1: --pcie-frac 0, the verify windows skip the PCIe share's path\n");
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_PCIE_OFF=1 is not taken (%s): the PCIe share's path stays\n", why);
+            }
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
