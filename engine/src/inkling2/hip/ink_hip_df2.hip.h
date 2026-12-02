@@ -2146,6 +2146,7 @@ struct HipDf2Hooks {
     bool compact_rings = false;       // Opt-in R9700 C16..C64 compact 1088-token context rings
     std::function<void(const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out)> head_top16;
     bool halo_fast_head = false;      // opt-in Strix Halo / Strix Point sdot4_i32 / INT4 screen head
+    bool halo_fast_df2 = false;       // opt-in Strix Halo / Strix Point Q8 draft projections + fused quant + runner-up ids2
     const uint32_t* screen_u4_q4 = nullptr;
     const half_t* screen_u4_sc = nullptr;
 };
@@ -2389,12 +2390,13 @@ struct InkHipDFlash2 {
             HDF2_CK(hipStreamSynchronize(h.stream));
             return true;
         };
+        const bool q8_proj = (h.r9700_fast || h.halo_fast_df2);
         bool ok = (h.r9700_fast ? up_bf16_as_q8("fc.weight", kHidden, kTargets * kHidden, fc_q, fc_s)
                                 : up_bf16("fc.weight", (size_t)kHidden * kTargets * kHidden, fc)) &&
                   up_f32("hidden_norm.weight", kHidden, hidden_norm) &&
                   up_f32("norm.weight", kHidden, norm) &&
-                  (h.r9700_fast ? up_bf16_as_q8("candidate_selector.hidden_projection.weight", kRank, kHidden, selh_q, selh_s)
-                                : up_bf16("candidate_selector.hidden_projection.weight", (size_t)kRank * kHidden, sel_h));
+                  (q8_proj ? up_bf16_as_q8("candidate_selector.hidden_projection.weight", kRank, kHidden, selh_q, selh_s)
+                           : up_bf16("candidate_selector.hidden_projection.weight", (size_t)kRank * kHidden, sel_h));
         for (int l = 0; ok && l < kLayers; ++l) {
             Layer& y = L[l];
             const std::string p = "layers." + std::to_string(l) + ".";
@@ -2403,7 +2405,7 @@ struct InkHipDFlash2 {
             ok = up_q(p + "self_attn.q_proj.weight", kQ, kHidden, y.kq, y.wq, y.sq, y.oq) && up_q(p + "self_attn.o_proj.weight", kHidden, kQ, y.ko, y.wo, y.so, y.oo) &&
                  up_q(p + "mlp.gate_proj.weight", kFF, kHidden, y.kg, y.wg, y.sg, y.og) && up_q(p + "mlp.up_proj.weight", kFF, kHidden, y.ku, y.wu, y.su, y.ou) &&
                  up_q(p + "mlp.down_proj.weight", kHidden, kFF, y.kd, y.wd, y.sd, y.od) &&
-                 (h.r9700_fast
+                 (q8_proj
                       ? (up_bf16_as_q8(p + "self_attn.k_proj.weight", kKV, kHidden, y.wkv_q, y.wkv_s, true, 2 * kKV, 0) &&
                          up_bf16_as_q8(p + "self_attn.v_proj.weight", kKV, kHidden, y.wkv_q, y.wkv_s, false, 2 * kKV, kKV) &&
                          up_bf16_as_q8(p + "attention_conv.kernel_projection.weight", kDyn, kHidden, y.conva_q, y.conva_s) &&
@@ -2473,8 +2475,9 @@ struct InkHipDFlash2 {
         d_q = sal<float>((size_t)R * kQ);
         d_kb = sal<float>((size_t)R * kKV);
         d_vb = sal<float>((size_t)R * kKV);
+        const bool fast_q8 = (h.r9700_fast || h.halo_fast_df2);
         const int ch_cap = h.r9700_fast ? 256 : kCh;
-        if (h.r9700_fast) {
+        if (fast_q8) {
             d_kv_cat = sal<float>((size_t)R * 2 * kKV);
             d_ikv_cat = sal<float>((size_t)ch_cap * 2 * kKV);
         }
@@ -2483,7 +2486,7 @@ struct InkHipDFlash2 {
         d_g = sal<float>((size_t)R * kFF);
         d_u = sal<float>((size_t)R * kFF);
         d_act = sal<float>((size_t)R * kFF);
-        const size_t aq_elems = std::max<size_t>((size_t)R * kFF, h.r9700_fast ? (size_t)ch_cap * kTargets * kHidden : 0u);
+        const size_t aq_elems = std::max<size_t>((size_t)R * kFF, h.r9700_fast ? (size_t)ch_cap * kTargets * kHidden : (h.halo_fast_df2 ? (size_t)ch_cap * kHidden : 0u));
         d_aq = sal<int8_t>(aq_elems);
         d_as = sal<float>(aq_elems / 32);
         if (h.r9700_fast) {
@@ -2502,7 +2505,7 @@ struct InkHipDFlash2 {
         d_tail = sal<float>((size_t)R7 * 2);
         d_ids = sal<int32_t>(kDraft);
         d_conf = sal<float>(kDraft);
-        if (h.r9700_fast) {
+        if (fast_q8) {
             d_ids2 = sal<int32_t>(kDraft);
             d_conf2 = sal<float>(kDraft);
         }
@@ -2515,8 +2518,8 @@ struct InkHipDFlash2 {
         if (hipHostMalloc((void**)&h_meta, 64 * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
             hipHostMalloc((void**)&h_ids, kDraft * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
             hipHostMalloc((void**)&h_conf, kDraft * sizeof(float), hipHostMallocDefault) != hipSuccess ||
-            (h.r9700_fast && (hipHostMalloc((void**)&h_ids2, kDraft * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
-                              hipHostMalloc((void**)&h_conf2, kDraft * sizeof(float), hipHostMallocDefault) != hipSuccess))) {
+            (fast_q8 && (hipHostMalloc((void**)&h_ids2, kDraft * sizeof(int32_t), hipHostMallocDefault) != hipSuccess ||
+                         hipHostMalloc((void**)&h_conf2, kDraft * sizeof(float), hipHostMallocDefault) != hipSuccess))) {
             err = "pinned host memory for the DFlash 2 drafter";
             return false;
         }
@@ -2661,11 +2664,12 @@ struct InkHipDFlash2 {
             if (fc_q) mv(fc_q, fc_s, 1, 1.0f, d_ix, d_ic, cn, kHidden, kTargets * kHidden);
             else      h.gemm(fc, d_ix, d_ic, cn, kHidden, kTargets * kHidden);
             if (ip) (void)hipEventRecord(ie[2], h.stream);
+            const bool fast_q8 = (h.r9700_fast || h.halo_fast_df2);
             k_hdf2_rms_norm<<<cn, 256, 0, h.stream>>>(d_ic, hidden_norm, d_icn, cn,
-                                                      (h.r9700_fast && d_ikv_cat && L[0].wkv_q) ? d_aq : nullptr,
-                                                      (h.r9700_fast && d_ikv_cat && L[0].wkv_q) ? d_as : nullptr);
+                                                      (fast_q8 && d_ikv_cat && L[0].wkv_q) ? d_aq : nullptr,
+                                                      (fast_q8 && d_ikv_cat && L[0].wkv_q) ? d_as : nullptr);
             for (int l = 0; l < kLayers; ++l) {
-                if (h.r9700_fast && d_ikv_cat) {
+                if (fast_q8 && d_ikv_cat) {
                     if (L[l].wkv_q) mv(L[l].wkv_q, L[l].wkv_s, 1, 1.0f, d_icn, d_ikv_cat, cn, 2 * kKV, kHidden, false);
                     else            h.gemm(L[l].wkv, d_icn, d_ikv_cat, cn, 2 * kKV, kHidden);
                     k_hdf2_rmsnorm_rope_strided<<<dim3(kKvHeads, cn), 128, 0, h.stream>>>(d_ikv_cat, L[l].k_norm, d_posv + c0, theta, cn, kKvHeads, 2 * kKV);
@@ -2803,7 +2807,7 @@ struct InkHipDFlash2 {
         hipStream_t st = h.stream;
         (void)hipMemcpyAsync(h_ids, d_ids, hdf2::kDraft * 4, hipMemcpyDeviceToHost, st);
         (void)hipMemcpyAsync(h_conf, d_conf, hdf2::kDraft * 4, hipMemcpyDeviceToHost, st);
-        if (h.r9700_fast && d_ids2 && h_ids2) {
+        if ((h.r9700_fast || h.halo_fast_df2) && d_ids2 && h_ids2) {
             (void)hipMemcpyAsync(h_ids2, d_ids2, hdf2::kDraft * 4, hipMemcpyDeviceToHost, st);
             (void)hipMemcpyAsync(h_conf2, d_conf2, hdf2::kDraft * 4, hipMemcpyDeviceToHost, st);
         }
@@ -2845,10 +2849,11 @@ struct InkHipDFlash2 {
         h.embed(d_anchor, d_anchor_emb, 1);
         k_hdf2_build_x<<<R, 256, 0, st>>>(d_anchor_emb, mask_row, d_x, 1);
         k_hdf2_block_pos<<<1, 64, 0, st>>>(d_meta, 1, d_pos, d_srow);
-        const int split = h.r9700_fast ? 8 : kMaxSplit;
+        const bool fast_q8 = (h.r9700_fast || h.halo_fast_df2);
+        const int split = fast_q8 ? 8 : kMaxSplit;
         for (int l = 0; l < kLayers; ++l) {
             const Layer& y = L[l];
-            const bool fa = h.r9700_fast;
+            const bool fa = fast_q8;
             // ---- attention sublayer
             const bool f_q_an = (fa && y.conva_q != nullptr);
             k_hdf2_rms_norm<<<R, 256, 0, st>>>(d_x, y.attn_norm, d_xn, R, f_q_an ? d_aq : nullptr, f_q_an ? d_as : nullptr);
@@ -2857,7 +2862,7 @@ struct InkHipDFlash2 {
             const bool f_q_ca = (fa && y.kq != 0);
             k_hdf2_conv_pre<<<R, 256, 0, st>>>(d_xn, d_dyn, y.base_a, d_c, R, f_q_ca ? d_aq : nullptr, f_q_ca ? d_as : nullptr);
             mv(y.wq, y.sq, y.kq, y.oq, d_c, d_q, R, kQ, kHidden, !f_q_ca);
-            if (h.r9700_fast && d_kv_cat) {
+            if (fast_q8 && d_kv_cat) {
                 if (y.wkv_q) mv(y.wkv_q, y.wkv_s, 1, 1.0f, d_c, d_kv_cat, R, 2 * kKV, kHidden, (y.kq == 0));
                 else         h.gemm(y.wkv, d_c, d_kv_cat, R, 2 * kKV, kHidden);
                 k_hdf2_rmsnorm_rope<<<dim3(kHeads, R), 128, 0, st>>>(d_q, y.q_norm, d_pos, theta, R, kHeads);
@@ -2903,7 +2908,7 @@ struct InkHipDFlash2 {
         }
         mark(3, st);
         // ---- head
-        const bool f_q_hn = (h.r9700_fast && (selh_q != nullptr || h.head_top16));
+        const bool f_q_hn = (fast_q8 && (selh_q != nullptr || h.head_top16));
         k_hdf2_rms_norm<<<R, 256, 0, st>>>(d_x, norm, d_hd, R, f_q_hn ? d_aq : nullptr, f_q_hn ? d_as : nullptr);
         if (selh_q) mv(selh_q, selh_s, 1, 1.0f, d_hd, d_gsel, R, kRank, kHidden, !f_q_hn);
         else        h.gemm(sel_h, d_hd, d_gsel, R, kRank, kHidden);
@@ -2927,7 +2932,7 @@ struct InkHipDFlash2 {
             mark(5, st);
         }
         k_hdf2_select<<<1, 512, 0, st>>>(d_meta, d_cand, d_tail, d_gsel, pred, succ, kDraft, V, cap, d_ids, d_conf,
-                                         h.r9700_fast ? d_ids2 : nullptr, h.r9700_fast ? d_conf2 : nullptr);
+                                         fast_q8 ? d_ids2 : nullptr, fast_q8 ? d_conf2 : nullptr);
         mark(6, st);
     }
 
